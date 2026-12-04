@@ -68,9 +68,13 @@ Bound every cache (see "Performance and memory" in the root CLAUDE.md).
   `forget_prescanned`; any new path that deletes `skipdetect-v1.json` must call it too. A result
   write from a job that started before a clear is refused (`cache::put_result_since`, the clear
   generation checked under the cache lock), so a write already in flight cannot refill it. Excluded from backups by construction.
-- **Episodes available early** (`aura:available-early:v1`, `src/availableEarly.ts`, cap 200, device-local):
-  an episode whose stream fetch (detail page, Next-Up pre-resolve) returned streams while its listed
-  `released` was still ahead, by at most 4 days. `releasedMs` (the date every aired / next-to-air read
+- **Episodes available early** (`aura:available-early:v2`, `src/availableEarly.ts`, cap 200, device-local):
+  an episode whose stream fetch (detail page, Next-Up pre-resolve) returned at least `MIN_EARLY_RELEASES` (2)
+  DISTINCT releases while its listed `released` was still ahead, by at most 4 days. `countEpisodeEvidence`
+  skips season packs and status rows and merges rows sharing a torrent hash, a normalized file name, a byte
+  size or an AIOStreams release group into one release; releases with no group count as one between them. Never back to "any one row": a single Debridio
+  Scraper row marked The Apothecary Diaries S03E10 aired a day before it aired (2026-12-03). v1 records
+  (made on one row) are dropped on load. `releasedMs` (the date every aired / next-to-air read
   goes through: `isVideoAired`, `nextAiringEpisode`, `airingInfo`, Next-Up, the CW countdown) then
   counts it aired from that moment; an entry is dropped once its listed date passes. Why: AIOMetadata
   dated TYBW S4E10 1.5 days after Cinemeta, and CW counted down to an episode the user could play.

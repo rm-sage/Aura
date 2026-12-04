@@ -33,6 +33,10 @@
   AIOStreams' signal or a home-release label on a row: check that PROVIDE_STREAM_DATA is on and that the AIOStreams
   build sends `code: "earlyRelease"`. The copies only count on the film's OWN id (a same-name knockoff whose date
   has passed never shows it).
+- "An episode reads as aired before its air date" (or "a late listing still counts down") -> `src/availableEarly.ts`.
+  It flips only on `MIN_EARLY_RELEASES` (2) distinct releases (`countEpisodeEvidence`: packs skipped, mirrors merged
+  by hash / file name / size / release group; all untagged releases together count once, so it needs a tagged group). DevConsole `[streams] ... treated as aired` and `[airing-check]`
+  ("counted as aired" vs "too few to count as aired") show what the fetch saw.
 - "Ratings missing/sparse" -> `ratings.rs`: the MDBList branch needs a `tt`-prefixed IMDb id and a
   non-empty `AURA_MDBLIST_KEY` (baked from `.env.local`); the MAL/AniList branch needs a resolvable
   anime id. Non-tt non-anime ids get only addon-supplied `detail.ratings`. OMDb is fully removed.

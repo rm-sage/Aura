@@ -119,11 +119,13 @@ export interface PassDeps {
   fetchVideos: (item: CheckItem) => Promise<CheckVideo[] | null>;
   /** The cloud's next_aired time (ms) for a series id, when it has one. */
   cloudNextMs: (id: string) => number | null;
-  /** Ask the stream addons; resolves to how many rows show the episode is out
-   *  (availableEarly.countEpisodeEvidence). */
+  /** Ask the stream addons; resolves to how many distinct releases show the
+   *  episode is out (availableEarly.countEpisodeEvidence). */
   fetchStreamCount: (item: CheckItem, video: CheckVideo) => Promise<number>;
   isKnownOut: (videoId: string) => boolean;
-  noteFound: (video: CheckVideo, count: number) => void;
+  /** Records the find; true when it counts the episode as out (enough
+   *  distinct releases: availableEarly.MIN_EARLY_RELEASES). */
+  noteFound: (video: CheckVideo, count: number) => boolean;
   /** Per-episode last-check record (the caller keeps it across passes). */
   lastCheck: Map<string, number>;
   /** False aborts between steps (playback started, unmounted). */
@@ -195,10 +197,11 @@ export async function runCheckPass(d: PassDeps): Promise<PassResult> {
       continue;
     }
     // Recorded even when playback started meanwhile: the answer is still true.
-    if (count > 0) {
+    if (count > 0 && d.noteFound(pick.video, count)) {
       res.found += 1;
-      d.noteFound(pick.video, count);
-      d.log(`[airing-check] ${pick.video.id} (listed in ${hoursAhead(pick.listedMs, d.nowMs)}): ${count} stream(s) already, counted as aired`);
+      d.log(`[airing-check] ${pick.video.id} (listed in ${hoursAhead(pick.listedMs, d.nowMs)}): ${count} release(s) already, counted as aired`);
+    } else if (count > 0) {
+      d.log(`[airing-check] ${pick.video.id} (listed in ${hoursAhead(pick.listedMs, d.nowMs)}): only ${count} release(s), too few to count as aired, next try in 1 h`);
     } else {
       d.log(`[airing-check] ${pick.video.id} (listed in ${hoursAhead(pick.listedMs, d.nowMs)}): no streams yet, next try in 1 h`);
     }
