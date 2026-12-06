@@ -15,6 +15,12 @@
 //   graduateListSync(items)            library rows about to go whose Queue
 //                                      marks clear only after they are gone
 //                                      (the bulk auto-remove sweep)
+//   (listens) LIST_ENTRY_ADDED_EVENT    the user added a title to AniList /
+//                                      Simkl explicitly (the Detail hero's
+//                                      add): every record naming that AniList
+//                                      media id / Simkl id loses `created`, so
+//                                      no Queue removal ever deletes the
+//                                      user's own entry
 //
 // Runs per service: AniList when it is connected and `anilist_queue_sync` is
 // on, Simkl when it is connected and `simkl_queue_sync` is on (a service whose
@@ -96,8 +102,10 @@ import { peekCachedDetailById } from "./metaCache";
 import { safeSetItem } from "./storageQuota";
 import {
   invalidateAnilistSnapshot,
+  LIST_ENTRY_ADDED_EVENT,
   simklItemFor,
   type AnilistTitleRef,
+  type ListEntryAddedDetail,
   type SimklKind,
 } from "./anilistStore";
 
@@ -302,6 +310,10 @@ const pendingMarks = new Map<string, Map<string, "started" | "queued">>();
  *  the sync back on never deletes a title that left the Queue while it was
  *  off. Merged like the seeds. */
 const pendingPauses = new Map<string, Set<Service>>();
+/** scope -> entries the user added explicitly (AniList media ids, Simkl ids):
+ *  every record naming one loses `created`. Merged like the seeds, capped. */
+const pendingDisowns = new Map<string, { anilist: Set<number>; simkl: Set<string> }>();
+const DISOWN_CAP = 200;
 let lastConnKey = "";
 /** Simkl was connected again while running (possibly another account, and a
  *  new grant either way): the next Simkl pass makes one call even with
@@ -363,6 +375,16 @@ function graduate(rec: SyncRecord, id: string): boolean {
  *  AniList id). Returns whether `rec` changed. */
 function mergeSeeds(scope: string, rec: SyncRecord): boolean {
   let changed = false;
+  const disown = pendingDisowns.get(scope);
+  if (disown) {
+    pendingDisowns.delete(scope);
+    for (const r of Object.values(rec.anilist)) {
+      if (r.created && r.aid !== undefined && disown.anilist.has(r.aid)) { delete r.created; changed = true; }
+    }
+    for (const r of Object.values(rec.simkl)) {
+      if (r.created && r.s !== undefined && disown.simkl.has(r.s)) { delete r.created; changed = true; }
+    }
+  }
   const paused = pendingPauses.get(scope);
   if (paused) {
     pendingPauses.delete(scope);
@@ -1073,6 +1095,29 @@ function onConnChange(): void {
   schedule();
 }
 
+/** The user added a title to a list explicitly: it is theirs, so no record
+ *  may own it (a Simkl removal names only the Simkl id, and the user may have
+ *  re-added the very entry an earlier Queue add created). Now when no pass is
+ *  running, else by that pass's save. */
+function onListEntryAdded(ev: Event): void {
+  const d = (ev as CustomEvent<ListEntryAddedDetail>).detail;
+  if (!d || !d.scope || d.scope === "guest") return;
+  let set = pendingDisowns.get(d.scope);
+  if (!set) { set = { anilist: new Set(), simkl: new Set() }; pendingDisowns.set(d.scope, set); }
+  if (d.service === "anilist" && typeof d.anilistId === "number" && d.anilistId > 0) set.anilist.add(d.anilistId);
+  else if (d.service === "simkl" && typeof d.simkl === "string" && d.simkl) set.simkl.add(d.simkl);
+  else return;
+  for (const s of [set.anilist, set.simkl] as Set<unknown>[]) {
+    while (s.size > DISOWN_CAP) {
+      const oldest = s.values().next().value;
+      s.delete(oldest);
+    }
+  }
+  if (running) return;
+  const rec = loadRecord(d.scope);
+  if (mergeSeeds(d.scope, rec)) saveRecord(d.scope, rec);
+}
+
 /** Strip `created` from every record of `services` in `scope` (now when no
  *  pass is running, else by that pass's save). */
 function pauseServices(scope: string, services: Service[]): void {
@@ -1099,6 +1144,7 @@ export function resetListSyncRecords(): void {
   pendingSeeds.clear();
   pendingMarks.clear();
   pendingPauses.clear();
+  pendingDisowns.clear();
   const keys: string[] = [];
   try {
     for (let i = 0; i < localStorage.length; i += 1) {
@@ -1144,12 +1190,14 @@ export function startListSync(options: ListSyncOptions = {}): () => void {
   const offManual = onManualWatchedChange(() => schedule());
   const offDiff = onWatchedSync(onQueueDiff);
   const offConn = subscribeScrobbleConnections(onConnChange);
+  window.addEventListener(LIST_ENTRY_ADDED_EVENT, onListEntryAdded);
   onConnChange();
   return () => {
     started = false;
     offManual();
     offDiff();
     offConn();
+    window.removeEventListener(LIST_ENTRY_ADDED_EVENT, onListEntryAdded);
     if (timer !== null) { window.clearTimeout(timer); timer = null; }
     opts = {};
     again = false;
@@ -1158,6 +1206,7 @@ export function startListSync(options: ListSyncOptions = {}): () => void {
     pendingSeeds.clear();
     pendingMarks.clear();
     pendingPauses.clear();
+    pendingDisowns.clear();
     lastConnKey = "";
     simklProbe = false;
     anilistProbeSeq = 0;

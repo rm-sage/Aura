@@ -21,6 +21,27 @@
 //       (rating a title on no list would make Simkl file it somewhere).
 //   noteSimklRated()  the AniList dock mirrored a score to Simkl: cached rows
 //       go stale and a mounted row re-reads (Rust patched its snapshot).
+//   simklLinkFor(state, title, kind?) -> string | null
+//       Where the Simkl row links: the matched row's own page
+//       (`row.url`: simkl.com/{movies|tv|anime}/{id}/{slug}), else for a title
+//       on no list `state.url` (its page when a lookup already named its Simkl
+//       id, else Simkl's documented `api.simkl.com/redirect?to=simkl&<id>`
+//       301 to its page; never fetched by Aura, only opened), else a
+//       simkl.com search for `title`. Open it with the system browser (the
+//       AniList row's siteUrl path). null only with no title either.
+//   addSimklTitle(ref, status, title, season?) -> Promise<SimklAddResult | null>
+//       The Detail hero's "Add to Simkl" for a title on no list (state
+//       "unmatched", not `unresolved`): resolved exactly like the row (season
+//       scope, split parts), added with `status` (simklAddStatuses(kind):
+//       movies skip watching / hold). Never moves a title that is on a list
+//       already (outcome "exists", nothing sent). Not Queue-owned: listSync is
+//       told (anilistStore LIST_ENTRY_ADDED_EVENT) so a Queue removal never
+//       deletes it. On success the row re-reads (Rust patched its snapshot).
+//       null = failed (toast raised, except signed_out / not_connected);
+//       "not_ready" / "unmatched" are toasted as "could not find it".
+//       Rating a title on no Simkl list is NOT offered (rateSimklTitle needs
+//       a listed row: Simkl files a rating of an unlisted title on a list of
+//       its own choosing), so rating an unlisted title means adding it first.
 //   useSimklSeasons(simklId | null) -> SimklSeasonsState
 //       One show's per-season counts (`simkl_list` `seasons`: Simkl's
 //       `/sync/watched?extended=counters` for that one item, cached in Rust
@@ -46,12 +67,15 @@ import { useEffect, useMemo, useReducer, useRef, useSyncExternalStore } from "re
 import { invoke } from "@tauri-apps/api/core";
 import { getScrobbleConnections, subscribeScrobbleConnections, useScrobbleConnections } from "./scrobbleConn";
 import {
+  LIST_ENTRY_ADDED_EVENT,
   parseCourParts,
   setSimklRating,
   type CourPart,
+  type ListEntryAddedDetail,
   type SimklItemRef,
   type SimklKind,
 } from "./anilistStore";
+import { showAppToast } from "./AppToast";
 
 /** Simkl's list statuses (`/sync/all-items` `status`). */
 export type SimklStatus = "watching" | "plantowatch" | "completed" | "hold" | "dropped";
@@ -66,11 +90,16 @@ export interface SimklRow {
   itemKind: SimklKind | null;
   watched: number | null;
   total: number | null;
+  /** The row's simkl.com page (Rust `simkl_page_url`), else null. */
+  url: string | null;
 }
 
 export interface SimklTitleState {
   state: "off" | "loading" | "unmatched" | "ready" | "error";
   row: SimklRow | null;
+  /** A title on no list: its simkl.com page, or Simkl's redirect to it, by
+   *  the ids the row is matched on (null when unresolved / not known). */
+  url?: string | null;
   /** The parts of a split anime season (Rust `parts`), else null. */
   parts: CourPart[] | null;
   /** Several cours and none is exactly the selected season's: not matched. */
@@ -150,6 +179,7 @@ function useErrorExpiry(e: { state: string; ts: number } | undefined, fresh: boo
 interface Cached {
   state: "unmatched" | "ready" | "error";
   row: SimklRow | null;
+  url?: string | null;
   parts: CourPart[] | null;
   unresolved: boolean;
   /** Rust could not tell the season's cour yet (the id map is not loaded):
@@ -299,7 +329,16 @@ function parseRow(r: Record<string, unknown>): SimklRow | null {
     : typeof r.simkl === "number" && r.simkl > 0 ? String(r.simkl) : null;
   const k = r.itemKind;
   const itemKind: SimklKind | null = k === "movie" || k === "show" || k === "anime" ? k : null;
-  return { status: r.status, rating, simkl, itemKind, watched: countOrNull(r.watched), total: countOrNull(r.total) };
+  return {
+    status: r.status, rating, simkl, itemKind,
+    watched: countOrNull(r.watched), total: countOrNull(r.total), url: simklUrlOrNull(r.url),
+  };
+}
+
+/** Only an https link to Simkl's own site or its API redirect is ever shown. */
+function simklUrlOrNull(v: unknown): string | null {
+  if (typeof v !== "string" || v.length > 600) return null;
+  return /^https:\/\/(simkl\.com|api\.simkl\.com)\//.test(v) ? v : null;
 }
 
 function load(scope: string, ref: SimklItemRef, key: string, season: SimklSeasonScope | null): void {
@@ -328,6 +367,7 @@ function load(scope: string, ref: SimklItemRef, key: string, season: SimklSeason
         row,
         parts: rec ? parseCourParts(rec.parts) : null,
         unresolved: !row && rec?.unresolved === true,
+        url: row ? row.url : simklUrlOrNull(rec?.url),
         ...(notReady ? { notReady: true } : {}),
         // Never fresh: the retry tick re-reads it while a row shows it.
         ts: notReady ? 0 : Date.now(),
@@ -422,7 +462,7 @@ export function useSimklTitle(
     // this, and the first real answer brings the row back).
     if (hit?.notReady) return notReadyQuiet() ? NOT_READY_QUIET : NOT_READY;
     // A stale hit is still shown while it is re-read (no skeleton flash).
-    if (hit) return { state: hit.state, row: hit.row, parts: hit.parts, unresolved: hit.unresolved };
+    if (hit) return { state: hit.state, row: hit.row, parts: hit.parts, unresolved: hit.unresolved, url: hit.url ?? null };
     return LOADING;
     // `retryTick` re-reads the quiet clock on every retry, not only on a new hit.
   }, [connected, wait, ref, hit, retryTick]);
@@ -538,4 +578,96 @@ export function noteSimklRated(): void {
   if (cache.size === 0) return;
   for (const [k, v] of cache) cache.set(k, { ...v, ts: 0 });
   emit();
+}
+
+// ---------------------------------------------------------------------------
+// Links and the explicit add
+// ---------------------------------------------------------------------------
+
+/** A simkl.com search for a title: the fallback when Aura knows no link. */
+export function simklSearchUrl(title: string, kind?: SimklKind | null): string | null {
+  const q = title.trim().slice(0, 200);
+  if (!q) return null;
+  const type = kind === "movie" ? "movies" : kind === "anime" ? "anime" : kind === "show" ? "tv" : "all";
+  return `https://simkl.com/search/?type=${type}&q=${encodeURIComponent(q)}`;
+}
+
+/** Where the Simkl row links (see the header). */
+export function simklLinkFor(state: SimklTitleState, title: string, kind?: SimklKind | null): string | null {
+  return state.row?.url ?? state.url ?? simklSearchUrl(title, kind);
+}
+
+/** The list statuses an explicit add may name for a kind, in menu order
+ *  (Simkl's movies skip watching and hold). */
+export function simklAddStatuses(kind: SimklKind): SimklStatus[] {
+  return kind === "movie"
+    ? ["plantowatch", "completed", "dropped"]
+    : ["plantowatch", "watching", "completed", "hold", "dropped"];
+}
+
+export interface SimklAddResult {
+  /** "exists": the title was on a list already; nothing was sent. */
+  outcome: "added" | "exists";
+  status: SimklStatus | null;
+  simkl: string | null;
+}
+
+/** Add a title on no Simkl list with `status` (see the header). */
+export async function addSimklTitle(
+  ref: SimklItemRef,
+  status: SimklStatus,
+  title: string,
+  season: SimklSeasonScope | null = null,
+): Promise<SimklAddResult | null> {
+  ensureInstalled();
+  const conn = getScrobbleConnections();
+  if (!conn.simkl || conn.scope === "guest" || !isSimklStatus(status)) return null;
+  if (ref.kind === "movie" && !simklAddStatuses("movie").includes(status)) return null;
+  const myGen = gen;
+  const scope = conn.scope;
+  const item = {
+    kind: ref.kind,
+    ids: ref.ids,
+    ...(season ? { season: season.season } : {}),
+    ...(season && season.episode != null && season.episode > 0 ? { episode: season.episode } : {}),
+  };
+  try {
+    const res = await invoke<Record<string, unknown>>("simkl_list", {
+      scope,
+      action: { kind: "add", item, status },
+    });
+    const outcome = res?.outcome === "exists" ? "exists" : "added";
+    const simkl = typeof res?.simkl === "string" && res.simkl ? res.simkl
+      : typeof res?.simkl === "number" && res.simkl > 0 ? String(res.simkl) : null;
+    const out: SimklAddResult = { outcome, status: isSimklStatus(res?.status) ? res.status : null, simkl };
+    if (outcome === "added") {
+      window.dispatchEvent(new CustomEvent<ListEntryAddedDetail>(LIST_ENTRY_ADDED_EVENT, {
+        detail: { service: "simkl", scope, ...(simkl ? { simkl } : {}) },
+      }));
+    }
+    // Rust patched its snapshot (or marked it stale): every cached row
+    // re-reads, keeping what it shows until the answer lands.
+    if (myGen === gen) {
+      for (const [k, v] of cache) cache.set(k, { ...v, ts: 0 });
+      for (const [k, v] of seasonsCache) seasonsCache.set(k, { ...v, ts: 0 });
+      emit();
+    }
+    return out;
+  } catch (e) {
+    const code = typeof e === "string" ? e : e instanceof Error ? e.message : String(e);
+    console.debug("[simkl] add failed:", code.trim());
+    if (myGen !== gen) return null;
+    const c = code.trim();
+    if (c === "signed_out" || c === "not_connected") return null;
+    const name = title.trim() || "this title";
+    showAppToast(
+      c === "unmatched" || c === "not_ready"
+        ? `Simkl could not find "${name}" to add it`
+        : c === "quota"
+          ? "Simkl's daily limit for your account is used up: try again tomorrow"
+          : `Could not add "${name}" to your Simkl list`,
+      { tone: "danger" },
+    );
+    return null;
+  }
 }

@@ -33,6 +33,18 @@
 //     setAnilistFavourite(anilistId, want, opts?)  -> Promise<boolean | null>
 //                                      (the true state after the write, null
 //                                      when it failed)
+//     addAnilistEntry(anilistId, status: AnilistStatus, opts?)
+//                                   -> Promise<"added" | "exists" | null>
+//         The Detail hero's "Add to AniList" for a title with no entry (the
+//         id is `useAnilistTitle(...).anilistId`, already season / split-part
+//         resolved). Any of the six statuses (ANILIST_STATUSES). Never touches
+//         an existing entry ("exists", caches re-read). Private when "Keep new
+//         AniList entries private" is on. Not Queue-owned: a Queue removal
+//         never deletes it (LIST_ENTRY_ADDED_EVENT, listSync). null = failed
+//         (toast raised, except signed_out / not_connected).
+//         Rating a title with no entry ALSO creates one: setAnilistScore's
+//         `statusIfNew` (COMPLETED / CURRENT / PLANNING) is the new entry's
+//         status, so an add is not needed just to rate.
 //   Simkl (the score picker's mirror, and listSync's item builder)
 //     simklItemFor(id, mediaType?, detail?) -> SimklItemRef | null
 //     setSimklRating(item, rating 0..10, opts?) -> Promise<boolean>
@@ -1665,6 +1677,108 @@ export async function setAnilistScore(
       showAppToast(`Could not save your score for "${titleFor(anilistId, opts)}"`, { tone: "danger" });
     }
     return false;
+  }
+}
+
+/** What `addAnilistEntry` resolves: "added" (the entry was created),
+ *  "exists" (the title already had one; nothing was written, the caches are
+ *  re-read), or null (failed: a danger toast already named the title). */
+export type AnilistAddOutcome = "added" | "exists" | null;
+
+/** Fired on `window` after the user added a title to a list explicitly
+ *  (`addAnilistEntry` / simklStore `addSimklTitle`). listSync listens: an
+ *  entry the user added is theirs, so no Queue record may own it. */
+export const LIST_ENTRY_ADDED_EVENT = "aura:list-entry-added";
+export interface ListEntryAddedDetail {
+  service: "anilist" | "simkl";
+  scope: string;
+  /** AniList: the media id added. */
+  anilistId?: number;
+  /** Simkl: the Simkl id of the row (when the reply named it). */
+  simkl?: string;
+}
+
+/** The Detail hero's explicit "Add to AniList": create the title's entry with
+ *  `status` (any of the six). Rust reads first under the list write lock and
+ *  never touches an entry that exists (it answers "exists"), so a stale "Not
+ *  on list" row can never overwrite or demote anything. Private when "Keep new
+ *  AniList entries private" is on. NOT the Queue sync: nothing is recorded as
+ *  Queue-created, and LIST_ENTRY_ADDED_EVENT tells listSync to disown the
+ *  title, so a later Queue removal never deletes it. On success the snapshot
+ *  and the media read show the new entry (patched from the saved answer); on
+ *  "exists" both are re-read. No optimistic state: the row shows a pending
+ *  control until this resolves. */
+export async function addAnilistEntry(
+  anilistId: number,
+  status: AnilistStatus,
+  opts?: WriteOpts,
+): Promise<AnilistAddOutcome> {
+  ensureInstalled();
+  const conn = getScrobbleConnections();
+  if (!conn.anilist || conn.scope === "guest" || !(anilistId > 0) || !isAnilistStatus(status)) return null;
+  const gen = accountGen;
+  try {
+    const res = await invoke<{ outcome?: unknown; entry?: unknown }>("anilist_list", {
+      scope: conn.scope,
+      action: { kind: "addEntry", anilistId, status },
+    });
+    noteWriteLanded(anilistId, "entry");
+    const outcome: AnilistAddOutcome = res?.outcome === "exists" ? "exists" : "added";
+    if (outcome === "added") {
+      window.dispatchEvent(new CustomEvent<ListEntryAddedDetail>(LIST_ENTRY_ADDED_EVENT, {
+        detail: { service: "anilist", scope: conn.scope, anilistId },
+      }));
+    }
+    const saved = outcome === "added" ? parseSaved(res?.entry) : null;
+    if (gen !== accountGen || !saved || !isAnilistStatus(saved.status)) {
+      // Another account's caches, an entry that was already there, or an
+      // answer this build cannot read: read it back.
+      refetchAfterDroppedWrite(anilistId);
+      emit();
+      return outcome;
+    }
+    const savedStatus = saved.status;
+    const s = snapshot && snapshot.scope === conn.scope ? snapshot : null;
+    const m = mediaCache.get(anilistId);
+    if (s) {
+      s.entries.set(anilistId, {
+        mediaId: anilistId,
+        entryId: saved.id,
+        status: savedStatus,
+        progress: saved.progress,
+        episodes: s.entries.get(anilistId)?.episodes ?? m?.media.episodes ?? null,
+        score100: saved.score100,
+        private: saved.private,
+        started: false,
+        updatedAt: nowSecs(),
+      });
+    }
+    if (m) {
+      mediaCache.set(anilistId, {
+        ...m,
+        media: {
+          ...m.media,
+          entry: {
+            entryId: saved.id,
+            status: savedStatus,
+            progress: saved.progress,
+            score100: saved.score100,
+            private: saved.private,
+            started: false,
+          },
+        },
+      });
+    }
+    emit();
+    return outcome;
+  } catch (e) {
+    if (gen !== accountGen) return null;
+    const code = errCode(e);
+    console.debug("[anilist] addEntry failed:", code);
+    if (code !== "signed_out" && code !== "not_connected") {
+      showAppToast(`Could not add "${titleFor(anilistId, opts)}" to your AniList`, { tone: "danger" });
+    }
+    return null;
   }
 }
 

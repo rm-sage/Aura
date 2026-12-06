@@ -1844,6 +1844,9 @@ pub(crate) struct SimklItem {
     pub total: Option<u32>,
     /// Ids normalised to strings (`"16498"` and `16498` compare equal).
     pub ids: BTreeMap<String, String>,
+    /// Simkl's URL slug (`ids.slug`), kept apart from `ids` (it is not an id
+    /// a row is matched on), for the item's simkl.com link (`simkl_page_url`).
+    pub slug: Option<String>,
 }
 
 impl SimklItem {
@@ -1913,6 +1916,7 @@ fn parse_all_items(raw: &str) -> Option<Vec<SimklItem>> {
     for (kind, rows) in [("show", all.shows), ("anime", all.anime), ("movie", all.movies)] {
         for row in rows.unwrap_or_default() {
             let Some(ids) = row.show.or(row.movie).and_then(|s| s.ids) else { continue };
+            let slug = slug_of(&ids);
             let ids = normalize_ids(&ids);
             if ids.is_empty() {
                 continue;
@@ -1932,7 +1936,7 @@ fn parse_all_items(raw: &str) -> Option<Vec<SimklItem>> {
             } else {
                 (count(&row.watched_episodes_count), count(&row.total_episodes_count).filter(|n| *n > 0))
             };
-            out.push(SimklItem { kind, is_film, status: row.status.unwrap_or_default(), user_rating, watched, total, ids });
+            out.push(SimklItem { kind, is_film, status: row.status.unwrap_or_default(), user_rating, watched, total, ids, slug });
         }
     }
     Some(out)
@@ -2035,6 +2039,96 @@ fn write_ids(ids: &Map<String, Value>) -> Map<String, Value> {
         .collect()
 }
 
+// ── simkl.com links (pure, tested) ──
+//
+// Simkl's API rules ("Link back to Simkl", api.simkl.org/api-rules) give the
+// page of an item as `https://simkl.com/{movies|tv|anime}/{simkl_id}/{slug}`;
+// the slug is optional (a bare id 301s to the slugged URL) and a missing one
+// leaves the trailing `/`. A title Aura has no Simkl id for is linked through
+// `GET https://api.simkl.com/redirect?to=simkl&<external id>` (api.simkl.org
+// /api-reference/redirect): a passive 301 to the item's page, no token, built
+// for "links people click". Only ever a link the user clicks: never fetched
+// from Aura (Simkl blocks clients that resolve ids in bulk through it).
+
+const SIMKL_SITE: &str = "https://simkl.com";
+const REDIRECT_PATH: &str = "/redirect";
+
+/// A slug safe to put in a URL path: Simkl's are lowercase ASCII words joined
+/// by hyphens. Anything else is dropped (the bare-id URL still works).
+fn clean_slug(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    (!t.is_empty() && t.len() <= 200 && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+        .then(|| t.to_ascii_lowercase())
+}
+
+/// The slug of an `ids` block, if it carries a usable one.
+fn slug_of(ids: &Map<String, Value>) -> Option<String> {
+    ids.get("slug").and_then(Value::as_str).and_then(clean_slug)
+}
+
+/// The simkl.com page of an item: its kind ("movie", "show", "anime"), its
+/// Simkl id (digits only, else None) and its slug when known.
+fn simkl_page_url(kind: &str, simkl: &str, slug: Option<&str>) -> Option<String> {
+    let id = simkl.trim();
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let section = match kind {
+        "movie" => "movies",
+        "anime" => "anime",
+        _ => "tv",
+    };
+    let slug = slug.and_then(clean_slug).unwrap_or_default();
+    Some(format!("{SIMKL_SITE}/{section}/{id}/{slug}"))
+}
+
+/// The `/redirect` link for a title Aura has no Simkl id for: the ONE id a
+/// lookup would send (`resolve_query`: anime ids first for an anime), plus the
+/// app's required URL parameters. None when the title has no id Simkl takes.
+fn simkl_redirect_url(client_id: &str, ids: &Map<String, Value>, kind: &str) -> Option<String> {
+    if client_id.is_empty() {
+        return None;
+    }
+    let query = resolve_query(ids, kind)?;
+    let mut params: Vec<(&str, String)> = vec![("to", "simkl".to_string())];
+    params.extend(query.iter().map(|(k, v)| (*k, v.clone())));
+    params.push(("client_id", client_id.to_string()));
+    params.push(("app-name", APP_NAME.to_string()));
+    params.push(("app-version", APP_VERSION.to_string()));
+    let q: Vec<String> = params.iter().map(|(k, v)| format!("{k}={}", pct(v))).collect();
+    Some(format!("{API_BASE}{REDIRECT_PATH}?{}", q.join("&")))
+}
+
+/// The link for a title on no Simkl list: its page when an earlier lookup
+/// (`resolve_cache`, no request) named exactly one Simkl id for it, else the
+/// `/redirect` link. `cached` is the lookup cache read, injected for tests.
+fn unlisted_url(
+    client_id: &str,
+    ids: &Map<String, Value>,
+    kind: &str,
+    cached: impl FnOnce(&str) -> Option<Vec<Resolved>>,
+) -> Option<String> {
+    if let Some(simkl) = ids.get("simkl").and_then(id_text) {
+        if let Some(url) = simkl_page_url(kind, &simkl, ids.get("slug").and_then(Value::as_str)) {
+            return Some(url);
+        }
+    }
+    if let Some(found) = resolve_query(ids, kind).and_then(|q| cached(&resolve_cache_key(&q))) {
+        let mut distinct: Vec<&Resolved> = Vec::new();
+        for r in &found {
+            if !distinct.iter().any(|d| d.simkl == r.simkl) {
+                distinct.push(r);
+            }
+        }
+        if let [one] = distinct.as_slice() {
+            if let Some(url) = simkl_page_url(one.kind, &one.simkl, None) {
+                return Some(url);
+            }
+        }
+    }
+    simkl_redirect_url(client_id, ids, kind)
+}
+
 // ── Snapshot maintenance (pure, tested) ──
 
 /// Merge delta rows (watchlist or ratings delta, each a full entry) into the
@@ -2047,7 +2141,8 @@ fn merge_rows(items: &mut Vec<SimklItem>, rows: Vec<SimklItem>) {
             Some(n) => {
                 let mut ids = std::mem::take(&mut items[n].ids);
                 ids.extend(row.ids);
-                items[n] = SimklItem { ids, ..row };
+                let slug = row.slug.or_else(|| items[n].slug.take());
+                items[n] = SimklItem { ids, slug, ..row };
             }
             None => items.push(row),
         }
@@ -2058,12 +2153,14 @@ fn merge_rows(items: &mut Vec<SimklItem>, rows: Vec<SimklItem>) {
 /// title joins the row with the same Simkl id. Status and rating are untouched
 /// (ids_only rows carry neither).
 fn enrich_ids(items: &mut [SimklItem], id_rows: &[SimklItem]) {
-    let by_simkl: HashMap<&str, &BTreeMap<String, String>> =
-        id_rows.iter().filter_map(|r| r.simkl().map(|s| (s, &r.ids))).collect();
+    let by_simkl: HashMap<&str, &SimklItem> = id_rows.iter().filter_map(|r| r.simkl().map(|s| (s, r))).collect();
     for item in items.iter_mut() {
-        let Some(extra) = item.simkl().and_then(|s| by_simkl.get(s)) else { continue };
-        for (k, v) in extra.iter() {
+        let Some(extra) = item.simkl().and_then(|s| by_simkl.get(s)).copied() else { continue };
+        for (k, v) in extra.ids.iter() {
             item.ids.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+        if item.slug.is_none() {
+            item.slug = extra.slug.clone();
         }
     }
 }
@@ -2537,6 +2634,8 @@ fn spend_resolve(scope: &str) -> Spend {
 /// it knows.
 #[derive(Deserialize, Debug, Default)]
 pub struct SimklStatusQuery {
+    /// The caller's key, echoed back (unused by `add`).
+    #[serde(default)]
     pub key: String,
     #[serde(default)]
     pub kind: Option<String>,
@@ -2629,6 +2728,50 @@ pub enum SimklAction {
     /// total, aired }] }`) by its Simkl id, for the Detail hero's Simkl row.
     /// Cached until `/sync/activities` moves (`simkl_season_counts`).
     Seasons { simkl: Value },
+    /// The Detail hero's explicit "Add to Simkl" (a user click, never the
+    /// Queue sync): one title, resolved like the Detail row (`season_scope`),
+    /// added with the chosen list status. Never moves a title that is on a
+    /// list already (answers `exists`). See `simkl_add`.
+    Add {
+        item: SimklStatusQuery,
+        status: String,
+    },
+}
+
+/// Simkl's list statuses an explicit add may name (`/sync/add-to-list` `to`).
+const ADD_STATUSES: &[&str] = &["plantowatch", "watching", "completed", "hold", "dropped"];
+
+/// What an explicit add sends: the body bucket and the ONE id block named
+/// (`{ "simkl": n }` when Aura has the Simkl id, else the single external id a
+/// lookup would send, anime ids first for an anime, so an IMDb id never picks
+/// another cour of a split anime). `Err` is the short code returned: an
+/// unknown status, a status Simkl refuses for a film (movies skip `watching`
+/// and `hold`, api.simkl.org/conventions/list-statuses), or no usable id.
+fn add_request(kind: &str, ids: &Map<String, Value>, status: &str) -> Result<(&'static str, Map<String, Value>), &'static str> {
+    if !ADD_STATUSES.contains(&status) {
+        return Err("invalid_status");
+    }
+    let bucket = add_bucket(kind).ok_or("unmatched")?;
+    if bucket == "movies" && (status == "watching" || status == "hold") {
+        return Err("invalid_status");
+    }
+    if let Some(simkl) = ids.get("simkl").and_then(id_text).filter(|s| s.bytes().all(|b| b.is_ascii_digit())) {
+        return Ok((bucket, [("simkl".to_string(), simkl_json(&simkl))].into_iter().collect()));
+    }
+    let query = resolve_query(ids, kind).ok_or("unmatched")?;
+    // `type` only qualifies a TMDB lookup; the body bucket says it here.
+    let sent: Map<String, Value> =
+        query.into_iter().filter(|(k, _)| *k != "type").map(|(k, v)| (k.to_string(), json!(v))).collect();
+    if sent.is_empty() {
+        return Err("unmatched");
+    }
+    Ok((bucket, sent))
+}
+
+/// The body of an explicit add: `to` per item (a top-level `to` with items
+/// that carry none is the documented alternative; per item matches planSync).
+fn add_body(bucket: &str, sent: &Map<String, Value>, status: &str) -> Value {
+    json!({ bucket: [{ "to": status, "ids": sent }] })
 }
 
 /// The body bucket for a kind on add endpoints.
@@ -2710,6 +2853,7 @@ fn add_verdict(sent_ids: &Map<String, Value>, reply: &Value, items: &[SimklItem]
 /// The library row an add created, from its echo (or the ids sent).
 fn created_row(sent_ids: &Map<String, Value>, bucket: &str, reply: &Value) -> SimklItem {
     let mut ids = normalize_ids(sent_ids);
+    let mut slug = None;
     if let Some(echo_ids) = added_echoes(reply)
         .into_iter()
         .find(|e| echo_names(sent_ids, e))
@@ -2717,6 +2861,7 @@ fn created_row(sent_ids: &Map<String, Value>, bucket: &str, reply: &Value) -> Si
         .and_then(Value::as_object)
     {
         ids.extend(normalize_ids(echo_ids));
+        slug = slug_of(echo_ids);
     }
     let kind = bucket_kind(bucket);
     SimklItem {
@@ -2727,6 +2872,7 @@ fn created_row(sent_ids: &Map<String, Value>, bucket: &str, reply: &Value) -> Si
         watched: None,
         total: None,
         ids,
+        slug,
     }
 }
 
@@ -2835,10 +2981,10 @@ fn season_scope(
     Some(scope)
 }
 
-fn status_results(items: &[SimklItem], queries: &[SimklStatusQuery], detail: bool) -> Value {
+fn status_results(items: &[SimklItem], queries: &[SimklStatusQuery], detail: bool, client_id: &str) -> Value {
     // Read once per call: the map does not know any title until it loads.
     let map_loaded = !detail || crate::anime_id_map::entry_count() > 0;
-    status_results_with(items, queries, detail, map_loaded, crate::anilist_list::season_cour_ids)
+    status_results_with(items, queries, detail, map_loaded, client_id, crate::anilist_list::season_cour_ids)
 }
 
 fn status_results_with(
@@ -2846,6 +2992,7 @@ fn status_results_with(
     queries: &[SimklStatusQuery],
     detail: bool,
     map_loaded: bool,
+    client_id: &str,
     cour: impl Fn(&str, u32, Option<u32>) -> (crate::anilist_list::SeasonCour, Option<Vec<crate::anilist_list::CourPart>>),
 ) -> Value {
     let results: Vec<Value> = queries
@@ -2863,8 +3010,17 @@ fn status_results_with(
                     "itemKind": hit.kind,
                     "watched": hit.watched,
                     "total": hit.total,
+                    "url": hit.simkl().and_then(|s| simkl_page_url(hit.kind, s, hit.slug.as_deref())),
                 }),
                 Some(hit) => json!({ "key": q.key, "status": hit.status, "rating": hit.user_rating }),
+                // Not on a list: the item's page (or Simkl's redirect to it) by
+                // the ids the row is matched on, so a season-scoped anime links
+                // the selected cour. Not for an unresolved or not-ready scope
+                // (its ids name no row yet; the frontend falls back to search).
+                None if detail && !ids.is_empty() => {
+                    let url = unlisted_url(client_id, ids, q.kind.as_deref().unwrap_or("show"), resolve_cache_get);
+                    json!({ "key": q.key, "url": url })
+                }
                 None => json!({ "key": q.key }),
             };
             if let (Some(scope), Some(obj)) = (scope, row.as_object_mut()) {
@@ -2940,6 +3096,123 @@ async fn simkl_rate(
                 mark_stale(scope, account).await;
             }
             Ok(json!({ "rating": rating }))
+        }
+        Authed::SignedOut => {
+            drop_snapshot(scope).await;
+            Err("signed_out".to_string())
+        }
+        Authed::Quota => Err("quota".to_string()),
+        Authed::ClientRejected => Err("failed".to_string()),
+        // It may have landed: the next read asks activities.
+        Authed::Failed(_) => {
+            mark_stale(scope, account).await;
+            Err("failed".to_string())
+        }
+    }
+}
+
+// ── Explicit add (`add`) ──
+
+/// The library row an explicit add put on a list, from its echo (or the ids
+/// sent): status the echo's `to` (Simkl may rewrite it), kind the bucket sent.
+fn added_row(sent: &Map<String, Value>, bucket: &str, status: &str, reply: &Value) -> SimklItem {
+    let mut row = created_row(sent, bucket, reply);
+    let echo_to = added_echoes(reply)
+        .into_iter()
+        .find(|e| echo_names(sent, e))
+        .and_then(|e| e.get("to").and_then(Value::as_str))
+        .filter(|t| ADD_STATUSES.contains(t));
+    row.status = echo_to.unwrap_or(status).to_string();
+    row
+}
+
+/// The Detail hero's "Add to Simkl": put ONE title on the user's list with
+/// `status`, by the user's click. Resolved exactly like the Detail row
+/// (`season_scope`: a split anime season names its cour's AniList / MAL ids;
+/// an unresolved or not-ready season is refused, never sent by its IMDb id).
+/// Never moves a title already on a list: a snapshot checked within
+/// `WRITE_FRESH` finding it answers `exists` with its status and sends
+/// nothing (add-to-list MOVES between statuses). The reply patches the
+/// snapshot, so the next status read shows the row.
+///
+/// This is NOT the Queue sync: the reply carries no `account` and listSync
+/// records nothing, so a later Queue removal can never delete this entry
+/// (listSync also drops `created` from any record naming the same Simkl id,
+/// on the `aura:list-entry-added` event simklStore raises).
+///
+/// Answer: `{ outcome: "added" | "exists", status, simkl?, itemKind, url? }`.
+/// Errors: `invalid_status`, `unmatched` (no id Simkl takes, an unresolved
+/// season, or Simkl's `not_found`), `not_ready` (the id map is not loaded),
+/// plus the command's `signed_out` / `quota` / `failed`.
+async fn simkl_add(
+    client_id: &str,
+    scope: &str,
+    account: &str,
+    token: &mut ScrobbleAuthToken,
+    item: SimklStatusQuery,
+    status: &str,
+) -> Result<Value, String> {
+    let kind = item.kind.clone().unwrap_or_default();
+    // Validate before any read: a bad status never costs a call.
+    add_request(&kind, &item.ids, status).map_err(String::from)?;
+    let map_loaded = crate::anime_id_map::entry_count() > 0;
+    let scope_ids = season_scope(&item, map_loaded, crate::anilist_list::season_cour_ids);
+    if let Some(sc) = &scope_ids {
+        if sc.not_ready {
+            return Err("not_ready".to_string());
+        }
+        if sc.unresolved || sc.ids.is_empty() {
+            return Err("unmatched".to_string());
+        }
+    }
+    let ids = scope_ids.as_ref().map_or(&item.ids, |s| &s.ids);
+    let (bucket, sent) = add_request(&kind, ids, status).map_err(String::from)?;
+
+    let items = list_snapshot(client_id, scope, account, token, WRITE_FRESH).await.map_err(|f| f.code())?;
+    let held = find_list_item(&items, ids, Some(&kind))
+        .or_else(|| sent.get("simkl").and_then(id_text).and_then(|s| find_by_simkl(&items, &s)));
+    if let Some(hit) = held {
+        crate::devlog!(info, "scrobble", "Simkl add: a {kind} item is already on '{}'; nothing sent", hit.status);
+        return Ok(json!({
+            "outcome": "exists",
+            "status": hit.status,
+            "simkl": hit.simkl(),
+            "itemKind": hit.kind,
+            "url": hit.simkl().and_then(|s| simkl_page_url(hit.kind, s, hit.slug.as_deref())),
+        }));
+    }
+
+    let body = add_body(bucket, &sent, status);
+    match write_authed(client_id, scope, token, ADD_TO_LIST_PATH, &body).await {
+        Authed::Reply(reply) => {
+            let v: Value = serde_json::from_str(&reply.raw).unwrap_or(Value::Null);
+            if !v.is_object() {
+                crate::devlog!(warn, "scrobble", "Simkl add: unreadable reply (status={})", reply.status);
+                mark_stale(scope, account).await;
+                return Err("failed".to_string());
+            }
+            if not_found_echoes(&v).into_iter().any(|e| echo_names(&sent, e)) {
+                crate::devlog!(info, "scrobble", "Simkl add: not_found for a {kind} item");
+                return Err("unmatched".to_string());
+            }
+            let echoed = added_echoes(&v).into_iter().any(|e| echo_names(&sent, e));
+            let row = added_row(&sent, bucket, status, &v);
+            let out = json!({
+                "outcome": "added",
+                "status": row.status,
+                "simkl": row.simkl(),
+                "itemKind": row.kind,
+                "url": row.simkl().and_then(|s| simkl_page_url(row.kind, s, row.slug.as_deref())),
+            });
+            crate::devlog!(info, "scrobble", "Simkl add: a {kind} item added to '{}'", row.status);
+            if echoed && row.simkl().is_some() {
+                patch_snapshot(scope, account, |rows| merge_rows(rows, vec![row])).await;
+            } else {
+                // Landed (a 2xx), but the reply did not name the row: the
+                // next read asks activities and brings it in.
+                mark_stale(scope, account).await;
+            }
+            Ok(out)
         }
         Authed::SignedOut => {
             drop_snapshot(scope).await;
@@ -3861,7 +4134,7 @@ pub async fn simkl_list(scope: String, action: SimklAction) -> Result<Value, Str
             let items = list_snapshot(client_id, &scope, &account, &mut token, ACTIVITIES_MIN_GAP)
                 .await
                 .map_err(|f| f.code())?;
-            Ok(status_results(&items, &queries, detail))
+            Ok(status_results(&items, &queries, detail, client_id))
         }
         SimklAction::Rate { item, rating } => simkl_rate(client_id, &scope, &account, &mut token, item, rating).await,
         SimklAction::PlanSync { add, remove, account: owner } => {
@@ -3872,6 +4145,7 @@ pub async fn simkl_list(scope: String, action: SimklAction) -> Result<Value, Str
             let simkl = id_text(&simkl).unwrap_or_default();
             simkl_season_counts(client_id, &scope, &account, &mut token, &simkl).await
         }
+        SimklAction::Add { item, status } => simkl_add(client_id, &scope, &account, &mut token, item, &status).await,
     }
 }
 
@@ -4258,16 +4532,23 @@ mod tests {
             SimklStatusQuery { key: "a".into(), kind: None, ids: q(&[("anilist", json!("1"))]), ..Default::default() },
             SimklStatusQuery { key: "b".into(), kind: None, ids: q(&[("imdb", json!("tt404"))]), ..Default::default() },
         ];
-        let out = status_results(&items, &queries, false);
+        let out = status_results(&items, &queries, false, "cid");
         assert_eq!(out["results"][0], json!({ "key": "a", "status": "completed", "rating": 9 }));
         assert_eq!(out["results"][1], json!({ "key": "b" }));
         // The detail form adds the row's own Simkl id and kind (what the
         // Detail hero rates by) and its episode counts.
-        let out = status_results(&items, &queries, true);
+        let out = status_results(&items, &queries, true, "cid");
         assert_eq!(out["results"][0]["simkl"], json!("37089"));
         assert_eq!(out["results"][0]["itemKind"], json!("anime"));
         assert_eq!((out["results"][0]["watched"].clone(), out["results"][0]["total"].clone()), (json!(26), json!(26)));
-        assert_eq!(out["results"][1], json!({ "key": "b" }));
+        // ... and the row's simkl.com page (the all-items slug is kept apart
+        // from the ids it is matched on).
+        assert_eq!(out["results"][0]["url"], json!("https://simkl.com/anime/37089/cowboy-bebop"));
+        // A title on no list links through Simkl's redirect by its id.
+        assert_eq!(out["results"][1]["key"], json!("b"));
+        assert!(out["results"][1].get("status").is_none());
+        let url = out["results"][1]["url"].as_str().unwrap();
+        assert!(url.starts_with("https://api.simkl.com/redirect?to=simkl&imdb=tt404&client_id=cid&app-name=aura&app-version="), "{url}");
     }
 
     #[test]
@@ -4304,7 +4585,7 @@ mod tests {
             episode,
         };
         let one = |season: Option<u32>, episode: Option<u32>| {
-            status_results_with(&items, &[q(season, episode)], true, true, fribb)["results"][0].clone()
+            status_results_with(&items, &[q(season, episode)], true, true, "cid", fribb)["results"][0].clone()
         };
         // Season 1: its own cour.
         assert_eq!(one(Some(1), Some(3))["simkl"], json!("1"));
@@ -4317,28 +4598,28 @@ mod tests {
         let none = one(Some(2), None);
         assert_eq!((none.get("simkl"), none["unresolved"].clone()), (None, json!(true)));
         // Not a detail read, or not an anime: unchanged (the IMDb row).
-        let plain = status_results_with(&items, &[q(Some(2), None)], false, true, fribb);
+        let plain = status_results_with(&items, &[q(Some(2), None)], false, true, "cid", fribb);
         assert_eq!(plain["results"][0]["status"], json!("completed"));
         assert!(plain["results"][0].get("unresolved").is_none());
         let show = SimklStatusQuery { kind: Some("show".into()), ..q(Some(2), None) };
-        assert_eq!(status_results_with(&items, &[show], true, true, fribb)["results"][0]["simkl"], json!("1"));
+        assert_eq!(status_results_with(&items, &[show], true, true, "cid", fribb)["results"][0]["simkl"], json!("1"));
         // A title Fribb does not know keeps its ids, unless the query carries
         // the season's exact AniList id past season 1.
         let unknown = |_: &str, _: u32, _: Option<u32>| (SeasonCour::Unknown, None);
-        assert_eq!(status_results_with(&items, &[q(Some(2), None)], true, true, unknown)["results"][0]["simkl"], json!("1"));
+        assert_eq!(status_results_with(&items, &[q(Some(2), None)], true, true, "cid", unknown)["results"][0]["simkl"], json!("1"));
         let exact = SimklStatusQuery { ids: ids(&[("imdb", json!("tt9054364")), ("anilist", json!(108511))]), ..q(Some(2), None) };
-        assert_eq!(status_results_with(&items, &[exact], true, true, unknown)["results"][0]["simkl"], json!("2"));
+        assert_eq!(status_results_with(&items, &[exact], true, true, "cid", unknown)["results"][0]["simkl"], json!("2"));
         // The map not loaded yet: past season 1 the IMDb id would name S1's
         // row, so the answer is "not ready" (no row); season 1 and an exact id
         // still answer.
-        let early = status_results_with(&items, &[q(Some(2), Some(3))], true, false, unknown)["results"][0].clone();
+        let early = status_results_with(&items, &[q(Some(2), Some(3))], true, false, "cid", unknown)["results"][0].clone();
         assert_eq!((early.get("simkl"), early["notReady"].clone(), early.get("unresolved")), (None, json!(true), None));
-        assert_eq!(status_results_with(&items, &[q(Some(1), Some(3))], true, false, unknown)["results"][0]["simkl"], json!("1"));
+        assert_eq!(status_results_with(&items, &[q(Some(1), Some(3))], true, false, "cid", unknown)["results"][0]["simkl"], json!("1"));
         let exact = SimklStatusQuery { ids: ids(&[("imdb", json!("tt9054364")), ("anilist", json!(108511))]), ..q(Some(2), None) };
-        assert_eq!(status_results_with(&items, &[exact], true, false, unknown)["results"][0]["simkl"], json!("2"));
+        assert_eq!(status_results_with(&items, &[exact], true, false, "cid", unknown)["results"][0]["simkl"], json!("2"));
         // One entry for the whole title: the IMDb id still names it.
         let single = |_: &str, _: u32, _: Option<u32>| (SeasonCour::OneEntry { anilist: Some(5), mal: None }, None);
-        assert_eq!(status_results_with(&items, &[q(Some(3), None)], true, true, single)["results"][0]["simkl"], json!("1"));
+        assert_eq!(status_results_with(&items, &[q(Some(3), None)], true, true, "cid", single)["results"][0]["simkl"], json!("1"));
         // The wire shape.
         let a: SimklAction = serde_json::from_value(json!({
             "kind": "status", "detail": true,
@@ -4928,5 +5209,127 @@ mod tests {
         assert_eq!(poster_url("https://evil.example/x"), None);
         assert_eq!(poster_url("12/a b"), None);
         assert_eq!(poster_url(""), None);
+    }
+
+    #[test]
+    fn page_urls_follow_simkls_link_back_rules() {
+        assert_eq!(simkl_page_url("movie", "53536", Some("x")).unwrap(), "https://simkl.com/movies/53536/x");
+        assert_eq!(simkl_page_url("show", "17465", Some("game-of-thrones")).unwrap(), "https://simkl.com/tv/17465/game-of-thrones");
+        assert_eq!(simkl_page_url("anime", "38636", Some("One-Piece")).unwrap(), "https://simkl.com/anime/38636/one-piece");
+        // No slug (or an unsafe one): the bare id, trailing slash.
+        assert_eq!(simkl_page_url("movie", "53536", None).unwrap(), "https://simkl.com/movies/53536/");
+        assert_eq!(simkl_page_url("show", "1", Some("a/../b")).unwrap(), "https://simkl.com/tv/1/");
+        assert_eq!(simkl_page_url("show", "1", Some("a b?c")).unwrap(), "https://simkl.com/tv/1/");
+        // Only a numeric Simkl id makes a path.
+        assert_eq!(simkl_page_url("show", "abc", None), None);
+        assert_eq!(simkl_page_url("show", "", None), None);
+    }
+
+    #[test]
+    fn the_snapshot_keeps_the_slug_beside_the_ids() {
+        let mut items = parse_all_items(
+            r#"{ "shows": [{"status":"watching","show":{"ids":{"simkl":17465,"slug":"game-of-thrones","imdb":"tt0944947"}}}] }"#,
+        )
+        .unwrap();
+        assert_eq!(items[0].slug.as_deref(), Some("game-of-thrones"));
+        assert!(!items[0].ids.contains_key("slug"));
+        // A delta row without a slug keeps the one the row had.
+        let delta = parse_all_items(r#"{ "shows": [{"status":"completed","show":{"ids":{"simkl":17465}}}] }"#).unwrap();
+        merge_rows(&mut items, delta);
+        assert_eq!((items[0].status.as_str(), items[0].slug.as_deref()), ("completed", Some("game-of-thrones")));
+        // An ids_only pull fills a missing slug.
+        let mut bare = parse_all_items(r#"{ "anime": [{"status":"watching","show":{"ids":{"simkl":5}}}] }"#).unwrap();
+        let ids_only = parse_all_items(r#"{ "anime": [{"show":{"ids":{"simkl":5,"slug":"frieren","mal":"52991"}}}] }"#).unwrap();
+        enrich_ids(&mut bare, &ids_only);
+        assert_eq!((bare[0].slug.as_deref(), bare[0].ids.get("mal").map(String::as_str)), (Some("frieren"), Some("52991")));
+    }
+
+    #[test]
+    fn an_unlisted_title_links_by_one_id_or_a_cached_lookup() {
+        let none = |_: &str| None;
+        // Anime ids first for an anime, so an IMDb id never picks another cour.
+        let anime = ids(&[("imdb", json!("tt9054364")), ("mal", json!(41487)), ("anilist", json!("116742"))]);
+        let url = unlisted_url("cid", &anime, "anime", none).unwrap();
+        assert!(url.starts_with("https://api.simkl.com/redirect?to=simkl&mal=41487&client_id=cid&app-name=aura&app-version="), "{url}");
+        assert!(!url.contains("imdb"), "{url}");
+        // IMDb first otherwise; TMDB carries its type.
+        let show = ids(&[("tmdb", json!(1399)), ("imdb", json!("tt0944947"))]);
+        assert!(unlisted_url("cid", &show, "show", none).unwrap().contains("to=simkl&imdb=tt0944947&"));
+        let film = ids(&[("tmdb", json!(27205))]);
+        assert!(unlisted_url("cid", &film, "movie", none).unwrap().contains("to=simkl&tmdb=27205&type=movie&"));
+        // A Simkl id the title carries is its page.
+        let own = ids(&[("simkl", json!(37089)), ("imdb", json!("tt0213338"))]);
+        assert_eq!(unlisted_url("cid", &own, "anime", none).unwrap(), "https://simkl.com/anime/37089/");
+        // An earlier lookup that named exactly one Simkl id: its page, no redirect.
+        let one = |k: &str| {
+            assert_eq!(k, "mal=41487");
+            Some(vec![Resolved { simkl: "1906".into(), kind: "anime" }])
+        };
+        assert_eq!(unlisted_url("cid", &anime, "anime", one).unwrap(), "https://simkl.com/anime/1906/");
+        let two = |_: &str| Some(vec![Resolved { simkl: "1".into(), kind: "show" }, Resolved { simkl: "2".into(), kind: "anime" }]);
+        assert!(unlisted_url("cid", &anime, "anime", two).unwrap().starts_with("https://api.simkl.com/redirect?"));
+        // No id Simkl takes, or a build with no client_id: no link.
+        assert_eq!(unlisted_url("cid", &ids(&[("imdb", json!("x1"))]), "show", none), None);
+        assert_eq!(unlisted_url("", &show, "show", none), None);
+    }
+
+    #[test]
+    fn an_explicit_add_names_one_id_and_a_valid_status() {
+        let anime = ids(&[("imdb", json!("tt9054364")), ("anilist", json!(116742)), ("mal", json!("41487"))]);
+        let (bucket, sent) = add_request("anime", &anime, "hold").unwrap();
+        assert_eq!(bucket, "anime");
+        assert_eq!(Value::Object(sent.clone()), json!({ "mal": "41487" }));
+        assert_eq!(add_body(bucket, &sent, "hold"), json!({ "anime": [{ "to": "hold", "ids": { "mal": "41487" } }] }));
+        // A Simkl id wins, sent alone as the integer the docs show.
+        let (_, sent) = add_request("show", &ids(&[("simkl", json!("17465")), ("imdb", json!("tt0944947"))]), "watching").unwrap();
+        assert_eq!(Value::Object(sent), json!({ "simkl": 17465 }));
+        // TMDB goes without the lookup's `type` (the bucket says it).
+        let (bucket, sent) = add_request("movie", &ids(&[("tmdb", json!(27205))]), "completed").unwrap();
+        assert_eq!((bucket, Value::Object(sent)), ("movies", json!({ "tmdb": "27205" })));
+        // Movies skip watching and hold; unknown statuses and kinds refused.
+        assert_eq!(add_request("movie", &ids(&[("imdb", json!("tt1375666"))]), "watching"), Err("invalid_status"));
+        assert_eq!(add_request("movie", &ids(&[("imdb", json!("tt1375666"))]), "hold"), Err("invalid_status"));
+        assert_eq!(add_request("show", &ids(&[("imdb", json!("tt1"))]), "plan_to_watch"), Err("invalid_status"));
+        assert_eq!(add_request("episode", &ids(&[("imdb", json!("tt1"))]), "completed"), Err("unmatched"));
+        assert_eq!(add_request("show", &ids(&[("imdb", json!("nope"))]), "completed"), Err("unmatched"));
+        for s in ADD_STATUSES {
+            assert!(add_request("show", &ids(&[("imdb", json!("tt0944947"))]), s).is_ok(), "{s}");
+        }
+    }
+
+    #[test]
+    fn an_explicit_add_reads_its_row_from_the_echo() {
+        let sent = ids(&[("mal", json!("41487"))]);
+        let reply = json!({
+            "added": { "movies": [], "shows": [
+                { "to": "completed", "ids": { "simkl": 1906, "slug": "tensura-2-part-2", "mal": "41487" }, "type": "show", "anime_type": "tv" }
+            ] },
+            "not_found": { "movies": [], "shows": [] }
+        });
+        let row = added_row(&sent, "anime", "completed", &reply);
+        assert_eq!((row.kind, row.status.as_str(), row.simkl()), ("anime", "completed", Some("1906")));
+        assert_eq!(row.slug.as_deref(), Some("tensura-2-part-2"));
+        // Simkl may file it elsewhere: the echo's `to` is what the row shows.
+        let moved = json!({ "added": { "shows": [{ "to": "watching", "ids": { "simkl": 1906, "mal": "41487" } }] } });
+        assert_eq!(added_row(&sent, "anime", "completed", &moved).status, "watching");
+        // No echo: the status asked for, no Simkl id (the caller marks stale).
+        let bare = added_row(&sent, "anime", "hold", &json!({ "added": {} }));
+        assert_eq!((bare.status.as_str(), bare.simkl()), ("hold", None));
+    }
+
+    #[test]
+    fn the_add_action_deserializes() {
+        let a: SimklAction = serde_json::from_value(json!({
+            "kind": "add", "status": "plantowatch",
+            "item": { "kind": "anime", "ids": { "imdb": "tt9054364" }, "season": 2, "episode": 13 }
+        }))
+        .unwrap();
+        match a {
+            SimklAction::Add { item, status } => {
+                assert_eq!((status.as_str(), item.kind.as_deref(), item.season, item.episode), ("plantowatch", Some("anime"), Some(2), Some(13)));
+                assert_eq!(item.key, "");
+            }
+            _ => panic!("add"),
+        }
     }
 }

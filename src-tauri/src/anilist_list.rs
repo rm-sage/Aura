@@ -164,6 +164,11 @@ pub enum AnilistAction {
     SetScore { anilist_id: u64, score_raw: u32, status_if_new: String },
     #[serde(rename_all = "camelCase")]
     SetFavourite { anilist_id: u64, want: bool },
+    /// The Detail hero's explicit "Add to AniList" (a user click, never the
+    /// Queue sync): create the entry with `status` when the title has none.
+    /// See `action_add_entry`.
+    #[serde(rename_all = "camelCase")]
+    AddEntry { anilist_id: u64, status: String },
     PlanSync {
         #[serde(default)]
         add: Vec<TitleRef>,
@@ -1592,6 +1597,74 @@ async fn action_set_score(
     }
 }
 
+/// The list statuses an explicit add may name (AniList's `MediaListStatus`).
+fn add_status(s: &str) -> Option<&'static str> {
+    match s {
+        "PLANNING" => Some("PLANNING"),
+        "CURRENT" => Some("CURRENT"),
+        "COMPLETED" => Some("COMPLETED"),
+        "PAUSED" => Some("PAUSED"),
+        "DROPPED" => Some("DROPPED"),
+        "REPEATING" => Some("REPEATING"),
+        _ => None,
+    }
+}
+
+/// What an explicit add saves: the status, and `private` only when "Keep new
+/// AniList entries private" is on (never a `private: false`, never a score,
+/// progress or date: AniList fills what it fills for a new entry).
+fn add_entry_args(status: &'static str, private: Option<bool>) -> SaveArgs {
+    SaveArgs { status: Some(status), private, ..Default::default() }
+}
+
+/// The Detail hero's "Add to AniList": create `anilist_id`'s entry with
+/// `status` (PLANNING / CURRENT / COMPLETED / PAUSED / DROPPED / REPEATING),
+/// by the user's click. Never touches an entry that exists: the read and the
+/// create run under the list write lock and the create is guarded
+/// (`WriteCheck`), so a title saved meanwhile (a scrobble, a History run, the
+/// Queue sync) answers `exists` with its entry instead of being overwritten.
+///
+/// This is NOT the Queue sync: no ownership is recorded anywhere, so a later
+/// Queue removal never deletes it (the Queue sync deletes only the entry id
+/// its own create returned, still PLANNING, carrying no user data).
+///
+/// Answer: `{ outcome: "added", entry: { id, status, progress, score100,
+/// private } }` (the saved entry), or `{ outcome: "exists", entry: { id,
+/// status } }` (the read; the caller re-reads for the rest). Errors: the
+/// command's codes (`failed` also for an unknown status or id).
+async fn action_add_entry(token: &str, scope: &str, anilist_id: u64, status: &str) -> Result<Value, String> {
+    let Some(status) = add_status(status).filter(|_| anilist_id > 0) else {
+        crate::devlog!(warn, LOG, "addEntry: refused an unknown status or id (id={anilist_id})");
+        return Err(E_FAILED.to_string());
+    };
+    let _write = al::list_write_lock().lock().await;
+    let only = [anilist_id];
+    let mut retried = false;
+    loop {
+        let read_at = Instant::now();
+        let existing = read_entry(token, anilist_id).await.map_err(|e| err_code(e, token, scope, "addEntry read"))?;
+        if let Some(e) = existing {
+            crate::devlog!(info, LOG, "addEntry: anilist_id={anilist_id} already has an entry ({}); nothing sent", e.status);
+            return Ok(json!({
+                "outcome": "exists",
+                "entry": { "id": e.id, "status": e.status },
+            }));
+        }
+        let args = add_entry_args(status, private_if_enabled());
+        let check = Some(al::WriteCheck { ids: &only, since: read_at, max_age: None });
+        match al::save_entry_unlocked(token, anilist_id, &args, check).await {
+            Ok(saved) => {
+                crate::devlog!(info, LOG, "addEntry: anilist_id={anilist_id} added as {} (private={})", saved.status, saved.private);
+                return Ok(json!({ "outcome": "added", "entry": saved }));
+            }
+            // Another Aura writer saved it meanwhile: read again (it now
+            // answers `exists`).
+            Err(AnilistError::Superseded) if !retried => retried = true,
+            Err(e) => return Err(err_code(e, token, scope, "addEntry save")),
+        }
+    }
+}
+
 fn favourite_lock() -> &'static tokio::sync::Mutex<()> {
     static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
@@ -2643,6 +2716,7 @@ pub async fn anilist_list<R: Runtime>(
         AnilistAction::SetFavourite { anilist_id, want } => {
             action_set_favourite(&token, &scope, anilist_id, want).await
         }
+        AnilistAction::AddEntry { anilist_id, status } => action_add_entry(&token, &scope, anilist_id, &status).await,
         AnilistAction::PlanSync { add, remove } => action_plan_sync(&token, &scope, add, remove).await,
         AnilistAction::ImportLists => action_import(&app, &token, &scope).await,
     }
@@ -3594,5 +3668,26 @@ mod tests {
         }
         let a: AnilistAction = serde_json::from_value(json!({ "kind": "importLists" })).unwrap();
         assert!(matches!(a, AnilistAction::ImportLists));
+        let a: AnilistAction =
+            serde_json::from_value(json!({ "kind": "addEntry", "anilistId": 21, "status": "PAUSED" })).unwrap();
+        assert!(matches!(a, AnilistAction::AddEntry { anilist_id: 21, ref status } if status == "PAUSED"));
+    }
+
+    #[test]
+    fn an_explicit_add_sends_its_status_and_private_only_when_asked() {
+        for s in ["PLANNING", "CURRENT", "COMPLETED", "PAUSED", "DROPPED", "REPEATING"] {
+            assert_eq!(add_status(s), Some(s));
+        }
+        assert_eq!(add_status("planning"), None);
+        assert_eq!(add_status(""), None);
+        let (doc, vars) = al::build_save(21, &add_entry_args("PAUSED", None));
+        assert_eq!(vars.get("status"), Some(&json!("PAUSED")));
+        assert_eq!(vars.get("mediaId"), Some(&json!(21)));
+        // Nothing else is declared, so nothing else is touched or cleared.
+        assert_eq!(vars.len(), 2, "{vars:?}");
+        assert!(!doc.contains("$private") && !doc.contains("$scoreRaw") && !doc.contains("$progress"), "{doc}");
+        let (doc, vars) = al::build_save(21, &add_entry_args("PLANNING", Some(true)));
+        assert_eq!(vars.get("private"), Some(&json!(true)));
+        assert!(doc.contains("$private: Boolean"), "{doc}");
     }
 }

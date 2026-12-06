@@ -148,7 +148,9 @@ button.aura-al-seg:is(:hover, :focus-visible):not(:disabled):not([aria-disabled=
 /* the score menu "so that the anilist & simkl rows can be aligned by   */
 /* default"). DetailView wraps both rows in `.aura-al-tier`; every row   */
 /* is a SUBGRID spanning all eight columns:                             */
-/*   gutter | logo | status | EP | tag | hairline | SCORE | gutter       */
+/*   gutter | logo | status | EP | tag | add | hairline | SCORE | gutter */
+/* (the add column, 2026-12-06, holds "+ Add" on an unlisted row and is */
+/* zero wide when no row has one)                                       */
 /* The gutters take the free width (so the group is centred and each    */
 /* row's top border still runs full bleed); the content columns size to */
 /* the widest row, so the logos, status chips, EP and SCORE line up.    */
@@ -160,7 +162,7 @@ button.aura-al-seg:is(:hover, :focus-visible):not(:disabled):not([aria-disabled=
 /* ------------------------------------------------------------------ */
 .aura-al-tier {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) repeat(6, auto) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) repeat(7, auto) minmax(0, 1fr);
   align-self: stretch;
   min-width: 0;
 }
@@ -185,8 +187,9 @@ button.aura-al-seg:is(:hover, :focus-visible):not(:disabled):not([aria-disabled=
 .aura-al-tier .aura-al-seg.is-link > .aura-al-c-status { grid-column: 2; margin-left: 8px; }
 .aura-al-tier .aura-al-seg.is-link > .aura-al-c-ep { grid-column: 3; margin-left: 8px; }
 .aura-al-tier > .aura-al-dock > .aura-al-c-tag { grid-column: 5; justify-self: start; }
-.aura-al-tier > .aura-al-dock > .aura-al-dock-sep { grid-column: 6; }
-.aura-al-tier > .aura-al-dock > .aura-al-c-score { grid-column: 7; justify-self: start; }
+.aura-al-tier > .aura-al-dock > .aura-al-c-add { grid-column: 6; justify-self: start; }
+.aura-al-tier > .aura-al-dock > .aura-al-dock-sep { grid-column: 7; }
+.aura-al-tier > .aura-al-dock > .aura-al-c-score { grid-column: 8; justify-self: start; }
 .aura-al-c-mark { display: inline-flex; align-items: center; flex: none; }
 .aura-al-c-ep { display: inline-flex; align-items: center; gap: 8px; flex: none; }
 
@@ -206,6 +209,14 @@ button.aura-al-seg.is-tag:is(:hover, :focus-visible) .aura-al-swap { color: rgb(
 html:not([data-glass="liquid"]) .aura-al-seg.is-tag[data-manual] .aura-al-tag {
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ln-accent-mark) 55%, transparent);
 }
+
+/* "+ Add" on a row whose title is on none of the user's lists for that
+   service (ListAddMenu.tsx): a plain segment like the others (the shared
+   capsule hover), its label lit in the accent TEXT token on hover / focus /
+   open, the way "Not rated" invites a score. No ring or fill of its own, so
+   Matte and Clear draw it alike. */
+.aura-al-seg.is-add { gap: 5px; padding: 0 9px 0 8px; color: rgb(255 255 255 / 0.86); }
+.aura-al-seg.is-add:is(:hover, :focus-visible, [aria-expanded="true"]) { color: var(--ln-accent-mark-text); }
 
 /* The favourite mark beside the score (purely visual; the names say it). */
 .aura-al-fav-badge { align-self: center; margin-left: -2px; }

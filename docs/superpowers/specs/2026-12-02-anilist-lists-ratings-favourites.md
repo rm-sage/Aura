@@ -281,6 +281,38 @@ String>`, tagged like `anilist_list`. Errors: `"not_configured"`, `"not_connecte
     rows carry `simkl`. An add with no answer (a timeout) or a give-up after a 5xx is re-checked once
     (never re-sent), so one that landed comes back "created".
 
+### Simkl links and explicit adds (2026-12-06)
+
+- **Links.** Simkl's API rules ("Link back to Simkl", api.simkl.org/api-rules) give an item's page
+  as `https://simkl.com/{movies|tv|anime}/{simkl_id}/{slug}` (slug optional: a bare id 301s to the
+  slugged URL, and the URL then ends in `/`). The snapshot rows now keep `slug` (out of `ids`, which
+  rows are matched on), and a `detail: true` status row carries `url`: the matched row's page; for a
+  title on no list, its page when the `/search/id` cache already named exactly one Simkl id, else
+  `https://api.simkl.com/redirect?to=simkl&<one id>&client_id&app-name&app-version`
+  (api.simkl.org/api-reference/redirect: a passive 301 to the item's page, no token; the id is the
+  one a lookup would send, anime ids first for an anime, the season-scoped ids for a split season).
+  Aura never fetches it (Simkl blocks clients that resolve ids in bulk through `/redirect`): the
+  user's click opens it. No `url` for an unresolved or not-ready season; the frontend falls back to
+  a simkl.com search for the title (`simklLinkFor`).
+- **Explicit add.** `{ kind: "add", item: { kind, ids, season?, episode? }, status }` (status one of
+  plantowatch / watching / completed / hold / dropped; a movie refuses watching and hold, per
+  Simkl's list statuses). Resolved like the Detail row (`season_scope`), the ONE id a lookup would
+  send (or the Simkl id), checked against a snapshot within `WRITE_FRESH`: a title on a list answers
+  `{ outcome: "exists", status }` and nothing is sent (add-to-list MOVES). Otherwise one
+  `/sync/add-to-list` with `to` per item; the echo patches the snapshot. Errors `invalid_status`,
+  `unmatched` (incl. Simkl's not_found), `not_ready`.
+- **AniList explicit add.** `{ kind: "addEntry", anilistId, status }` (any of the six
+  `MediaListStatus`). Read and guarded create under the list write lock; an existing entry answers
+  `{ outcome: "exists" }` and is never touched. Sends `status` and, when "Keep new AniList entries
+  private" is on, `private: true`; nothing else.
+- **Ownership.** Neither add is Queue-owned: no listSync record is written, and the
+  `aura:list-entry-added` event (`LIST_ENTRY_ADDED_EVENT`) makes listSync strip `created` from any
+  record naming the same AniList media id / Simkl id.
+- **Rating an unlisted title (as built).** AniList: `setScore` creates the entry with `statusIfNew`
+  (COMPLETED / CURRENT / PLANNING) when there is none, so rating needs no add. Simkl: the Detail
+  row rates only a listed row (`rateSimklTitle` needs `row.status`), because a rating of a title on
+  no list is filed by Simkl on a list of its own choosing; the add comes first.
+
 ### Registration
 
 `lib.rs` `generate_handler!` gains `anilist_list::anilist_list` and `scrobble_simkl::simkl_list`;

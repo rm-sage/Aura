@@ -43,7 +43,11 @@
 // Simkl mark with the status chip (opens the title on Simkl), EP when Simkl
 // reports a count, and SCORE (1 to 10, the ScorePicker's Simkl-only chips).
 // No favourite: Simkl has none. A title on no Simkl list shows "Not on list"
-// and no SCORE: rating it there would make Simkl file it on a list. An anime
+// and no SCORE: rating it there would make Simkl file it on a list. Since
+// 2026-12-06 both rows offer "+ Add" for a title on no list (ListAddMenu.tsx:
+// pick a status, the row re-reads and SCORE appears), and every Simkl link
+// segment opens Simkl (the row's page, Rust's link for an unlisted title, or a
+// Simkl search when the season is not matched). An anime
 // follows the selected season (and part): Simkl keeps one anime row per cour,
 // matched by the cour's exact AniList / MAL ids (Rust, the same Fribb rules as
 // the AniList row). A non-anime show is one Simkl row: its status and score
@@ -57,7 +61,10 @@
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react";
 import ScorePicker, { SmileyGlyph, type ScorePickerPart } from "./ScorePicker";
+import ListAddMenu, { type ListAddOption } from "./ListAddMenu";
+import { isAnilistStatus, type AnilistStatus } from "./anilistScore";
 import {
+  addAnilistEntry,
   formatScore,
   rawFromSimkl,
   rawToFormat,
@@ -76,14 +83,19 @@ import {
   type StatusIfNew,
 } from "./anilistStore";
 import {
+  addSimklTitle,
   noteSimklRated,
   rateSimklTitle,
+  simklAddStatuses,
   simklChipStatus,
+  simklLinkFor,
+  simklSearchUrl,
   simklStatusLabel,
   useSimklSeasons,
   useSimklTitle,
   type SimklRow,
   type SimklSeasonScope,
+  type SimklStatus,
 } from "./simklStore";
 import { useScrobbleConnections } from "./scrobbleConn";
 import { useLibraryMap } from "./LibraryContext";
@@ -804,7 +816,32 @@ export function useAnilistDetailEntry({
   }, [anilistId, favouriteBlocked, partPending, favourite, nameForToast]);
 
   const siteUrl = media?.siteUrl || (anilistId != null ? `https://anilist.co/anime/${anilistId}` : null);
+
+  // "Add to list" (2026-12-06): a writable entry with no list entry yet. The
+  // menu is keyed on the slot like the score menu (a season or part switch
+  // closes it). The add itself is addAnilistEntry: the store updates the
+  // snapshot and the media read, so the row shows the entry once it lands.
+  const canAdd = writable && !entry && !partPending;
+  const [addFor, setAddFor] = useState<string | null>(null);
+  const addRef = useRef<HTMLButtonElement>(null);
+  const addOpen = canAdd && addFor === slot;
+  useLayoutEffect(() => {
+    if (addFor !== null && !addOpen) setAddFor(null);
+  }, [addFor, addOpen]);
+  const toggleAdd = useCallback(() => setAddFor((o) => (o === slot ? null : slot)), [slot]);
+  const closeAdd = useCallback(() => setAddFor(null), []);
+  const addEntry = useCallback(async (status: string): Promise<string | null> => {
+    if (anilistId == null || !isAnilistStatus(status)) return "This entry cannot be added right now.";
+    const out = await addAnilistEntry(anilistId, status, { title: nameForToast });
+    return out == null ? `Could not add it to your AniList list. Try again.` : null;
+  }, [anilistId, nameForToast]);
   return {
+    canAdd,
+    addOpen,
+    addRef,
+    toggleAdd,
+    closeAdd,
+    addEntry,
     /** Nothing to show at all: AniList not connected (or a guest scope), or
      *  the store answered "off" for a settled ref. */
     hidden: !conn.anilist || conn.scope === "guest" || (!waiting && title.state === "off"),
@@ -915,6 +952,45 @@ function SeasonTag({ season, sp, plain, service, onOpenPicker, tagRef, expanded 
     <span className="aura-al-seg is-static is-tag aura-al-c-tag">
       <span className="aura-al-tag">{plain}</span>
     </span>
+  );
+}
+
+/** The statuses an explicit AniList add offers, in menu order (REPEATING is
+ *  for a rewatch of something already on a list, never a first add). */
+const ANILIST_ADD_STATUSES: AnilistStatus[] = ["PLANNING", "CURRENT", "COMPLETED", "PAUSED", "DROPPED"];
+const ANILIST_ADD_OPTIONS: ListAddOption[] = ANILIST_ADD_STATUSES.map((s) => ({
+  value: s, label: statusLabel(s), chip: s,
+}));
+
+function PlusGlyph() {
+  return (
+    <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden className="flex-none">
+      <path d="M5 1.5v7M1.5 5h7" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" fill="none" />
+    </svg>
+  );
+}
+
+/** The "Add" segment of an unlisted row, in the tier's add column. */
+function AddSegment({ service, open, onClick, addRef }: {
+  service: string;
+  open: boolean;
+  onClick: () => void;
+  addRef: RefObject<HTMLButtonElement | null>;
+}) {
+  return (
+    <button
+      ref={addRef}
+      type="button"
+      className="aura-al-seg is-add aura-al-c-add"
+      aria-haspopup="menu"
+      aria-expanded={open}
+      aria-label={`Add to your ${service} list`}
+      title={`Add it to your ${service} list (then rate it here)`}
+      onClick={onClick}
+    >
+      <PlusGlyph />
+      <span>Add</span>
+    </button>
   );
 }
 
@@ -1037,6 +1113,22 @@ export default function AnilistHeroDock(props: Props) {
         tagRef={d.tagRef}
         expanded={d.pickerOpen && d.pickerFocus === "parts"}
       />
+
+      {d.canAdd && (
+        <>
+          <AddSegment service="AniList" open={d.addOpen} onClick={d.toggleAdd} addRef={d.addRef} />
+          <ListAddMenu
+            open={d.addOpen}
+            anchorRef={d.addRef}
+            service="AniList"
+            subject={name}
+            options={ANILIST_ADD_OPTIONS}
+            onPick={d.addEntry}
+            onClose={d.closeAdd}
+            closing={closing}
+          />
+        </>
+      )}
 
       {d.writable ? (
         <>
@@ -1238,6 +1330,31 @@ export function SimklHeroRow({ metaId, mediaType, detail, season, videos, titleN
     })();
   }, [row, ref, scope, t.pending, titleName]);
 
+  // "Add to list" (2026-12-06): a title on no Simkl list, matched (not
+  // `unresolved`), with a ref to add by. Keyed on the slot like the score
+  // menu. addSimklTitle marks every cached row stale, so this row re-reads and
+  // shows the new entry (and its SCORE) once Simkl answers.
+  const canAdd = !waiting && !!ref && !t.pending && t.state === "unmatched" && !t.unresolved && !localUnmatched;
+  const [addFor, setAddFor] = useState<string | null>(null);
+  const addRef = useRef<HTMLButtonElement>(null);
+  const addOpen = canAdd && addFor === slot;
+  useLayoutEffect(() => {
+    if (addFor !== null && !addOpen) setAddFor(null);
+  }, [addFor, addOpen]);
+  const closeAdd = useCallback(() => setAddFor(null), []);
+  const addKind = ref?.kind ?? null;
+  const addOptions = useMemo<ListAddOption[]>(
+    () => (addKind ? simklAddStatuses(addKind).map((s) => ({
+      value: s, label: simklStatusLabel(s), chip: simklChipStatus(s),
+    })) : []),
+    [addKind],
+  );
+  const addTitle = useCallback(async (status: string): Promise<string | null> => {
+    if (!ref) return "This title cannot be added right now.";
+    const res = await addSimklTitle(ref, status as SimklStatus, titleName, scope);
+    return res == null ? "Could not add it to your Simkl list. Try again." : null;
+  }, [ref, titleName, scope]);
+
   if (!conn.simkl || conn.scope === "guest" || t.state === "off") return null;
   // No id Simkl can match (a `yt_id:` or other custom-addon id, a `tvdb:`
   // root): Rust never looked it up, so "Not on list" (and its "add it on
@@ -1268,16 +1385,29 @@ export function SimklHeroRow({ metaId, mediaType, detail, season, videos, titleN
     );
   }
   const plainTag = isAnime && laterSeason ? seasonTagText(season!) : null;
+  // Links (2026-12-06): a listed row's own page, else the page (or Simkl's
+  // redirect) Rust named for an unlisted title, else a Simkl search by name.
+  const linkKind = ref?.kind ?? base?.kind ?? null;
+  const searchUrl = simklSearchUrl(titleName, linkKind);
+  const unlistedUrl = simklLinkFor(t, titleName, linkKind);
   if (localUnmatched || (!row && t.unresolved)) {
     // Several Simkl entries could be this season and none is exactly it.
     const scopeName = sp.parts && sp.index != null ? "This part" : "This season";
     return (
       <div role="group" aria-label={`Your Simkl: ${scopeName.toLowerCase()} is not matched`}
            className="aura-al-dock" data-service="simkl" data-state="unmatched">
-        <span className="aura-al-seg is-static is-link" title={`${scopeName} is not matched to a Simkl entry`}>
+        <button
+          type="button"
+          className="aura-al-seg is-link"
+          onClick={() => { if (searchUrl) openExternalUrl(searchUrl); }}
+          disabled={!searchUrl}
+          aria-label={`${scopeName} is not matched to a Simkl entry. Search for ${titleName} on Simkl`}
+          title={`${scopeName} is not matched to a Simkl entry (search on Simkl)`}
+        >
           <SimklMark />
           <span className="aura-al-unset is-static aura-al-c-status">Not matched</span>
-        </span>
+          <ExtGlyph className="aura-al-ext" />
+        </button>
         <SeasonTag season={season} sp={sp} plain={plainTag} service="Simkl" onOpenPicker={null} tagRef={tagRef} />
       </div>
     );
@@ -1288,17 +1418,42 @@ export function SimklHeroRow({ metaId, mediaType, detail, season, videos, titleN
     return (
       <div role="group" aria-label="Your Simkl: not on your lists"
            className="aura-al-dock" data-service="simkl" data-state="unlisted">
-        <span className="aura-al-seg is-static is-link"
-              title="Not on your Simkl lists. Add it on Simkl to see its status and rate it here.">
+        <button
+          type="button"
+          className="aura-al-seg is-link"
+          onClick={() => { if (unlistedUrl) openExternalUrl(unlistedUrl); }}
+          disabled={!unlistedUrl}
+          aria-label={`Not on your Simkl lists. Open ${titleName} on Simkl`}
+          title={canAdd
+            ? `Not on your Simkl lists (open on Simkl). Add it to rate it here.`
+            : `Not on your Simkl lists (open on Simkl)`}
+        >
           <SimklMark />
           <span className="aura-al-status aura-al-c-status" data-status="NONE">Not on list</span>
-        </span>
+          <ExtGlyph className="aura-al-ext" />
+        </button>
         <SeasonTag season={season} sp={sp} plain={plainTag} service="Simkl" onOpenPicker={null} tagRef={tagRef} />
+        {canAdd && (
+          <>
+            <AddSegment service="Simkl" open={addOpen}
+                        onClick={() => setAddFor((o) => (o === slot ? null : slot))} addRef={addRef} />
+            <ListAddMenu
+              open={addOpen}
+              anchorRef={addRef}
+              service="Simkl"
+              subject={titleName}
+              options={addOptions}
+              onPick={addTitle}
+              onClose={closeAdd}
+              closing={closing}
+            />
+          </>
+        )}
       </div>
     );
   }
 
-  const url = simklUrl(row, ref?.kind ?? "show");
+  const url = row.url ?? simklUrl(row, ref?.kind ?? "show") ?? simklLinkFor(t, titleName, linkKind);
   const status = simklStatusLabel(row.status);
   // EP: the selected season's counts for a show (when Simkl answered), else
   // the row's own counts (an anime cour, or a show whose counters failed).
