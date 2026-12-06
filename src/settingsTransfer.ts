@@ -118,6 +118,11 @@ const PORTABLE_BACKEND_FIELDS = [
   "demuxer_readahead_secs",
   "demuxer_max_mib",
   "auto_scrobble_enabled",
+  // AniList / Simkl list behaviour: account-behaviour preferences, so both
+  // travel (and sync: they are NOT machine-local).
+  "anilist_private_entries",
+  "anilist_queue_sync",
+  "simkl_queue_sync",
   // Organised vs flat download layout. A real preference, so it travels.
   // `download_dir` deliberately does NOT: it is a machine-local path, like
   // `screenshot_dir`, and is also stripped from the cloud blob in sync.ts

@@ -12,6 +12,7 @@ import {
   type ReactNode,
 } from "react";
 import { SCROBBLE_ONBOARDING_SUBTITLE, isScrobbleService } from "./scrobbleConn";
+import { isDevTestNotificationId } from "./devNotifications";
 
 // ---------------------------------------------------------------------------
 // NotificationsContext — bell-store for new-release / new-episode / dismissed-
@@ -56,6 +57,9 @@ export interface Notification {
   dismissed: boolean;
 }
 
+/** Why the arrival bubble is held (see `setPopupHold`). */
+export type PopupHold = "none" | "page" | "window";
+
 interface NotificationsCtxValue {
   notifications: Notification[];
   unreadCount: number;
@@ -64,8 +68,8 @@ interface NotificationsCtxValue {
    *  into the row. Cleared (set to null) when the timer fires or the
    *  user dismisses it manually via `dismissPopup`. */
   popup: Notification | null;
-  /** How many arrivals the current popup stands for: 1 for one, more when
-   *  several landed in quick succession (a coalesced batch, a backlog drained
+  /** How many distinct arrivals (by id) the current popup stands for: 1 for
+   *  one, more when several landed in quick succession (a coalesced batch, a backlog drained
    *  after suppression, or a new arrival while the bubble was still up). The
    *  arrival bubble shows it as a count and bumps on every increase; 0 while
    *  no popup is up. */
@@ -84,19 +88,31 @@ interface NotificationsCtxValue {
    *  Distinct from `dismissNotification`, which removes the notification
    *  from the list entirely. */
   dismissPopup: (opts?: { pending?: boolean }) => void;
-  /** Suppress popup display while the bell isn't visible (during
-   *  stream playback, while the DetailView is open, anywhere else
-   *  the bubble would be either hidden or distracting). The
-   *  notification itself still lands in the ring buffer; only the
-   *  floating bubble is held. When suppression flips false again,
-   *  the most-recently-suppressed candidate (if any) gets shown so
-   *  the user doesn't completely miss new arrivals — but a flurry
-   *  of N suppressed candidates collapses to one popup since the
-   *  user only needs the freshest signal. */
-  setPopupSuppressed: (suppressed: boolean) => void;
+  /** Hold the arrival bubble unless the rail is visible
+   *  (src/app/NotificationsBridge.tsx): `"window"` while the window is hidden
+   *  (tray, minimized), `"page"` while the rail is not visible (a Detail
+   *  page, the player, onboarding, the landing screen, the login modal, the
+   *  boot splash), `"none"` to show (on any page). The notification itself still lands in
+   *  the list and the badge at once; only the floating bubble is held.
+   *  Arrivals while held MERGE (their count adds up) into ONE bubble that
+   *  shows the newest still-unread one when the hold ends (never before the
+   *  boot grace). A timer-armed bubble is moved into the hold; a bubble
+   *  already on screen waits retracted (`popupHold`, see NotificationsBell). */
+  setPopupHold: (hold: PopupHold) => void;
+  /** The current hold. The bell keeps an on-screen bubble retracted while it
+   *  is not `"none"` and grows it again, with a fresh hold, when it ends;
+   *  under `"page"` a bubble the user has already seen is dropped instead
+   *  (under `"window"` it was not seen: it waits). */
+  popupHold: PopupHold;
   markRead: (id: string) => void;
   markAllRead: () => void;
   dismissNotification: (id: string) => void;
+  /** DevConsole `notifysend clear`: remove every test notification (ids under
+   *  DEV_NOTIF_PREFIX, `src/devNotifications.ts`) at once, from the list AND
+   *  from the waiting bubble's batch, including test arrivals the batch cap or
+   *  the list cap already dropped, so a bubble left for a real arrival reads
+   *  its own count. Returns how many list entries were removed. */
+  dismissDevTests: () => number;
   /** Remove every dismissable notification from the list at once.
    *  `kind === "update"` entries are preserved per the existing
    *  contract (updates aren't individually dismissable, so a "dismiss
@@ -217,6 +233,13 @@ function loadFromStorage(): Notification[] {
  *       dismissable through the normal flow (the bell panel preserves
  *       them across `dismissAll`) so they need an explicit guard
  *       against eviction by the volume-cap path.
+ *
+ *    4. DevConsole test notifications (`notifysend`, ids under
+ *       DEV_NOTIF_PREFIX) never displace a real one: the policy above
+ *       runs on the real entries alone, and test entries only take the
+ *       room left under the same caps. They pile up across runs until
+ *       `notifysend clear`, and a real entry evicted for them would also be
+ *       pushed away from the cloud.
  */
 const ABSOLUTE_MAX = 300;
 
@@ -230,6 +253,22 @@ function capItems(items: Notification[]): Notification[] {
   );
   // Always serve in newest-first order downstream.
   const sorted = [...fresh].sort((a, b) => b.createdAt - a.createdAt);
+  if (sorted.length <= MAX_ITEMS) return sorted;
+  const tests = sorted.filter((n) => isDevTestNotificationId(n.id));
+  if (tests.length === 0) return capSorted(sorted);
+  const keptReal = capSorted(sorted.filter((n) => !isDevTestNotificationId(n.id)));
+  const testUndismissed = tests
+    .filter((n) => !n.dismissed)
+    .slice(0, Math.max(0, ABSOLUTE_MAX - keptReal.length));
+  const testDismissed = tests
+    .filter((n) => n.dismissed)
+    .slice(0, Math.max(0, MAX_ITEMS - keptReal.length - testUndismissed.length));
+  return [...keptReal, ...testUndismissed, ...testDismissed]
+    .sort((a, b) => b.createdAt - a.createdAt);
+}
+
+/** The eviction policy (1 to 3 above) on a newest-first list. */
+function capSorted(sorted: Notification[]): Notification[] {
   if (sorted.length <= MAX_ITEMS) return sorted;
 
   const undismissed = sorted.filter((n) => !n.dismissed);
@@ -277,41 +316,77 @@ export function NotificationsProvider({ children }: { children: ReactNode }) {
   // detect a same-id re-add (a release-notification re-fire) without reading
   // through React state. Kept in sync on every change below.
   const liveIdsRef = useRef<Set<string>>(new Set(notifications.map((n) => n.id)));
+  // The same for the ids still unread (and not dismissed): a bubble held for a
+  // while (the user on another page, the window in the tray) is checked against
+  // it when the hold ends, so one read or removed meanwhile (another device,
+  // a cloud rehydrate) never floats up. addNotification adds to it at once, so
+  // a hold that ends in the same commit as an arrival still sees the arrival.
+  const unreadIdsRef = useRef<Set<string>>(
+    new Set(notifications.filter((n) => !n.read && !n.dismissed).map((n) => n.id)),
+  );
   useEffect(() => {
     liveIdsRef.current = new Set(notifications.map((n) => n.id));
+    unreadIdsRef.current = new Set(
+      notifications.filter((n) => !n.read && !n.dismissed).map((n) => n.id),
+    );
   }, [notifications]);
   /** Active arrival-bubble popup. Set to the freshly added
    *  notification on every addNotification; cleared after
    *  POPUP_LIFETIME_MS or on user dismissal. */
   const [popup, setPopup] = useState<Notification | null>(null);
-  /** See `popupCount` in the context type. `pendingCountRef` counts the
-   *  candidates folded into the popup a pending timer (or the suppression
-   *  queue) will show. */
+  /** See `popupCount` in the context type. */
   const [popupCount, setPopupCount] = useState(0);
-  const pendingCountRef = useRef(0);
-  // The arrivals behind pendingCountRef, oldest first (capped). When the
-  // candidate they collapsed into is auto-dismissed, the bubble falls back to
-  // the newest one still live instead of dropping every arrival with it.
+  // The arrivals folded into the popup a pending timer (or the suppression
+  // queue) will show: distinct ids, oldest first, capped at FOLDED_CAP. When
+  // the candidate they collapsed into is auto-dismissed, the bubble falls back
+  // to the newest one still live instead of dropping every arrival with it.
+  // The cap drops DevConsole test arrivals before real ones, so a real arrival
+  // always survives a `notifysend` burst (and its `notifysend clear`).
   const foldedRef = useRef<Notification[]>([]);
-  const showPopup = useCallback((n: Notification) => {
-    const add = Math.max(1, pendingCountRef.current);
-    pendingCountRef.current = 0;
+  // Arrivals the cap dropped from foldedRef: still counted when the bubble
+  // shows. Test ones apart, so `notifysend clear` (dismissDevTests) can zero them.
+  const overflowRef = useRef(0);
+  const testOverflowRef = useRef(0);
+  const clearFolded = useCallback(() => {
     foldedRef.current = [];
-    setPopup(n);
-    setPopupCount((c) => c + add);
+    overflowRef.current = 0;
+    testOverflowRef.current = 0;
   }, []);
+  // The ids the popup on screen already counts, so the same id added again
+  // (a re-sent alert, a scrobble alert re-worded under its fixed id) updates
+  // the bubble without raising its count. Reset with every new popup.
+  const shownIdsRef = useRef<Set<string>>(new Set());
+  // Synchronous mirror of `popup` (written wherever it is set), so the hold's
+  // release can tell whether a bubble is already up, waiting retracted.
+  const popupRef = useRef<Notification | null>(null);
+  /** See `popupHold` in the context type. */
+  const [popupHold, setPopupHoldState] = useState<PopupHold>("none");
+  const showPopup = useCallback((n: Notification) => {
+    const counted = popupRef.current ? shownIdsRef.current : new Set<string>();
+    let add = overflowRef.current + testOverflowRef.current;
+    for (const f of foldedRef.current) {
+      if (counted.has(f.id)) continue;
+      counted.add(f.id);
+      add += 1;
+    }
+    if (add === 0 && !counted.has(n.id)) add = 1;
+    counted.add(n.id);
+    shownIdsRef.current = counted;
+    clearFolded();
+    popupRef.current = n;
+    setPopup(n);
+    if (add > 0) setPopupCount((c) => c + add);
+  }, [clearFolded]);
   const popupTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // Suppression flag + queued popup candidate. The flag is mirrored
-  // into a ref so addNotification can read it synchronously without
-  // re-rendering the whole tree on every flip. The queued popup is
-  // the LAST candidate we'd have shown while suppressed; on
-  // un-suppress we surface that one (multiple while-suppressed
-  // candidates collapse to the freshest). Cleared when the queued
-  // popup is shown OR when the user navigates away from the bell-
-  // visible surface again before we get a chance to show it.
-  // Ref-only: suppression is read synchronously inside addNotification
-  // and the toggle drains the queue itself — no consumer needs to
-  // re-render on a flip, so a state would just churn the tree.
+  // Hold flag + queued popup candidate. The queued popup is the LAST
+  // candidate we'd have shown while held; when the hold ends we surface
+  // that one (multiple held candidates collapse to the freshest, their
+  // count kept). Cleared when it is armed or shown, or when the sheet
+  // opens (dismissPopup with pending). The flag is read synchronously
+  // inside addNotification and the setter drains the queue itself;
+  // `popupHold` mirrors it as state only for the bell, which keeps an
+  // on-screen bubble retracted while held (flips are rare: a page change,
+  // the window hiding or showing).
   const popupSuppressedRef = useRef(false);
   const queuedPopupRef = useRef<Notification | null>(null);
   // The candidate a pending popupTimerRef will show, so a suppress that
@@ -380,10 +455,33 @@ export function NotificationsProvider({ children }: { children: ReactNode }) {
         }
         return kept;
       });
+      // The waiting bubble batch goes with the list (as dismissDevTests): only
+      // a kept update banner stays in it, and no count outlives the cleared
+      // entries it stood for (a bubble on screen goes too, below: Settings,
+      // where Storage sits, shows bubbles since 2026-12-05).
+      const kept = foldedRef.current.filter((f) => f.kind === "update");
+      foldedRef.current = kept;
+      overflowRef.current = 0;
+      testOverflowRef.current = 0;
+      const fallback = kept.length > 0 ? kept[kept.length - 1] : null;
+      if (queuedPopupRef.current && queuedPopupRef.current.kind !== "update") {
+        queuedPopupRef.current = fallback;
+      }
+      if (pendingPopupRef.current && pendingPopupRef.current.kind !== "update") {
+        if (popupTimerRef.current) {
+          clearTimeout(popupTimerRef.current);
+          popupTimerRef.current = null;
+        }
+        pendingPopupRef.current = null;
+        if (fallback) armPopup(fallback, livePopupWait());
+      }
+      if (!fallback && !queuedPopupRef.current && !pendingPopupRef.current) clearFolded();
+      if (popupRef.current && popupRef.current.kind !== "update") popupRef.current = null;
+      setPopup((p) => (p && p.kind !== "update" ? null : p));
     };
     window.addEventListener("aura:notifications-cleared", onCleared);
     return () => window.removeEventListener("aura:notifications-cleared", onCleared);
-  }, []);
+  }, [armPopup, clearFolded]);
 
   const addNotification = useCallback<NotificationsCtxValue["addNotification"]>((n) => {
     const id = n.id ?? `${n.kind}:${n.title}`;
@@ -457,17 +555,24 @@ export function NotificationsProvider({ children }: { children: ReactNode }) {
       dismissed: n.dismissed ?? false,
     };
     if (!popupCandidate.read && !popupCandidate.dismissed) {
-      // Suppressed (player active, DetailView open, etc.): queue
-      // the candidate so the user sees it the next time the bell
-      // becomes visible. Multiple while-suppressed candidates
-      // collapse to the freshest — bell badge counts still reflect
-      // every individual notification, but we don't want to chase
-      // the user with a backlog of 5 popups when they exit a
+      unreadIdsRef.current.add(id);
+      // Held (the rail not visible: the player, a DetailView, the window in
+      // the tray): queue the candidate so the user sees it once the rail is
+      // visible again. Multiple held candidates
+      // collapse to the freshest, with their count: bell badge counts
+      // still reflect every individual notification, but we don't want to
+      // chase the user with a backlog of 5 popups when they exit a
       // 30-minute stream.
-      pendingCountRef.current += 1;
+      // The same id again counts once: it moves to the newest slot.
       const folded = foldedRef.current.filter((f) => f.id !== id);
       folded.push(popupCandidate);
-      foldedRef.current = folded.length > FOLDED_CAP ? folded.slice(-FOLDED_CAP) : folded;
+      while (folded.length > FOLDED_CAP) {
+        const testAt = folded.findIndex((f) => isDevTestNotificationId(f.id));
+        if (testAt >= 0) testOverflowRef.current += 1;
+        else overflowRef.current += 1;
+        folded.splice(testAt >= 0 ? testAt : 0, 1);
+      }
+      foldedRef.current = folded;
       if (popupSuppressedRef.current) {
         queuedPopupRef.current = popupCandidate;
         return;
@@ -497,43 +602,74 @@ export function NotificationsProvider({ children }: { children: ReactNode }) {
   }, [armPopup]);
 
   /** Setter exposed via context. Updates BOTH the ref (for synchronous
-   *  reads inside addNotification) and the state (so React subscribers
-   *  re-render). On a true→false transition AND a queued popup
-   *  exists, drain it through the same coalesce timer the live path
-   *  uses — that way the popup respects the bell's animation budget
-   *  even when it surfaces from a backlog. */
-  const setPopupSuppressed = useCallback((suppressed: boolean) => {
-    const prev = popupSuppressedRef.current;
+   *  reads inside addNotification) and `popupHold` (the bell keeps an
+   *  on-screen bubble retracted while it is set). */
+  const setPopupHold = useCallback((hold: PopupHold) => {
+    // The reason can change while held (the window hides over another page):
+    // only the bell's state follows it.
+    setPopupHoldState(hold);
+    const suppressed = hold !== "none";
+    if (popupSuppressedRef.current === suppressed) return;
     popupSuppressedRef.current = suppressed;
-    if (prev && !suppressed && queuedPopupRef.current) {
-      const queued = queuedPopupRef.current;
-      queuedPopupRef.current = null;
-      armPopup(queued, POPUP_COALESCE_MS);
-    } else if (suppressed && popupTimerRef.current) {
-      // Suppressing while a deferred (timer-pending) popup is armed:
-      // cancel it and queue the candidate instead. Prevents the timer
-      // from firing setPopup mid-stream after the user just navigated
-      // INTO the player.
-      clearTimeout(popupTimerRef.current);
-      popupTimerRef.current = null;
-      queuedPopupRef.current = pendingPopupRef.current;
-      pendingPopupRef.current = null;
+    if (suppressed) {
+      // Holding while a deferred (timer-pending) popup is armed: cancel it
+      // and queue the candidate instead. Prevents the timer from firing
+      // setPopup mid-stream after the user just navigated INTO the player,
+      // or while the window sits in the tray.
+      if (popupTimerRef.current) {
+        clearTimeout(popupTimerRef.current);
+        popupTimerRef.current = null;
+        queuedPopupRef.current = pendingPopupRef.current;
+        pendingPopupRef.current = null;
+      }
+      return;
     }
-  }, [armPopup]);
+    // Released (the rail is visible again). Whatever was read or removed
+    // during the hold (another device, a cloud rehydrate) drops out first: a
+    // bubble waiting retracted, and the held arrivals behind the queue.
+    const unread = unreadIdsRef.current;
+    if (popupRef.current && !unread.has(popupRef.current.id)) {
+      popupRef.current = null;
+      setPopup(null);
+    }
+    let queued = queuedPopupRef.current;
+    queuedPopupRef.current = null;
+    if (!queued) return;
+    const kept = foldedRef.current.filter((f) => unread.has(f.id));
+    foldedRef.current = kept;
+    // A cap count never outlives the arrivals it stood beside: none of that
+    // kind left waiting, its dropped ones go too.
+    if (!kept.some((f) => isDevTestNotificationId(f.id))) testOverflowRef.current = 0;
+    if (!kept.some((f) => !isDevTestNotificationId(f.id))) overflowRef.current = 0;
+    if (!unread.has(queued.id)) queued = kept.length > 0 ? kept[kept.length - 1] : null;
+    if (!queued) {
+      clearFolded();
+      return;
+    }
+    // A bubble already up (waiting retracted) takes the held arrivals NOW, in
+    // the same render that lifts the hold, so it grows once with the newest
+    // item and the whole count (through a timer it would grow with the old
+    // item and bump 150 ms later). Otherwise the live path's wait: the
+    // coalesce window, or the rest of the boot grace, so a bubble held at
+    // startup shows once the rail is visible AND the grace is over.
+    if (popupRef.current) showPopup(queued);
+    else armPopup(queued, livePopupWait());
+  }, [armPopup, showPopup, clearFolded]);
 
   const dismissPopup = useCallback((opts?: { pending?: boolean }) => {
+    popupRef.current = null;
+    shownIdsRef.current = new Set();
     setPopup(null);
     setPopupCount(0);
     if (!opts?.pending) return;
-    pendingCountRef.current = 0;
-    foldedRef.current = [];
+    clearFolded();
     queuedPopupRef.current = null;
     if (popupTimerRef.current) {
       clearTimeout(popupTimerRef.current);
       popupTimerRef.current = null;
     }
     pendingPopupRef.current = null;
-  }, []);
+  }, [clearFolded]);
 
   const markRead = useCallback((id: string) => {
     setNotifications((prev) => prev.map((p) => (p.id === id ? { ...p, read: true } : p)));
@@ -558,12 +694,8 @@ export function NotificationsProvider({ children }: { children: ReactNode }) {
     // arrival still in the bell (none left: nothing floats).
     const folded = foldedRef.current;
     const kept = folded.filter((f) => f.id !== id);
-    if (kept.length !== folded.length) {
-      foldedRef.current = kept;
-      pendingCountRef.current = Math.max(0, pendingCountRef.current - (folded.length - kept.length));
-    }
+    foldedRef.current = kept;
     const fallback = kept.length > 0 ? kept[kept.length - 1] : null;
-    if (!fallback) pendingCountRef.current = 0;
     if (queuedPopupRef.current?.id === id) {
       queuedPopupRef.current = fallback;
     }
@@ -575,8 +707,41 @@ export function NotificationsProvider({ children }: { children: ReactNode }) {
       pendingPopupRef.current = null;
       if (fallback) armPopup(fallback, livePopupWait());
     }
+    // Nothing left waiting to stand for the dropped ones: their count goes too.
+    if (!fallback && !queuedPopupRef.current && !pendingPopupRef.current) clearFolded();
+    if (popupRef.current?.id === id) popupRef.current = null;
     setPopup((p) => (p?.id === id ? null : p));
-  }, [armPopup]);
+  }, [armPopup, clearFolded]);
+  // `notifysend clear` in one pass, never a dismissNotification per listed id: a
+  // test arrival the batch cap dropped (testOverflowRef) that capItems also
+  // evicted from the list is in no id list, so a per-id count-down left its
+  // +1 behind and the next real bubble read "51 new" for one arrival. Every
+  // test id leaves the batch, the test overflow goes to zero, and the bubble
+  // stands for the newest real arrival still waiting (as dismissNotification).
+  const dismissDevTests = useCallback((): number => {
+    let removed = 0;
+    for (const id of liveIdsRef.current) if (isDevTestNotificationId(id)) removed += 1;
+    setNotifications((prev) => prev.filter((p) => !isDevTestNotificationId(p.id)));
+    const kept = foldedRef.current.filter((f) => !isDevTestNotificationId(f.id));
+    foldedRef.current = kept;
+    testOverflowRef.current = 0;
+    const fallback = kept.length > 0 ? kept[kept.length - 1] : null;
+    if (queuedPopupRef.current && isDevTestNotificationId(queuedPopupRef.current.id)) {
+      queuedPopupRef.current = fallback;
+    }
+    if (pendingPopupRef.current && isDevTestNotificationId(pendingPopupRef.current.id)) {
+      if (popupTimerRef.current) {
+        clearTimeout(popupTimerRef.current);
+        popupTimerRef.current = null;
+      }
+      pendingPopupRef.current = null;
+      if (fallback) armPopup(fallback, livePopupWait());
+    }
+    if (!fallback && !queuedPopupRef.current && !pendingPopupRef.current) clearFolded();
+    if (popupRef.current && isDevTestNotificationId(popupRef.current.id)) popupRef.current = null;
+    setPopup((p) => (p && isDevTestNotificationId(p.id) ? null : p));
+    return removed;
+  }, [armPopup, clearFolded]);
   // The count belongs to the popup on screen: whatever cleared it (a dismiss,
   // the notification itself going away) starts the next one from zero.
   useEffect(() => {
@@ -607,18 +772,20 @@ export function NotificationsProvider({ children }: { children: ReactNode }) {
       popupCount,
       addNotification,
       dismissPopup,
-      setPopupSuppressed,
+      setPopupHold,
+      popupHold,
       markRead,
       markAllRead,
       dismissNotification,
+      dismissDevTests,
       dismissAll,
       clearDismissed,
     }),
     [
       notifications, unreadCount, popup, popupCount,
-      addNotification, dismissPopup, setPopupSuppressed,
+      addNotification, dismissPopup, setPopupHold, popupHold,
       markRead, markAllRead,
-      dismissNotification, dismissAll, clearDismissed,
+      dismissNotification, dismissDevTests, dismissAll, clearDismissed,
     ],
   );
 

@@ -289,6 +289,10 @@ export function useAvailableEarlyVersion(): number {
 
 /** A film's early-release record (movieEarly.ts), re-read when one is noted. */
 export function useMovieEarly(id: string | null | undefined): MovieEarlyRecord | null {
+  // Reads a module-level record during render and re-renders only through the
+  // store version: opted out of the React Compiler trial (AURA_REACT_COMPILER=1),
+  // which would cache the read on `id` alone.
+  "use no memo";
   useSyncExternalStore(subscribeMovieEarly, getMovieEarlyVersion);
   return movieEarlyRecord(id);
 }

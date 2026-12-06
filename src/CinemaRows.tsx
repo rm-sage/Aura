@@ -1,7 +1,7 @@
 // Aura — © 2026 rm-sage. AGPL-3.0-or-later. See LICENSE for full notice.
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { FilterMenu, applyFilters, DEFAULT_FILTERS, type FilterState } from "./FilterBar";
 import { useRowWindow } from "./useRowWindow";
 import { invoke } from "@tauri-apps/api/core";
@@ -48,18 +48,44 @@ const VIEW_ALL_TARGET = 100;
 // of viewport. `HOME_VISIBLE - 1` catalog items + 1 "View All" card = a clean
 // 10-cell row. CardCount > 10 is impossible by construction.
 //
-// ContinueWatchingRow keeps a horizontal-scroll layout because 10 16:9
-// thumbnails per row would each be tiny on 1080p. CW thumbnails are
-// EXCLUSIVELY 16:9 background art (no portrait poster fallback).
+// ContinueWatchingRow is ONE row of `--cw-cols` 16:9 cards (8 ultrawide, 6
+// under 2400 px: 10 per row would each be tiny on 1080p); anything past that
+// is reached through the row's "View all" popup, never a scroll or a second
+// row. Every in-progress title is shown and counted: a title with no art at
+// all (no landscape, background or poster, or an image that fails) gets the
+// `.aura-cw-noart` tile (its name on a themed gradient), never dropped.
 // ---------------------------------------------------------------------------
 
 /** Discovery rows render exactly this many cells per row (9 items + ViewAll). */
 export const HOME_VISIBLE = 10;
-/** Continue Watching renders this many cells per row — auto-scales like
- *  the discovery grid so cards always fill the available width regardless
- *  of viewport. Capped at 8 because 16:9 thumbnails get illegibly small
- *  past that on 1080p. */
+/** Continue Watching renders this many cells per row: `--cw-cols` in App.css,
+ *  8 by default (ultrawide) and 6 at or under `CW_NARROW_QUERY`. The two must
+ *  stay in step with the CSS. Capped at 8 because 16:9 thumbnails get
+ *  illegibly small past that on 1080p. */
 const CONTINUE_VISIBLE = 8;
+const CONTINUE_VISIBLE_NARROW = 6;
+/** The App.css breakpoint that drops `--cw-cols` to 6 (the same query). */
+const CW_NARROW_QUERY = "(max-width: 2400px)";
+
+/** True while the viewport is at or under CW_NARROW_QUERY. One MediaQueryList
+ *  for the module; a change event re-renders the CW row only. */
+let cwNarrowMql: MediaQueryList | null = null;
+function cwNarrowList(): MediaQueryList | null {
+  if (!cwNarrowMql && typeof window !== "undefined" && window.matchMedia) {
+    cwNarrowMql = window.matchMedia(CW_NARROW_QUERY);
+  }
+  return cwNarrowMql;
+}
+function subscribeCwNarrow(cb: () => void): () => void {
+  const mql = cwNarrowList();
+  if (!mql) return () => {};
+  mql.addEventListener("change", cb);
+  return () => mql.removeEventListener("change", cb);
+}
+function useCwColumns(): number {
+  const narrow = useSyncExternalStore(subscribeCwNarrow, () => cwNarrowList()?.matches ?? false);
+  return narrow ? CONTINUE_VISIBLE_NARROW : CONTINUE_VISIBLE;
+}
 
 // ---------------------------------------------------------------------------
 // Continue Watching — 16:9 backdrop cards with progress bar.
@@ -114,6 +140,11 @@ export interface ContinueWatchingCardProps {
    *  Airing page's "N behind" pill used to be a sibling of the card, which left
    *  it sitting still while the artwork lifted underneath it. */
   overlayBadge?: ReactNode;
+  /** The card sits in the View-all popup (menu-tier glass): keep the year
+   *  line's height when the title has no year, so every card is one height
+   *  (the popup's row window measures one card for the stride of every row),
+   *  and lift the year to white 0.55, the floor for text on glass. */
+  inPopup?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -822,8 +853,21 @@ function CWReleaseCountdown({ seriesId, episodes }: { seriesId: string; episodes
   );
 }
 
+/** The art box of a CW title with no art at all (no landscape, background or
+ *  poster, or an image that failed): its name on a themed gradient
+ *  (App.css `.aura-cw-noart`), so the title stays in the row and the popup
+ *  instead of being dropped or showing an empty box. Content, not glass: the
+ *  same in both materials. */
+function CwNoArtTile({ name }: { name: string }) {
+  return (
+    <div className="aura-cw-noart" aria-hidden>
+      <span>{name}</span>
+    </div>
+  );
+}
+
 export const ContinueWatchingCard = memo(function ContinueWatchingCard(
-  { item, onSelect, addons, contextSource = "cw", overlayBadge }: ContinueWatchingCardProps
+  { item, onSelect, addons, contextSource = "cw", overlayBadge, inPopup }: ContinueWatchingCardProps
 ) {
   // Landscape (16:9) art via AIOMeta (the art source-of-truth). We prefer
   // AIOMeta's resolved `landscape` over the item's own `background` because
@@ -989,8 +1033,11 @@ export const ContinueWatchingCard = memo(function ContinueWatchingCard(
               draggable={false}
               className="absolute inset-0 w-full h-full"
               imgClassName="w-full h-full object-cover"
+              fallback={<CwNoArtTile name={item.name} />}
             />
-          ) : null}
+          ) : (
+            <CwNoArtTile name={item.name} />
+          )}
 
           {/* SxxEyy badge — top-left, denotes the episode that will
               actually be brought up when the card is clicked. Same
@@ -1057,8 +1104,10 @@ export const ContinueWatchingCard = memo(function ContinueWatchingCard(
           {item.name}
           <CWTitleIndicator metaId={item.id} mediaType={item.media_type} />
         </p>
-        {displayYear && (
-          <p className="text-white/35 text-[14px] mt-0.5 text-center font-mono">{displayYear}</p>
+        {(displayYear || inPopup) && (
+          <p className={`${inPopup ? "text-white/55" : "text-white/35"} text-[14px] mt-0.5 text-center font-mono`}>
+            {displayYear || " "}
+          </p>
         )}
       </button>
 
@@ -1103,33 +1152,94 @@ interface ContinueWatchingRowProps {
 export const ContinueWatchingRow = memo(function ContinueWatchingRow(
   { items, onSelectMeta, addons }: ContinueWatchingRowProps
 ) {
-  const have16x9 = items.filter((i) => !!(i.background ?? i.poster));
-  if (have16x9.length === 0) return null;
+  // EVERY in-progress title, art or not (a title with none gets the
+  // `.aura-cw-noart` tile): the old `background ?? poster` filter dropped a
+  // title with no art from the row, the popup and the count alike.
+  const cols = useCwColumns();
+  const [allOpen, setAllOpen] = useState(false);
+  const closeAll = useCallback(() => setAllOpen(false), []);
+  // A dismiss (Escape, Close, a click outside) owes focus back to the row.
+  // RowOverlayShell hands it to the opener (View all), which stays mounted
+  // while the popup is open; but when removals inside the popup brought the
+  // list down to `cols` or fewer, the same commit that closes the popup
+  // unmounts View all right after the shell focused it, and focus fell to
+  // <body> (the next Tab started at the title bar). The layout effect below
+  // runs after that commit's DOM changes and puts focus on the row's heading
+  // instead. A picked title closes through `closeAll` (no flag): focus then
+  // belongs to the Detail page that opens.
+  const dismissedRef = useRef(false);
+  const dismissAll = useCallback(() => {
+    dismissedRef.current = true;
+    setAllOpen(false);
+  }, []);
+  const headingRef = useRef<HTMLHeadingElement | null>(null);
+  const titleRef = useCallback((el: HTMLHeadingElement | null) => {
+    headingRef.current = el;
+    const off = bleedTitleRef(el);
+    return () => { headingRef.current = null; off?.(); };
+  }, []);
+  useLayoutEffect(() => {
+    if (allOpen || !dismissedRef.current) return;
+    dismissedRef.current = false;
+    const now = document.activeElement;
+    if (!now || now === document.body) headingRef.current?.focus({ preventScroll: true });
+  }, [allOpen]);
+  // An emptied list closes the popup for good, so it never reopens by
+  // itself when a title enters Continue Watching later.
+  useEffect(() => {
+    if (items.length === 0) setAllOpen(false);
+  }, [items.length]);
+  if (items.length === 0) return null;
 
-  // CONTINUE_VISIBLE caps the in-memory slice to the largest column
-  // count any breakpoint will render (8 = ultrawide). Viewports under
-  // 2400 px render 6 cards instead — the leftover slice is silently
-  // dropped at the grid level since column count is driven by the
-  // `--cw-cols` CSS var (set in App.css's media-query block).
-  const visible = have16x9.slice(0, CONTINUE_VISIBLE);
+  // ONE row of `cols` cards (`--cw-cols`, App.css). Everything past it is
+  // reached through "View all", the popup every Home row uses for more than
+  // fits: before (2026-12-02) the slice simply dropped the rest, so a 9th
+  // title on an 8-column ultrawide pushed the oldest one out of reach while
+  // the header still counted it. Cards past `cols` are not mounted (the
+  // App.css `:nth-child(n+7)` rule on `.aura-cw-row` stays as a guard).
+  const visible = items.slice(0, cols);
+  const hasOverflow = items.length > cols;
 
+  // The popup renders OUTSIDE the row's glow host: a card inside a host
+  // draws its hover glow into that host's slots (cardGlow.ts), which would
+  // put the glow under the popup, on the row.
   return (
+    <>
     <section className="relative px-6" data-card-glow-host>
       <CardGlowSlots />
-      <div className="flex items-baseline gap-3 mb-3 px-1">
-        {/* Row titles (round 11, App.css .aura-row-title): a soft tint from the
-            hero bleed around them (bleedTint.ts) and the cursor light on the
-            glyphs (glassGlint.ts "text" kind). */}
-        <h3 ref={bleedTitleRef} data-glass-light="text" className="aura-row-title text-2xl font-semibold tracking-tight">
-          Continue Watching
-        </h3>
-        <p className="text-white/65 text-[13px] font-mono tabular-nums tracking-wide">
-          <span className="text-white/85 font-semibold">{have16x9.length}</span>
-          <span className="ml-1 text-white/40">in progress</span>
-        </p>
+      <div className="flex items-center justify-between gap-3 mb-3 px-1">
+        <div className="flex items-baseline gap-3 min-w-0">
+          {/* Row titles (round 11, App.css .aura-row-title): a soft tint from the
+              hero bleed around them (bleedTint.ts) and the cursor light on the
+              glyphs (glassGlint.ts "text" kind). */}
+          <h3 ref={titleRef} tabIndex={-1} data-glass-light="text" className="aura-row-title text-2xl font-semibold tracking-tight focus:outline-none">
+            Continue Watching
+          </h3>
+          <p className="text-white/65 text-[13px] font-mono tabular-nums tracking-wide">
+            <span className="text-white/85 font-semibold">{items.length}</span>
+            <span className="ml-1 text-white/40">in progress</span>
+          </p>
+        </div>
+        {/* Kept mounted while the popup is open even once removals inside it
+            bring the list down to `cols` or fewer: it is the popup's recorded
+            opener, so the row keeps one stable node to hand focus back to.
+            If it then unmounts with the popup, `dismissAll`'s effect above
+            moves focus to the heading. */}
+        {(hasOverflow || allOpen) && (
+          <button
+            type="button"
+            onClick={() => setAllOpen(true)}
+            aria-haspopup="dialog"
+            data-glass-light="control"
+            className="aura-glass-flat aura-row-viewall shrink-0 font-mono tabular-nums focus:outline-none"
+          >
+            <span>View all</span>
+            <ViewAllChevron />
+          </button>
+        )}
       </div>
       <div
-        className="grid gap-3.5"
+        className="aura-cw-row grid gap-3.5"
         style={{ gridTemplateColumns: "repeat(var(--cw-cols, 8), minmax(0, 1fr))" }}
       >
         {visible.map((item) => (
@@ -1137,8 +1247,82 @@ export const ContinueWatchingRow = memo(function ContinueWatchingRow(
         ))}
       </div>
     </section>
+    {allOpen && (
+      <ContinueWatchingOverlay
+        items={items}
+        addons={addons}
+        onClose={closeAll}
+        onDismiss={dismissAll}
+        onSelectMeta={onSelectMeta}
+      />
+    )}
+    </>
   );
 });
+
+// Row window for the Continue Watching popup: 16:9 cards in
+// `--cw-popup-cols` columns (App.css: 4 ultrawide, 3 under 2400 px).
+const CW_POPUP_ROW_WINDOW_OPTS = {
+  gap: 16, // gap-4
+  estRowStride: 300,
+  initialItems: 12,
+  resolveCols: (_w: number, grid: HTMLElement | null) => {
+    const raw = grid ? getComputedStyle(grid).getPropertyValue("--cw-popup-cols").trim() : "";
+    return parseInt(raw, 10) || 3;
+  },
+};
+
+/** Continue Watching's "View all": every in-progress title as CW cards (hover,
+ *  remove button, context menu and progress bars intact), row-windowed so a
+ *  long list mounts only the rows in view. Same popup shell as a catalog's
+ *  View all. */
+function ContinueWatchingOverlay({
+  items, addons, onClose, onDismiss, onSelectMeta,
+}: {
+  items: LibraryItem[];
+  addons?: AddonEntry[];
+  /** Closes the popup for a picked title (focus belongs to what opens next). */
+  onClose: () => void;
+  /** Closes it for a dismiss (Escape, Close, a click outside the card). */
+  onDismiss: () => void;
+  onSelectMeta?: (meta: MetaPreview) => void;
+}) {
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const gridWrapperRef = useRef<HTMLDivElement>(null);
+  const gridRef = useRef<HTMLDivElement>(null);
+  const win = useRowWindow(scrollRef, gridWrapperRef, gridRef, items.length, CW_POPUP_ROW_WINDOW_OPTS);
+  const windowed = items.slice(win.start, win.end);
+  const onSelect = useMemo(
+    () => (onSelectMeta ? (m: MetaPreview) => { onClose(); onSelectMeta(m); } : undefined),
+    [onClose, onSelectMeta],
+  );
+  return (
+    <RowOverlayShell
+      title="Continue Watching"
+      subtitle={items.length === 1 ? "1 in progress" : `${items.length} in progress`}
+      onClose={onDismiss}
+      scrollRef={scrollRef}
+    >
+      <div ref={gridWrapperRef} style={{ position: "relative", height: win.totalHeight }}>
+        <div
+          ref={gridRef}
+          className="grid gap-4"
+          style={{
+            position: "absolute",
+            top: win.offsetY,
+            left: 0,
+            right: 0,
+            gridTemplateColumns: "repeat(var(--cw-popup-cols, 3), minmax(0, 1fr))",
+          }}
+        >
+          {windowed.map((item) => (
+            <ContinueWatchingCard key={item.id} item={item} onSelect={onSelect} addons={addons} inPopup />
+          ))}
+        </div>
+      </div>
+    </RowOverlayShell>
+  );
+}
 
 // ---------------------------------------------------------------------------
 // Discovery row — 10-column CSS Grid. 9 catalog items + 1 "View All" cell.
@@ -1615,6 +1799,17 @@ function RowFailedNotice({ onRetry, withTitle }: { onRetry?: () => void; withTit
   );
 }
 
+/** The accent chevron of a row's "View all" control (glass-cards.css
+ *  `.aura-row-viewall svg`): DiscoveryRow's and Continue Watching's. */
+function ViewAllChevron() {
+  return (
+    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+         strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d="M9 6l6 6-6 6" />
+    </svg>
+  );
+}
+
 /** The hover underglow's two slots (cardGlow.ts), the FIRST children of a
  *  row's <section data-card-glow-host> so they paint under every card in it.
  *  Empty and transparent until a card in the row is hovered. */
@@ -1661,12 +1856,7 @@ function RowFrame({
   const m = shownSubtitle ? /^(.*?)(\d[\d,]*)(.*)$/.exec(shownSubtitle) : null;
   // The button is a small flat glass control (round 9, glass-cards.css
   // .aura-row-viewall): mono label, accent chevron.
-  const chevron = asButton ? (
-    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-         strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-      <path d="M9 6l6 6-6 6" />
-    </svg>
-  ) : null;
+  const chevron = asButton ? <ViewAllChevron /> : null;
   const subtitleContent = m ? (
     <>
       <span>{m[1]}<span className="text-white/95 font-semibold">{m[2]}</span>{m[3]}</span>
@@ -1765,7 +1955,6 @@ function CatalogOverlay({
   onClose: () => void;
   onSelectMeta?: (meta: MetaPreview) => void;
 }) {
-  const [opening, setOpening] = useState(true);
   // Shared filter / sort state for the overlay grid. Mirrors the
   // pattern used by Library / Queue / Discover so the affordance feels
   // identical across browseable surfaces.
@@ -1787,26 +1976,285 @@ function CatalogOverlay({
     scrollRef.current?.scrollTo({ top: 0 });
   }, [filters]);
 
+  return (
+    <RowOverlayShell
+      title={title}
+      subtitle={loading
+        ? "Loading…"
+        : filteredItems.length === items.length
+          ? (items.length === 1 ? "1 item" : `${items.length} items`)
+          : `${filteredItems.length} of ${items.length} items`}
+      headerExtra={items.length > 0
+        ? <FilterMenu items={items} state={filters} onChange={setFilters} />
+        : undefined}
+      onClose={onClose}
+      scrollRef={scrollRef}
+    >
+      {loading && items.length === 0 ? (
+        <div
+          className="grid gap-4"
+          style={{ gridTemplateColumns: "repeat(var(--catalog-popup-cols), minmax(0, 1fr))" }}
+        >
+          {Array.from({ length: 12 }).map((_, i) => (
+            <div
+              key={`skeleton-${i}`}
+              className="rounded-xl bg-white/5 image-loader-skeleton"
+              style={{ aspectRatio: "2 / 3" }}
+            />
+          ))}
+        </div>
+      ) : (
+        // Spacer reflects the full list height; only viewport rows mount.
+        <div ref={gridWrapperRef} style={{ position: "relative", height: win.totalHeight }}>
+          <div
+            ref={gridRef}
+            className="grid gap-4"
+            style={{
+              position: "absolute",
+              top: win.offsetY,
+              left: 0,
+              right: 0,
+              gridTemplateColumns: "repeat(var(--catalog-popup-cols), minmax(0, 1fr))",
+            }}
+          >
+            {windowed.map((meta) => (
+              <CatalogCard
+                key={`${meta.media_type}:${meta.id}`}
+                meta={meta}
+                fixedTitle
+                onSelect={onSelectMeta ? (m) => { onClose(); onSelectMeta(m); } : undefined}
+              />
+            ))}
+          </div>
+        </div>
+      )}
+      {!loading && filteredItems.length === 0 && items.length > 0 && (
+        <div className="text-center py-10 text-white/55 text-sm">
+          No items match the current filter.
+        </div>
+      )}
+    </RowOverlayShell>
+  );
+}
+
+/** Panels that float above a View all popup and close on Escape themselves. */
+const TOP_PANEL_SELECTOR =
+  "[data-downloads-panel], [data-service-status-panel], [data-notifications-panel]";
+
+/** Whether the View all popup whose card is `card` is the top layer, so a
+ *  key with no better owner is its own: no card context menu, no other
+ *  modal dialog, no Detail page or player over it, no title-bar panel. */
+function rowOverlayOnTop(card: HTMLElement): boolean {
+  if (document.querySelector("[data-aura-context-menu]")) return false;
+  for (const m of document.querySelectorAll('[aria-modal="true"]')) {
+    if (m !== card) return false;
+  }
+  if (card.closest("[data-glass-covered]")) return false;
+  if (document.documentElement.classList.contains("playing-video")) return false;
+  return !document.querySelector(TOP_PANEL_SELECTOR);
+}
+
+/** The scroll position a scroll key moves `body` to, or null for any other
+ *  key. `onButton`: Space presses a button rather than paging. */
+function rowOverlayScrollTop(key: string, shift: boolean, body: HTMLElement, onButton: boolean): number | null {
+  const page = Math.max(40, body.clientHeight * 0.875);
+  switch (key) {
+    case "PageDown": return body.scrollTop + page;
+    case "PageUp": return body.scrollTop - page;
+    case "End": return body.scrollHeight;
+    case "Home": return 0;
+    case "ArrowDown": return body.scrollTop + 40;
+    case "ArrowUp": return body.scrollTop - 40;
+    case " ": return onButton ? null : body.scrollTop + (shift ? -page : page);
+    default: return null;
+  }
+}
+
+/** The card's tab stops, in document order, visible ones only. */
+function rowOverlayFocusables(card: HTMLElement): HTMLElement[] {
+  return Array.from(card.querySelectorAll<HTMLElement>(
+    'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+  )).filter((el) => el.getClientRects().length > 0);
+}
+
+/** The "View all" popup's frame, shared by a catalog row's popup and
+ *  Continue Watching's: the dim as a sibling layer, the menu-tier glass card
+ *  (`--catalog-popup-w` / `-h`), a header (title, subtitle, `headerExtra`,
+ *  Close) and the scrolling body the caller's row window reads through
+ *  `scrollRef`. A modal dialog: a click outside the card closes it, Escape
+ *  closes it from a window CAPTURE listener (stopped, so App's Escape ladder
+ *  never also closes the page under it) unless a layer above it owns the key
+ *  (a card's context menu, a confirm dialog, a Detail page, the player or a
+ *  title-bar panel), focus moves into the body on open and back to the opener
+ *  (the row's View all) on a dismiss, never when a title is picked, Tab wraps
+ *  inside the card (also after focus dropped to <body>), and the scroll keys
+ *  scroll the body, never Home behind it. */
+function RowOverlayShell({
+  title, subtitle, headerExtra, onClose, scrollRef, children,
+}: {
+  title: string;
+  subtitle: string;
+  headerExtra?: ReactNode;
+  onClose: () => void;
+  scrollRef: React.RefObject<HTMLDivElement | null>;
+  children: ReactNode;
+}) {
+  const [opening, setOpening] = useState(true);
+  const cardRef = useRef<HTMLDivElement>(null);
+  const titleId = useId();
+  // Set by the dismiss paths only (Escape, Close, a click outside the card).
+  // Picking a title also unmounts the popup, but focus then belongs to what
+  // opens next (a Detail page), never back on the row's View all.
+  const dismissedRef = useRef(false);
+  const dismiss = useCallback(() => {
+    dismissedRef.current = true;
+    onClose();
+  }, [onClose]);
+
   // Two rAF ticks = one painted frame; lets the initial opacity/scale
   // commit before we transition to the entered state.
   useEffect(() => {
-    const id = requestAnimationFrame(() =>
-      requestAnimationFrame(() => setOpening(false))
-    );
-    return () => cancelAnimationFrame(id);
+    let inner = 0;
+    const outer = requestAnimationFrame(() => {
+      inner = requestAnimationFrame(() => setOpening(false));
+    });
+    return () => { cancelAnimationFrame(outer); cancelAnimationFrame(inner); };
   }, []);
 
-  // ESC closes
+  // Focus: into the scrolling body on open (so PageDown / End / Space scroll
+  // the popup at once), back to the opener on a dismiss. The opener is whatever
+  // held focus when the popup mounted: the row's "View all" (a click focuses
+  // a button). Restored only when focus is still ours to give back (inside
+  // the card, or dropped to <body> by the unmount), never taken from
+  // something the user moved to. A layout cleanup, so it runs before the
+  // card leaves the DOM. The opener lives in a ref and is never taken from
+  // inside the card: StrictMode (dev) runs this effect twice on mount, and
+  // the second run would otherwise record the popup's own body, which is
+  // gone by the time focus is handed back.
+  const openerRef = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    const card = cardRef.current;
+    const a = document.activeElement;
+    if (a instanceof HTMLElement && !(card && card.contains(a))) openerRef.current = a;
+    scrollRef.current?.focus({ preventScroll: true });
+    return () => {
+      const opener = openerRef.current;
+      const now = document.activeElement;
+      const ours = !now || now === document.body || (card != null && card.contains(now));
+      if (dismissedRef.current && ours && opener && opener.isConnected) opener.focus({ preventScroll: true });
+    };
+  }, [scrollRef]);
+
+  // Escape: a window CAPTURE listener, stopped, so App's Escape ladder (a
+  // bubble listener) never also closes the page under the popup. It yields to
+  // a layer above it: a card's context menu (its own capture listener runs
+  // next, closes only the menu and stops the key), a confirm dialog (same),
+  // a Detail page opened over Home (the view wrapper is `data-glass-covered`
+  // then; App's ladder closes the Detail page first) and the player.
+  // A title-bar or rail panel opened over the popup (Downloads, Service
+  // status, the Notifications sheet) has its own capture listener,
+  // registered after this one: `rowOverlayOnTop` leaves it the key.
+  //
+  // The same listener takes a key that arrives with focus DROPPED to <body>
+  // while the popup is on top: a card's context menu (rendered in the app
+  // shell, outside the card) unmounts its focused item, and removing a card
+  // (its X, the last one in the list included) removes the focused button.
+  // The key then never reaches the card's own handler, so Tab walked out to
+  // the controls behind the dialog and the scroll keys went elsewhere. Focus
+  // goes back to the body, Tab lands on the card's first (Shift: last) stop,
+  // and a scroll key scrolls the body.
   useEffect(() => {
-    const handler = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
-    window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
-  }, [onClose]);
+    const handler = (e: KeyboardEvent) => {
+      const card = cardRef.current;
+      if (!card || !rowOverlayOnTop(card)) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        dismiss();
+        return;
+      }
+      const a = document.activeElement;
+      if (a && a !== document.body) return;
+      const body = scrollRef.current;
+      if (!body) return;
+      body.focus({ preventScroll: true });
+      if (e.key === "Tab") {
+        const focusables = rowOverlayFocusables(card);
+        e.preventDefault();
+        (e.shiftKey ? focusables[focusables.length - 1] : focusables[0])?.focus();
+        return;
+      }
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+      const top = rowOverlayScrollTop(e.key, e.shiftKey, body, false);
+      if (top == null) return;
+      e.preventDefault();
+      body.scrollTo({ top });
+    };
+    window.addEventListener("keydown", handler, true);
+    return () => window.removeEventListener("keydown", handler, true);
+  }, [dismiss, scrollRef]);
+
+  // Keys that reach the card from outside its body (the header, or the card
+  // itself after a click on the header): Tab wraps inside the card, and the
+  // scroll keys scroll the body. Without this a scroll key scrolled Home
+  // behind the popup (the popup lives inside Home's scroller). Keys from
+  // inside the body scroll it natively; form fields, composite widgets (the
+  // filter menu's inputs) and keys inside a header scroller (the filter
+  // menu's panel) keep their keys.
+  const onCardKeyDown = useCallback((e: React.KeyboardEvent<HTMLDivElement>) => {
+    const card = cardRef.current;
+    const body = scrollRef.current;
+    if (!card || !body) return;
+    const t = e.target as HTMLElement;
+    if (e.key === "Tab") {
+      const focusables = rowOverlayFocusables(card);
+      if (focusables.length === 0) { e.preventDefault(); return; }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const follows = (el: HTMLElement) => !!(t.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
+      if (e.shiftKey) {
+        if (t === first || !focusables.some((el) => !follows(el) && el !== t)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (t === last || !focusables.some(follows)) {
+        e.preventDefault();
+        first.focus();
+      }
+      return;
+    }
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
+    if (body.contains(t)) return;
+    if (t.closest('input, textarea, select, [contenteditable="true"], [role="slider"], [role="radiogroup"], [role="listbox"], [role="spinbutton"], [role="menu"]')) return;
+    // Space on a button presses it; on the card itself it pages.
+    const onButton = !!t.closest("button, a, [role='button'], [role='switch']");
+    const top = rowOverlayScrollTop(e.key, e.shiftKey, body, onButton);
+    if (top == null) return;
+    // A key from inside a scroller of its own in the header (the Filter &
+    // Sort dropdown's chip panel, `max-h-[70vh] overflow-y-auto`) scrolls
+    // that scroller natively, its nearest one, never the grid behind it.
+    // Read only for a key that would be taken, from the target up to the card.
+    // At its end the native key would chain past it to Home's scroller (the
+    // card itself is overflow hidden), so there the key is only stopped.
+    for (let el: HTMLElement | null = t; el && el !== card; el = el.parentElement) {
+      if (el.scrollHeight > el.clientHeight + 1) {
+        const oy = getComputedStyle(el).overflowY;
+        if (oy === "auto" || oy === "scroll") {
+          const up = e.key === "PageUp" || e.key === "ArrowUp" || e.key === "Home" || (e.key === " " && e.shiftKey);
+          const canMove = up ? el.scrollTop > 0 : el.scrollTop + el.clientHeight < el.scrollHeight - 1;
+          if (!canMove) e.preventDefault();
+          return;
+        }
+      }
+    }
+    e.preventDefault();
+    body.scrollTo({ top });
+  }, [scrollRef]);
 
   return (
     <div
       className="fixed inset-0 z-[55] flex items-center justify-center p-6"
-      onClick={onClose}
+      onClick={dismiss}
     >
       {/* The dim + blur is a SIBLING layer, not the wrapper: a backdrop-filter
           on an ancestor would blind the card's own glass. */}
@@ -1820,9 +2268,18 @@ function CatalogOverlay({
         }}
       />
       <div
+        ref={cardRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        // Focusable (not in the tab order) so a click on the header keeps the
+        // keys here: with focus dropped to <body>, the scroll keys went to the
+        // scroller last clicked, Home's.
+        tabIndex={-1}
+        onKeyDown={onCardKeyDown}
         // The shared floating glass (menu tier). Too large for a Liquid lens,
         // so it keeps the CSS face (liquidGlass.ts MAX_AREA).
-        className="aura-float-glass relative rounded-2xl flex flex-col overflow-hidden"
+        className="aura-float-glass relative rounded-2xl flex flex-col overflow-hidden focus:outline-none"
         style={{
           width:    "var(--catalog-popup-w)",
           maxHeight: "var(--catalog-popup-h)",
@@ -1836,21 +2293,14 @@ function CatalogOverlay({
         <div className="flex items-start justify-between gap-4 px-6 py-5 shrink-0
                         border-b border-white/8">
           <div>
-            <h2 className="text-white/90 text-lg font-semibold tracking-tight">{title}</h2>
-            <p className="text-white/40 text-sm mt-0.5">
-              {loading
-                ? "Loading…"
-                : filteredItems.length === items.length
-                  ? (items.length === 1 ? "1 item" : `${items.length} items`)
-                  : `${filteredItems.length} of ${items.length} items`}
-            </p>
+            <h2 id={titleId} className="text-white/90 text-lg font-semibold tracking-tight">{title}</h2>
+            {/* White 0.55: the floor for text on glass. */}
+            <p className="text-white/55 text-sm mt-0.5">{subtitle}</p>
           </div>
           <div className="flex items-center gap-3 shrink-0">
-            {items.length > 0 && (
-              <FilterMenu items={items} state={filters} onChange={setFilters} />
-            )}
+            {headerExtra}
             <button
-              onClick={onClose}
+              onClick={dismiss}
               aria-label="Close"
               className="aura-glass-flat aura-glass-press w-8 h-8 rounded-full flex items-center justify-center
                          text-white/50 hover:text-white"
@@ -1862,7 +2312,7 @@ function CatalogOverlay({
           </div>
         </div>
 
-        {/* Body — poster grid. Column count comes from
+        {/* Body. A catalog's poster grid takes its column count from
             --catalog-popup-cols (6 ultrawide, 4 at 1080p). Filter &
             sort now lives as a hover/pin dropdown in the header (see
             <FilterMenu/>) and floats ABOVE this grid, so the grid uses
@@ -1874,54 +2324,20 @@ function CatalogOverlay({
             auto and the popup just clips. That broke the search
             View-all (mounts tall in one synchronous render, unlike
             paginated catalogs that re-render tall after a fetch). */}
+        {/* tabIndex -1: focused on open, so the scroll keys scroll it.
+            overscroll-behavior contain: a wheel or key at either end never
+            chains to Home behind (wheelSmooth.ts honours it too). */}
         <div
           ref={scrollRef}
-          className="flex-1 min-h-0 overflow-y-auto p-6"
-          style={{ scrollbarWidth: "thin", scrollbarColor: "rgba(255,255,255,0.08) transparent" }}
+          tabIndex={-1}
+          className="flex-1 min-h-0 overflow-y-auto p-6 focus:outline-none"
+          style={{
+            scrollbarWidth: "thin",
+            scrollbarColor: "rgba(255,255,255,0.08) transparent",
+            overscrollBehavior: "contain",
+          }}
         >
-          {loading && items.length === 0 ? (
-            <div
-              className="grid gap-4"
-              style={{ gridTemplateColumns: "repeat(var(--catalog-popup-cols), minmax(0, 1fr))" }}
-            >
-              {Array.from({ length: 12 }).map((_, i) => (
-                <div
-                  key={`skeleton-${i}`}
-                  className="rounded-xl bg-white/5 image-loader-skeleton"
-                  style={{ aspectRatio: "2 / 3" }}
-                />
-              ))}
-            </div>
-          ) : (
-            // Spacer reflects the full list height; only viewport rows mount.
-            <div ref={gridWrapperRef} style={{ position: "relative", height: win.totalHeight }}>
-              <div
-                ref={gridRef}
-                className="grid gap-4"
-                style={{
-                  position: "absolute",
-                  top: win.offsetY,
-                  left: 0,
-                  right: 0,
-                  gridTemplateColumns: "repeat(var(--catalog-popup-cols), minmax(0, 1fr))",
-                }}
-              >
-                {windowed.map((meta) => (
-                  <CatalogCard
-                    key={`${meta.media_type}:${meta.id}`}
-                    meta={meta}
-                    fixedTitle
-                    onSelect={onSelectMeta ? (m) => { onClose(); onSelectMeta(m); } : undefined}
-                  />
-                ))}
-              </div>
-            </div>
-          )}
-          {!loading && filteredItems.length === 0 && items.length > 0 && (
-            <div className="text-center py-10 text-white/55 text-sm">
-              No items match the current filter.
-            </div>
-          )}
+          {children}
         </div>
       </div>
     </div>

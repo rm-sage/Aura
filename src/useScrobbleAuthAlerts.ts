@@ -131,8 +131,10 @@ export function useScrobbleAuthAlerts(authKey: string | null) {
         subtitle: SIGNED_OUT_SUBTITLE[provider],
         data:     { provider, scope, kind: "scrobble-auth-expired", settingsSection: "sec-scrobble" },
       });
-      // Settings rows and History re-read the connection state.
-      window.dispatchEvent(new CustomEvent("aura:scrobble-auth-changed"));
+      // Settings rows and History re-read the connection state. The detail
+      // names the service, so listeners that hold one service's data (the
+      // AniList list store) leave it alone when another service signed out.
+      window.dispatchEvent(new CustomEvent("aura:scrobble-auth-changed", { detail: { service: provider } }));
     }).then((fn) => { if (disposed) fn(); else unlisten = fn; });
     return () => {
       disposed = true;

@@ -9,11 +9,13 @@ paths:
   - "src/SubtitlePicker.tsx"
   - "src/SubtitleSyncPanel.tsx"
   - "src/subtitleLift.ts"
+  - "src/app/usePlayback.ts"
+  - "src/app/skipChain.ts"
 ---
 
 # The mpv engine and its landmines
 
-> Moved verbatim out of the root CLAUDE.md (2026-11-17). Path-scoped: Claude Code loads it when a file matching `paths` is read or edited; for anything else, read it before changing: src-tauri/src/mpv/*, the playback commands in src-tauri/src/lib.rs, win32.rs, any frontend code that reads mpv properties (PlayerOverlay.tsx, App.tsx track / chapter reads).
+> Moved verbatim out of the root CLAUDE.md (2026-11-17). Path-scoped: Claude Code loads it when a file matching `paths` is read or edited; for anything else, read it before changing: src-tauri/src/mpv/*, the playback commands in src-tauri/src/lib.rs, win32.rs, any frontend code that reads mpv properties (PlayerOverlay.tsx, App.tsx track reads, the chapter poll in src/app/skipChain.ts, the playback-update listener and stream health detectors in src/app/usePlayback.ts).
 
 ### The MPV engine (`src-tauri/src/mpv/`)
 
@@ -74,7 +76,7 @@ These are mistakes with specific, hard-to-diagnose symptoms.
    events fired by track-mutating actions (`set_audio_track`, `set_subtitle_track`,
    `add_subtitle_to_mpv`). The old `sub-visibility` poll was removed for the same reason; both
    deletions are required. The same rule applies to `chapter-list` reads in
-   `App.tsx::mergeChapterSkipWindows`: the 600 ms x 10 polling MUST use `string` format only; `node`
+   `src/app/skipChain.ts::mergeChapterSkipWindows`: the 600 ms x 10 polling MUST use `string` format only; `node`
    format hits the same dispatch-table fault as `track-list/node`.
 4. **Do not extend `observed_properties` casually.** On this libmpv build, requesting
    `track-list (node)`, `aid (string)`, `sid (string)`, `core-idle (flag)`, or
@@ -123,7 +125,7 @@ These are mistakes with specific, hard-to-diagnose symptoms.
     a burst of picks blocked the pump for 9.07 s continuously. `subtitles.rs` now downloads to
     `app_data_dir()/subtitles` first and passes mpv a LOCAL path. Two corollaries: keep
     `submit_get_property`'s `recv_timeout` (a bare `recv()` parks the caller forever behind a wedged
-    command), and remember that a stalled pump silently disarms App.tsx's stream-lost watchdog
+    command), and remember that a stalled pump silently disarms usePlayback's stream-lost watchdog (`src/app/usePlayback.ts`)
     escape hatches -- `paused` and `lastBufferProgressAtRef` are fed by the SAME pump, so a long
     block can raise a "stream connection lost" modal on a perfectly healthy stream.
 

@@ -2312,63 +2312,6 @@ fn verify_on_disk(dir: &Path, r: &Resident) -> bool {
 // Public helpers for other modules
 // ---------------------------------------------------------------------------
 
-/// What Settings > Storage shows for watch history.
-pub struct HistoryUsage {
-    pub dir: String,
-    /// Bytes on disk across EVERY scope's file (the real footprint).
-    pub total_bytes: u64,
-    /// The part of `total_bytes` that is NOT the resident (in use) scope's
-    /// file: other accounts on this device, or the guest history while signed
-    /// in. Storage's Clear goes through the frontend store, which empties only
-    /// the scope in use, so this part can never be cleared from that row.
-    pub other_bytes: u64,
-    /// Whether the scope in use holds any rows, i.e. whether Clear would do
-    /// anything. None when no scope is resident yet or its file cannot be
-    /// read (the caller then falls back to the file size).
-    pub active_has_rows: Option<bool>,
-}
-
-/// Watch history's disk usage (Settings > Storage).
-pub fn storage_usage<R: Runtime>(app: &AppHandle<R>) -> HistoryUsage {
-    let _ = init(app);
-    let Ok(d) = dir() else {
-        return HistoryUsage { dir: String::new(), total_bytes: 0, other_bytes: 0, active_has_rows: None };
-    };
-    // The resident scope is the one the frontend has loaded, i.e. the one its
-    // Clear empties. Read under STATE briefly; no file I/O while holding it.
-    let (active_scope, active_has_rows) = {
-        let st = lock_state();
-        match st.as_ref() {
-            Some(r) => (Some(r.scope.clone()), (!r.unreadable).then_some(!r.rows.is_empty())),
-            None => (None, None),
-        }
-    };
-    let (total, active_bytes) = bytes_on_disk(d, active_scope.as_deref());
-    let other_bytes = if active_scope.is_some() { total - active_bytes } else { 0 };
-    HistoryUsage { dir: d.to_string_lossy().into_owned(), total_bytes: total, other_bytes, active_has_rows }
-}
-
-/// (every scope's bytes, `active`'s part of them). A scope's sidecar counts with
-/// its file: it is history on this disk, and its Clear removes both.
-fn bytes_on_disk(dir: &Path, active: Option<&str>) -> (u64, u64) {
-    let mut total = 0;
-    let mut active_bytes = 0;
-    if let Ok(rd) = std::fs::read_dir(dir) {
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let Some(stem) = name.strip_suffix(FILE_SUFFIX).or_else(|| name.strip_suffix(PENDING_SUFFIX)) else {
-                continue;
-            };
-            let len = e.metadata().map(|m| m.len()).unwrap_or(0);
-            total += len;
-            if active == Some(stem) {
-                active_bytes += len;
-            }
-        }
-    }
-    (total, active_bytes)
-}
-
 /// When this scope's history file was set aside as undecodable (unix ms, oldest
 /// first), for backup.rs's pruning. Empty when it never was, or the user has
 /// since cleared or restored the history.
@@ -3798,21 +3741,6 @@ mod tests {
         let mut st: Option<Resident> = None;
         let r = ensure_resident(&mut st, &dir, scope).unwrap();
         assert!(!r.pending_merged);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Storage counts a scope's sidecar with its file, and nothing else there.
-    #[test]
-    fn the_storage_row_counts_the_sidecar_with_its_scope() {
-        let dir = scratch("held-usage");
-        std::fs::write(file_for(&dir, "a"), [0u8; 10]).unwrap();
-        std::fs::write(pending_path(&dir, "a"), [0u8; 5]).unwrap();
-        std::fs::write(file_for(&dir, "b"), [0u8; 7]).unwrap();
-        std::fs::write(pending_path(&dir, "b"), [0u8; 2]).unwrap();
-        std::fs::write(recovering_path(&dir, "a"), [0u8; 100]).unwrap();
-        std::fs::write(set_aside_path(&dir, "a"), [0u8; 100]).unwrap();
-        assert_eq!(bytes_on_disk(&dir, Some("a")), (24, 15));
-        assert_eq!(bytes_on_disk(&dir, None), (24, 0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

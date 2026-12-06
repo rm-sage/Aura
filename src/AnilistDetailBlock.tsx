@@ -1,0 +1,1409 @@
+// Aura - © 2026 rm-sage. AGPL-3.0-or-later. See LICENSE for full notice.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// ---------------------------------------------------------------------------
+// AnilistHeroDock - "Your AniList" on the Detail page hero: the second tier of
+// the hero meta plate (under the title facts, above the ratings), one row of
+// transparent segments on the plate's own frost (open on AniList with the
+// status chip and EP, the season / part tag, SCORE). The favourite toggle
+// lives in the score menu (2026-12-04, the user: so the AniList and Simkl rows
+// align by default); the row shows a small filled heart beside the score when
+// the entry is a favourite.
+// Spec: docs/superpowers/specs/2026-12-02-anilist-lists-ratings-favourites.md
+//
+// Split in two: `useAnilistDetailEntry` holds every read, write and rule (the
+// season-scoped ref, the one-at-a-time score queue, the Simkl mirror, the
+// heart bounce), `AnilistHeroDock` only draws it. Labels use the shared
+// vocabulary (styles/glass-anilist-labels.css), the tier glass-anilist.css.
+//
+// What it shows is the AniList entry Aura would WRITE to: the selected season,
+// resolved only through exact sources (the season's shared AIOMetadata
+// `anilist_id`, an `anilist:` / `kitsu:` / `mal:` / `anidb:` id, or a strict
+// Fribb season row; anilistStore + Rust `resolve`). No match means no controls
+// and a plain "Not matched" segment, never a guess. The entry's own title names
+// the season ("Sousou no Frieren 2nd Season"): it is the link segment's hover
+// and accessible name, and the score picker's header, so the user sees what a
+// score lands on at the moment they give one.
+//
+// SPLIT SEASONS (one Stremio season = several AniList / MAL entries, Slime
+// Season 2 = Part 1 episodes 1 to 12 and Part 2 from 13): the row follows the
+// part of the current / next episode (auto), and the user can pick a part: the
+// tag ("S2 · Part 2") is a quick switch (toggles two parts, opens the menu for
+// more) and the score menu carries a Part switch (SegmentedControl for two, a
+// list for more). A pick re-targets the WHOLE row (status, EP, score,
+// favourite) and the Simkl row, and sticks for that title + season while the
+// app runs (bounded); changing season clears it. Rust's resolve answer lists
+// the parts with their exact ids (`parts`); a part is asked for with
+// `episode = offset + 1`.
+//
+// `SimklHeroRow` (2026-12-04) is the plate's THIRD tier when Simkl is
+// connected, for ANY title (movies and shows too, not only anime): the user's
+// Simkl list row (simklStore.ts, read once when the page opens, from Rust's
+// activities-gated library snapshot) as the same family of segments: the
+// Simkl mark with the status chip (opens the title on Simkl), EP when Simkl
+// reports a count, and SCORE (1 to 10, the ScorePicker's Simkl-only chips).
+// No favourite: Simkl has none. A title on no Simkl list shows "Not on list"
+// and no SCORE: rating it there would make Simkl file it on a list. An anime
+// follows the selected season (and part): Simkl keeps one anime row per cour,
+// matched by the cour's exact AniList / MAL ids (Rust, the same Fribb rules as
+// the AniList row). A non-anime show is one Simkl row: its status and score
+// stay the show's, and EP shows the SELECTED season's progress from Simkl's
+// per-season counters (`useSimklSeasons`).
+//
+// Both rows sit in ONE grid (`.aura-al-tier`, DetailView): logo, status, EP,
+// tag and SCORE are shared columns, so the rows line up; one row alone
+// collapses to its own widths.
+// ---------------------------------------------------------------------------
+
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react";
+import ScorePicker, { SmileyGlyph, type ScorePickerPart } from "./ScorePicker";
+import {
+  formatScore,
+  rawFromSimkl,
+  rawToFormat,
+  setAnilistFavourite,
+  setAnilistScore,
+  setSimklRating,
+  simklFromRaw,
+  simklItemFor,
+  statusLabel,
+  useAnilistMedia,
+  useAnilistTitle,
+  type AnilistRefInput,
+  type CourPart,
+  type ScoreFormat,
+  type SimklItemRef,
+  type StatusIfNew,
+} from "./anilistStore";
+import {
+  noteSimklRated,
+  rateSimklTitle,
+  simklChipStatus,
+  simklStatusLabel,
+  useSimklSeasons,
+  useSimklTitle,
+  type SimklRow,
+  type SimklSeasonScope,
+} from "./simklStore";
+import { useScrobbleConnections } from "./scrobbleConn";
+import { useLibraryMap } from "./LibraryContext";
+import { getManualWatchedState, useManualWatchedVersion } from "./manualWatched";
+import { isSkipped, useSkipMarksVersion } from "./skipMarks";
+import { isEpisodeWatched } from "./episodeSpoilers";
+import { openExternalUrl } from "./externalUrl";
+import { BrandLogo } from "./logodev";
+import { splitPartLabel } from "./splitCours";
+import type { LibraryItem, MetaDetail, VideoEntry } from "./types";
+
+// ---------------------------------------------------------------------------
+// Split-season parts, shared by the AniList and Simkl rows
+// ---------------------------------------------------------------------------
+
+/** Titles + seasons whose part knowledge / manual pick is kept (LRU). */
+const PART_CAP = 50;
+/** What is known about a `${metaId}|${season}`: its parts, or null when an
+ *  answer said the season is not split. Absent = not known yet. */
+const knownParts = new Map<string, CourPart[] | null>();
+/** The user's manual part pick (an index into the parts), per title + season,
+ *  for as long as the app runs; cleared when the user changes season. */
+const pickedPart = new Map<string, number>();
+const partListeners = new Set<() => void>();
+
+function partEmit(): void {
+  for (const l of partListeners) l();
+}
+function partSubscribe(cb: () => void): () => void {
+  partListeners.add(cb);
+  return () => { partListeners.delete(cb); };
+}
+
+/** What the two maps hold for one key, as one snapshot. Render reads the
+ *  maps ONLY through it: a bare `knownParts.get(key)` in render is memoized on
+ *  `key` alone under the React Compiler, so a later write never shows. */
+interface PartSnap {
+  known: CourPart[] | null | undefined;
+  picked: number | undefined;
+}
+const NO_PART_SNAP: PartSnap = { known: undefined, picked: undefined };
+
+/** A getSnapshot for one key: a new object only when either value changed
+ *  (useSyncExternalStore needs a stable snapshot between writes). */
+function partSnapReader(key: string | null): () => PartSnap {
+  let last = NO_PART_SNAP;
+  return () => {
+    if (!key) return NO_PART_SNAP;
+    const known = knownParts.get(key);
+    const picked = pickedPart.get(key);
+    if (last.known !== known || last.picked !== picked) last = { known, picked };
+    return last;
+  };
+}
+
+function lruSet<V>(map: Map<string, V>, key: string, value: V): void {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > PART_CAP) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+function sameParts(a: CourPart[] | null | undefined, b: CourPart[] | null): boolean {
+  if (!a || !b) return a === b;
+  return a.length === b.length && a.every((p, i) =>
+    p.offset === b[i].offset && p.anilistId === b[i].anilistId && p.malId === b[i].malId);
+}
+
+/** Record what an answer said about a season's parts. Parts, once known,
+ *  are never overwritten by a "not split" (an exact AIOMetadata id answers
+ *  without the split, while the other row's answer still lists it). */
+function noteSeasonParts(key: string, parts: CourPart[] | null): void {
+  const had = knownParts.get(key);
+  if (parts === null && (had || knownParts.has(key))) return;
+  if (knownParts.has(key) && sameParts(had, parts)) return;
+  lruSet(knownParts, key, parts);
+  partEmit();
+}
+
+/** The part holding a season's `episode`: the last whose offset is below it
+ *  (Rust's `season_cour` rule). Null before every part. */
+export function partIndexFor(parts: CourPart[], episode: number): number | null {
+  let pick: number | null = null;
+  for (let i = 0; i < parts.length; i++) if (parts[i].offset < episode) pick = i;
+  return pick;
+}
+
+/** The label of part `i` ("Part 2", or its episode span "Eps 13-24" when
+ *  the season's first listed part starts past episode 1, so the part numbers
+ *  are unknown): splitCours.ts's one rule, shared with the Songs tab. */
+function partLabel(parts: CourPart[], i: number): string {
+  return splitPartLabel(parts.map((p) => p.offset), i);
+}
+
+/** The parts are numbered ("Part k"), not named by episode span. */
+function partsNumbered(parts: CourPart[]): boolean {
+  return parts.length > 0 && parts[0].offset === 0;
+}
+
+interface SeasonPart {
+  /** `${metaId}|${season}`, null with no season. */
+  key: string | null;
+  /** The season's parts (null: not split, or not known yet). */
+  parts: CourPart[] | null;
+  /** The part shown (manual pick, else the auto one), or null. */
+  index: number | null;
+  /** The part the current / next episode is in. */
+  autoIndex: number | null;
+  /** The shown part is the user's pick, not the auto one. */
+  manual: boolean;
+  /** The episode to send so the resolver picks the shown part: its offset + 1,
+   *  else the auto episode. */
+  episode: number | null;
+  /** What the Simkl read keys by: the shown part's offset once the season is
+   *  known split, else null (so watching an episode, or learning the season
+   *  is not split, never re-keys the Simkl read). */
+  simklCour: number | null;
+  /** An answer has said whether the season is split (either row's). */
+  partsKnown: boolean;
+  /** Show a part (null back to auto). Picking the auto part clears the pick. */
+  pick: (i: number | null) => void;
+  /** What an answer said about the parts (either row reports it). */
+  note: (parts: CourPart[] | null) => void;
+}
+
+/** The shared part state of one title + season. `autoEpisode` is the
+ *  season's current / next episode (null when it cannot matter). */
+function useSeasonPart(metaId: string, season: number | null, autoEpisode: number | null): SeasonPart {
+  const key = season != null && season > 0 ? `${metaId}|${season}` : null;
+  const readSnap = useMemo(() => partSnapReader(key), [key]);
+  const snap = useSyncExternalStore(partSubscribe, readSnap, readSnap);
+  // A season change clears the pick of the season left (the user's rule:
+  // the pick holds for that title + season, until the season changes).
+  const prev = useRef<{ metaId: string; season: number | null } | null>(null);
+  useEffect(() => {
+    const was = prev.current;
+    prev.current = { metaId, season };
+    if (!was || was.metaId !== metaId || was.season === season || was.season == null) return;
+    if (pickedPart.delete(`${metaId}|${was.season}`)) partEmit();
+  }, [metaId, season]);
+  const known = snap.known;
+  const parts = known && known.length >= 2 ? known : null;
+  const autoIndex = parts && autoEpisode != null ? partIndexFor(parts, autoEpisode) : null;
+  const rawPick = snap.picked;
+  const pickIndex = parts && rawPick != null && rawPick < parts.length ? rawPick : null;
+  const index = pickIndex ?? autoIndex;
+  const episode = parts && index != null ? parts[index].offset + 1 : autoEpisode;
+  const simklCour = parts && index != null ? parts[index].offset : null;
+  // A pick that progress has reached is no longer a pick: drop it, so the
+  // part follows progress again when the auto part moves on (else the old
+  // pick would silently take back over as a manual one).
+  useEffect(() => {
+    if (!key || pickIndex == null || pickIndex !== autoIndex) return;
+    if (pickedPart.delete(key)) partEmit();
+  }, [key, pickIndex, autoIndex]);
+  const pick = useCallback((i: number | null) => {
+    if (!key) return;
+    const cur = knownParts.get(key);
+    const auto = cur && autoEpisode != null ? partIndexFor(cur, autoEpisode) : null;
+    if (i == null || i === auto) {
+      if (pickedPart.delete(key)) partEmit();
+      return;
+    }
+    if (pickedPart.get(key) === i) return;
+    lruSet(pickedPart, key, i);
+    partEmit();
+  }, [key, autoEpisode]);
+  const note = useCallback((p: CourPart[] | null) => {
+    if (key) noteSeasonParts(key, p);
+  }, [key]);
+  return {
+    key, parts, index, autoIndex, manual: pickIndex != null && pickIndex !== autoIndex,
+    episode, simklCour, partsKnown: key != null && known !== undefined, pick, note,
+  };
+}
+
+/** The picker's part switch props for a row, or null with no parts. */
+function pickerPart(sp: SeasonPart): ScorePickerPart | null {
+  if (!sp.parts || sp.index == null) return null;
+  return {
+    labels: sp.parts.map((_, i) => partLabel(sp.parts!, i)),
+    index: sp.index,
+    autoIndex: sp.autoIndex,
+    onPick: sp.pick,
+  };
+}
+
+/** The season's current / next episode for a series rooted on an IMDb id
+ *  (the only roots Fribb splits), else null. Memo deps: the watch state. */
+function useAutoEpisode(
+  metaId: string,
+  isMovie: boolean,
+  season: number | null,
+  videos: VideoEntry[],
+  exactSeasonId: number | null,
+): number | null {
+  const byId = useLibraryMap();
+  const manualVersion = useManualWatchedVersion();
+  const skipVersion = useSkipMarksVersion();
+  return useMemo(
+    () => (isMovie || exactSeasonId != null || season == null || season <= 0
+      || !/^tt\d+/i.test(metaId.trim())
+      ? null
+      : currentSeasonEpisode(byId, videos, season)),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [isMovie, exactSeasonId, season, metaId, byId, videos, manualVersion, skipVersion],
+  );
+}
+
+interface Props {
+  /** The Stremio meta id ("tt123", "kitsu:46474", ...). */
+  metaId: string;
+  /** The title's media type ("movie" disables season logic). */
+  mediaType: string | null | undefined;
+  /** The Detail page's selected season (null until the episode panel picks). */
+  season: number | null;
+  /** The title's videos (any order). The season's shared `anilist_id` and the
+   *  "Adds it as ..." status are derived from them. */
+  videos: VideoEntry[];
+  /** False while the meta detail is still loading. */
+  detailReady: boolean;
+  /** The title's name, for a failure toast before the AniList title is read. */
+  titleName: string;
+  /** DetailView is fading out: the picker (portalled) closes at once. */
+  closing: boolean;
+}
+
+/** One queued score pick and the entry it was made for. */
+interface ScoreJob {
+  raw: number;
+  anilistId: number;
+  statusIfNew: StatusIfNew;
+  /** The listed Simkl row to mirror to, by its own Simkl id (null: none). */
+  simklItem: SimklItemRef | null;
+  title: string;
+}
+
+/** The season's AniList id when EVERY video of the season carries the same
+ *  AIOMetadata `anilist_id` (a split cour has two: then there is no exact id
+ *  and the resolver decides). */
+export function sharedSeasonAnilistId(videos: VideoEntry[], season: number | null): number | null {
+  if (season == null) return null;
+  let id: number | null = null;
+  for (const v of videos) {
+    if ((v.season ?? 0) !== season) continue;
+    const a = v.anilist_id;
+    if (typeof a !== "number" || !(a > 0)) return null;
+    if (id === null) id = a;
+    else if (id !== a) return null;
+  }
+  return id;
+}
+
+/** Whether the AniList entry being rated stands for the WHOLE Simkl item, the
+ *  only case a score may be mirrored there. Simkl keeps one rating per title
+ *  (no seasons), while AniList keeps one per season: mirroring a per-season
+ *  score would let season 2 overwrite (or a Clear remove) the rating season 1
+ *  gave. True for a movie; for an anime-database root (`kitsu:` / `mal:` /
+ *  `anilist:` / `anidb:`: it names one cour, which is also the Simkl item's
+ *  id) at title level or its first season; and for any other series root (`tt`,
+ *  `tmdb:`: a whole show, seasons and all) only with ONE main season whose
+ *  videos name at most one AniList entry (a split cour names two). Never for
+ *  Specials. */
+export function scoreMirrorsWholeTitle(
+  metaId: string,
+  isMovie: boolean,
+  videos: VideoEntry[],
+  season: number | null,
+): boolean {
+  if (isMovie) return true;
+  if (season === 0) return false;
+  if (/^(anilist|kitsu|mal|anidb):\d+/i.test(metaId.trim())) return season == null || season === 1;
+  const seasons = new Set<number>();
+  const ids = new Set<number>();
+  for (const v of videos) {
+    const s = v.season ?? 1;
+    if (s <= 0) continue;
+    seasons.add(s);
+    if (typeof v.anilist_id === "number" && v.anilist_id > 0) ids.add(v.anilist_id);
+  }
+  return seasons.size <= 1 && ids.size <= 1;
+}
+
+/** What a FIRST score creates on AniList (the spec's statusIfNew): Completed
+ *  when Aura shows the season (or the movie) fully watched, Watching with any
+ *  progress, else Completed (rating something is mostly done after watching). */
+function statusIfNewFor(
+  byId: Map<string, LibraryItem>,
+  metaId: string,
+  isMovie: boolean,
+  videos: VideoEntry[],
+  season: number | null,
+  /** A split season's shown part: only its episodes, (lo, hi] by number. */
+  range: { lo: number; hi: number } | null = null,
+): StatusIfNew {
+  if (isMovie) {
+    if (isEpisodeWatched(byId, metaId)) return "COMPLETED";
+    const off = Number(byId.get(metaId)?.state?.timeOffset) || 0;
+    if (getManualWatchedState(metaId) === "in-progress" || off > 0) return "CURRENT";
+    return "COMPLETED";
+  }
+  const list = videos.filter((v) => (season == null ? (v.season ?? 1) > 0 : (v.season ?? 0) === season)
+    && (!range || (typeof v.episode === "number" && v.episode > range.lo && v.episode <= range.hi)));
+  if (list.length === 0) return "COMPLETED";
+  const root = byId.get(metaId)?.state;
+  const resumeId = (Number(root?.timeOffset) || 0) > 0 && typeof root?.video_id === "string"
+    ? root.video_id : null;
+  let done = 0;
+  let started = false;
+  for (const v of list) {
+    if (isSkipped(v.id) || isEpisodeWatched(byId, v.id)) done += 1;
+    else if (getManualWatchedState(v.id) === "in-progress" || v.id === resumeId) started = true;
+  }
+  if (done === list.length) return "COMPLETED";
+  return done > 0 || started ? "CURRENT" : "COMPLETED";
+}
+
+/** The season's current / next episode: the first (by number) Aura does not
+ *  show watched or skipped, else the last one (a finished season stands at its
+ *  end). Null with no numbered episode. Picks the cour (the auto part) of a
+ *  split season. */
+export function currentSeasonEpisode(
+  byId: Map<string, LibraryItem>,
+  videos: VideoEntry[],
+  season: number,
+): number | null {
+  let next: number | null = null;
+  let last: number | null = null;
+  for (const v of videos) {
+    if ((v.season ?? 0) !== season) continue;
+    const e = v.episode;
+    if (typeof e !== "number" || !(e > 0)) continue;
+    if (last === null || e > last) last = e;
+    if (isSkipped(v.id) || isEpisodeWatched(byId, v.id)) continue;
+    if (next === null || e < next) next = e;
+  }
+  return next ?? last;
+}
+
+/** Reduced motion as Settings decides it: `<html data-reduced-motion>` already
+ *  folds in the OS preference under "auto" and overrides it for "always" /
+ *  "never", so the media query is read only when the attribute is absent (the
+ *  glassGlint.ts pattern). */
+function motionReduced(): boolean {
+  const a = document.documentElement.getAttribute("data-reduced-motion");
+  if (a === "true") return true;
+  if (a === "false") return false;
+  return typeof window.matchMedia === "function"
+    && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
+/** The glyph's bouncy-spring scale on a favourite toggle (WAAPI, the glyph
+ *  alone: a text-bearing button never scales). Skipped under reduced motion. */
+function bounceGlyph(el: Element | null): void {
+  if (!el || typeof (el as HTMLElement).animate !== "function") return;
+  if (motionReduced()) return;
+  const fallback = "cubic-bezier(0.34, 1.4, 0.64, 1)";
+  const spring = getComputedStyle(document.documentElement)
+    .getPropertyValue("--aura-spring-bouncy").trim() || fallback;
+  const frames = (settle: string): Keyframe[] => [
+    { scale: "1", easing: "cubic-bezier(0.3, 0.7, 0.4, 1)" },
+    { scale: "1.32", offset: 0.22, easing: settle },
+    { scale: "1" },
+  ];
+  try {
+    (el as HTMLElement).animate(frames(spring), { duration: 480 });
+  } catch {
+    try { (el as HTMLElement).animate(frames(fallback), { duration: 480 }); } catch { /* no WAAPI */ }
+  }
+}
+
+/** The favourite mark beside the score on the row (visual only; the row's
+ *  and the SCORE button's accessible names say "favourite"). */
+function FavBadge() {
+  return (
+    <span className="aura-al-fav aura-al-fav-badge" aria-hidden>
+      <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor"
+           strokeWidth="1.9" strokeLinejoin="round">
+        <path d="M12 20.3s-7.6-4.6-7.6-10.2A4.3 4.3 0 0 1 12 7.4a4.3 4.3 0 0 1 7.6 2.7c0 5.6-7.6 10.2-7.6 10.2z" />
+      </svg>
+    </span>
+  );
+}
+
+/** A season's plain tag: "S2", or "Specials" for season 0, so a matched
+ *  specials entry is never read as the main series. */
+function seasonTagText(season: number): string {
+  return season === 0 ? "Specials" : `S${season}`;
+}
+
+/** Two opposed arrows: the season tag switches the part. */
+function SwapGlyph() {
+  return (
+    <svg className="aura-al-swap" width="9" height="9" viewBox="0 0 24 24" aria-hidden fill="none"
+         stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M7 4v14M3.5 14.5 7 18l3.5-3.5M17 20V6M13.5 9.5 17 6l3.5 3.5" />
+    </svg>
+  );
+}
+
+function LockGlyph() {
+  return (
+    <svg width="11" height="11" viewBox="0 0 24 24" aria-hidden fill="none"
+         stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+      <rect x="5" y="11" width="14" height="9.5" rx="2" />
+      <path d="M8 11V8a4 4 0 0 1 8 0v3" />
+    </svg>
+  );
+}
+
+/** The "opens in the browser" mark on the link segment (shown on hover). */
+function ExtGlyph({ className }: { className?: string }) {
+  return (
+    <svg className={className} width="10" height="10" viewBox="0 0 24 24" aria-hidden fill="none"
+         stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M14 5h5v5M19 5l-8 8M18 14v4a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h4" />
+    </svg>
+  );
+}
+
+/** The score as spoken ("8 out of 10", "4 out of 5", "Liked"); "" unrated. */
+function spokenScore(raw: number, format: ScoreFormat): string {
+  const text = formatScore(raw, format);
+  if (!text) return "";
+  if (format === "POINT_3") return text;
+  if (format === "POINT_5") return `${rawToFormat(raw, format)} out of 5`;
+  return `${text} out of ${format === "POINT_100" ? 100 : 10}`;
+}
+
+/** The score in the user's own format, in the shared label vocabulary: the
+ *  value bright and its scale dim ("8" + "/10"), five stars for POINT_5, the
+ *  smiley and its word for POINT_3. The visual part is aria-hidden behind a
+ *  spoken form. Null when unrated. */
+function AnilistScoreValue({ raw, format }: { raw: number; format: ScoreFormat }) {
+  const spoken = spokenScore(raw, format);
+  if (!spoken) return null;
+  const v = rawToFormat(raw, format);
+  let visual: React.ReactNode;
+  if (format === "POINT_5") {
+    visual = (
+      <span aria-hidden className="aura-al-stars inline-flex items-center gap-px self-center">
+        {[1, 2, 3, 4, 5].map((i) => (
+          <svg key={i} width="12" height="12" viewBox="0 0 24 24"
+               fill={i <= v ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.8"
+               strokeLinejoin="round" className={i <= v ? "" : "opacity-55"}>
+            <path d="M12 3.2l2.7 5.6 6.1.8-4.5 4.2 1.1 6.1L12 17l-5.4 2.9 1.1-6.1-4.5-4.2 6.1-.8z" />
+          </svg>
+        ))}
+      </span>
+    );
+  } else if (format === "POINT_3") {
+    visual = (
+      <span aria-hidden className="aura-al-num inline-flex items-center gap-1.5 self-center">
+        <SmileyGlyph value={v as 1 | 2 | 3} size={14} />
+        {formatScore(raw, format)}
+      </span>
+    );
+  } else {
+    visual = (
+      <span aria-hidden className="aura-al-num">
+        {formatScore(raw, format)}
+        <span className="aura-al-of">/{format === "POINT_100" ? 100 : 10}</span>
+      </span>
+    );
+  }
+  return (
+    <>
+      {visual}
+      <span className="sr-only">{spoken}</span>
+    </>
+  );
+}
+
+/** Statuses whose episode count is worth showing (a plan has none started, a
+ *  completed entry's count is the total). */
+const PROGRESS_STATUSES = new Set(["CURRENT", "REPEATING", "PAUSED", "DROPPED"]);
+
+/** Every read, write and rule behind the dock. The render (AnilistHeroDock)
+ *  draws what this returns and calls its handlers; nothing here knows layout. */
+export function useAnilistDetailEntry({
+  metaId, mediaType, season, videos, detailReady, titleName,
+}: Props) {
+  const conn = useScrobbleConnections();
+  const isMovie = (mediaType ?? "").toLowerCase() === "movie";
+  // A series whose episode panel has not picked a season yet waits for it
+  // (asking at title level first would flash another season's entry).
+  const hasSeasons = !isMovie && videos.some((v) => typeof v.season === "number");
+  const waiting = !detailReady || (hasSeasons && season == null);
+  const seasonForRef = isMovie ? null : season;
+
+  const seasonAnilistId = useMemo(
+    () => (isMovie ? null : sharedSeasonAnilistId(videos, season)),
+    [isMovie, videos, season],
+  );
+  // Aura's own watch state, for what a first score creates.
+  const byId = useLibraryMap();
+  const manualVersion = useManualWatchedVersion();
+  const skipVersion = useSkipMarksVersion();
+  // The season's current / next episode, sent only where it can matter: an
+  // IMDb-rooted series season with no exact AIOMetadata id. Rust reads it only
+  // for a season Fribb splits into several entries (Slime Season 2 Part 1 /
+  // Part 2), so the block shows the cour being watched. The store keys by it
+  // only once Rust has reported the season split, and then by COUR
+  // (`anilistRefKey`), so marking an episode watched re-resolves nothing on an
+  // unsplit season and only a cour change on a split one. A part the user
+  // picked is asked for with its own first episode (offset + 1).
+  const autoEpisode = useAutoEpisode(metaId, isMovie, season, videos, seasonAnilistId);
+  const sp = useSeasonPart(metaId, seasonForRef, autoEpisode);
+  const shownPart = sp.parts && sp.index != null ? sp.parts[sp.index] : null;
+  // An exact AIOMetadata season id that names one cour while the other row
+  // has learnt the split: a picked part's own exact id replaces it.
+  const refAnilistId = seasonAnilistId != null && shownPart?.anilistId != null
+    ? shownPart.anilistId : seasonAnilistId;
+  const courEpisode = refAnilistId != null ? null : sp.episode;
+  const ref = useMemo<AnilistRefInput | null>(
+    () => (waiting || !conn.anilist ? null : {
+      id: metaId,
+      ...(mediaType ? { mediaType } : {}),
+      season: seasonForRef,
+      anilistId: refAnilistId,
+      ...(courEpisode != null ? { episode: courEpisode } : {}),
+    }),
+    [waiting, conn.anilist, metaId, mediaType, seasonForRef, refAnilistId, courEpisode],
+  );
+  const title = useAnilistTitle(ref);
+  // Report what the answer says about the season's parts (the Simkl row reads
+  // the same shared state; either row may learn them first).
+  const note = sp.note;
+  useEffect(() => {
+    if (!ref || ref.season == null || ref.season <= 0) return;
+    if (title.state === "ready" || title.state === "unmatched") note(title.parts);
+  }, [ref, title.state, title.parts, note]);
+  const anilistId = title.state === "ready" ? title.anilistId : null;
+  // A part switch is in flight until the store answers for the picked part
+  // (the last part's state is held meanwhile, so nothing jumps): shown, but
+  // nothing is written against it. The store flags the held answer itself
+  // (`pending`), which also covers a part with no AniList id of its own (a
+  // MAL-only Fribb row), where the id comparison below cannot tell.
+  const partPending = title.pending === true
+    || (shownPart?.anilistId != null && anilistId != null && anilistId !== shownPart.anilistId);
+  const mediaState = useAnilistMedia(anilistId);
+  const media = mediaState.media && mediaState.media.id === anilistId ? mediaState.media : null;
+
+  const partRange = useMemo(() => {
+    if (!sp.parts || sp.index == null) return null;
+    const next = sp.parts[sp.index + 1];
+    return { lo: sp.parts[sp.index].offset, hi: next ? next.offset : Number.POSITIVE_INFINITY };
+  }, [sp.parts, sp.index]);
+  const statusIfNew = useMemo(
+    () => statusIfNewFor(byId, metaId, isMovie, videos, season, partRange),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [byId, metaId, isMovie, videos, season, partRange, manualVersion, skipVersion],
+  );
+
+  /** The title + season the picker was opened for (null = closed). Keyed on
+   *  the slot, not the entry: a part switch from inside the menu keeps it
+   *  open, while a season switch or an account drop and reconnect closes it
+   *  (never reopens it by itself elsewhere). `focus` says what takes focus. */
+  const slot = `${metaId}|${seasonForRef ?? "t"}`;
+  const [pickerFor, setPickerFor] = useState<{ slot: string; focus: "score" | "parts" } | null>(null);
+  const rateRef = useRef<HTMLButtonElement>(null);
+  /** The part tag: a menu it opened returns focus to it, not to Score. */
+  const tagRef = useRef<HTMLButtonElement>(null);
+  const heartRef = useRef<HTMLButtonElement>(null);
+  const closePicker = useCallback(() => setPickerFor(null), []);
+
+  // The entry shown: the media read's (fresh, names the season) when it has
+  // landed, else the snapshot's.
+  const entry = media
+    ? media.entry
+    : title.entry
+      ? {
+        entryId: title.entry.entryId,
+        status: title.entry.status,
+        progress: title.entry.progress,
+        score100: title.entry.score100,
+        private: title.entry.private,
+        started: title.entry.started,
+      }
+      : null;
+  const episodes = media?.episodes ?? title.entry?.episodes ?? null;
+  const favourite = media ? media.isFavourite : title.favourite;
+  const favouriteBlocked = media?.isFavouriteBlocked === true;
+  const scoreFormat = title.scoreFormat;
+  const scoreRaw = entry?.score100 ?? 0;
+  const entryTitle = media?.title || null;
+  const nameForToast = entryTitle || titleName;
+  // A title-level answer with several seasons (no season list to pick from) is
+  // shown, never written: which season a score belongs to is not known.
+  const writable = title.state === "ready" && anilistId != null && !title.multiSeason;
+  const pickerOpen = writable && pickerFor !== null && pickerFor.slot === slot;
+  // Forget an open picker once its slot is gone (a switch, a reload through
+  // "loading", a drop): `pickerOpen` above already hides it this render.
+  useLayoutEffect(() => {
+    if (pickerFor !== null && !pickerOpen) setPickerFor(null);
+  }, [pickerFor, pickerOpen]);
+  const togglePicker = useCallback(
+    () => setPickerFor((o) => (o !== null && o.slot === slot ? null : { slot, focus: "score" })),
+    [slot],
+  );
+  // The part tag toggles the menu it opened (it is exempt from the menu's
+  // outside click, so a second click closes rather than reopens).
+  const openPartPicker = useCallback(
+    () => setPickerFor((o) => (o !== null && o.slot === slot && o.focus === "parts" ? null : { slot, focus: "parts" })),
+    [slot],
+  );
+
+  // Score writes, one at a time: a second pick while one is in flight waits
+  // and only the LAST pick is sent (two overlapping writes could land out of
+  // order, and a rollback of the first would erase the second's optimistic state).
+  // Each queued pick carries its OWN target (entry, status, Simkl item, title):
+  // the loop outlives a season or part switch, so a pick made on season B
+  // while season A's write is in flight must still land on B, never on A.
+  const writeRef = useRef<{ busy: boolean; next: ScoreJob | null }>({ busy: false, next: null });
+  // Simkl only when this entry is the whole Simkl item (scoreMirrorsWholeTitle):
+  // a per-season score, or its Clear, never touches Simkl's one title rating.
+  // Never for a season Fribb splits into parts (Simkl keeps one row per part,
+  // and the title's IMDb id names Part 1's: Part 2's score would overwrite
+  // it), nor for an IMDb-rooted season while no answer has said whether it is
+  // split.
+  const splitOrUnknown = sp.parts != null
+    || (!isMovie && sp.key != null && !sp.partsKnown && /^tt\d+/i.test(metaId.trim()));
+  const mirrorsWhole = useMemo(
+    () => !splitOrUnknown && scoreMirrorsWholeTitle(metaId, isMovie, videos, seasonForRef),
+    [splitOrUnknown, metaId, isMovie, videos, seasonForRef],
+  );
+  // And only to a row ALREADY on one of the user's Simkl lists: `/sync/ratings`
+  // files an unlisted title on a list by itself (the Simkl row refuses to rate
+  // one for that reason). The Simkl row's own read, with the same ref and
+  // season scope it builds for this title (so the store shares the one read),
+  // names the row; the mirror rates it by that row's OWN Simkl id and kind.
+  // No listed row (or still loading, or a held answer for another scope): the
+  // score stays on AniList alone.
+  const mirrorRef = useMemo<SimklItemRef | null>(() => {
+    if (waiting || !conn.simkl || !mirrorsWhole) return null;
+    const base = simklItemFor(metaId, isMovie ? "movie" : "anime");
+    if (!base || isMovie || seasonAnilistId == null) return base;
+    return { kind: base.kind, ids: { ...base.ids, anilist: seasonAnilistId } };
+  }, [waiting, conn.simkl, mirrorsWhole, metaId, isMovie, seasonAnilistId]);
+  const mirrorScope = useMemo<SimklSeasonScope | null>(
+    () => (mirrorRef && !isMovie && season != null && /^tt\d+/i.test(metaId.trim())
+      ? { season, episode: sp.episode, cour: sp.simklCour }
+      : null),
+    [mirrorRef, isMovie, season, metaId, sp.episode, sp.simklCour],
+  );
+  const mirrorRead = useSimklTitle(mirrorRef, waiting, mirrorScope);
+  const mirrorRow = mirrorRef && !mirrorRead.pending && mirrorRead.state === "ready" ? mirrorRead.row : null;
+  const mirrorSimkl = mirrorRow?.status ? mirrorRow.simkl : null;
+  const mirrorKind = mirrorRow?.itemKind ?? mirrorRef?.kind ?? null;
+  const simklItem = useMemo<SimklItemRef | null>(
+    () => (mirrorSimkl && mirrorKind
+      ? { kind: mirrorKind, ids: { simkl: /^\d+$/.test(mirrorSimkl) ? Number(mirrorSimkl) : mirrorSimkl } }
+      : null),
+    [mirrorSimkl, mirrorKind],
+  );
+  const sendScore = useCallback(async (raw: number) => {
+    if (anilistId == null || partPending) return;
+    const job: ScoreJob = { raw, anilistId, statusIfNew, simklItem, title: nameForToast };
+    const q = writeRef.current;
+    if (q.busy) { q.next = job; return; }
+    q.busy = true;
+    let cur = job;
+    try {
+      for (;;) {
+        const opts = { title: cur.title };
+        // Simkl follows AniList, never leads it: a failed AniList save is
+        // rolled back with a toast, and Simkl must not keep a score that
+        // AniList (the score the dock shows) does not have.
+        const saved = await setAnilistScore(cur.anilistId, cur.raw, cur.statusIfNew, opts);
+        // The Simkl row under the dock re-reads the mirrored rating.
+        if (saved && cur.simklItem && await setSimklRating(cur.simklItem, simklFromRaw(cur.raw), opts)) {
+          noteSimklRated();
+        }
+        const next = q.next;
+        q.next = null;
+        // Only the same value for the same entry is already sent: a
+        // same-value pick for another season still goes out.
+        if (next === null || (next.anilistId === cur.anilistId && next.raw === cur.raw)) break;
+        cur = next;
+      }
+    } finally {
+      q.busy = false;
+    }
+  }, [anilistId, partPending, nameForToast, statusIfNew, simklItem]);
+
+  const onCommit = useCallback((raw: number) => {
+    if (raw === scoreRaw && !writeRef.current.busy) return;
+    void sendScore(raw);
+  }, [scoreRaw, sendScore]);
+
+  // The heart (in the score menu) bounces when the state it shows actually
+  // flips to the clicked value (the store applies a write optimistically),
+  // never on a click the store refused: a bounce with no change would claim
+  // the click was taken. A rollback after a failed write flips it back
+  // without a bounce.
+  const bounceWantRef = useRef<boolean | null>(null);
+  useLayoutEffect(() => {
+    const want = bounceWantRef.current;
+    bounceWantRef.current = null;
+    if (want !== null && want === favourite) {
+      bounceGlyph(heartRef.current?.querySelector(".aura-al-heart-glyph") ?? null);
+    }
+  }, [favourite]);
+  const onHeart = useCallback(() => {
+    if (anilistId == null || favouriteBlocked || partPending) return;
+    const want = !favourite;
+    bounceWantRef.current = want;
+    void setAnilistFavourite(anilistId, want, { title: nameForToast });
+    // A refused click changes nothing, so the effect above never consumes the
+    // mark: drop it once the store's re-render (if any) has committed, or a
+    // later unrelated flip to the same value would bounce.
+    requestAnimationFrame(() => {
+      if (bounceWantRef.current === want) bounceWantRef.current = null;
+    });
+  }, [anilistId, favouriteBlocked, partPending, favourite, nameForToast]);
+
+  const siteUrl = media?.siteUrl || (anilistId != null ? `https://anilist.co/anime/${anilistId}` : null);
+  return {
+    /** Nothing to show at all: AniList not connected (or a guest scope), or
+     *  the store answered "off" for a settled ref. */
+    hidden: !conn.anilist || conn.scope === "guest" || (!waiting && title.state === "off"),
+    /** Connected, but the store answered "off" (AniList could not be read). */
+    unavailable: !!conn.anilist && conn.scope !== "guest" && !waiting && title.state === "off",
+    loading: waiting || title.state === "loading",
+    unmatched: title.state === "unmatched",
+    isMovie,
+    entry,
+    episodes,
+    favourite,
+    favouriteBlocked,
+    scoreFormat,
+    scoreRaw,
+    entryTitle,
+    multiSeason: title.multiSeason,
+    /** The season the title-level answer stands for (multi-season only). */
+    titleSeason: title.season,
+    writable,
+    pickerOpen,
+    pickerFocus: pickerFor?.focus ?? "score",
+    togglePicker,
+    openPartPicker,
+    closePicker,
+    rateRef,
+    tagRef,
+    heartRef,
+    onCommit,
+    onHeart,
+    siteUrl,
+    /** The split season's part state (shared with the Simkl row). */
+    seasonPart: sp,
+    partPending,
+    services: simklItem ? ["AniList", "Simkl"] : ["AniList"],
+    note: entry ? null : `Adds it to your list as ${statusLabel(statusIfNew)}`,
+  };
+}
+
+/** The AniList brand mark in a fixed 14 px box (the text fallback stays in
+ *  the same box height, so a failed logo does not change the dock's height),
+ *  in the tier's logo column. */
+function AnilistMark() {
+  return (
+    <span className="aura-al-c-mark">
+      <BrandLogo
+        domain="anilist.co"
+        alt=""
+        size={32}
+        className="h-[14px] w-[14px] flex-none rounded-[3px]"
+        fallback={<span className="aura-al-key">AniList</span>}
+      />
+    </span>
+  );
+}
+
+/** The season / part tag, in the tier's tag column. For a split season it is
+ *  a quick switch: two parts toggle, more open `onOpenPicker` (else step to
+ *  the next part). Otherwise a static qualifier ("S2"), or nothing. */
+function SeasonTag({ season, sp, plain, service, onOpenPicker, tagRef, expanded = false }: {
+  season: number | null;
+  sp: SeasonPart;
+  /** The tag with no parts ("S2"), or null. */
+  plain: string | null;
+  /** "AniList" / "Simkl", for the accessible name. */
+  service: string;
+  /** Toggles the row's score menu on its part switch (null: no menu here). */
+  onOpenPicker: (() => void) | null;
+  /** The tag button, where focus returns when the menu it opened closes. */
+  tagRef?: RefObject<HTMLButtonElement | null>;
+  /** The menu this tag opened is open. */
+  expanded?: boolean;
+}) {
+  const parts = sp.parts;
+  if (parts && sp.index != null && season != null) {
+    const i = sp.index;
+    const n = parts.length;
+    const shown = partLabel(parts, i);
+    const text = `S${season} · ${shown}`;
+    const where = sp.manual ? "picked" : "where you are";
+    const two = n === 2;
+    const other = two ? 1 - i : (i + 1) % n;
+    const menu = !two && onOpenPicker != null;
+    // Spoken: the span spelled out ("Episodes 13-24"), and "of N" only for
+    // numbered parts (a span is not a place in a known count).
+    const offsets = parts.map((p) => p.offset);
+    const spokenPart = `${splitPartLabel(offsets, i, true)}${partsNumbered(parts) ? ` of ${n}` : ""}`;
+    const label = menu
+      ? `Your ${service}: Season ${season}, ${spokenPart} (${where}). Choose a part`
+      : `Your ${service}: Season ${season}, ${spokenPart} (${where}). Show ${splitPartLabel(offsets, other, true)}`;
+    return (
+      <button
+        ref={tagRef}
+        type="button"
+        className="aura-al-seg is-tag aura-al-c-tag"
+        aria-label={label}
+        title={menu ? `Showing ${shown} (${where}). Choose a part` : `Showing ${shown} (${where}). Click for ${partLabel(parts, other)}`}
+        {...(menu ? { "aria-haspopup": "dialog" as const, "aria-expanded": expanded } : {})}
+        data-manual={sp.manual || undefined}
+        onClick={() => { if (menu) onOpenPicker!(); else sp.pick(other); }}
+      >
+        <span className="aura-al-tag">{text}</span>
+        <SwapGlyph />
+      </button>
+    );
+  }
+  if (!plain) return null;
+  return (
+    <span className="aura-al-seg is-static is-tag aura-al-c-tag">
+      <span className="aura-al-tag">{plain}</span>
+    </span>
+  );
+}
+
+export default function AnilistHeroDock(props: Props) {
+  const d = useAnilistDetailEntry(props);
+  const { titleName, closing, season, videos, metaId } = props;
+  // The dock is the meta plate's second tier, so once it has drawn for this
+  // title it keeps its height: a skeleton that resolves to "off" (AniList
+  // could not be read) shows a static note instead of pulling the hero up.
+  const shownFor = useRef<string | null>(null);
+  if (!d.hidden && !d.unavailable) shownFor.current = metaId;
+  if (d.unavailable && shownFor.current === metaId) {
+    return (
+      <div role="group" aria-label="Your AniList: could not be read"
+           className="aura-al-dock" data-state="unavailable">
+        <span className="aura-al-seg is-static is-link" title="AniList could not be read right now">
+          <AnilistMark />
+          <span className="aura-al-unset is-static aura-al-c-status">Unavailable</span>
+        </span>
+      </div>
+    );
+  }
+  if (d.hidden) return null;
+
+  if (d.loading) {
+    return (
+      <div role="group" aria-label="Your AniList" aria-busy="true"
+           className="aura-al-dock" data-state="loading">
+        <span className="aura-al-seg is-static is-link">
+          <AnilistMark />
+          <span className="aura-al-ph aura-al-c-status" style={{ width: 56 }} aria-hidden />
+          <span className="aura-al-ph aura-al-c-ep" style={{ width: 40 }} aria-hidden />
+        </span>
+      </div>
+    );
+  }
+
+  const sp = d.seasonPart;
+  if (d.unmatched) {
+    const scope = d.isMovie ? "This title" : sp.parts && sp.index != null ? "This part" : "This season";
+    return (
+      <div role="group" aria-label={`Your AniList: ${scope.toLowerCase()} is not matched`}
+           className="aura-al-dock" data-state="unmatched">
+        <span className="aura-al-seg is-static is-link" title={`${scope} is not matched to an AniList entry`}>
+          <AnilistMark />
+          <span className="aura-al-unset is-static aura-al-c-status">Not matched</span>
+        </span>
+        {/* The tag keeps `tagRef`: a part picked in the score menu that has no
+            AniList entry lands here, and the closing menu returns focus to it. */}
+        <SeasonTag season={season} sp={sp} plain={null} service="AniList" onOpenPicker={null} tagRef={d.tagRef} />
+      </div>
+    );
+  }
+
+  const { entry, episodes } = d;
+  const name = d.entryTitle ?? titleName;
+  // The season qualifier: a title-level answer spanning several entries, or
+  // a later season of a title with a season list (a split season names its
+  // part too, through SeasonTag).
+  const hasSeasons = !d.isMovie && videos.some((v) => typeof v.season === "number");
+  const plainTag = d.multiSeason
+    ? (d.titleSeason != null ? `S${d.titleSeason}` : null)
+    : hasSeasons && season != null && season !== 1 ? seasonTagText(season) : null;
+  const partText = sp.parts && sp.index != null && season != null ? `S${season} ${partLabel(sp.parts, sp.index)}` : null;
+  const showEp = !!entry && entry.progress > 0 && PROGRESS_STATUSES.has(entry.status);
+  const status = entry ? statusLabel(entry.status) : "Not on list";
+  const spoken = spokenScore(d.scoreRaw, d.scoreFormat);
+  const summary = [
+    `Your AniList${partText ? ` (${partText})` : plainTag ? ` (${plainTag})` : ""}: ${status}`,
+    showEp ? `episode ${entry!.progress}${episodes ? ` of ${episodes}` : ""}` : null,
+    spoken ? `score ${spoken}` : "not rated",
+    d.favourite ? "favourite" : null,
+    entry?.private ? "private" : null,
+  ].filter(Boolean).join(", ");
+  const favouriteNote = d.favouriteBlocked
+    ? "AniList does not allow this entry as a favourite"
+    : null;
+
+  return (
+    <div role="group" aria-label={summary}
+         className="aura-al-dock"
+         data-state={entry ? "listed" : "unlisted"}>
+      <button
+        type="button"
+        className="aura-al-seg is-link"
+        onClick={() => { if (d.siteUrl) openExternalUrl(d.siteUrl); }}
+        disabled={!d.siteUrl}
+        aria-label={`Open ${name} on AniList`}
+        title={`${name} (open on AniList)`}
+      >
+        <AnilistMark />
+        <span className="aura-al-status aura-al-c-status" data-status={entry ? entry.status : "NONE"}>{status}</span>
+        {(showEp || entry?.private) && (
+          <span className="aura-al-c-ep">
+            {showEp && (
+              <span className="aura-al-stat">
+                <span className="aura-al-key">EP</span>
+                <span className="aura-al-num">
+                  {entry!.progress}
+                  {episodes ? <span className="aura-al-of">/{episodes}</span> : null}
+                </span>
+              </span>
+            )}
+            {entry?.private && (
+              <span className="aura-al-lock" role="img" aria-label="Private on AniList" title="Private on AniList">
+                <LockGlyph />
+              </span>
+            )}
+          </span>
+        )}
+        <ExtGlyph className="aura-al-ext" />
+      </button>
+
+      <SeasonTag
+        season={season}
+        sp={sp}
+        plain={plainTag}
+        service="AniList"
+        onOpenPicker={d.writable ? d.openPartPicker : null}
+        tagRef={d.tagRef}
+        expanded={d.pickerOpen && d.pickerFocus === "parts"}
+      />
+
+      {d.writable ? (
+        <>
+          <i className="aura-al-dock-sep" aria-hidden />
+          <button
+            ref={d.rateRef}
+            type="button"
+            className="aura-al-seg is-score aura-al-c-score"
+            aria-haspopup="dialog"
+            aria-expanded={d.pickerOpen}
+            aria-label={`${spoken ? `Your score ${spoken}` : "Not rated"}${d.favourite ? ", in your favourites" : ""}. Change score or favourite`}
+            title={d.favourite ? "Score and favourite (in your AniList favourites)" : "Score and favourite"}
+            onClick={d.togglePicker}
+          >
+            <span className="aura-al-key">Score</span>
+            {d.scoreRaw > 0 && spoken
+              ? <AnilistScoreValue raw={d.scoreRaw} format={d.scoreFormat} />
+              : <span className="aura-al-unset">Not rated</span>}
+            {d.favourite && <FavBadge />}
+          </button>
+          <ScorePicker
+            open={d.pickerOpen}
+            anchorRef={d.rateRef}
+            returnFocusRef={d.pickerFocus === "parts" ? d.tagRef : null}
+            fallbackFocusRef={d.tagRef}
+            format={d.scoreFormat}
+            valueRaw={d.scoreRaw}
+            onCommit={d.onCommit}
+            onClose={d.closePicker}
+            services={d.services}
+            subject={d.entryTitle}
+            note={d.note}
+            closing={closing}
+            busy={d.partPending}
+            part={pickerPart(sp)}
+            focusPart={d.pickerFocus === "parts"}
+            favourite={{
+              on: d.favourite,
+              blocked: d.favouriteBlocked,
+              blockedNote: favouriteNote,
+              onToggle: d.onHeart,
+              buttonRef: d.heartRef,
+            }}
+          />
+        </>
+      ) : d.multiSeason ? (
+        // Only a title-level answer is multi-season, and that happens only when
+        // the page has no season list: there is nothing to pick here, so the
+        // score is shown read-only and the link segment is the way to rate.
+        <>
+          <i className="aura-al-dock-sep" aria-hidden />
+          <span
+            className="aura-al-seg is-static aura-al-c-score"
+            title="Rating needs one season, and this title spans several AniList entries. Rate it on AniList."
+          >
+            <span className="aura-al-key">Score</span>
+            {d.scoreRaw > 0 && spoken
+              ? <AnilistScoreValue raw={d.scoreRaw} format={d.scoreFormat} />
+              : <span className="aura-al-unset is-static">Several entries</span>}
+            {d.favourite && <FavBadge />}
+          </span>
+        </>
+      ) : null}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// The Simkl tier
+// ---------------------------------------------------------------------------
+
+interface SimklRowProps {
+  metaId: string;
+  mediaType: string | null | undefined;
+  /** The meta detail (null while loading): tells an anime from a show. */
+  detail: MetaDetail | null;
+  season: number | null;
+  videos: VideoEntry[];
+  titleName: string;
+  closing: boolean;
+}
+
+/** The Simkl brand mark in the same fixed 14 px box (and column) as the
+ *  AniList mark. */
+function SimklMark() {
+  return (
+    <span className="aura-al-c-mark">
+      <BrandLogo
+        domain="simkl.com"
+        alt=""
+        size={32}
+        className="h-[14px] w-[14px] flex-none rounded-[3px]"
+        fallback={<span className="aura-al-key">Simkl</span>}
+      />
+    </span>
+  );
+}
+
+/** Simkl's page for a row: /movies, /tv or /anime plus its Simkl id. */
+function simklUrl(row: SimklRow, fallbackKind: SimklItemRef["kind"]): string | null {
+  if (!row.simkl || !/^\d+$/.test(row.simkl)) return null;
+  const kind = row.itemKind ?? fallbackKind;
+  const path = kind === "movie" ? "movies" : kind === "anime" ? "anime" : "tv";
+  return `https://simkl.com/${path}/${row.simkl}`;
+}
+
+/** Statuses whose episode count is a place in the show. */
+const SIMKL_PROGRESS = new Set(["watching", "hold", "dropped"]);
+
+export function SimklHeroRow({ metaId, mediaType, detail, season, videos, titleName, closing }: SimklRowProps) {
+  const conn = useScrobbleConnections();
+  const isMovie = ((detail?.media_type ?? mediaType) ?? "").toLowerCase() === "movie";
+  const hasSeasons = !isMovie && videos.some((v) => typeof v.season === "number");
+  // The same wait as the AniList dock: the detail (which tells anime from a
+  // show) and, for a series with a season list, the picked season.
+  const waiting = detail == null || (hasSeasons && season == null);
+  const base = useMemo(
+    () => (waiting ? null : simklItemFor(metaId, mediaType, detail)),
+    [waiting, metaId, mediaType, detail],
+  );
+  const isAnime = base?.kind === "anime";
+  const prefixRoot = /^(anilist|kitsu|mal|anidb):/i.test(metaId.trim());
+  // The season's exact AniList id (AIOMetadata's, shared by every video).
+  const seasonAnilistId = useMemo(
+    () => (isMovie || !isAnime ? null : sharedSeasonAnilistId(videos, season)),
+    [isMovie, isAnime, videos, season],
+  );
+  const autoEpisode = useAutoEpisode(metaId, isMovie || !isAnime, season, videos, seasonAnilistId);
+  const sp = useSeasonPart(metaId, isAnime && !isMovie ? season : null, autoEpisode);
+  // An anime-database root names ONE cour (the meta's own, season 1): any
+  // other season, Specials (season 0) included, is named only by an exact
+  // season id, else "Not matched" (never the root's row: a score picked on
+  // Specials must not overwrite the main series' rating).
+  const laterSeason = season != null && season !== 1;
+  const localUnmatched = isAnime && prefixRoot && laterSeason && seasonAnilistId == null;
+  const ref = useMemo<SimklItemRef | null>(() => {
+    if (!base || localUnmatched) return null;
+    if (!isAnime || seasonAnilistId == null) return base;
+    if (prefixRoot && laterSeason) return { kind: base.kind, ids: { anilist: seasonAnilistId } };
+    return { kind: base.kind, ids: { ...base.ids, anilist: seasonAnilistId } };
+  }, [base, localUnmatched, isAnime, seasonAnilistId, prefixRoot, laterSeason]);
+  // An IMDb-rooted anime is narrowed in Rust to the selected season's cour
+  // (and a split season's shown part), by the AniList row's exact Fribb rules.
+  const scope = useMemo<SimklSeasonScope | null>(
+    () => (isAnime && !isMovie && season != null && /^tt\d+/i.test(metaId.trim())
+      ? { season, episode: sp.episode, cour: sp.simklCour }
+      : null),
+    [isAnime, isMovie, season, metaId, sp.episode, sp.simklCour],
+  );
+  const t = useSimklTitle(ref, waiting, scope);
+  const note = sp.note;
+  useEffect(() => {
+    if (!scope || t.pending) return;
+    if (t.state === "ready" || t.state === "unmatched") note(t.parts);
+  }, [scope, t.state, t.parts, t.pending, note]);
+
+  const slot = `${metaId}|${season ?? "t"}`;
+  const [pickerFor, setPickerFor] = useState<{ slot: string; focus: "score" | "parts" } | null>(null);
+  const rateRef = useRef<HTMLButtonElement>(null);
+  const tagRef = useRef<HTMLButtonElement>(null);
+  const row = t.state === "ready" ? t.row : null;
+  const pickerOpen = !!row?.simkl && pickerFor !== null && pickerFor.slot === slot;
+  useLayoutEffect(() => {
+    if (pickerFor !== null && !pickerOpen) setPickerFor(null);
+  }, [pickerFor, pickerOpen]);
+
+  // A non-anime show is ONE Simkl row: its status and score are the show's,
+  // and EP shows the SELECTED season's progress from Simkl's per-season
+  // counters (one small read per show, cached until Simkl's activities move),
+  // asked only while the show is in progress (EP is shown for no other status).
+  const perSeason = !isAnime && !isMovie && hasSeasons && season != null && season > 0
+    && !!row?.simkl && !!row.status && SIMKL_PROGRESS.has(row.status);
+  const counts = useSimklSeasons(perSeason ? row!.simkl : null);
+
+  // One write at a time, only the last pick sent (the AniList dock's rule).
+  type Job = { rating: number; row: SimklRow; ref: SimklItemRef; scope: SimklSeasonScope | null };
+  const writeRef = useRef<{ busy: boolean; next: Job | null }>({ busy: false, next: null });
+  const onCommit = useCallback((raw: number) => {
+    if (!row || !ref || t.pending) return;
+    const rating = simklFromRaw(raw);
+    if (rating === row.rating && !writeRef.current.busy) return;
+    const q = writeRef.current;
+    const job: Job = { rating, row, ref, scope };
+    if (q.busy) { q.next = job; return; }
+    q.busy = true;
+    void (async () => {
+      let cur = job;
+      try {
+        for (;;) {
+          await rateSimklTitle(cur.ref, cur.row, cur.rating, titleName, cur.scope);
+          const next = q.next;
+          q.next = null;
+          if (next === null || (next.row.simkl === cur.row.simkl && next.rating === cur.rating)) break;
+          cur = next;
+        }
+      } finally {
+        q.busy = false;
+      }
+    })();
+  }, [row, ref, scope, t.pending, titleName]);
+
+  if (!conn.simkl || conn.scope === "guest" || t.state === "off") return null;
+  // No id Simkl can match (a `yt_id:` or other custom-addon id, a `tvdb:`
+  // root): Rust never looked it up, so "Not on list" (and its "add it on
+  // Simkl" advice) would be wrong. No tier at all.
+  if (!waiting && base == null) return null;
+
+  if (t.state === "loading" && !localUnmatched) {
+    return (
+      <div role="group" aria-label="Your Simkl" aria-busy="true"
+           className="aura-al-dock" data-service="simkl" data-state="loading">
+        <span className="aura-al-seg is-static is-link">
+          <SimklMark />
+          <span className="aura-al-ph aura-al-c-status" style={{ width: 56 }} aria-hidden />
+          <span className="aura-al-ph aura-al-c-ep" style={{ width: 40 }} aria-hidden />
+        </span>
+      </div>
+    );
+  }
+  if (t.state === "error") {
+    return (
+      <div role="group" aria-label="Your Simkl: could not be read"
+           className="aura-al-dock" data-service="simkl" data-state="unavailable">
+        <span className="aura-al-seg is-static is-link" title="Simkl could not be read right now">
+          <SimklMark />
+          <span className="aura-al-unset is-static aura-al-c-status">Unavailable</span>
+        </span>
+      </div>
+    );
+  }
+  const plainTag = isAnime && laterSeason ? seasonTagText(season!) : null;
+  if (localUnmatched || (!row && t.unresolved)) {
+    // Several Simkl entries could be this season and none is exactly it.
+    const scopeName = sp.parts && sp.index != null ? "This part" : "This season";
+    return (
+      <div role="group" aria-label={`Your Simkl: ${scopeName.toLowerCase()} is not matched`}
+           className="aura-al-dock" data-service="simkl" data-state="unmatched">
+        <span className="aura-al-seg is-static is-link" title={`${scopeName} is not matched to a Simkl entry`}>
+          <SimklMark />
+          <span className="aura-al-unset is-static aura-al-c-status">Not matched</span>
+        </span>
+        <SeasonTag season={season} sp={sp} plain={plainTag} service="Simkl" onOpenPicker={null} tagRef={tagRef} />
+      </div>
+    );
+  }
+  if (!row) {
+    // No row on any of the user's Simkl lists shares an id with the title (or
+    // with the selected season's cour).
+    return (
+      <div role="group" aria-label="Your Simkl: not on your lists"
+           className="aura-al-dock" data-service="simkl" data-state="unlisted">
+        <span className="aura-al-seg is-static is-link"
+              title="Not on your Simkl lists. Add it on Simkl to see its status and rate it here.">
+          <SimklMark />
+          <span className="aura-al-status aura-al-c-status" data-status="NONE">Not on list</span>
+        </span>
+        <SeasonTag season={season} sp={sp} plain={plainTag} service="Simkl" onOpenPicker={null} tagRef={tagRef} />
+      </div>
+    );
+  }
+
+  const url = simklUrl(row, ref?.kind ?? "show");
+  const status = simklStatusLabel(row.status);
+  // EP: the selected season's counts for a show (when Simkl answered), else
+  // the row's own counts (an anime cour, or a show whose counters failed).
+  let watched = row.watched;
+  let total = row.total;
+  let epScope: string | null = null;
+  if (perSeason && counts.state !== "error") {
+    const c = counts.state === "ready" ? counts.seasons?.get(season!) ?? null : null;
+    watched = counts.state === "ready" ? c?.watched ?? 0 : null;
+    const ownTotal = videos.filter((v) => (v.season ?? 0) === season).length;
+    total = c?.total ?? (ownTotal > 0 ? ownTotal : null);
+    epScope = `S${season}`;
+  }
+  const seasonTag = epScope && videos.some((v) => (v.season ?? 0) > 0 && v.season !== season) ? epScope : plainTag;
+  const showEp = !!row.status && SIMKL_PROGRESS.has(row.status) && (watched ?? 0) > 0;
+  // The season counts are still coming: hold the EP column (the loading row's
+  // placeholder) so the row and the shared tier grid do not widen when they land.
+  const epPending = perSeason && counts.state === "loading";
+  const spoken = row.rating > 0 ? `${row.rating} out of 10` : "";
+  const partText = sp.parts && sp.index != null && season != null ? `S${season} ${partLabel(sp.parts, sp.index)}` : null;
+  const summary = [
+    `Your Simkl${partText ? ` (${partText})` : seasonTag ? ` (${seasonTag})` : ""}: ${status}`,
+    showEp ? `episode ${watched}${total ? ` of ${total}` : ""}${epScope ? ` in season ${season}` : ""}` : null,
+    spoken ? `score ${spoken}` : "not rated",
+  ].filter(Boolean).join(", ");
+  const name = isAnime && partText ? `${titleName} (${partText})` : titleName;
+
+  return (
+    <div role="group" aria-label={summary} className="aura-al-dock" data-service="simkl" data-state="listed">
+      <button
+        type="button"
+        className="aura-al-seg is-link"
+        onClick={() => { if (url) openExternalUrl(url); }}
+        disabled={!url}
+        aria-label={`Open ${name} on Simkl`}
+        title={`${name} (open on Simkl)`}
+      >
+        <SimklMark />
+        <span className="aura-al-status aura-al-c-status" data-status={simklChipStatus(row.status)}>{status}</span>
+        {epPending && <span className="aura-al-ph aura-al-c-ep" style={{ width: 40 }} aria-hidden />}
+        {showEp && (
+          <span className="aura-al-c-ep">
+            <span className="aura-al-stat">
+              <span className="aura-al-key">EP</span>
+              <span className="aura-al-num">
+                {watched}
+                {total ? <span className="aura-al-of">/{total}</span> : null}
+              </span>
+            </span>
+          </span>
+        )}
+        <ExtGlyph className="aura-al-ext" />
+      </button>
+      <SeasonTag
+        season={season}
+        sp={sp}
+        plain={seasonTag}
+        service="Simkl"
+        onOpenPicker={row.simkl
+          ? () => setPickerFor((o) => (o !== null && o.slot === slot && o.focus === "parts" ? null : { slot, focus: "parts" }))
+          : null}
+        tagRef={tagRef}
+        expanded={pickerOpen && pickerFor?.focus === "parts"}
+      />
+      {row.simkl ? (
+        <>
+          <i className="aura-al-dock-sep" aria-hidden />
+          <button
+            ref={rateRef}
+            type="button"
+            className="aura-al-seg is-score aura-al-c-score"
+            aria-haspopup="dialog"
+            aria-expanded={pickerOpen}
+            aria-label={spoken ? `Your Simkl score ${spoken}. Change score` : "Not rated. Rate on Simkl"}
+            onClick={() => setPickerFor((o) => (o !== null && o.slot === slot ? null : { slot, focus: "score" }))}
+          >
+            <span className="aura-al-key">Score</span>
+            {row.rating > 0 ? (
+              <>
+                <span aria-hidden className="aura-al-num">
+                  {row.rating}
+                  <span className="aura-al-of">/10</span>
+                </span>
+                <span className="sr-only">{spoken}</span>
+              </>
+            ) : <span className="aura-al-unset">Not rated</span>}
+          </button>
+          <ScorePicker
+            open={pickerOpen}
+            anchorRef={rateRef}
+            returnFocusRef={pickerFor?.focus === "parts" ? tagRef : null}
+            fallbackFocusRef={tagRef}
+            format={null}
+            valueRaw={rawFromSimkl(row.rating)}
+            onCommit={onCommit}
+            onClose={() => setPickerFor(null)}
+            services={["Simkl"]}
+            subject={name}
+            closing={closing}
+            busy={!!t.pending}
+            part={isAnime ? pickerPart(sp) : null}
+            focusPart={pickerFor?.focus === "parts"}
+          />
+        </>
+      ) : null}
+    </div>
+  );
+}

@@ -247,6 +247,16 @@ export interface UnderglowSpec {
 }
 /** The pad the underglow wants past every hero edge (the mockup's UG_PAD). */
 export const UNDERGLOW_PAD = 110;
+
+/** A scroller's PADDING box in viewport px: its border box less the borders
+ *  and the scrollbar. A soft layer that ends at the clip box ends here, never
+ *  at the border box: reaching under the vertical scrollbar makes the content
+ *  wider than the scroller and shows a horizontal scrollbar (2026-12-01). */
+export function innerBox(el: HTMLElement): { left: number; right: number; top: number; bottom: number } {
+  const r = el.getBoundingClientRect();
+  const left = r.left + el.clientLeft, top = r.top + el.clientTop;
+  return { left, top, right: left + el.clientWidth, bottom: top + el.clientHeight };
+}
 /** A side with the full pad fades to 0 over its outer FADE_K x pad. */
 const FADE_K = 0.6;
 

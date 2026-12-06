@@ -293,8 +293,10 @@ async fn dispatch<R: Runtime>(
             }
             ProviderOutcome::Anilist(outcome)
         }
-        // AniList reuses save_progress under a 2 s cap. Skipped outright for
-        // a non-anime session or when no AniList token is stored.
+        // AniList reuses save_progress as an urgent request (no pacer queue or
+        // spacing, gives up on a live 429) under a 2 s cap, logged at warn
+        // when lost. Skipped outright for a non-anime session or when no
+        // AniList token is stored.
         (Provider::Anilist, Push::Shutdown { .. }) => {
             let linked =
                 sess.is_anime && scrobble_auth::read_token_for("anilist", scope).is_some();
@@ -306,11 +308,7 @@ async fn dispatch<R: Runtime>(
                 "shutdown_blocking flushing AniList progress for \"{}\"",
                 sess.title,
             );
-            let _ = tokio::time::timeout(
-                Duration::from_secs(2),
-                save_progress(app, scope, sess, None),
-            )
-            .await;
+            crate::scrobble_anilist::flush_on_shutdown(app, scope, sess).await;
             ProviderOutcome::Flushed
         }
         // Simkl: movies, series AND anime (it supplements AniList, so an anime
@@ -326,6 +324,16 @@ async fn dispatch<R: Runtime>(
             ProviderOutcome::Flushed
         }
     }
+}
+
+/// A scrobble saved progress on AniList (it may also have set a status or
+/// created the entry). The frontend's list store (`src/anilistStore.ts`) holds a
+/// 10 min snapshot of the user's list and nothing else tells it, so the hover
+/// panel and the Detail block would show the old status until it expired. It
+/// debounces the event, so a History bulk run costs one re-read.
+fn notify_anilist_list_changed<R: Runtime>(app: &AppHandle<R>) {
+    use tauri::Emitter;
+    let _ = app.emit("anilist-list-changed", ());
 }
 
 // ---------------------------------------------------------------------------
@@ -418,11 +426,13 @@ pub async fn scrobble_end<R: Runtime>(
         sess.imdb_id, progress, sess.is_anime, scope,
     );
     // In order, one after the other: AniList, then Simkl.
-    use crate::scrobble_anilist::AnilistError;
+    use crate::scrobble_anilist::{AnilistError, SaveOutcome};
     let push = Push::Completion;
     for &provider in Provider::ALL {
         match dispatch(provider, push, &app, &scope, &sess).await {
-            // Saved / already ahead, or a 401 `dispatch` has already handled.
+            ProviderOutcome::Anilist(Ok(SaveOutcome::Saved { .. })) => notify_anilist_list_changed(&app),
+            // Already ahead, not applicable, or a 401 `dispatch` has already
+            // handled.
             ProviderOutcome::Anilist(Ok(_))
             | ProviderOutcome::Anilist(Err(AnilistError::Unauthorized)) => {}
             ProviderOutcome::Anilist(Err(AnilistError::NotFound)) => {
@@ -708,6 +718,7 @@ pub async fn scrobble_history_anilist<R: Runtime>(
     use crate::scrobble_anilist::{AnilistError, SaveOutcome};
     match crate::scrobble_anilist::save_progress(&app, &scope, &sess, completed_at).await {
         Ok(SaveOutcome::Saved { progress, total, completed }) => {
+            notify_anilist_list_changed(&app);
             if completed {
                 let total_str = total.map(|t| t.to_string()).unwrap_or_else(|| progress.to_string());
                 Ok(format!("AniList marked complete ({progress}/{total_str})"))

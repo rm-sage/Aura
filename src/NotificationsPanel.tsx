@@ -465,12 +465,14 @@ function groupByDay(sorted: Notification[], now: number): Group[] {
 
 // ---------------------------------------------------------------------------
 // RailBridge: the light that ties the arrival bubble to the rail (only the
-// bubble since round 17; the sheet has none). A lit point on the
-// rail's edge and on the popup's edge, level with the Notifications row (no
-// taller than the row), and ONE laser beam across the 10 px gap between them,
-// drawn out of the rail's point as the popup grows, its end point flashing once
-// as it lands (glass-notify.css). Tiny (12 x at most 44 px), so its gradients
-// need no dither. Fades out first when the popup retracts.
+// bubble since round 17; the sheet has none), the middle link of ONE chained
+// light (glass-notify.css "The chain"): a spark on the rail's edge where the
+// row's shimmer runs out, then ONE beam across the 10 px gap, landing on the
+// middle of the bubble's left edge (the bubble is centred on the row), where
+// the fuse ignites. No end post on the bubble's side (2026-12-05: it read as a
+// stray vertical line; the fuse's star is the landing). Tiny, so its gradients
+// need no dither. Keyed by the bubble's content, so a merge replays it. Fades
+// out first when the popup retracts.
 // ---------------------------------------------------------------------------
 
 export function RailBridge({ anchor, on, layer }: {
@@ -490,7 +492,7 @@ export function RailBridge({ anchor, on, layer }: {
         top: rowMidY(anchor),
         width: RAIL_POPUP_GAP_PX + 2,
         height: h,
-        marginTop: -Math.round(h / 2),
+        marginTop: -h / 2,
       }}
     >
       <i />

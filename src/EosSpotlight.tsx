@@ -5,8 +5,8 @@
 // EosSpotlight — the End-Of-Stream "Next-Up Spotlight" (design spec
 // 2026-05-19, Decisions 1-2 & 6). A full-screen dark-scrim overlay shown
 // the instant playback reaches a clean end (mpv `playback-end`
-// reason="eof" OR a near-end stale-heartbeat ≤5 s from duration — see
-// App.tsx). It REPLACES the false "Stream connection lost" modal at true
+// reason="eof" OR a near-end stale-heartbeat ≤5 s from duration: see
+// src/app/usePlayback.ts). It REPLACES the false "Stream connection lost" modal at true
 // end-of-stream and gives the user one focused decision.
 //
 // Three states, and the middle one is load-bearing:

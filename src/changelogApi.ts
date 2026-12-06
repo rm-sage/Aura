@@ -25,6 +25,8 @@ export interface ReleaseNote {
   date: string;
   /** Raw markdown-ish notes body. */
   notes: string;
+  /** Dev server only: written in docs/release-notes but not published. */
+  preview?: boolean;
 }
 
 export interface ReleasePage {
@@ -34,6 +36,15 @@ export interface ReleasePage {
    *  on the RAW count (not items.length), so a page that contained a
    *  filtered-out prerelease doesn't falsely read as the last page. */
   full: boolean;
+}
+
+/** Dev server only: maps a previewed release's screenshot link to the working
+ *  tree's copy (set once devReleaseNotes.ts has loaded). Always null in a build. */
+let devNoteImage: ((url: string) => string | null) | null = null;
+
+/** The local copy of a previewed release's screenshot, else null. */
+export function devLocalNoteImage(url: string): string | null {
+  return import.meta.env.DEV && devNoteImage ? devNoteImage(url) : null;
 }
 
 /** Cache keyed by 1-based page index. */
@@ -74,6 +85,18 @@ export async function fetchReleasePage(page: number): Promise<ReleasePage> {
       date: r.published_at ?? "",
       notes: r.body ?? "",
     }));
+  // Dev server: list notes written locally but not published yet first, so the
+  // Changelog can preview them (devReleaseNotes.ts; never in a build).
+  if (import.meta.env.DEV && page === 1) {
+    const dev = await import("./devReleaseNotes");
+    const newest = items[0]?.version ?? "0.0.0";
+    const local = dev.localReleaseNotes()
+      .filter((r) => compareVersions(r.version, newest) > 0)
+      .sort((a, b) => compareVersions(b.version, a.version));
+    for (const r of local) dev.markPreviewTag(r.tag);
+    devNoteImage = dev.localNoteImage;
+    items.unshift(...local);
+  }
   const result: ReleasePage = { items, full: arr.length >= RELEASES_PAGE_SIZE };
   _pageCache.set(page, result);
   return result;

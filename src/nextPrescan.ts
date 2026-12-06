@@ -1,5 +1,5 @@
-// Next-episode pre-scan: the pure half. While an anime episode plays, App.tsx
-// asks the skip detector (`skip_detect` action `prescan`) to run the REAL
+// Next-episode pre-scan: the pure half. While an anime episode plays, the app
+// (src/app/useNextEpisodePrescan.ts) asks the skip detector (`skip_detect` action `prescan`) to run the REAL
 // detection on the stream Next-Up pre-resolved for the next episode, in the
 // background, so its result lands in the detector's per-file result cache and
 // that episode's load is a cache hit (windows, theme-match states and the
@@ -7,8 +7,9 @@
 //
 // Everything that DECIDES lives here (eligibility, which kinds, when the
 // playing stream is healthy enough to share the link, when to abort, what to
-// do after each reply); App.tsx owns the effects, the invoke calls and the
-// logs. Import-free on purpose, like nextUpGate.ts: node loads it directly for
+// do after each reply); src/app/useNextEpisodePrescan.ts owns the effects, the
+// invoke calls and the logs (App.tsx's Next-Up pre-resolve reads only the
+// early-resolve gate, prescanWantsEarlyResolve). Import-free on purpose, like nextUpGate.ts: node loads it directly for
 // the check script.
 
 // Shortest file the detector reads the ending of for the Next-Up card alone

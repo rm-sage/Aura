@@ -22,6 +22,7 @@ pnpm dev                          # Vite dev server (HMR)
 pnpm build                        # tsc + vite production build (uploads source maps: not for checks)
 pnpm exec tsc --noEmit            # type-check only (no emit)
 pnpm exec vite build --mode verify   # bundle check; never a default `vite build` for verification
+# React Compiler trial: OFF unless AURA_REACT_COMPILER=1 (+ AURA_REACT_COMPILER_LOG=1 lists bail-outs); see codebase-map.md
 
 # Tauri
 pnpm tauri dev                    # full app with hot reload (Rust restarts on .rs change)
@@ -185,8 +186,9 @@ Every new Rust `#[tauri::command]` must be:
 2. Allowed in `src-tauri/permissions/player.toml` (`commands.allow = [...]`)
 3. Listed in `src-tauri/capabilities/default.json`
 
-Skip any of those and the command silently 401s at runtime. There are ~90 registered commands;
-`lib.rs` is the canonical list.
+Skip any of those and the command silently 401s at runtime. There are ~190 registered commands;
+`lib.rs` is the canonical list. `cargo test --lib registration_check` (`src/registration_check.rs`)
+fails on any missed site, a stale `commands.allow` entry, an unknown bare identifier or a `player:` prefix.
 
 Two details that cause the same silent 401 and are easy to get wrong:
 
@@ -273,7 +275,7 @@ most often broken:
 - **An ED window end is NEVER the file / container duration**: it ends where the theme ends (Layer 1)
   or at a trailing silence (Layer 3), clamped to the MEDIA end. Never borrow an ED from neighbour
   episodes, never gate an ED on a "last N seconds" band.
-- `composeSkipWindows` (`src/skipWindows.ts`) is the ONE stamp function (App.tsx and the e2e harness).
+- `composeSkipWindows` (`src/skipWindows.ts`) is the ONE stamp function (the skip chain in `src/app/playStream.ts` and the e2e harness).
   Per-kind Layer 1 state is structured (`L1State`): never parse a note string.
 - Risky is ALWAYS prompt-only, and a Verified skip must never cut story: re-measure before moving any
   window into Verified.
@@ -334,7 +336,12 @@ labels, caches, provider rules) is in `docs/agents/codebase-map.md`.
   unredacted or echoed).
 
 **Frontend (`src/`)**
-- Shell: `App.tsx` (~7k LOC orchestrator), `main.tsx` (installs the contextmenu suppressor BEFORE React
+- Shell: `App.tsx` (~7.4k LOC orchestrator; pieces split out verbatim into `src/app/`: `usePlayback.ts`,
+  `playStream.ts` (handlePlayStream's body, the skip chain), `skipChain.ts`, `useNextEpisodePrescan.ts`,
+  `useStreamRecovery.ts`, `useCardContextMenu.tsx`, `useDiscordPresence.ts`, `useDeepLinkRouting.ts`,
+  `NotificationsBridge.tsx`, `PageColumn.tsx`, `appHelpers.ts`, `appVersion.ts`; App keeps every hook
+  call in its place and hands each a `ctx` of that render's values; the split lowers edit risk, not
+  re-renders: state in those hooks is still App's state, see `docs/agents/codebase-map.md`), `main.tsx` (installs the contextmenu suppressor BEFORE React
   mounts), `TitleBar.tsx`, `NavSidebar.tsx` (the left rail: + `RailRow.tsx`, `railLayout.ts`, `styles/glass-rail.css`), `ThemeEngine.tsx` (+ `themeAccent.ts` / `accentColor.ts` /
   `AccentColorSetting.tsx`: the per-theme custom accent), `ErrorBoundary.tsx`, `pageLayout.ts`.
 - Player: `PlayerOverlay.tsx`, `SourceSwitcher.tsx`, `SubtitlePicker.tsx`, `AniSkipMenu.tsx`,
@@ -381,6 +388,8 @@ labels, caches, provider rules) is in `docs/agents/codebase-map.md`.
   Page titles (`.aura-row-title`) are a static near-white fill (no shimmer) lit by the cursor
   (`data-glass-light="text"`); only Home's take the bleed colour. User-visible copy says
   "Watch Party", never "Watch Together" (code identifiers keep `watchTogether`).
+  Every new surface is checked in BOTH materials (Matte and Clear) before it ships: shared classes
+  only, and in Clear a selected item lights its label rather than drawing an accent ring.
   Every on/off switch is `ToggleSwitch` and every segmented control `SegmentedControl`
   (`src/settingsControls.tsx`), over the video too: never hand-roll `.aura-glass-toggle` or
   `.aura-glass-seg` markup: rim-lit tracks (`data-glass-light="rim"`), a raised thumb on
@@ -616,8 +625,9 @@ artifacts and the updater feed all bake the number in and a published version ca
 ## Subsystem docs
 
 Read the matching file before changing that area. A `.claude/rules/` file loads by itself only when a
-file in its `paths` list is read or edited (`App.tsx` is in none of them, though it drives the skip
-chain, playback and sync), so name it explicitly when a change crosses into its area. When a rule
+file in its `paths` list is read or edited (`App.tsx` is in none of them, though it drives the Next-Up card,
+playback and sync; the pieces split into `src/app/` ARE listed: the skip chain and pre-scan under
+skip-detection.md, usePlayback under mpv.md, stream recovery under streams.md), so name it explicitly when a change crosses into its area. When a rule
 grows a new file, add the file to its `paths`.
 
 | File | Covers |

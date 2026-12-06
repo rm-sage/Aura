@@ -42,6 +42,7 @@ import {
 } from "./playerMenu";
 import { recommendUpscaler } from "./upscalerRecommend";
 import { noteEndingAutoSkipSeek } from "./nextUpGate";
+import { ACTION_BUTTON, ACTION_ICON, KeyHint, SkipIcon } from "./NextUpCta";
 import { copyTextToClipboard } from "./clipboard";
 import { isSubtitlesOff } from "./languages";
 import { useRealGlass } from "./realGlass";
@@ -1589,9 +1590,8 @@ export default function PlayerOverlay({
 
   // AniSkip OP/ED/recap windows for the current episode. Surfaced as
   // amber bands on the scrubber so the user can see where skip
-  // boundaries land before crossing them. Same hook used elsewhere
-  // for the SkipWindowButton + auto-skip logic — single source of
-  // truth, no duplicate fetch.
+  // boundaries land before crossing them. Same hook the SkipController
+  // (auto-skip, the skip notice and its Skip button) uses.
   const skipWindowsForScrub = useSkipWindows();
   // The per-kind skip modes, so the scrubber's hover card and the skip prompt
   // can say when a window only prompts although its kind is on Auto. Re-read
@@ -2740,6 +2740,12 @@ export default function PlayerOverlay({
     dismissNextClickRef.current = anyMenuOpenRef.current;
   }, []);
   const handleVideoClick = useCallback(() => {
+    // The rest of a double-click whose first click was the skip notice's Skip
+    // or Hide (the notice went in that commit): not a pause.
+    if (withinSkipNoticeClickGrace()) {
+      dismissNextClickRef.current = false;
+      return;
+    }
     if (dismissNextClickRef.current) {
       dismissNextClickRef.current = false;
       // Cancel any pending single-click timer so a residual togglePause
@@ -2764,6 +2770,11 @@ export default function PlayerOverlay({
     if (clickTimerRef.current) {
       clearTimeout(clickTimerRef.current);
       clickTimerRef.current = null;
+    }
+    // A double-click begun on the skip notice: not a fullscreen toggle.
+    if (withinSkipNoticeClickGrace()) {
+      dismissNextClickRef.current = false;
+      return;
     }
     // If a menu was just dismissed by the first click of a double-tap,
     // don't enter fullscreen as a side-effect.
@@ -2845,6 +2856,8 @@ export default function PlayerOverlay({
         controlsVisible={controlsVisible}
         ready={tracksReady}
         skipModes={skipModes}
+        partyFollower={partyFollower}
+        offersSkip={!isLive && !isTrailer}
       />
 
       {/* ── Top scrim: a gradient fade from black to transparent so the
@@ -3098,17 +3111,9 @@ export default function PlayerOverlay({
               </div>
             )}
 
-            {/* Skip-window button — surfaces inline ONLY when playback is
-                currently inside a known OP/ED/Recap window, giving the user a
-                one-click manual skip in addition to the Lua script's auto /
-                prompt behaviour. The old "Detect" affordance was removed: skip
-                detection is now fully automatic (App.tsx finishWithChapters runs
-                the layered skip detector). */}
-            {!isLive && !isTrailer && (
-              <div className={partyFollower ? "pointer-events-none opacity-[0.45]" : ""}>
-                <SkipWindowButton time={time} duration={duration} seekAbsolute={seekAbsolute} />
-              </div>
-            )}
+            {/* The Skip OP / ED / Recap / Preview pill that used to sit here
+                moved into the skip notice at the top left (SkipController), as
+                an action button laid out like the Next Up card's. */}
 
             {/* Spacer */}
             <div className="flex-1" />
@@ -4792,20 +4797,50 @@ const BufferingOverlay = memo(function BufferingOverlay({
 // build can break the entire event channel (CLAUDE.md landmine #4).
 //
 // Components:
-//   • SkipWindowButton — inline pill in the bottom control bar; offers
-//     a one-click manual skip ONLY while inside a known OP/ED/Recap window.
-//     (Skip detection is automatic now: App.tsx finishWithChapters runs the
-//     layered skip detector, so there's no manual probe.)
-//   • SkipPromptToast — large top-left toast rendered when the active
-//     window is in `prompt` mode (auto: false). Shows kind + the hotkey.
-//   • SkipController — invisible component that owns the auto-skip
-//     timer and the Skip Segment key (X by default, rebindable), which
-//     skips whatever window is playing: prompted, already auto-skipped
-//     once and sought back into, or demoted. Mounted once at
-//     PlayerOverlay's root so its key stays alive even when the bottom
-//     control bar is hidden. (The old always-on Shift+X "force skip"
-//     existed only because X answered prompts alone; Shift+X is now the
-//     Next Up card's Play Next Episode default.)
+//   • SkipPromptToast: the skip NOTICE, the first slot of the top-left
+//     stack (playerStack.ts): the window's kind, song, confidence and, laid
+//     out like the Next Up card's actions under it, a Skip button that names
+//     the Skip Segment key. It is the ONE place a skip is offered with the
+//     pointer: the control bar's Skip OP / ED / Recap pill moved here.
+//   • SkipController: owns the auto-skip, the Skip Segment key (X by
+//     default, rebindable), which skips whatever window is playing:
+//     prompted, already auto-skipped once and sought back into, or demoted,
+//     and decides when the notice shows. Mounted once at PlayerOverlay's
+//     root so its key stays alive even when the bottom control bar is
+//     hidden. (The old always-on Shift+X "force skip" existed only because X
+//     answered prompts alone; Shift+X is now the Next Up card's Play Next
+//     Episode default.)
+//
+// When the notice shows (SkipController's render):
+//   • a prompt window (prompt mode, or an auto window demoted past its
+//     midpoint) not yet skipped: pops up as before, fades after 10 s unless
+//     the controls show or the pointer rests on it; a Risky ending's shows
+//     only with the controls;
+//   • a window already skipped this load (auto-skipped, or skipped with the
+//     key or the button) that the playhead is back inside: shows only with
+//     the controls, which is exactly when the control bar's pill used to
+//     offer that skip;
+//   • a window whose notice was closed (its X, or Escape with focus inside
+//     it): no more pop-up; shows only with the controls, once they have
+//     hidden since the close, until the playhead leaves that window;
+//   • never while a skip's seek is still landing: held until the playhead
+//     leaves the window (or the load changes), bounded by
+//     SKIP_SEEK_HOLD_MAX_MS, so neither an auto-skip nor a press flashes it,
+//     and a second press of that skip meanwhile is ignored.
+// Only a Risky ending's own prompt reserves its slot while hidden (its card is
+// hidden with it). A skipped window never does; a closed one does not until
+// it is offered again with the controls (the controls hid since the close).
+//
+// Two actions, one stack: an ending's notice sits over the Next Up card, so
+// the stack offers Skip ending AND Play next episode. Using one never takes
+// the other away while it still means something: a Skip press ends only the
+// notice (its window is behind the playhead), and when the window skipped by
+// hand is the ending that raised the card and it is not Risky, App pins the
+// card (`aura:skip-segment-used`), so it stays up instead of fading with the
+// controls past the ending, until it is used, closed, the end screen takes
+// over, the playhead goes back before its trigger or a new file loads. A
+// Risky ending's card is never pinned: it keeps showing with the controls.
+// Play Next replaces the episode, and with it the notice.
 // ---------------------------------------------------------------------------
 
 interface AuraSkipWindow {
@@ -4971,6 +5006,23 @@ function performSkip(
   return true;
 }
 
+/** When the skip notice last took a click (`performance.now()`), and how long
+ *  after it the video's click layer ignores clicks. A Skip or Hide press takes
+ *  the notice away in that same commit (Skip unmounts it, Hide makes it inert
+ *  and pointer-events-none), so nothing is left under the pointer to stop the
+ *  second click of a double-click: it fell through to the play / pause layer
+ *  and paused the video or, as a dblclick, toggled fullscreen. 500 ms covers
+ *  the Windows double-click time and the notice's 400 ms fade. One value for
+ *  the one notice, so a module-level stamp (no state, nothing to clean up). */
+let skipNoticeClickAt = -Infinity;
+const SKIP_NOTICE_CLICK_GRACE_MS = 500;
+function stampSkipNoticeClick(): void {
+  skipNoticeClickAt = performance.now();
+}
+function withinSkipNoticeClickGrace(): boolean {
+  return performance.now() - skipNoticeClickAt < SKIP_NOTICE_CLICK_GRACE_MS;
+}
+
 /** The first slot of the player's top-left stack (playerStack.ts): the skip
  *  prompt, or the theme match's readout when no prompt is up. The Next Up card
  *  and its tail note stack under it, so it publishes where it ends while it
@@ -4981,11 +5033,35 @@ function PlayerStackSlot({
   isFullscreen,
   visible,
   reserveSlot = false,
+  interactive = false,
+  onHoverChange,
+  onFocusChange,
+  onEscape,
+  ariaLabel,
   children,
 }: {
   isFullscreen: boolean;
   visible: boolean;
   reserveSlot?: boolean;
+  /** Holds buttons (the skip notice): takes the pointer while visible and is
+   *  inert while faded, so a hidden button can be neither clicked nor tabbed
+   *  to. It is not inside the video's play / pause layer (a sibling of it at
+   *  the overlay root), so its clicks never reach that layer; only `click` /
+   *  `dblclick` are stopped here, never `mousedown` / `pointerdown`, so an
+   *  open player menu still closes on its outside-press listener. */
+  interactive?: boolean;
+  onHoverChange?: (hovered: boolean) => void;
+  /** Keyboard focus entering (true) or leaving (false) the slot: the
+   *  keyboard's twin of `onHoverChange`, so a notice holding a focused button
+   *  stays up (and so never turns inert under it, which would drop the focus
+   *  to <body>). Only a `:focus-visible` focus counts: a mouse click on Skip
+   *  also focuses the button, and that must not pin the notice once the
+   *  pointer leaves. */
+  onFocusChange?: (focused: boolean) => void;
+  /** Escape while focus is inside the slot (a window CAPTURE listener that
+   *  stops the key, so the player's own Escape does not run as well). */
+  onEscape?: () => void;
+  ariaLabel?: string;
   children: React.ReactNode;
 }) {
   // Top offset has to clear the back button / title header above. That
@@ -5012,9 +5088,56 @@ function PlayerStackSlot({
       publishPlayerStackTop(null);
     };
   }, [holdsSlot, top]);
+  const escapeRef = useRef(onEscape);
+  escapeRef.current = onEscape;
+  useEffect(() => {
+    if (!interactive) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || !escapeRef.current) return;
+      const el = ref.current;
+      const focused = document.activeElement;
+      if (!el || !focused || !el.contains(focused)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      escapeRef.current();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [interactive]);
+  const live = interactive && visible;
+  // Stamped too: the click may take the notice away (Skip, Hide), and the
+  // click layer then lets the rest of a double-click go (stampSkipNoticeClick).
+  const stop = (e: React.SyntheticEvent) => {
+    e.stopPropagation();
+    stampSkipNoticeClick();
+  };
+  // React's onFocus / onBlur bubble (focusin / focusout), so these see every
+  // control in the slot. Focus moving between two of them keeps the latch;
+  // the window losing focus keeps it too (focus comes back to the same
+  // button), anything else that takes focus out of the slot drops it.
+  const onFocusIn = (e: React.FocusEvent<HTMLDivElement>) => {
+    const t = e.target;
+    if (t instanceof HTMLElement && t.matches(":focus-visible")) onFocusChange?.(true);
+  };
+  const onFocusOut = (e: React.FocusEvent<HTMLDivElement>) => {
+    const next = e.relatedTarget;
+    if (next instanceof Node && e.currentTarget.contains(next)) return;
+    if (!next && !document.hasFocus()) return;
+    onFocusChange?.(false);
+  };
   return (
     <div
       ref={ref}
+      role={interactive ? "region" : undefined}
+      aria-label={interactive ? ariaLabel : undefined}
+      data-skip-notice={interactive ? "" : undefined}
+      inert={interactive && !visible}
+      onClick={live ? stop : undefined}
+      onDoubleClick={live ? stop : undefined}
+      onMouseEnter={live && onHoverChange ? () => onHoverChange(true) : undefined}
+      onMouseLeave={interactive && onHoverChange ? () => onHoverChange(false) : undefined}
+      onFocus={interactive && onFocusChange ? onFocusIn : undefined}
+      onBlur={interactive && onFocusChange ? onFocusOut : undefined}
       // `.aura-glass-player.aura-stack-surface` (styles/glass-player.css: the
       // player's A face, denser) / `.aura-stack-enter` (App.css): the surface
       // and entry the Next Up card under it shares. The entry is a dedicated
@@ -5023,7 +5146,7 @@ function PlayerStackSlot({
       // left-anchored with no base transform, so it snapped sideways for the
       // whole 220 ms.
       className={`aura-glass-player aura-stack-surface ${mountedHidden ? "" : "aura-stack-enter"} fixed left-6 z-[9000]
-                  pointer-events-none px-6 py-4 rounded-[20px] text-white`}
+                  ${live ? "pointer-events-auto" : "pointer-events-none"} px-6 py-4 rounded-[20px] text-white`}
       style={{
         top,
         opacity: visible ? 1 : 0,
@@ -5102,20 +5225,25 @@ const SkipMatchStatus = memo(function SkipMatchStatus({
   );
 });
 
-/** Top-left prompt toast rendered when in a prompt-mode window.
- *  Sized larger than the standard control-feedback toast (which lives
- *  near the centre top); positioned `fixed` at viewport top-left,
- *  offset below the exit-playback / title bar elements (which start at
- *  16 px in fullscreen and 16 + 36 = 52 px in windowed). Uses
- *  `pointer-events-none` so it never intercepts clicks on the controls. */
+/** The skip notice: the first slot of the player's top-left stack, over the
+ *  Next Up card, and drawn like it (the same surface, header line, close
+ *  button and action button), so the two read as one group. Header: the
+ *  window's kind, its confidence badge and a close button. Body: the song,
+ *  the confidence note, why it asked instead of auto-skipping. Then the Skip
+ *  button, the card's primary action style, naming the Skip Segment key the
+ *  way the card names its own. A theme match under way closes it, under a
+ *  divider. */
 const SkipPromptToast = memo(function SkipPromptToast({
   window: w,
   isFullscreen,
   visible,
   heldLine,
   skipKey,
-  withControls = false,
+  reserveSlot = false,
   matchRows,
+  onSkip,
+  skipDisabled = false,
+  onDismiss,
 }: {
   window: AuraSkipWindow;
   isFullscreen: boolean;
@@ -5123,54 +5251,107 @@ const SkipPromptToast = memo(function SkipPromptToast({
   /** The theme match under way, shown under a divider at the bottom so the
    *  stack carries one box, not two. Empty when none is. */
   matchRows: readonly SkipMatchRow[];
-  /** Shown only with the player controls (a Risky ending): the slot stays
-   *  reserved while it is hidden, since the Next Up card under it is hidden
-   *  with it, and showing both again must not slide the card down. */
-  withControls?: boolean;
+  /** A Risky ending's prompt, shown only with the player controls: the slot
+   *  stays reserved while it is hidden, since the Next Up card under it is
+   *  hidden with it, and showing both again must not slide the card down.
+   *  Never for a window already skipped or closed: the card under one of
+   *  those can be up on its own, and a reserved slot left a gap above it. */
+  reserveSlot?: boolean;
   /** Set when the kind is on Auto but this window may only prompt: completes
    *  "Auto-skip is on, but ...", so a prompt here does not look like Auto is
    *  broken. */
   heldLine?: string | null;
-  /** The Skip Segment binding the prompt names. */
+  /** The Skip Segment binding the button names. */
   skipKey: string;
+  /** Skips the window. null: nothing left to skip (a window that runs to the
+   *  end of the file, entered inside the end-of-stream margin), or no skip
+   *  offered at all (live TV, a trailer): no button. */
+  onSkip: (() => void) | null;
+  /** A Watch Party follower: the host drives playback (the control bar's
+   *  pill was greyed out the same way). */
+  skipDisabled?: boolean;
+  /** Closes the notice (its X, or Escape with focus inside it): it no longer
+   *  pops up for this window and shows again only with the player controls,
+   *  until the playhead leaves the window. The key still skips it. */
+  onDismiss: () => void;
 }) {
   const kindLabel = skipKindLabel(w.type);
   const song = songLine(w);
   // How far this window can be trusted, and why (skipSource.ts). Absent for a
-  // payload written before bases existed: the prompt then reads as it did.
+  // payload written before bases existed: the notice then reads as it did.
   const confidence = skipConfidenceInfo(w);
   const keyLabel = parseBinding(skipKey) ? prettyBinding(skipKey) : null;
+  // A pointer resting on the notice keeps it up (the Next Up card's rule):
+  // the 10 s fade and the controls' auto-hide must not take the button out
+  // from under a cursor about to press it. The latch names the window it was
+  // set on, so it lapses the moment another window is shown (back-to-back
+  // windows keep this instance mounted): a Risky or already skipped window
+  // must not inherit a hover it never had.
+  const windowId = `${w.type}:${w.start}:${w.end}`;
+  const [hoveredId, setHoveredId] = useState<string | null>(null);
+  const hovered = hoveredId === windowId;
+  const onHoverChange = useCallback(
+    (on: boolean) => setHoveredId(on ? windowId : null),
+    [windowId],
+  );
+  // Keyboard focus inside the notice holds it the same way (its own latch, so
+  // a pointer leaving does not drop a keyboard user's hold, or the reverse):
+  // the slot would otherwise turn inert under the focused Skip or Hide button
+  // and Chromium would move focus to <body>, taking Enter and Escape with it.
+  const [focusedId, setFocusedId] = useState<string | null>(null);
+  const focused = focusedId === windowId;
+  const onFocusChange = useCallback(
+    (on: boolean) => setFocusedId(on ? windowId : null),
+    [windowId],
+  );
+  const dismiss = useCallback(() => {
+    setHoveredId(null);
+    setFocusedId(null);
+    // Focus leaves with the notice, so the next Escape is the player's again.
+    const focused = document.activeElement;
+    if (focused instanceof HTMLElement && focused.closest("[data-skip-notice]")) focused.blur();
+    onDismiss();
+  }, [onDismiss]);
+  const shown = visible || hovered || focused;
   return (
-    <PlayerStackSlot isFullscreen={isFullscreen} visible={visible} reserveSlot={withControls}>
-      <div className="flex items-center justify-between gap-4 mb-1">
-        <div className="text-[12px] uppercase tracking-[0.22em] text-white/55">
-          Skip {kindLabel.toLowerCase()}
+    <PlayerStackSlot
+      isFullscreen={isFullscreen}
+      visible={shown}
+      reserveSlot={reserveSlot}
+      interactive
+      onHoverChange={onHoverChange}
+      onFocusChange={onFocusChange}
+      onEscape={dismiss}
+      ariaLabel={`${kindLabel} skip`}
+    >
+      {/* ── Header ── The Next Up card's header line: the kind on the left,
+          the confidence chip and the close button on the right. */}
+      <div className="-mt-1 flex items-center justify-between gap-3">
+        <span className="text-[12px] uppercase tracking-[0.22em] text-white/55 truncate">
+          {kindLabel}
+        </span>
+        <div className="flex items-center gap-2 flex-shrink-0">
+          {confidence && <SkipConfidenceBadge level={confidence.level} size="md" />}
+          <Tooltip pos="top" text="Hide">
+            <button
+              type="button"
+              onClick={dismiss}
+              aria-label="Hide"
+              className="-mr-2 w-7 h-7 flex-shrink-0 rounded-full text-white/55 hover:text-white
+                         hover:bg-white/12 transition-colors flex items-center justify-center"
+            >
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden>
+                <path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z" />
+              </svg>
+            </button>
+          </Tooltip>
         </div>
-        {confidence && <SkipConfidenceBadge level={confidence.level} size="md" />}
       </div>
-      <div className="text-[20px] font-medium tracking-wide">
-        {keyLabel ? (
-          <>
-            Press{" "}
-            <kbd className="inline-flex items-center justify-center
-                            min-w-[28px] h-[28px] px-2 mx-0.5
-                            rounded-md border border-white/35 bg-white/12
-                            text-white font-mono text-[15px] align-middle">
-              {keyLabel}
-            </kbd>{" "}
-            to skip the {kindLabel}
-          </>
-        ) : (
-          // Skip Segment unbound: the control bar's Skip button is the way.
-          <>Skip the {kindLabel} from the control bar</>
-        )}
-      </div>
-      {/* The song, when it was identified with certainty. Secondary to the
-          "press X" affordance above rather than replacing it: the prompt's
-          job is still to tell you the key. Absent for live action and for any
-          ambiguous match, which is the common case. */}
+      {/* The song, when it was identified with certainty: the notice's title,
+          as the episode title is the card's. Absent for live action and for
+          any ambiguous match, which is the common case. */}
       {song && (
-        <div className="text-[13px] text-white/60 mt-1.5 truncate">{song}</div>
+        <div className="mt-1.5 text-[16px] font-medium leading-snug truncate">{song}</div>
       )}
       {/* What the position rests on and, below the top level, what could go
           wrong: the reason a Risky prompt is worth a second look. */}
@@ -5184,6 +5365,26 @@ const SkipPromptToast = memo(function SkipPromptToast({
       )}
       {heldLine && (
         <div className="text-[13px] text-white/60 mt-1.5">Auto-skip is on, but {heldLine}.</div>
+      )}
+      {/* ── Action ── The Next Up card's primary action (ACTION_BUTTON on the
+          flat glass's primary tone), the key cap at its right end. No
+          tooltip, as on the card: the button names what it does. */}
+      {onSkip && (
+        <div className="mt-3.5 flex flex-col gap-2">
+          <button
+            type="button"
+            onClick={onSkip}
+            disabled={skipDisabled}
+            className={`${ACTION_BUTTON} aura-glass-flat is-primary disabled:opacity-[0.45]
+                        disabled:cursor-not-allowed`}
+          >
+            <span className="relative flex flex-1 items-center gap-2.5 min-w-0">
+              <span className={ACTION_ICON}><SkipIcon /></span>
+              <span className="truncate">{`Skip ${kindLabel.toLowerCase()}`}</span>
+              {keyLabel && <KeyHint>{keyLabel}</KeyHint>}
+            </span>
+          </button>
+        </div>
       )}
       {matchRows.length > 0 && (
         <div className="mt-3 pt-3 border-t border-white/10">
@@ -5207,13 +5408,27 @@ function songLine(w: AuraSkipWindow): string | null {
   return `${title} by ${artist}`;
 }
 
-/** Headless controller — auto-skips, key bindings, prompt rendering.
- *  Returns the prompt toast as its only DOM child. Mounted once at the
- *  top of PlayerOverlay so its `keydown` listeners stay alive even
- *  when the bottom control bar is hidden by the auto-fade timer. */
+/** A SAFETY bound on a skip's seek hold. The hold itself ends when the
+ *  playhead leaves the window it skipped (or the load changes): until then the
+ *  seek is still landing (a debrid seek can buffer for many seconds) and the
+ *  playhead still reads inside the window, so the notice stays away and a
+ *  second press of the same skip is ignored. Only a seek that never lands (mpv
+ *  refused it) reaches this bound, after which the window is offered again. */
+const SKIP_SEEK_HOLD_MAX_MS = 20_000;
+
+/** Headless controller: auto-skips, the Skip Segment key, and the skip
+ *  notice. Returns the notice (or the theme match's readout) as its only DOM
+ *  child. Mounted once at the top of PlayerOverlay so its `keydown` listener
+ *  stays alive even when the bottom control bar is hidden by the auto-fade
+ *  timer. */
 function SkipController({
   time, duration, seekAbsolute, isFullscreen, loadKey, skipKey, controlsVisible, ready, skipModes,
+  partyFollower = false, offersSkip = true,
 }: {
+  /** A Watch Party follower: the notice's Skip button is greyed out. */
+  partyFollower?: boolean;
+  /** False for live TV and trailers, which never offered a skip button. */
+  offersSkip?: boolean;
   /** The Skip Segment binding (useKeybindings spec). */
   skipKey: string;
   time: number;
@@ -5263,6 +5478,24 @@ function SkipController({
   // after the user sought back into it on purpose.
   const firedRef = useRef<HandledWindow[]>([]);
   const firedKeyRef = useRef<string>("");
+  // The window a skip (auto or pressed) just seeked out of, and when. While its
+  // seek lands the playhead still reads inside it: the notice stays away and a
+  // second press of that skip is ignored, until the playhead leaves the window
+  // (the effect below), the load changes or SKIP_SEEK_HOLD_MAX_MS passes.
+  const skipSeekRef = useRef<{ w: HandledWindow; at: number } | null>(null);
+  // The window whose notice was closed (its X or Escape), until the playhead
+  // leaves it. It no longer pops up; it shows again with the player controls,
+  // but only once they have been hidden since the close (`reshow`): a close
+  // made with the mouse leaves the controls up, and the notice must go.
+  const dismissedRef = useRef<{ w: HandledWindow; reshow: boolean } | null>(null);
+  const controlsVisibleRef = useRef(controlsVisible);
+  controlsVisibleRef.current = controlsVisible;
+  useEffect(() => {
+    if (!controlsVisible && dismissedRef.current) dismissedRef.current.reshow = true;
+  }, [controlsVisible]);
+  // Re-renders after a press or a dismissal, so the notice goes in that frame
+  // rather than on the next time update.
+  const [, setNoticeTick] = useState(0);
   // Auto windows entered past their midpoint: not seeked, offered as a PROMPT
   // instead (a theme match confirmed late, a resume into the middle of an
   // opening). Same matching and lifetime as `firedRef`; the state copy only
@@ -5277,8 +5510,19 @@ function SkipController({
     firedKeyRef.current = loadKey;
     firedRef.current = [];
     demotedRef.current = [];
+    skipSeekRef.current = null;
+    dismissedRef.current = null;
   }, [loadKey]);
   const activeKey = active ? `${active.start}-${active.end}` : null;
+  // Leaving a window (or entering another) ends its seek hold and its
+  // dismissal. A refinement of the same window keeps both (`handledIn`).
+  useEffect(() => {
+    const a = active;
+    if (skipSeekRef.current && (!a || !handledIn([skipSeekRef.current.w], a))) skipSeekRef.current = null;
+    if (dismissedRef.current && (!a || !handledIn([dismissedRef.current.w], a))) dismissedRef.current = null;
+    // Keyed on the window's edges only: `active` is a fresh find per tick.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeKey]);
   const mark = (list: HandledWindow[], w: HandledWindow): void => {
     if (!handledIn(list, w)) list.push({ type: w.type, start: w.start, end: w.end });
   };
@@ -5299,6 +5543,9 @@ function SkipController({
   useEffect(() => { seekRef.current     = seekAbsolute; }, [seekAbsolute]);
   useEffect(() => { timeRef.current     = time; },     [time]);
   useEffect(() => { durationRef.current = duration; }, [duration]);
+  // Read by skipNow, which is created once (see there).
+  const partyFollowerRef = useRef(partyFollower);
+  partyFollowerRef.current = partyFollower;
 
   // Auto-skip: when entering a window with auto=true, fire seek to end.
   // Midpoint grace mirrors the Lua script — if the user resumed past
@@ -5310,6 +5557,11 @@ function SkipController({
     // into its first half must not turn it into an auto-skip after all. The
     // same holds for a refinement of a window already handled.
     if (handledIn(firedRef.current, active) || handledIn(demotedRef.current, active)) return;
+    // A Watch Party follower cannot seek (the host's player drives theirs):
+    // an auto-skip here moved nothing yet toasted "Skipped", held the notice
+    // for SKIP_SEEK_HOLD_MAX_MS and marked the window fired. Not marked, so
+    // the window still behaves normally if they become the host inside it.
+    if (partyFollowerRef.current) return;
     const span = active.end - active.start;
     // One line per decision: the auto-skip used to leave no trace anywhere
     // but a transient toast, so a wrong seek could only be reconstructed
@@ -5338,6 +5590,7 @@ function SkipController({
     }
     console.info(`[auraskip] auto-skip ${desc} → ${target.toFixed(1)}s`);
     if (active.type === "ed" || active.type === "mixed-ed") noteEndingAutoSkipSeek(active.start, target);
+    skipSeekRef.current = { w: { type: active.type, start: active.start, end: active.end }, at: Date.now() };
     seekAbsolute(target);
     // The level rides along so an automatic skip says how sure it was.
     const conf = skipConfidenceInfo(active);
@@ -5355,6 +5608,51 @@ function SkipController({
   // only the control bar's button or a separate Shift+X "force skip" worked.
   // Outside a window the key is not consumed, so a binding shared with
   // another action still reaches it.
+  // ONE skip path for the key and the notice's button. Refs and setters only,
+  // so it is created once: the key listener (installed per binding) and the
+  // notice's memoized button both hold it.
+  // A press for a window whose skip seek is still landing is ignored: on a slow
+  // stream the playhead still reads inside it, and a second seek would follow.
+  // A skip that seeked tells App (`aura:skip-segment-used`): the ending that
+  // raised the Next Up card, skipped by hand, pins the card, so its Play stays
+  // on offer.
+  // A Watch Party follower in sync does nothing here (the notice's button is
+  // disabled for them, and this gates the key the same way): App's seek
+  // returns without seeking for a locked follower, but performSkip cannot see
+  // that, so the window was marked handled, the notice held for the full
+  // SKIP_SEEK_HOLD_MAX_MS, a "Skipped" toast shown over a playhead that never
+  // moved, and the Next Up card pinned over the host's after-credits scene.
+  const skipNow = useCallback((a: AuraSkipWindow): void => {
+    if (partyFollowerRef.current) return;
+    const pending = skipSeekRef.current;
+    if (pending && handledIn([pending.w], a) && Date.now() - pending.at < SKIP_SEEK_HOLD_MAX_MS) return;
+    if (!handledIn(firedRef.current, a)) firedRef.current.push({ type: a.type, start: a.start, end: a.end });
+    if (performSkip(a, durationRef.current, timeRef.current, seekRef.current)) {
+      skipSeekRef.current = { w: { type: a.type, start: a.start, end: a.end }, at: Date.now() };
+      fireToast(`Skipped ${skipKindLabel(a.type)}`);
+      window.dispatchEvent(new CustomEvent("aura:skip-segment-used", {
+        detail: { kind: a.type, start: a.start, end: a.end },
+      }));
+    }
+    setNoticeTick((n) => n + 1);
+  }, []);
+  // The notice's handlers, stable for the memoized SkipPromptToast (this
+  // controller re-renders on every playhead tick; the notice must not). They
+  // act on the window the notice shows, read through a ref.
+  const shownWindowRef = useRef<AuraSkipWindow | null>(null);
+  const onNoticeSkip = useCallback(() => {
+    const w = shownWindowRef.current;
+    if (w) skipNow(w);
+  }, [skipNow]);
+  const onNoticeDismiss = useCallback(() => {
+    const w = shownWindowRef.current;
+    if (!w) return;
+    dismissedRef.current = {
+      w: { type: w.type, start: w.start, end: w.end },
+      reshow: !controlsVisibleRef.current,
+    };
+    setNoticeTick((n) => n + 1);
+  }, []);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (!bindingMatches(skipKey, e)) return;
@@ -5365,18 +5663,13 @@ function SkipController({
       e.stopPropagation();
       // Held down: one skip, not one per auto-repeat.
       if (e.repeat) return;
-      mark(firedRef.current, a);
-      // Refs, not captured values: this handler outlives the render it was
-      // installed in.
-      if (performSkip(a, durationRef.current, timeRef.current, seekRef.current)) {
-        fireToast(`Skipped ${skipKindLabel(a.type)}`);
-      }
+      skipNow(a);
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [skipKey]);
+  }, [skipKey, skipNow]);
 
-  // After 10 s in the same prompt window, fade the toast out — but
+  // After 10 s in the same prompt window, fade the notice out, but
   // unhide it again whenever the player chrome reappears. The skip key
   // above is bound to `active`, not the toast's visibility,
   // so the skip still works while the prompt is hidden. A Risky ending's
@@ -5396,21 +5689,50 @@ function SkipController({
   const matchStatus = ready && matchRows.length > 0
     ? <SkipMatchStatus rows={matchRows} isFullscreen={isFullscreen} visible={controlsVisible} />
     : null;
-  if (!active || !promptMode) return matchStatus;
-  // Suppress the toast after firing: a handled window (or its refinement) is
-  // the cleanest way to know "user already accepted, hide the prompt".
-  if (handledIn(firedRef.current, active)) return matchStatus;
-  const withControls = skipKindGroup(active.type) === "ed"
+  if (!active) { shownWindowRef.current = null; return matchStatus; }
+  const handled = handledIn(firedRef.current, active);
+  // An auto window the effect above has not reached yet (it fires in this
+  // commit): the seek, not a notice, answers it.
+  if (!promptMode && !handled) { shownWindowRef.current = null; return matchStatus; }
+  // A skip's seek still landing: held until the playhead leaves this window
+  // (the effect above clears it then), bounded by SKIP_SEEK_HOLD_MAX_MS.
+  const pending = skipSeekRef.current;
+  if (pending && handledIn([pending.w], active) && Date.now() - pending.at < SKIP_SEEK_HOLD_MAX_MS) {
+    shownWindowRef.current = null;
+    return matchStatus;
+  }
+  // Nothing left to seek to (a window that runs to the end, entered inside the
+  // end-of-stream margin): no button. A window already skipped is offered
+  // again only for its button, so it then has nothing to show.
+  const canSkip = skipSeekTarget(active, duration) > time;
+  if (handled && !canSkip) { shownWindowRef.current = null; return matchStatus; }
+  const dismissed = dismissedRef.current && handledIn([dismissedRef.current.w], active)
+    ? dismissedRef.current : null;
+  const riskyEnding = skipKindGroup(active.type) === "ed"
     && skipConfidenceInfo(active)?.level === "risky";
-  const visible = withControls ? controlsVisible : !autoHidden || controlsVisible;
+  // Shown only with the player controls, never popping up on its own:
+  //   - a window skipped once (auto or by hand) that the playhead is back
+  //     inside (the skip the control bar's pill used to offer);
+  //   - a window whose notice was closed, once the controls have hidden since;
+  //   - a Risky ending's prompt (nextUpGate rule 5).
+  const withControls = handled || dismissed != null || riskyEnding;
+  const visible = dismissed && !dismissed.reshow ? false
+    : withControls ? controlsVisible : !autoHidden || controlsVisible;
+  // The slot stays reserved while hidden ONLY for a Risky ending's own prompt,
+  // whose Next Up card is hidden with it: a skipped or closed window's card
+  // can be up on its own (a pinned card, a card raised by a trusted ending),
+  // and a reserved slot left an empty gap above it.
+  const reserveSlot = riskyEnding && !handled && (!dismissed || dismissed.reshow);
   // A Risky window's note already says what could go wrong; the held line
-  // then only says why it asked instead of skipping.
-  const held = demoted
+  // then only says why it asked instead of skipping. Not on a window offered
+  // again: it did not ask, it was skipped.
+  const held = handled ? null : demoted
     ? { line: "you are already past the halfway point" }
     : skipModes ? skipHeldReason(active, skipModes) : null;
   const heldLine = held && !demoted && skipConfidenceInfo(active)?.level === "risky"
     ? "Risky segments always ask first"
     : held?.line ?? null;
+  shownWindowRef.current = active;
   return (
     <SkipPromptToast
       window={active}
@@ -5418,57 +5740,11 @@ function SkipController({
       visible={visible}
       heldLine={heldLine}
       skipKey={skipKey}
-      withControls={withControls}
+      reserveSlot={reserveSlot}
       matchRows={matchRows}
+      onSkip={offersSkip && canSkip ? onNoticeSkip : null}
+      skipDisabled={partyFollower}
+      onDismiss={onNoticeDismiss}
     />
   );
-}
-
-function SkipWindowButton({
-  time, duration, seekAbsolute,
-}: {
-  time: number;
-  duration: number;
-  seekAbsolute: (t: number) => void;
-}) {
-  const windows = useSkipWindows();
-  const active = windows.find((w) => time >= w.start && time < w.end);
-
-  // Inside an active window → the "Skip OP/ED/Recap" jump button.
-  if (active) {
-    const labelByKind: Record<string, string> = {
-      op:    "Skip OP",
-      ed:    "Skip ED",
-      recap: "Skip Recap",
-      "mixed-op": "Skip OP",
-      "mixed-ed": "Skip ED",
-      // A next-episode preview: prompt-only by construction (skipWindows.ts),
-      // so this pill is the explicit press that is the only way past one.
-      preview: "Skip Preview",
-    };
-    const label = labelByKind[active.type] ?? "Skip";
-    // Don't offer a control that cannot act: inside the end-of-stream margin
-    // of a window that runs to EOF there is nothing left to seek to, and an
-    // enabled-looking pill that does nothing on click is worse than no pill.
-    const target = skipSeekTarget(active, duration);
-    if (!(target > time)) return null;
-    return (
-      <button
-        type="button"
-        onClick={() => seekAbsolute(target)}
-        className="aura-glass-flat is-primary aura-glass-press ml-3 px-3 py-1 rounded-full
-                   text-[12px] font-semibold tracking-wide"
-        title={(() => {
-          const conf = skipConfidenceInfo(active);
-          return `${label} (${Math.round(active.end - time)} s remaining)`
-            + (conf ? `
-${conf.label}: ${conf.note}` : "");
-        })()}
-      >
-        {label}
-      </button>
-    );
-  }
-
-  return null;
 }

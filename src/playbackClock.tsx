@@ -11,7 +11,7 @@
 // card's notes, and App's per-tick logic, which runs as a subscription
 // (`usePlaybackClock`) and only sets state when its answer changes.
 //
-// The one writer is usePlayback (App.tsx): every owned `playback-update` tick,
+// The one writer is usePlayback (src/app/usePlayback.ts): every owned `playback-update` tick,
 // and 0 on a fresh load. Nothing else writes it.
 
 import { useEffect, useSyncExternalStore } from "react";

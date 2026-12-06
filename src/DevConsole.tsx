@@ -4,6 +4,8 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
+import { DEV_NOTIF_MAX_COUNT, DEV_NOTIF_PREFIX, buildDevNotification, notifySendRemaining, parseNotifySendArgs } from "./devNotifications";
+import { argGhost } from "./devConsoleHints";
 
 // ---------------------------------------------------------------------------
 // DevConsole — F12-toggled terminal-style log viewer.
@@ -225,8 +227,38 @@ interface DevCommand {
   usage: string;
   /** One-line description shown in autocomplete. */
   description: string;
+  /** The inline placeholders still open for the arguments typed so far
+   *  (devConsoleHints.ts), for a command whose arguments are not purely
+   *  positional; without it every usage token after the name is one argument. */
+  remaining?: (args: string[]) => string[] | null;
   /** Implementation. `args` is the raw string after the command name (may be ""). */
   run: (args: string, ctx: CommandContext) => void | Promise<void>;
+}
+
+/** A spaced `notifysend` run in progress (one at a time; a new run, `notifysend
+ *  stop` and `notifysend clear` end it). Module-level so it outlives the console
+ *  closing: the user closes F12 to watch the pop-ups. */
+interface NotifySendRun { timer: number; sent: number; count: number }
+let notifySendRun: NotifySendRun | null = null;
+let notifySendSeq = 0;
+
+/** Stop the spaced run, if any. Returns how many it had left to send, or null with no run. */
+function stopNotifySendRun(): number | null {
+  const run = notifySendRun;
+  if (!run) return null;
+  notifySendRun = null;
+  window.clearTimeout(run.timer);
+  return run.count - run.sent;
+}
+
+// A hot reload of this module must not orphan a spaced run: its timer would
+// keep sending, out of reach of the new module's `notifysend stop`.
+if (import.meta.hot) import.meta.hot.dispose(() => { stopNotifySendRun(); });
+
+/** A run id unique within this page load and across reloads (time plus a counter). */
+function nextNotifySendRunId(): string {
+  notifySendSeq += 1;
+  return `${Date.now().toString(36)}${notifySendSeq.toString(36)}`;
 }
 
 const COMMANDS: DevCommand[] = [
@@ -236,7 +268,8 @@ const COMMANDS: DevCommand[] = [
     description: "List every DevConsole command",
     run: (_args, ctx) => {
       const lines = ["Aura DevConsole commands:"];
-      for (const c of COMMANDS) lines.push(`  ${c.usage.padEnd(28)} ${c.description}`);
+      const w = Math.max(...COMMANDS.map((c) => c.usage.length));
+      for (const c of COMMANDS) lines.push(`  ${c.usage.padEnd(w)}  ${c.description}`);
       ctx.push({ ts: Date.now(), level: "info", source: "console", message: lines.join("\n") });
     },
   },
@@ -366,7 +399,9 @@ const COMMANDS: DevCommand[] = [
     usage: "version",
     description: "Print the Aura build version",
     run: (_args, ctx) => {
-      const v = (import.meta.env.VITE_APP_VERSION as string | undefined) ?? "(unknown)";
+      const base = (import.meta.env.VITE_APP_VERSION as string | undefined) ?? "(unknown)";
+      const tag = import.meta.env.VITE_APP_BUILD_TAG;
+      const v = tag ? `${base}-${tag}` : base;
       ctx.push({ ts: Date.now(), level: "info", source: "console", message: `Aura ${v}` });
     },
   },
@@ -417,27 +452,27 @@ const COMMANDS: DevCommand[] = [
     },
   },
   {
-    name: "notifytest",
-    usage: "notifytest <imdb_id>",
-    description: "Force a notifications-system test for one library series. Clears Aura's local 'seen episodes' record for the id, fetches the fresh cloud release signal, and triggers a library refresh — the scanner should then see cloud's last_aired as newer than its local state and fire a notification. Per release-search-spec § notification-test guide.",
+    name: "releasescan",
+    usage: "releasescan <imdb_id>",
+    description: "Test the release scanner for one library series: clears Aura's local 'seen episodes' record for the id, fetches the fresh cloud release signal and triggers a library refresh, so the scanner should see the cloud's last_aired as newer than its local state and fire a real notification. (To see the bell and pop-up without the scanner, use notifysend.)",
     run: async (args, ctx) => {
       const imdbId = args.trim();
       if (!imdbId) {
         ctx.push({
           ts: Date.now(), level: "warn", source: "console",
-          message: "Usage: notifytest <imdb_id>  (e.g. notifytest tt22248376)",
+          message: "Usage: releasescan <imdb_id>  (e.g. releasescan tt22248376)",
         });
         return;
       }
       if (!imdbId.startsWith("tt")) {
         ctx.push({
           ts: Date.now(), level: "warn", source: "console",
-          message: `notifytest: id ${imdbId} doesn't look like an IMDb id (expected tt-prefix)`,
+          message: `releasescan: id ${imdbId} doesn't look like an IMDb id (expected tt-prefix)`,
         });
         return;
       }
       const SCANNER_STATE_KEY = "aura:notifications:scanner-state";
-      // Step 1 — seed the scanner state so the next scan takes the
+      // Step 1: seed the scanner state so the next scan takes the
       // *diff* branch (not the cold-install first-scan branch which
       // silently seeds without firing). Specifically:
       //   • lastChecked = 1   → > 0, so isFirstScan = false
@@ -466,17 +501,17 @@ const COMMANDS: DevCommand[] = [
       } catch (e) {
         ctx.push({
           ts: Date.now(), level: "warn", source: "console",
-          message: `notifytest: failed to seed scanner state — ${String(e)}`,
+          message: `releasescan: failed to seed scanner state: ${String(e)}`,
         });
       }
       ctx.push({
         ts: Date.now(), level: "info", source: "console",
         message: seeded
-          ? `notifytest: seeded scanner state for ${imdbId} (diff branch armed; librarySaysSeen still applies)`
-          : `notifytest: could not seed scanner state for ${imdbId}`,
+          ? `releasescan: seeded scanner state for ${imdbId} (diff branch armed; librarySaysSeen still applies)`
+          : `releasescan: could not seed scanner state for ${imdbId}`,
       });
 
-      // Step 2 — fetch the cloud release signal so we can log what
+      // Step 2: fetch the cloud release signal so we can log what
       // cloud thinks the latest episode is. This also seeds the
       // release-signal store so any consumer that reads from it sees
       // fresh data immediately.
@@ -486,7 +521,7 @@ const COMMANDS: DevCommand[] = [
         if (!signal) {
           ctx.push({
             ts: Date.now(), level: "warn", source: "console",
-            message: `notifytest: cloud has no signal for ${imdbId} (queued or not yet polled — try nudging via library refresh first)`,
+            message: `releasescan: cloud has no signal for ${imdbId} (queued or not yet polled: try nudging via library refresh first)`,
           });
         } else {
           const la = signal.last_aired;
@@ -494,7 +529,7 @@ const COMMANDS: DevCommand[] = [
           ctx.push({
             ts: Date.now(), level: "info", source: "console",
             message:
-              `notifytest cloud(${imdbId}): ` +
+              `releasescan cloud(${imdbId}): ` +
               `last_aired=${la ? `${la.id} aired ${la.aired_at}` : "(none)"} ` +
               `next_aired=${na ? `${na.id} aired ${na.aired_at}` : "(none)"} ` +
               `polled_at=${signal.polled_at} ` +
@@ -504,15 +539,15 @@ const COMMANDS: DevCommand[] = [
       } catch (e) {
         ctx.push({
           ts: Date.now(), level: "error", source: "console",
-          message: `notifytest: cloud fetch failed — ${String(e)}`,
+          message: `releasescan: cloud fetch failed: ${String(e)}`,
         });
       }
 
-      // Step 3 — kick the library refresh. App.tsx listens for
+      // Step 3: kick the library refresh. App.tsx listens for
       // aura:library-changed → loadLibrary → reconcileLibraryReleaseSignals.
       // The reconcile only calls `bump()` when a signal mutates, so
       // for byte-identical data the scanner's [version] effect would
-      // never re-fire — making notifytest silently inert. We fire the
+      // never re-fire: making releasescan silently inert. We fire the
       // dedicated force-scan event after a short delay so the scanner
       // runs after the library reload has settled.
       window.dispatchEvent(new CustomEvent("aura:library-changed"));
@@ -522,76 +557,124 @@ const COMMANDS: DevCommand[] = [
       }, 1500);
       ctx.push({
         ts: Date.now(), level: "info", source: "console",
-        message: "notifytest: fired aura:library-changed + force-scan — watch for a notification in the bell within ~10s.",
+        message: "releasescan: fired aura:library-changed + force-scan: watch for a notification in the bell within ~10s.",
       });
       ctx.push({
         ts: Date.now(), level: "info", source: "console",
         message:
           "If nothing fires: (a) confirm the title is in your library AND tt-prefixed (cloud is imdb-keyed), " +
           "(b) confirm `releaseSearchEnabled` is on in Settings → Cloud Sync, " +
-          "(c) librarySaysSeen suppresses the fire when your library `state.video_id` is at/past the cloud's last_aired episode — " +
+          "(c) librarySaysSeen suppresses the fire when your library `state.video_id` is at/past the cloud's last_aired episode: " +
           "for an end-to-end test, pick an id whose latest cloud episode is AHEAD of where you've watched, " +
-          "or temporarily mark the show as unwatched. Watch DevConsole for `[notif-scan]` lines — they'll show which gate the signal hits. " +
-          "If the cloud signal is empty for the id, run `notifyforce <imdb_id>` instead to bypass the scanner entirely and validate the bell/popup pipeline.",
+          "or temporarily mark the show as unwatched. Watch DevConsole for `[notif-scan]` lines: they'll show which gate the signal hits. " +
+          "If the cloud signal is empty for the id, run `notifysend <imdb_id>` instead to bypass the scanner entirely and validate the bell/popup pipeline.",
       });
     },
   },
   {
-    name: "notifyforce",
-    usage: "notifyforce <imdb_id>",
-    description: "Bypass the scanner + cloud entirely and synthesize a notification directly through addNotification. Validates the bell + popup + persistence pipeline end-to-end when the cloud signal is empty for a real id, or when you just want to see the UI fire on demand. The id must be a library item so we can resolve its name and media_type for the notification title.",
+    name: "notifysend",
+    usage: "notifysend <count> [ms] [kind]",
+    description: `Test notifications, kept on this device (never synced). <count> (1-${DEV_NOTIF_MAX_COUNT}): with no [ms] they arrive at once and merge into one pop-up, with [ms] one every ms; kind: notice (default), success, warning, error, episode, release. \`notifysend <tt id>\` sends one for that library title, shaped like the release scanner's. \`notifysend stop\` ends a spaced run, \`notifysend clear\` removes every test notification`,
+    remaining: notifySendRemaining,
     run: async (args, ctx) => {
-      const imdbId = args.trim();
-      if (!imdbId) {
+      const parsed = parseNotifySendArgs(args);
+      if (!parsed.ok) {
+        ctx.push({ ts: Date.now(), level: "warn", source: "console", message: parsed.error });
+        return;
+      }
+      if (parsed.action === "stop") {
+        const left = stopNotifySendRun();
         ctx.push({
-          ts: Date.now(), level: "warn", source: "console",
-          message: "Usage: notifyforce <imdb_id>  (e.g. notifytest tt22248376)",
+          ts: Date.now(), level: "info", source: "console",
+          message: left === null ? "notifysend: no run in progress" : `notifysend: stopped, ${left} not sent`,
         });
         return;
       }
-      const { invoke } = await import("@tauri-apps/api/core");
-      // Pull the library so the synthesized notification can carry the
-      // real series/movie name + media_type. Falling back to the bare
-      // id would still surface SOMETHING, but the bell entry would read
-      // "tt12345678 — now available" instead of the actual title.
-      let item: { id: string; name: string; media_type: string } | null = null;
-      try {
-        const library = await invoke<Array<{ id: string; name: string; media_type: string; removed?: boolean }>>("library_get");
-        item = library.find((it) => it.id === imdbId && !it.removed) ?? null;
-      } catch {
-        // Network/IPC failure — fall through to bare-id mode below.
-      }
-      if (!item) {
+      if (parsed.action === "clear") {
+        const left = stopNotifySendRun();
+        let removed: number | null = null;
+        window.dispatchEvent(new CustomEvent("aura:notify-dev-clear", {
+          detail: { reply: (n: number) => { removed = n; } },
+        }));
+        const r = removed as number | null;
         ctx.push({
-          ts: Date.now(), level: "warn", source: "console",
+          ts: Date.now(), level: "info", source: "console",
           message:
-            `notifyforce: ${imdbId} isn't in your library. Synthesizing a generic notification anyway ` +
-            `— add the title to library first if you want a click-through to DetailView.`,
+            (r === null ? "notifysend: the bell is not mounted, nothing removed" : `notifysend: removed ${r} test notification${r === 1 ? "" : "s"}`) +
+            (left !== null ? ` (stopped a run, ${left} not sent)` : ""),
         });
+        return;
       }
-      const mediaType = (item?.media_type ?? "series").toLowerCase();
-      const isMovie = mediaType === "movie";
-      // Same shape as the scanner: the name as the title, the news on the
-      // second line.
-      const title = item ? item.name : `${imdbId} (notifyforce test)`;
-      const subtitle = item
-        ? (isMovie ? "Now available" : "TEST EPISODE")
-        : "Synthesized by notifyforce: bell/popup pipeline test";
-      const eventDetail = {
-        id: `notifyforce:${imdbId}:${Date.now()}`,
-        kind: (isMovie ? "release" : "episode") as "release" | "episode",
-        title,
-        subtitle,
-        data: {
-          metaId:    imdbId,
-          mediaType: item?.media_type ?? "series",
-          synthetic: true,
-        },
+      if (parsed.action === "title") {
+        const imdbId = parsed.imdbId;
+        // The library gives the notification the title's real name and
+        // media type (and so a click-through to its Detail page); with no
+        // library entry it still fires, under the bare id.
+        let item: { id: string; name: string; media_type: string } | null = null;
+        try {
+          const library = await invoke<Array<{ id: string; name: string; media_type: string; removed?: boolean }>>("library_get");
+          item = library.find((it) => it.id === imdbId && !it.removed) ?? null;
+        } catch {
+          // IPC failure: fall through to the bare id.
+        }
+        if (!item) {
+          ctx.push({
+            ts: Date.now(), level: "warn", source: "console",
+            message: `notifysend: ${imdbId} isn't in your library; sending a generic one under the bare id (add the title first for a click-through).`,
+          });
+        }
+        const mediaType = (item?.media_type ?? "series").toLowerCase();
+        const isMovie = mediaType === "movie";
+        const detail = {
+          // Under DEV_NOTIF_PREFIX: kept on this device (sync.ts never
+          // pushes it) and removed by `notifysend clear`.
+          id: `${DEV_NOTIF_PREFIX}title:${imdbId}:${Date.now()}`,
+          kind: (isMovie ? "release" : "episode") as "release" | "episode",
+          // Same shape as the scanner's: the name as the title, the news below.
+          title: item ? item.name : `${imdbId} (test)`,
+          subtitle: item ? (isMovie ? "Now available" : "TEST EPISODE") : "Sent by the DevConsole (notifysend)",
+          data: { metaId: imdbId, mediaType: item?.media_type ?? "series", synthetic: true, devTest: true },
+        };
+        window.dispatchEvent(new CustomEvent("aura:notify-force", { detail }));
+        ctx.push({
+          ts: Date.now(), level: "info", source: "console",
+          message: `notifysend: sent one for ${imdbId} (${detail.kind}, "${detail.title}").`,
+        });
+        return;
+      }
+      const replaced = stopNotifySendRun();
+      const { count, intervalMs, kind } = parsed.plan;
+      const runId = nextNotifySendRunId();
+      const send = (i: number) => {
+        window.dispatchEvent(new CustomEvent("aura:notify-force", {
+          detail: buildDevNotification(runId, i, count, kind),
+        }));
       };
-      window.dispatchEvent(new CustomEvent("aura:notify-force", { detail: eventDetail }));
+      if (replaced !== null) {
+        ctx.push({ ts: Date.now(), level: "info", source: "console", message: `notifysend: stopped the previous run (${replaced} not sent)` });
+      }
+      if (intervalMs === 0) {
+        for (let i = 0; i < count; i++) send(i);
+      } else {
+        send(0);
+        if (count > 1) {
+          const run: NotifySendRun = { timer: 0, sent: 1, count };
+          const step = () => {
+            if (notifySendRun !== run) return;
+            send(run.sent);
+            run.sent += 1;
+            if (run.sent >= run.count) { notifySendRun = null; return; }
+            run.timer = window.setTimeout(step, intervalMs);
+          };
+          run.timer = window.setTimeout(step, intervalMs);
+          notifySendRun = run;
+        }
+      }
       ctx.push({
         ts: Date.now(), level: "info", source: "console",
-        message: `notifyforce: dispatched aura:notify-force for ${imdbId} (kind=${eventDetail.kind}, title="${title}"). Bell should glow + popup should surface within a second.`,
+        message:
+          `notifysend: ${intervalMs === 0 ? `sent ${count}` : `sending ${count}, one every ${intervalMs} ms`} (${kind}). ` +
+          "Pop-ups show while the left rail is visible and the window is shown (not in playback, on a Detail page or under a modal dialog); otherwise they wait and merge, and the bell count still rises.",
       });
     },
   },
@@ -956,6 +1039,17 @@ function DevConsole() {
   // the selection cursor each time the dropdown shape changes so a fresh
   // dropdown opens on the first row instead of an out-of-range index.
   const { suggestions, insideArgs } = useMemo(() => resolveSuggestions(input), [input]);
+  // The arguments still to come, drawn dimmed right after the typed text
+  // ("notifysend 4 [ms] [kind]"); each goes as its argument is started.
+  const ghost = useMemo(() => argGhost(input, COMMANDS), [input]);
+  const ghostRef = useRef<HTMLDivElement | null>(null);
+  // Keep the hint under the text when a long line scrolls the input.
+  const syncGhostScroll = useCallback(() => {
+    const g = ghostRef.current;
+    const i = inputRef.current;
+    if (g && i) g.scrollLeft = i.scrollLeft;
+  }, []);
+  useLayoutEffect(syncGhostScroll, [input, ghost, syncGhostScroll]);
   useEffect(() => { setSuggestionIdx(0); }, [input]);
 
   const acceptSuggestion = useCallback((cmd: DevCommand) => {
@@ -1376,19 +1470,37 @@ function DevConsole() {
         ) : (
           <div className="flex items-center gap-2 px-4 py-2 bg-black/30">
             <span aria-hidden className="text-ln-accent text-[13px] font-mono leading-none">›</span>
-            <input
-              ref={inputRef}
-              value={input}
-              onChange={(e) => { setInput(e.target.value); setHistoryCursor(null); }}
-              onKeyDown={onPromptKey}
-              placeholder="type a command, e.g. `help`, `throw`, or `panic`"
-              spellCheck={false}
-              autoComplete="off"
-              autoCorrect="off"
-              autoCapitalize="off"
-              className="flex-1 bg-transparent border-0 outline-none
-                         text-[12px] font-mono text-white/90 placeholder:text-white/30"
-            />
+            <div className="relative flex-1 min-w-0 flex items-center">
+              {ghost && (
+                // The typed text again, invisible, so the hint starts
+                // exactly where the text ends (same font, no padding on
+                // either; whitespace-pre keeps every typed space).
+                <div
+                  ref={ghostRef}
+                  aria-hidden
+                  className="pointer-events-none absolute inset-0 flex items-center overflow-hidden
+                             whitespace-pre text-[12px] font-mono select-none"
+                >
+                  <span className="invisible">{input}</span>
+                  <span className="text-white/30">{ghost}</span>
+                </div>
+              )}
+              <input
+                ref={inputRef}
+                value={input}
+                onChange={(e) => { setInput(e.target.value); setHistoryCursor(null); }}
+                onKeyDown={onPromptKey}
+                onScroll={syncGhostScroll}
+                placeholder="type a command, e.g. `help`, `throw`, or `panic`"
+                aria-description={ghost ? `Arguments: ${ghost.trim()}` : undefined}
+                spellCheck={false}
+                autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="off"
+                className="relative w-full bg-transparent border-0 outline-none
+                           text-[12px] font-mono text-white/90 placeholder:text-white/30"
+              />
+            </div>
             {historyRef.current.length > 0 && (
               <span className="text-[10px] text-white/30 tabular-nums select-none">
                 ↑ history ({historyRef.current.length})

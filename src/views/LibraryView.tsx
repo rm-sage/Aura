@@ -779,7 +779,7 @@ function LibraryViewBody({ library, session, onSelectMeta, onRemoveItem, onAutoR
                 : "No items match this filter."}
             />
           ) : (
-            <div ref={gridWrapperRef} style={{ position: "relative", height: win.totalHeight }}>
+            <div ref={gridWrapperRef} className="aura-window-spacer" style={{ position: "relative", height: win.totalHeight }}>
               <div
                 ref={gridRef}
                 className="grid gap-5 aura-lib-grid"

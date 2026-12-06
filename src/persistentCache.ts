@@ -51,8 +51,8 @@ interface Options {
 }
 
 /** Every live cache by storage key, so Settings > Storage can clear one without
- *  importing the module that owns it (App.tsx and DetailView.tsx hold theirs
- *  privately). A cache whose module has not loaded has no mirror to clear. */
+ *  importing the module that owns it (src/app/skipChain.ts and DetailView.tsx
+ *  hold theirs privately). A cache whose module has not loaded has no mirror to clear. */
 const liveCaches = new Map<string, PersistentCache<unknown>>();
 
 /** Clear through the live cache, since a bare removeItem is written back,

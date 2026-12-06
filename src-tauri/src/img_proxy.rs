@@ -106,6 +106,33 @@ fn cache_dir() -> Option<&'static Path> {
     CACHE_DIR.get().and_then(|o| o.as_deref())
 }
 
+/// The disk cache's directory and total size (Settings > Storage).
+pub(crate) fn storage_usage() -> (String, u64) {
+    let Some(dir) = cache_dir() else { return (String::new(), 0) };
+    let bytes = std::fs::read_dir(dir)
+        .map(|rd| rd.flatten().filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum())
+        .unwrap_or(0);
+    (dir.display().to_string(), bytes)
+}
+
+/// Delete every cached image (Settings > Storage). A file being written now
+/// lands after the sweep and is simply kept; the next request rebuilds the
+/// rest from source.
+pub(crate) fn storage_clear() -> Result<(), String> {
+    let Some(dir) = cache_dir() else { return Ok(()) };
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("read failed: {e}")),
+    };
+    for e in rd.flatten() {
+        if e.metadata().map(|m| m.is_file()).unwrap_or(false) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    Ok(())
+}
+
 fn job_sem() -> &'static Semaphore {
     JOB_SEM.get_or_init(|| {
         let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);

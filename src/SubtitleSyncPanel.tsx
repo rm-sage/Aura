@@ -691,6 +691,9 @@ function SubtitleSyncPanel({
         // webview, so a blur or a Liquid lens would sample nothing).
         className="aura-glass-player rounded-2xl w-full max-w-[34rem]
                    pointer-events-auto flex flex-col max-h-[70vh] overflow-hidden"
+        // A stable hook for scripts/screenshots (its contents change with the
+        // cue load state).
+        data-subtitle-sync-panel=""
       >
         {/* Header. The title row of the player menus (playerMenu.tsx): a 14 px
             title at full white, so this panel reads as a continuation of the

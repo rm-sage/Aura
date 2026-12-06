@@ -45,8 +45,8 @@
 //! callback. Unknown / expired / replayed nonces are refused and logged.
 //!
 //! On success the handler re-emits the callback through the *existing*
-//! `deep-link` event channel as `aura://oauth/<service>?…`, so App.tsx's
-//! established handler persists the token via `set_scrobble_auth_token`
+//! `deep-link` event channel as `aura://oauth/<service>?…`, so the frontend's
+//! established handler (src/app/useDeepLinkRouting.ts) persists the token via `set_scrobble_auth_token`
 //! along exactly the code path the OS scheme handler would have taken. No
 //! second persistence path to keep in sync.
 //!
@@ -264,7 +264,7 @@ pub async fn handle(Query(params): Query<HashMap<String, String>>) -> Response {
             .into_response();
     }
 
-    // Only the four params App.tsx reads are forwarded: `nonce` deliberately
+    // Only the four params the deep-link handler reads are forwarded: `nonce` deliberately
     // is not, so it never lands in a log line or the frontend's URL parsing.
     let pairs: Vec<(&str, &str)> = ["token", "refresh", "expires", "user"]
         .into_iter()
@@ -273,7 +273,8 @@ pub async fn handle(Query(params): Query<HashMap<String, String>>) -> Response {
     deliver(&service, &pairs)
 }
 
-/// Rebuild the deep-link URL App.tsx already knows how to parse from
+/// Rebuild the deep-link URL src/app/useDeepLinkRouting.ts already knows
+/// how to parse from
 /// `pairs` (empty values dropped), emit it on the `deep-link` channel, pull
 /// Aura to the front, and answer the browser with the "connected" page. The
 /// one exit both loopback routes share, so a token only ever reaches the
@@ -377,7 +378,8 @@ fn deliver(service: &str, pairs: &[(&str, &str)]) -> Response {
 /// public PKCE client), the display name is read best-effort, and the pair
 /// leaves through `deliver` as
 /// `aura://oauth/simkl?token=&refresh=&expires=&user=`, with `expires` in
-/// absolute unix seconds as App.tsx and `set_scrobble_auth_token` expect.
+/// absolute unix seconds as the deep-link handler and
+/// `set_scrobble_auth_token` expect.
 pub async fn handle_simkl(Query(params): Query<HashMap<String, String>>) -> Response {
     let state = params.get("state").map(String::as_str).unwrap_or_default();
     let verifier = match consume_nonce(state) {

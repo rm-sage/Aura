@@ -116,6 +116,12 @@ export default function Changelog({
                     Installed
                   </span>
                 )}
+                {r.preview && (
+                  <span className="px-1.5 py-px rounded text-[9px] font-bold uppercase tracking-wider
+                                   bg-amber-400/15 text-amber-200 border border-amber-300/30">
+                    Local preview
+                  </span>
+                )}
                 {formatReleaseDate(r.date) && (
                   <span className="text-white/35 text-[11px] font-mono ml-auto">{formatReleaseDate(r.date)}</span>
                 )}

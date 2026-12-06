@@ -108,6 +108,203 @@ function streamCacheGet(key: string): StreamFetchResult | null {
 function streamCacheDelete(key: string): void {
   streamCache.delete(key);
 }
+
+// Library / Queue toggles: hold the "Remove from ..." swap off after a press
+// (styles/swap-label.css). The press leaves the button hovered (and, from
+// the keyboard, :focus-visible), so without a hold an add flipped it straight
+// into the rose remove state: "In Library" / "In Queue" never showed and a
+// second press removed the title. The hover hold ends when the pointer
+// leaves (not a touch pointer: a tap's leave comes before its click, and the
+// tap's sticky :hover would show the remove label) or on blur, but a blur
+// keeps it while a mouse or pen still rests on the button (Alt+Tab, a toast
+// taking focus: the pointer never left, so no fresh hover). The focus hold
+// ends on blur or a fresh focus, so a mouse-focused button never grows into
+// the remove label on a later keypress. Plain DOM attributes React does not
+// own, so a re-render keeps them. The hover hold is set only for a pointer
+// press (detail > 0) or a keyboard press on a button the pointer is over: a
+// keyboard press with the pointer elsewhere would otherwise keep it until a
+// leave, so the next real hover showed "In Library" while a click removed it.
+// A press also holds every OTHER toggle in the row (`data-swap-hold="row"`):
+// the pressed button's label changes with no width transition, the centred
+// row re-centres at once and Chromium's layout-driven hover re-test can put a
+// still pointer on a neighbour, which must not grow into "Remove from ..."
+// with no fresh hover. That hold ends on the neighbour's first real
+// pointermove (a layout-driven hover update sends none) or its leave.
+// Every click after the first of a multi-click (detail >= 2) on any button in
+// the row is dropped (isMultiClick): a double-click is one intent, and its
+// second click either landed on the same button (the label narrows evenly on
+// both sides, so its centre stays put) and undid the add, or landed on
+// whatever the re-centre put under the pointer. A single click or tap is never
+// dropped, however soon it follows a press, and a keyboard click (detail 0)
+// never is.
+const swapLastPointer = new WeakMap<Element, string>();
+function holdSwapLabel(e: { currentTarget: Element; detail: number }): void {
+  const el = e.currentTarget;
+  if (e.detail > 0 || el.matches(":hover")) el.setAttribute("data-swap-hold", "");
+  else el.removeAttribute("data-swap-hold");
+  el.setAttribute("data-swap-focus-hold", "");
+  const row = el.parentElement;
+  if (row) holdRowToggles(row, el);
+}
+// The row hold on every toggle in the action row but `except`. Also set with
+// no press, whenever the row changes width on its own (useActionRowHold): the
+// Watch Trailer button mounting once a slow meta detail lands, its label
+// turning into "Loading trailer..." and each "Setting up... N%" step, an
+// add or remove made elsewhere. Each re-centres the row under a still pointer.
+// The hold only stops a re-centre from OPENING a toggle that was not open; it
+// never closes one that already is: a toggle showing "Remove from ..." for a
+// real, fresh hover is left alone (each "Setting up... N%" step shrank it back
+// under the pointer, and the next pointermove grew it again: a flicker).
+// `wasHost` says whether a toggle was already a swap host before this change
+// (default: it is one now, right for a press, which runs before its commit);
+// one that only just became selected under a still pointer was not open.
+function holdRowToggles(
+  row: Element,
+  except?: Element,
+  wasHost: (t: Element) => boolean = (t) => t.classList.contains("aura-swap-host"),
+): void {
+  for (const t of Array.from(row.children)) {
+    if (t === except || !t.classList.contains("aura-detail-toggle")) continue;
+    // A toggle still under its own press hold keeps it (released on leave).
+    if (t.getAttribute("data-swap-hold") === "") continue;
+    // Open under a fresh hover: `:hover` here is still the last hit test's
+    // answer (Chromium re-tests hover after the re-centre, not before).
+    if (
+      !t.hasAttribute("data-swap-hold") &&
+      t.classList.contains("aura-swap-host") &&
+      wasHost(t) &&
+      t.matches(":hover")
+    ) continue;
+    t.setAttribute("data-swap-hold", "row");
+  }
+}
+// Holds the action row's toggles (holdRowToggles) when `widthKey`, a string
+// of everything that changes the row's width without a press, changes. Not
+// on the first render: only a change re-centres the row. A layout effect, so
+// the hold is on before the frame that shows the re-centred row. It runs
+// after every commit (no deps; the key is compared by hand) to record which
+// toggles are swap hosts, so a change can tell a toggle that was already open
+// from one that only just turned selected (a few class reads per commit).
+function useActionRowHold(widthKey: string) {
+  const rowRef = useRef<HTMLDivElement | null>(null);
+  const lastKey = useRef<string | null>(null);
+  const hosts = useRef<WeakSet<Element>>(new WeakSet());
+  useLayoutEffect(() => {
+    const prev = lastKey.current;
+    lastKey.current = widthKey;
+    const row = rowRef.current;
+    const wereHosts = hosts.current;
+    const nowHosts = new WeakSet<Element>();
+    if (row) {
+      for (const t of Array.from(row.children)) {
+        if (t.classList.contains("aura-swap-host")) nowHosts.add(t);
+      }
+    }
+    hosts.current = nowHosts;
+    if (prev === null || prev === widthKey || !row) return;
+    holdRowToggles(row, undefined, (t) => wereHosts.has(t));
+  });
+  return rowRef;
+}
+// The FlyUp toast origin for a Library / Queue press. A keyboard click
+// (Enter / Space, detail 0) has clientX = clientY = 0, which flew the toast
+// from the window's top-left corner: use the button's own top centre then.
+function toggleOrigin(e: {
+  detail: number;
+  clientX: number;
+  clientY: number;
+  currentTarget: Element;
+}): { x: number; y: number } {
+  if (e.detail > 0) return { x: e.clientX, y: e.clientY };
+  const r = e.currentTarget.getBoundingClientRect();
+  return { x: r.left + r.width / 2, y: r.top };
+}
+// Holding Enter on a focused toggle fires a click on every key auto-repeat
+// (each with detail 0, so isMultiClick lets it through): add, remove, add...
+// about 30 times a second, each a library write and a toast. Cancelling the
+// repeated keydown cancels its keypress, and with it the click; the first
+// keydown still activates. Space activates on keyup, which never repeats.
+function blockKeyRepeatClick(e: { repeat: boolean; key: string; preventDefault: () => void }): void {
+  if (e.repeat && e.key === "Enter") e.preventDefault();
+}
+function isMultiClick(e: { detail: number }): boolean {
+  return e.detail >= 2;
+}
+function noteSwapPointer(e: { currentTarget: Element; pointerType: string }): void {
+  swapLastPointer.set(e.currentTarget, e.pointerType);
+}
+function releaseSwapRowHold(e: { currentTarget: Element; pointerType: string }): void {
+  swapLastPointer.set(e.currentTarget, e.pointerType);
+  if (e.currentTarget.getAttribute("data-swap-hold") === "row") {
+    e.currentTarget.removeAttribute("data-swap-hold");
+  }
+}
+// A selected toggle that hover had opened shrinks back when the pointer leaves
+// it, and that re-centres the row too: leaving an open "In Library" into the
+// gap slides "In Queue" about 35 px toward the resting pointer, and Chromium's
+// layout-driven hover re-test opened it into "Remove from Queue" with no fresh
+// hover. So that leave holds the row's other toggles like a press does. "Open"
+// is read from the hold attributes and the class, never `:hover`, which may
+// already be false while pointerleave is dispatched; a toggle still open
+// through keyboard focus (swap-label.css) does not shrink, so it holds nothing.
+function releaseSwapHover(e: { currentTarget: Element; pointerType: string }): void {
+  if (e.pointerType === "touch") return;
+  const el = e.currentTarget;
+  const row = el.parentElement;
+  if (
+    row &&
+    el.classList.contains("aura-swap-host") &&
+    !el.hasAttribute("data-swap-hold") &&
+    !(el.matches(":focus-visible") && !el.hasAttribute("data-swap-focus-hold"))
+  ) {
+    holdRowToggles(row, el);
+  }
+  el.removeAttribute("data-swap-hold");
+}
+// Keyboard focus opens a selected toggle's swap as hover does, so it re-centres
+// the row too: Tab onto "In Queue" grows it into "Remove from Queue" and slides
+// "In Library" aside, under a pointer resting near the row, where Chromium's
+// layout-driven hover re-test opened it into the rose remove state with no
+// fresh hover (both Remove labels open, the outer buttons clipped), and Tab
+// away shrank the row and closed it again. So a focus that opens the swap, and
+// the blur that closes it, hold the row's other toggles like a press does.
+// `swapFocusVisible` remembers a keyboard focus for the blur, where the button
+// no longer matches :focus-visible.
+const swapFocusVisible = new WeakSet<Element>();
+function swapOpenByHover(el: Element): boolean {
+  return !el.hasAttribute("data-swap-hold") && el.matches(":hover");
+}
+function releaseSwapFocus(e: { currentTarget: Element }): void {
+  const el = e.currentTarget;
+  el.removeAttribute("data-swap-focus-hold");
+  if (!el.matches(":focus-visible")) {
+    swapFocusVisible.delete(el);
+    return;
+  }
+  swapFocusVisible.add(el);
+  const row = el.parentElement;
+  if (row && el.classList.contains("aura-swap-host") && !swapOpenByHover(el)) {
+    holdRowToggles(row, el);
+  }
+}
+function releaseSwapHolds(e: { currentTarget: Element }): void {
+  const el = e.currentTarget;
+  const row = el.parentElement;
+  if (
+    swapFocusVisible.delete(el) &&
+    row &&
+    el.classList.contains("aura-swap-host") &&
+    !el.hasAttribute("data-swap-focus-hold") &&
+    !swapOpenByHover(el)
+  ) {
+    holdRowToggles(row, el);
+  }
+  el.removeAttribute("data-swap-focus-hold");
+  // The hover hold is the pointer's: a mouse or pen still on the button keeps
+  // it until pointerleave. Touch has no leave after its click, so it drops here.
+  if (swapLastPointer.get(el) !== "touch" && el.matches(":hover")) return;
+  el.removeAttribute("data-swap-hold");
+}
 import { useEpisodeProgress, useLibraryMap, useResumeVideoId, useEpisodesBehind } from "../LibraryContext";
 import { isEpisodeWatched } from "../episodeSpoilers";
 import { seasonScrollAnchor } from "../seasonScroll";
@@ -155,6 +352,7 @@ import {
 import GroupingToggle from "../EpisodeGroupingToggle";
 import { ToggleSwitch } from "../settingsControls";
 import { useWindowHidden } from "../windowVisibility";
+import AnilistHeroDock, { SimklHeroRow } from "../AnilistDetailBlock";
 import { isStaleStreamUrl, linkRefreshKey, type LinkRefreshPending } from "../streamFreshness";
 import {
   absoluteEpisodeMap, arcArtFor, arcPositionOf, arcResultIsInterim, arcsLikelyAvailable, arcYearRange, absoluteEpisodeHint, formatAbsoluteEpisode, loadArcMode, peekCachedArcs, preferredGroupingId, saveArcMode, stripArcKindSuffix, useStoryArcs,
@@ -165,6 +363,9 @@ import {
  *  should feel quicker than arriving. App keeps the closing instance mounted
  *  for this long (plus a small margin) so it can fade over the page beneath. */
 export const DETAIL_EXIT_MS = 220;
+
+/** A stable empty list for AnilistHeroDock's `videos` (its memos key on it). */
+const NO_VIDEOS: VideoEntry[] = [];
 
 /** True when the user asked for reduced motion (OS or the Settings override):
  *  `<html data-reduced-motion>` is stamped by `applyReducedMotionAttribute`.
@@ -893,6 +1094,10 @@ function HudSectionLabel({ children }: { children: React.ReactNode }) {
 
 function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPlayStream, linkRefresh, onSearchByName, inLibrary, onLibraryToggle, onQueueToggle, onPlayTrailer, trailerLaunchingId, trailerDepProgress, addonsSettled = true, libraryLoaded = true, openOnEpisodeId, onConsumeOpenHint, highlightEpisodeId, onConsumeHighlight, ignoreResumeHint, openInStreamsMode, onConsumeOpenInStreamsMode, closing = false }: Props) {
   const [detail, setDetail]                 = useState<MetaDetail | null>(null);
+  // True once the meta probe has ENDED with no addon answering (or no addon
+  // will ever run). Tells "still loading" apart from "gave up" for surfaces
+  // that show a skeleton while `detail` is null (the AniList hero dock).
+  const [metaProbeGaveUp, setMetaProbeGaveUp] = useState(false);
   // Resume pointer, read BEFORE the latch below because the latch's seed
   // needs it synchronously on the first render to pick the right arc's art.
   // This is a pure context read, and useResumeVideoId is called again further
@@ -1078,9 +1283,16 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
   // Currently-selected season — synchronized from EpisodesPanel via a
   // custom event so the cast block can swap to the season-specific
   // roster without prop-drilling through UnifiedPanel. Seeded null
-  // until EpisodesPanel mounts and emits its initial pick.
+  // until EpisodesPanel mounts and emits its initial pick (or, in
+  // streams mode, from the active episode: the seeding effect below).
   const [selectedSeason, setSelectedSeason] = useState<number | null>(null);
-  useEffect(() => {
+  // A LAYOUT effect on purpose: EpisodesPanel announces its first pick from a
+  // passive effect, and a child's passive effects run before its parent's.
+  // When the Detail page mounts with its meta already cached, the panel mounts
+  // in the same commit, so a passive listener here was added after that first
+  // announcement and the season stayed null (no AniList block, series-level
+  // cast) until the user picked a season. Layout effects all run first.
+  useLayoutEffect(() => {
     const onChange = (e: Event) => {
       const detail = (e as CustomEvent<{ season: number }>).detail;
       if (typeof detail?.season === "number") setSelectedSeason(detail.season);
@@ -1243,6 +1455,40 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
     if (openOnEpisodeId) onConsumeOpenHint?.();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Seed the selected season while EpisodesPanel is not mounted to report
+  // one: a page that opens in streams mode (a resume point, the EOS panel's
+  // single click) never mounts it, so the season-scoped blocks (Your AniList,
+  // the cast roster, the season air stat) would wait on null forever. The
+  // season is that of the episode the streams panel shows, read through the
+  // ONE chain the stream fetch and the relink menu use (`activeVideo`, else
+  // `resumeVideoId`, else `openEpisodeSnapshot`), so a Rate pick in the block
+  // lands on the season whose streams are listed. Never prefer the snapshot
+  // over the resume target here: on the EOS path the snapshot-driven
+  // activeVideo effect is gated on the live `openInStreamsMode` prop, which is
+  // consumed on mount, so activeVideo comes from the resume target. Falls back
+  // to the first main season (what EpisodesPanel would land on). Episodes mode
+  // keeps waiting for EpisodesPanel's own pick, so nothing flashes another
+  // season first.
+  useEffect(() => {
+    if (selectedSeason != null) return;
+    if (!isEpisodic || panelMode !== "streams") return;
+    const vids = detail?.videos;
+    if (!vids || vids.length === 0) return;
+    const v = activeVideo ?? resolveResumeEpisode(resumeVideoId ?? openEpisodeSnapshot, vids);
+    let s: number | null = typeof v?.season === "number" ? v.season : null;
+    if (s == null) {
+      let main: number | null = null;
+      let any: number | null = null;
+      for (const x of vids) {
+        if (typeof x.season !== "number") continue;
+        if (any == null || x.season < any) any = x.season;
+        if (x.season > 0 && (main == null || x.season < main)) main = x.season;
+      }
+      s = main ?? any;
+    }
+    if (s != null) setSelectedSeason(s);
+  }, [selectedSeason, isEpisodic, panelMode, detail?.videos, activeVideo, openEpisodeSnapshot, resumeVideoId]);
   // Notification deep-link selection ring — snapshot at mount + consume the
   // parent hint (mirrors scrollOnceTo) so a later unrelated open doesn't
   // inherit it. Persists for this mount; only the matching row in its season
@@ -1355,6 +1601,7 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
       // is never going to run. Unless the latch is held for the library, in
       // which case the hold's release latches from this.
       heroSettledRef.current = { id: meta.id, detail: null };
+      setMetaProbeGaveUp(true);
       if (heroHoldRef.current) return;
       setHeroArtLatch((prev) => prev ?? resolveHeroArt(null, meta, heroResumeRef.current));
       return;
@@ -1451,6 +1698,7 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
         // picks up `finalDetail` from heroSettledRef.
         if (cancelled) return;
         heroSettledRef.current = { id: meta.id, detail: finalDetail ?? null };
+        setMetaProbeGaveUp(finalDetail == null);
         if (heroHoldRef.current) return;
         setHeroArtLatch((prev) => prev ?? resolveHeroArt(
           finalDetail ?? null, meta, heroResumeRef.current,
@@ -2236,6 +2484,26 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
     setPanelMode("streams");
   };
 
+  // The action row's Watch Trailer button and its label, worked out once here
+  // so the row hold below keys on exactly what the button shows.
+  // `||`: an empty id shows no button, as the old `detail?.trailer_yt_id &&` test.
+  const trailerYtId = onPlayTrailer ? detail?.trailer_yt_id || null : null;
+  const trailerLaunching = trailerYtId != null && trailerLaunchingId === trailerYtId;
+  const trailerPct = trailerDepProgress == null ? null : Math.round(trailerDepProgress * 100);
+  const trailerLabel = trailerYtId == null
+    ? ""
+    : !trailerLaunching
+      ? "Watch Trailer"
+      : trailerPct != null
+        ? `Setting up… ${trailerPct}%`
+        : "Loading trailer…";
+  // Every change that resizes the centred action row without a press holds
+  // its toggles' remove swap (holdRowToggles): the trailer button appearing,
+  // its label, and the Library / Queue labels flipping from elsewhere.
+  const actionRowRef = useActionRowHold(
+    `${trailerLabel}|${inLibrary ? 1 : 0}|${inQueue ? 1 : 0}`,
+  );
+
   // Reduced motion keeps both fades and drops the card zoom and the exit
   // scale (house rule: fades stay, travel and scale go).
   const reduceMotion = reducedMotionOn();
@@ -2421,185 +2689,184 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
               onLogoSettled={() => setLogoReady(true)}
             />
 
-            {/* Dense meta strip.
-                Readability over bright hero art (e.g. a light anime
-                character face) is handled two ways:
-                  1. A localized scrim "plate" — a left-anchored dark
-                     gradient that fades to transparent on the right. It
-                     bleeds horizontally (negative L/R margin) and adds a
-                     little vertical padding, but deliberately sets NO
-                     top/bottom margin so the parent `space-y-7` rhythm is
-                     untouched. Unlike the hero's bottom gradient, this
-                     travels WITH the strip, so it backs the text wherever
-                     the content column places it (the strip sits mid-art,
-                     not at the bottom edge).
-                  2. text-shadow, which inherits to every chip / Stat /
-                     countdown glyph for a dark halo on top of the plate.
-                Together they keep the mid-tone mono text and the accent
-                countdown legible on any backdrop. */}
-            <div
-              className="flex flex-col items-center gap-1.5 text-[14px] font-mono uppercase tracking-[0.14em]"
-              style={{
-                textShadow: "0 1px 4px rgba(0,0,0,0.92), 0 0 10px rgba(0,0,0,0.6)",
-                // SYMMETRIC plate. The original was anchored left and faded out
-                // to the right, which is correct for a left-aligned strip and
-                // wrong for a centred one: the text would have sat half on the
-                // scrim and half off it. Same darkest value in the middle where
-                // the words are, fading at both ends so it never reads as a
-                // hard-edged box on the artwork.
-                background:
-                  "linear-gradient(90deg, rgba(0,0,0,0) 0%, rgba(0,0,0,0.58) 16%, rgba(0,0,0,0.58) 84%, rgba(0,0,0,0) 100%)",
-                paddingTop: "7px",
-                paddingBottom: "7px",
-                paddingLeft: "28px",
-                paddingRight: "28px",
-                marginLeft: "-28px",
-                marginRight: "-28px",
-                borderRadius: "10px",
-              }}
-            >
-              <div className="flex items-center justify-center gap-3 flex-wrap">
-              {/* Anime chip leads the strip when applicable so the
-                  classification reads first; the type chip (Movies /
-                  Series) follows. Detection now folds in the meta-
-                  detail's originalLanguage + productionCountries, which
-                  catches IMDb-id'd anime films that lack mal/kitsu/
-                  anidb anchors (Chainsaw Man, Jujutsu Kaisen, etc.). */}
-              {/* Real frost on the key art (glass-cards.css `.aura-frost`, two
-                  or three per page, bounded), glass-detail.css radius. */}
-              {isAnimeDetail && (
-                <span data-glass-light="rim"
-                      className="aura-frost aura-hero-chip is-anime px-2.5 py-1
-                                 text-pink-100 text-[12px] font-semibold">Anime</span>
-              )}
-              <span data-glass-light="rim"
-                    className="aura-frost aura-hero-chip px-2.5 py-1
-                               text-white/90 text-[12px] font-semibold">
-                {typeLabel(detail?.media_type ?? meta.media_type)}
-              </span>
-              {(detail?.release_info ?? meta.release_info) && (
-                <Stat label="Year"    value={detail?.release_info ?? meta.release_info!} />
-              )}
-              {(() => {
-                // Release date display:
-                //   • Movies / non-episodic → use detail.released (full
-                //     date) when present, formatted as "Mar 12, 2024".
-                //   • Series / anime → derive a range from the
-                //     currently-selected season's episode list. Picks
-                //     min and max `released` across that season's videos.
-                //     Updates whenever selectedSeason changes (the cast
-                //     block uses the same signal). Hidden when no
-                //     dates are parseable.
-                const isEpisodicNow = ["series", "anime"].includes(
-                  (detail?.media_type ?? meta.media_type ?? "").toLowerCase(),
-                );
-                if (!isEpisodicNow) {
-                  const iso = detail?.released ?? null;
-                  if (!iso) return null;
-                  const ts = Date.parse(iso);
-                  if (!Number.isFinite(ts)) return null;
+            {/* Meta plate: one row of title facts on ONE real-frost plate
+                (glass-detail.css `.aura-hero-head`, built on `.aura-frost`, so
+                it draws the same in Matte and Clear and takes the rim-only
+                cursor light). Kind tags (Anime, type, In Theaters) lead, then
+                the facts, each a small mono caps KEY beside a larger sans VALUE so the
+                two read apart by face, case, size and brightness. Hairlines sit
+                only BETWEEN facts that exist, and never at the start of a
+                wrapped line (HeroMetaPlate). A film's countdowns share one
+                sub plate under it (one backdrop pass, not one per countdown).
+                The plate's own dark tint carries legibility over bright art;
+                nothing inside it takes a backdrop pass of its own (the AniList
+                tier included). */}
+            {(() => {
+              const mediaTypeNow = detail?.media_type ?? meta.media_type;
+              const facts: ReactElement[] = [];
+              const year = detail?.release_info ?? meta.release_info;
+              if (year) facts.push(<HeroFact key="year" k="Year" v={dashSafe(year)} />);
+              // Release date display:
+              //   - Movies / non-episodic: detail.released (full date),
+              //     formatted as "Mar 12, 2024".
+              //   - Series / anime: a range over the SELECTED season's
+              //     episodes (min and max `released`), following
+              //     selectedSeason. Hidden when no dates parse.
+              const isEpisodicNow = ["series", "anime"].includes((mediaTypeNow ?? "").toLowerCase());
+              if (!isEpisodicNow) {
+                const iso = detail?.released ?? null;
+                const ts = iso ? Date.parse(iso) : NaN;
+                if (Number.isFinite(ts)) {
                   const formatted = new Date(ts).toLocaleDateString(undefined, {
                     month: "short", day: "numeric", year: "numeric",
                   });
-                  return <Stat label="Released" value={formatted} />;
+                  facts.push(<HeroFact key="released" k="Released" v={formatted} />);
                 }
-                if (selectedSeason == null || !detail?.videos) return null;
-                const eps = detail.videos.filter(
-                  (v) => (v.season ?? 0) === selectedSeason,
-                );
+              } else if (selectedSeason != null && detail?.videos) {
                 const ts: number[] = [];
-                for (const v of eps) {
-                  if (!v.released) continue;
+                for (const v of detail.videos) {
+                  if ((v.season ?? 0) !== selectedSeason || !v.released) continue;
                   const t = Date.parse(v.released);
                   if (Number.isFinite(t)) ts.push(t);
                 }
-                if (ts.length === 0) return null;
-                ts.sort((a, b) => a - b);
-                const fmt = (t: number) =>
-                  new Date(t).toLocaleDateString(undefined, {
-                    month: "short", year: "numeric",
-                  });
-                const fmtFull = (t: number) =>
-                  new Date(t).toLocaleDateString(undefined, {
-                    month: "short", day: "numeric", year: "numeric",
-                  });
-                const first = ts[0];
-                const last  = ts[ts.length - 1];
-                // Single-date season (only one episode aired so far,
-                // or all dated identically) → show the full date.
-                if (first === last) {
-                  return <Stat label={`S${String(selectedSeason).padStart(2, "0")} air`} value={fmtFull(first)} />;
+                if (ts.length > 0) {
+                  ts.sort((a, b) => a - b);
+                  const fmt = (t: number) =>
+                    new Date(t).toLocaleDateString(undefined, { month: "short", year: "numeric" });
+                  const fmtFull = (t: number) =>
+                    new Date(t).toLocaleDateString(undefined, {
+                      month: "short", day: "numeric", year: "numeric",
+                    });
+                  const first = ts[0];
+                  const last = ts[ts.length - 1];
+                  const key = `S${String(selectedSeason).padStart(2, "0")}`;
+                  // Single-date season (one episode aired so far, or all
+                  // dated identically): the full date.
+                  facts.push(first === last ? (
+                    <HeroFact key="season" k={key} v={fmtFull(first)}
+                              title={`Season ${selectedSeason} aired ${fmtFull(first)}`} />
+                  ) : (
+                    <HeroFact
+                      key="season"
+                      k={key}
+                      v={<>{fmt(first)} <span className="aura-hero-fact-to">to</span> {fmt(last)}</>}
+                      title={`Season ${selectedSeason} aired ${fmtFull(first)} to ${fmtFull(last)}`}
+                    />
+                  ));
                 }
-                return (
-                  <Stat
-                    label={`S${String(selectedSeason).padStart(2, "0")} air`}
-                    value={`${fmt(first)} to ${fmt(last)}`}
-                  />
+              }
+              if (detail?.runtime) {
+                facts.push(<HeroFact key="runtime" k="Runtime" v={fmtRuntime(detail.runtime)} />);
+              }
+              if (episodesBehind != null) {
+                facts.push(
+                  <span key="behind" role="listitem" className="aura-hero-fact is-alert">
+                    <span className="aura-hero-dot" aria-hidden />
+                    {episodesBehind} episode{episodesBehind === 1 ? "" : "s"} behind
+                  </span>,
                 );
-              })()}
-              {detail?.runtime && <Stat label="Runtime" value={detail.runtime} />}
-              {episodesBehind != null && (
-                <span className="text-red-400 text-[13px] font-semibold">
-                  {episodesBehind} episode{episodesBehind === 1 ? "" : "s"} behind
-                </span>
-              )}
-              </div>
-              {/* A film's release lines: the "In Theaters" badge and each
-                  countdown on a line of its own under the facts row, so two
-                  of them never share a wrapped line with the facts (user's
-                  call). Nothing renders here for a series or a released film. */}
-              {/* Persistent "In Theaters" tag: shown while a film's
-                  theatrical run is active (theatrical date passed, not yet
-                  digital, within the freshness window) per the regional
-                  dates. Unlike the cinematic countdown (which vanishes once
-                  the date passes), this is a static badge, not a ticking
-                  value. Its hover says no run has a published end date.
-                  Movies only; hidden until the dates resolve. */}
-              {detail && isInTheaters(detail.media_type ?? meta.media_type, releaseDates) && (
-                <span
-                  data-glass-light="rim"
-                  className="aura-frost aura-hero-chip is-theaters inline-flex items-center gap-1.5 px-2.5 py-1
-                             text-amber-100 text-[12px] font-semibold cursor-help"
-                  title={inTheatersHover(releaseDates)}
-                >
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden>
-                    <path d="M22 10V6c0-1.1-.9-2-2-2H4c-1.1 0-1.99.9-1.99 2v4c1.1 0 1.99.9 1.99 2s-.89 2-2 2v4c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2v-4c-1.1 0-2-.9-2-2s.9-2 2-2z" />
-                  </svg>
-                  In Theaters
-                </span>
-              )}
-              {/* Live release countdown(s): MOVIES ONLY here. Series/anime
-                  next-episode/premiere countdowns live on the episode list
-                  (the next-airing row's chip), so the meta strip carries
-                  only a film's cinematic / digital dates, each tagged
-                  Confirmed (a TMDB per-country date), Reported (MDBList or
-                  the addon) or Estimate (the ~45-day PVOD window), with the
-                  hover saying which country and source.
-                  computeReleaseCountdowns returns only upcoming dates, so
-                  nothing renders for fully-released content. */}
-              {detail && computeReleaseCountdowns(detail, Date.now(), releaseDates)
-                .filter((c) => c.kind === "cinematic" || c.kind === "digital")
-                .map((c) => (
-                <CountdownStat
-                  key={c.kind}
-                  label={c.label}
-                  targetMs={c.targetMs}
-                  basis={c.basis}
-                  title={describeReleaseBasis(c, releaseDates?.region)?.hover}
-                  // The Digital date carries the early-release check: "Checking"
-                  // while this page's stream fetch is out, then its answer. On
-                  // the +45-day Estimate it reads as "Streams available".
-                  early={c.kind === "digital" && !isEpisodic && releaseDates
-                    ? {
-                        record: earlyRecordFor(movieEarly, c.targetMs, c.basis === "estimated"),
-                        checking: streamsLoading,
-                        official: releaseDayWhere(c),
-                        estimate: c.basis === "estimated",
-                      }
-                    : undefined}
-                />
-              ))}
-            </div>
+              }
+              // Persistent "In Theaters" tag: shown while a film's theatrical
+              // run is active per the regional dates (theatrical date passed,
+              // not yet digital, within the freshness window). A static badge,
+              // not a ticking value; its hover says no run has a published end
+              // date. Movies only; hidden until the dates resolve.
+              const inTheaters = !!detail && isInTheaters(mediaTypeNow, releaseDates);
+              // Live release countdown(s): MOVIES ONLY here. Series / anime
+              // next-episode countdowns live on the episode list. Each is
+              // tagged Confirmed / Reported / Estimate with a hover naming the
+              // country and source. Only upcoming dates come back, so nothing
+              // renders for released content.
+              const countdowns = detail
+                ? computeReleaseCountdowns(detail, Date.now(), releaseDates)
+                  .filter((c) => c.kind === "cinematic" || c.kind === "digital")
+                : [];
+              return (
+                <div className="flex flex-col items-center gap-2 max-w-full">
+                  <HeroMetaPlate
+                    label="Title facts"
+                    // The user's AniList entry for the selected season (status,
+                    // EP, score, favourite) as the plate's second TIER: same
+                    // plate, same backdrop pass, a hairline between, so the two
+                    // read as one header unit whatever their widths. Anime
+                    // only; the dock renders nothing while AniList is not
+                    // connected (no tier, no hairline: the hairline is the
+                    // dock's own top border), nor once the meta probe gave up
+                    // with no detail (its skeleton would never resolve).
+                    // Under it, the user's Simkl row for ANY title (third
+                    // tier, same rules: nothing at all while Simkl is not
+                    // connected). With neither service connected the plate
+                    // is the facts row alone. Both rows sit in ONE grid
+                    // (`.aura-al-tier`, glass-anilist.css): logo, status, EP,
+                    // tag and SCORE are shared columns, so the two rows line
+                    // up; an empty tier draws nothing (`:empty`).
+                    tier={detail != null || !metaProbeGaveUp ? (
+                      <div className="aura-al-tier">
+                        {isAnimeDetail && (
+                          <AnilistHeroDock
+                            metaId={meta.id}
+                            mediaType={detail?.media_type ?? meta.media_type}
+                            season={selectedSeason}
+                            videos={detail?.videos ?? NO_VIDEOS}
+                            detailReady={detail != null}
+                            titleName={detail?.name ?? meta.name}
+                            closing={closing}
+                          />
+                        )}
+                        <SimklHeroRow
+                          metaId={meta.id}
+                          mediaType={detail?.media_type ?? meta.media_type}
+                          detail={detail ?? null}
+                          season={selectedSeason}
+                          videos={detail?.videos ?? NO_VIDEOS}
+                          titleName={detail?.name ?? meta.name}
+                          closing={closing}
+                        />
+                      </div>
+                    ) : null}
+                  >
+                    {isAnimeDetail && <span role="listitem" className="aura-hero-tag is-anime">Anime</span>}
+                    <span role="listitem" className="aura-hero-tag">{typeLabel(mediaTypeNow)}</span>
+                    {inTheaters && (
+                      <span role="listitem" className="aura-hero-tag is-theaters"
+                            title={inTheatersHover(releaseDates)}>
+                        <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden>
+                          <path d="M22 10V6c0-1.1-.9-2-2-2H4c-1.1 0-1.99.9-1.99 2v4c1.1 0 1.99.9 1.99 2s-.89 2-2 2v4c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2v-4c-1.1 0-2-.9-2-2s.9-2 2-2z" />
+                        </svg>
+                        In Theaters
+                      </span>
+                    )}
+                    {facts}
+                  </HeroMetaPlate>
+                  {countdowns.length > 0 && (
+                    <HeroMetaPlate label="Release dates" sub>
+                      {countdowns.map((c) => (
+                        <span key={c.kind} role="listitem" className="aura-hero-meta-item">
+                          <CountdownStat
+                            label={c.label}
+                            targetMs={c.targetMs}
+                            basis={c.basis}
+                            title={describeReleaseBasis(c, releaseDates?.region)?.hover}
+                            // The Digital date carries the early-release check:
+                            // "Checking" while this page's stream fetch is out,
+                            // then its answer. On the +45-day Estimate it reads
+                            // as "Streams available".
+                            early={c.kind === "digital" && !isEpisodic && releaseDates
+                              ? {
+                                  record: earlyRecordFor(movieEarly, c.targetMs, c.basis === "estimated"),
+                                  checking: streamsLoading,
+                                  official: releaseDayWhere(c),
+                                  estimate: c.basis === "estimated",
+                                }
+                              : undefined}
+                          />
+                        </span>
+                      ))}
+                    </HeroMetaPlate>
+                  )}
+                </div>
+              );
+            })()}
 
             {/* Ratings row — surfaced as its own tile band below the
                 metadata strip so source + value have room to read at
@@ -2631,31 +2898,70 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
                 emits one). Sits below the meta strip so it never moves around
                 when ratings or runtime fields appear/disappear. */}
             {(onLibraryToggle || onQueueToggle || (detail?.trailer_yt_id && onPlayTrailer)) && (
-              <div className="flex items-center justify-center gap-3 -mt-2">
+              // ONE centred line that never wraps (no flex-wrap): a hover grow
+              // ("In Library" into "Remove from Library") then moves the
+              // hovered button's two edges OUTWARD and slides its neighbours
+              // aside, so it stays under the pointer. A wrapping row re-centred
+              // on the grow and looped hover on / off (styles/swap-label.css).
+              // Every button is `shrink-0 whitespace-nowrap`, so an over-full
+              // line spills evenly into the section's side padding instead of
+              // shrinking a neighbour until its label wraps (a taller row
+              // mid-grow, which lifted the hovered button and looped too).
+              // Its ref holds the toggles when it re-centres with no press
+              // (useActionRowHold).
+              <div ref={actionRowRef} className="flex items-center justify-center gap-3 -mt-2">
                 {onLibraryToggle && (
                 <button
                   type="button"
-                  onClick={(e) => onLibraryToggle({ x: e.clientX, y: e.clientY })}
+                  onClick={(e) => {
+                    if (isMultiClick(e)) return;
+                    holdSwapLabel(e);
+                    onLibraryToggle(toggleOrigin(e));
+                  }}
+                  // Holding Enter must not toggle on every key repeat.
+                  onKeyDown={blockKeyRepeatClick}
+                  // A press holds the remove swap off until a fresh hover or
+                  // focus, here and on the row's other toggles (holdSwapLabel,
+                  // top of file).
+                  onPointerEnter={noteSwapPointer}
+                  onPointerDown={noteSwapPointer}
+                  onPointerMove={releaseSwapRowHold}
+                  onPointerLeave={releaseSwapHover}
+                  onFocus={releaseSwapFocus}
+                  onBlur={releaseSwapHolds}
+                  // Selected, the visible label swaps to "Remove from Library"
+                  // on hover / focus (the B label is aria-hidden), so the name
+                  // carries both and matches what pressing it does.
+                  aria-label={inLibrary ? "In Library, remove from Library" : undefined}
                   // Floating glass controls (App.css GLASS SYSTEM). In the
                   // library = SELECTED (is-selected); the hover-to-remove rose
                   // wash and the hover states are .aura-detail-toggle in
                   // glass-misc.css, through the glass hooks.
                   className={`group/lib aura-float-glass aura-glass-control aura-detail-toggle
-                              flex items-center gap-2 px-4 py-2 rounded-full text-[13px] font-medium
+                              ${inLibrary ? "aura-swap-host aura-glass-morph-w" : ""}
+                              flex shrink-0 whitespace-nowrap items-center gap-2 px-4 py-2 rounded-full text-[13px] font-medium
                               ${inLibrary ? "is-selected text-ln-accent" : "text-white/85 hover:text-ln-accent"}`}
                 >
                   {inLibrary ? (
                     <>
-                      <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden
-                           className="transition-transform duration-150 group-hover/lib:hidden">
-                        <path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z" />
-                      </svg>
-                      <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden
-                           className="hidden group-hover/lib:block">
-                        <path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z" />
-                      </svg>
-                      <span className="group-hover/lib:hidden">In Library</span>
-                      <span className="hidden group-hover/lib:inline">Remove from Library</span>
+                      {/* Hover / focus grows the button into the remove
+                          action (styles/swap-label.css): compact at rest, the
+                          width animated, the label and icon cross-faded. */}
+                      <span className="aura-swap-icon" aria-hidden>
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+                          <path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z" />
+                        </svg>
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+                          <path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z" />
+                        </svg>
+                      </span>
+                      {/* ONE flex item for both labels: the collapsed one is
+                          still in flow (width 0), so as two items the
+                          button's gap-2 would apply twice. */}
+                      <span className="aura-swap-labels">
+                        <span className="aura-swap-a">In Library</span>
+                        <span className="aura-swap-b" aria-hidden>Remove from Library</span>
+                      </span>
                     </>
                   ) : (
                     <>
@@ -2677,19 +2983,33 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
                 {onQueueToggle && (
                   <button
                     type="button"
-                    onClick={(e) => onQueueToggle({ x: e.clientX, y: e.clientY })}
+                    onClick={(e) => {
+                      if (isMultiClick(e)) return;
+                      holdSwapLabel(e);
+                      onQueueToggle(toggleOrigin(e));
+                    }}
+                    onKeyDown={blockKeyRepeatClick}
+                    onPointerEnter={noteSwapPointer}
+                    onPointerDown={noteSwapPointer}
+                    onPointerMove={releaseSwapRowHold}
+                    onPointerLeave={releaseSwapHover}
+                    onFocus={releaseSwapFocus}
+                    onBlur={releaseSwapHolds}
+                    aria-label={inQueue ? "In Queue, remove from Queue" : undefined}
                     className={`group/queue aura-float-glass aura-glass-control aura-detail-toggle
-                                flex items-center gap-2 px-4 py-2 rounded-full text-[13px] font-medium
+                                ${inQueue ? "aura-swap-host aura-glass-morph-w" : ""}
+                                flex shrink-0 whitespace-nowrap items-center gap-2 px-4 py-2 rounded-full text-[13px] font-medium
                                 ${inQueue ? "is-selected text-ln-accent" : "text-white/85 hover:text-ln-accent"}`}
                   >
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden>
                       <path d="M17 3H7c-1.1 0-2 .9-2 2v16l7-3 7 3V5c0-1.1-.9-2-2-2z" />
                     </svg>
                     {inQueue ? (
-                      <>
-                        <span className="group-hover/queue:hidden">In Queue</span>
-                        <span className="hidden group-hover/queue:inline">Remove from Queue</span>
-                      </>
+                      // One flex item for both labels (see the Library button).
+                      <span className="aura-swap-labels">
+                        <span className="aura-swap-a">In Queue</span>
+                        <span className="aura-swap-b" aria-hidden>Remove from Queue</span>
+                      </span>
                     ) : (
                       <span>Add to Queue</span>
                     )}
@@ -2699,22 +3019,28 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
                     own MPV player (yt-dlp resolves a direct CDN URL). Sits to
                     the RIGHT of the library button; only shown when the addon
                     meta carried a trailer id. */}
-                {detail?.trailer_yt_id && onPlayTrailer && (() => {
+                {trailerYtId != null && onPlayTrailer && (() => {
                   // The resolve is 2-3 s and the player does not mount until it
                   // lands, so without a pending state the click looks ignored.
                   // Matches NextUpCta's "clicked a play button, resolving" shape
-                  // (same spinner geometry as SourceSwitcher / CastMenu).
-                  const launching = trailerLaunchingId === detail.trailer_yt_id;
-                  const pct = trailerDepProgress == null
-                    ? null
-                    : Math.round(trailerDepProgress * 100);
+                  // (same spinner geometry as SourceSwitcher / CastMenu). The
+                  // state and label are worked out above (trailerLabel), where
+                  // the row hold keys on them.
+                  const launching = trailerLaunching;
                   return (
                   <button
                     type="button"
                     disabled={launching}
-                    onClick={() => onPlayTrailer(detail.trailer_yt_id!, detail?.name ?? meta.name)}
+                    // A double-click's second click (one shifted onto it by a
+                    // Library / Queue press included) is dropped (isMultiClick).
+                    onClick={(e) => {
+                      if (isMultiClick(e)) return;
+                      onPlayTrailer(trailerYtId, detail?.name ?? meta.name);
+                    }}
+                    onPointerMove={releaseSwapRowHold}
+                    onPointerLeave={releaseSwapHover}
                     className={`aura-float-glass aura-glass-control aura-detail-toggle
-                               flex items-center gap-2 px-4 py-2 rounded-full text-[13px] font-medium text-white/85
+                               flex shrink-0 whitespace-nowrap items-center gap-2 px-4 py-2 rounded-full text-[13px] font-medium text-white/85
                                ${launching ? "cursor-progress" : "hover:text-ln-accent"}`}
                   >
                     {launching ? (
@@ -2727,13 +3053,7 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
                         <path d="M8 5v14l11-7z" />
                       </svg>
                     )}
-                    <span>
-                      {!launching
-                        ? "Watch Trailer"
-                        : pct != null
-                          ? `Setting up… ${pct}%`
-                          : "Loading trailer…"}
-                    </span>
+                    <span>{trailerLabel}</span>
                   </button>
                   );
                 })()}
@@ -3107,24 +3427,94 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
 // LEFT-column helpers
 // ---------------------------------------------------------------------------
 
-function Stat({ label, value }: { label: string; value: string }) {
+/** One fact on the hero meta plate: a small mono caps KEY and a larger sans
+ *  VALUE (glass-detail.css `.aura-hero-fact`). */
+/** Marks each child of a wrapping flex row that starts a line: one whose top
+ *  is at or below the bottom of every item on the line before it (items on one
+ *  line are centred, so their tops differ, but each starts above the line's
+ *  bottom). */
+function markHeroLineStarts(el: HTMLElement | null): void {
+  if (!el) return;
+  let lineBottom = -Infinity;
+  for (const child of Array.from(el.children) as HTMLElement[]) {
+    const top = child.offsetTop;
+    const bottom = top + child.offsetHeight;
+    const starts = top >= lineBottom;
+    if (starts) {
+      lineBottom = bottom;
+      if (!child.hasAttribute("data-line-start")) child.setAttribute("data-line-start", "");
+    } else {
+      lineBottom = Math.max(lineBottom, bottom);
+      if (child.hasAttribute("data-line-start")) child.removeAttribute("data-line-start");
+    }
+  }
+}
+
+/** One frost plate of hero facts (`.aura-hero-head`, the row inside it
+ *  `.aura-hero-meta`). The hairline between items is each fact's own
+ *  `::before`, drawn in the gap before it, so it is never a flex item of its
+ *  own and can never end a line. When the row wraps, the item that starts a
+ *  new line is marked `data-line-start` and drops its hairline
+ *  (glass-detail.css). The mark is read back after layout and changes nothing
+ *  about the layout itself (the hairline is absolutely positioned), so it
+ *  cannot feed back into the wrap. `tier` is a second row on the SAME plate
+ *  (the AniList dock): outside the list, under a hairline it draws itself. */
+function HeroMetaPlate({ label, sub, tier, children }: {
+  label: string;
+  sub?: boolean;
+  tier?: React.ReactNode;
+  children: React.ReactNode;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  // Every render (the facts can change without a resize; a handful of
+  // offset reads), and on every resize of the plate.
+  useLayoutEffect(() => { markHeroLineStarts(ref.current); });
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => markHeroLineStarts(el));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
   return (
-    <span className="inline-flex items-baseline gap-1.5">
-      <span className="text-white/45 text-[11px] tracking-[0.2em]">{label}</span>
-      <span className="text-white/95 text-[14px] font-medium">{value}</span>
+    <div className={`aura-frost aura-hero-head${sub ? " is-sub" : ""}`} data-glass-light="rim">
+      <div ref={ref} className="aura-hero-meta" role="list" aria-label={label}>
+        {children}
+      </div>
+      {tier}
+    </div>
+  );
+}
+
+function HeroFact({ k, v, title }: { k: string; v: React.ReactNode; title?: string }) {
+  return (
+    <span role="listitem" className="aura-hero-fact" title={title}>
+      <span className="aura-hero-fact-key">{k}</span>
+      <span className="aura-hero-fact-val">{v}</span>
     </span>
   );
 }
 
-// Accent-coloured sibling of Stat for the live release countdown — same
-// baseline layout as the surrounding meta tiles so it sits cleanly in the
-// strip, but tinted with the theme accent + a clock glyph to read as a
-// "time until" element rather than a static fact. `basis` adds the
-// Confirmed / Reported / Estimate tag (ReleaseBasisTag, shared with the hover
+/** Addons often send a year range joined by an en or em dash, which Aura's
+ *  copy never shows: a plain hyphen instead ("2018-2026"). */
+function dashSafe(s: string): string {
+  return s.replace(/\s*[\u2013\u2014]\s*/g, "-");
+}
+
+/** "23min" / "23 min" reads as "23 min"; anything else passes through. */
+function fmtRuntime(s: string): string {
+  const m = /^(\d+)\s*min$/i.exec(s.trim());
+  return m ? `${m[1]} min` : s;
+}
+
+// Accent-coloured sibling of HeroFact for the live release countdown: one
+// segment of the hero's countdown sub plate (`.aura-hero-countdown`), tinted
+// with the accent mark + a clock glyph to read as a "time until" element
+// rather than a static fact. `basis` adds the Confirmed / Reported / Estimate tag (ReleaseBasisTag, shared with the hover
 // panel) and `title` the matching hover text (describeReleaseBasis).
 //
 // Owns its OWN 1 s tick via useCountdownNow so only this leaf re-renders
-// every second — DetailViewBody (cast grid, episode list, ratings) must NOT
+// every second: DetailViewBody (cast grid, episode list, ratings) must NOT
 // tick. The parent computes the countdown SET once and passes targetMs.
 function CountdownStat({ label, targetMs, title, basis, early }: {
   label: string;
@@ -3146,14 +3536,14 @@ function CountdownStat({ label, targetMs, title, basis, early }: {
   const hover = [title, wording?.hover ?? (tag?.tone === "checking" ? checkingHover : null)]
     .filter(Boolean).join(" ");
   return (
-    <span className="inline-flex flex-wrap items-center justify-center gap-1.5 max-w-full" title={hover || undefined}>
+    <span className="aura-hero-countdown" title={hover || undefined}>
       <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-           strokeWidth="2" className="text-ln-accent/80" aria-hidden>
+           strokeWidth="2" className="aura-hero-countdown-glyph" aria-hidden>
         <circle cx="12" cy="12" r="9" />
         <path d="M12 7v5l3 2" strokeLinecap="round" strokeLinejoin="round" />
       </svg>
-      <span className="text-ln-accent/70 text-[11px] tracking-[0.2em]">{label}</span>
-      <span className={`text-[14px] font-semibold tabular-nums ${out ? "text-emerald-300" : "text-ln-accent"}`}>
+      <span className="aura-hero-fact-key is-accent">{label}</span>
+      <span className={`aura-hero-countdown-val ${out ? "is-out" : ""}`}>
         {out && wording?.value ? wording.value : formatCountdown(targetMs, now)}
       </span>
       {basis && !out && <ReleaseBasisTag basis={basis} size="md" />}
@@ -5501,11 +5891,12 @@ function EpisodesPanel({
                 (Liquid; Frosted rows keep their own fill). A flex column,
                 not space-y: the droplet is the first child, and space-y
                 would push a margin onto the first row. `relative` so the
-                droplet scrolls with the rows. */}
+                droplet scrolls with the rows. No title containment here:
+                measured 2026-12-04 (frontend-ui.md "Containment"). */}
             <div
               ref={listRef}
               {...epDroplet.listProps}
-              className="relative flex-1 min-h-0 overflow-y-auto px-3 pt-3 pb-4 flex flex-col gap-1.5"
+              className={`relative flex-1 min-h-0 overflow-y-auto px-3 pt-3 pb-4 flex flex-col gap-1.5`}
               style={{ scrollbarWidth: "thin", scrollbarColor: "rgba(255,255,255,0.12) transparent" }}
             >
               <span ref={epDroplet.ref} aria-hidden className="aura-glass-hl aura-detail-hl" style={{ left: 12, right: 12 }} />

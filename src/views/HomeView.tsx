@@ -249,7 +249,8 @@ function HomeViewBody({
     onExternalQueryConsumed?.();
   }, [externalQuery]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Broadcast search activity so App.tsx can drive Discord RPC. Sent as a
+  // Broadcast search activity so src/app/useDiscordPresence.ts can drive
+  // Discord RPC. Sent as a
   // custom event rather than a callback prop because the only consumer is the
   // top-level RPC hook — no need to thread state through every parent. The
   // cleanup intentionally does NOT clear: when the user navigates away from
@@ -857,8 +858,12 @@ function HomeViewBody({
       const off = typeof i.state?.timeOffset === "number" ? i.state.timeOffset : 0;
       return off > 0;
     })
-    .sort((a, b) => (b.mtime ?? "").localeCompare(a.mtime ?? ""))
-    .slice(0, 12),
+    .sort((a, b) => (b.mtime ?? "").localeCompare(a.mtime ?? "")),
+  // NOT capped (2026-12-02): a `.slice(0, 12)` here made the 13th title and
+  // on unreachable from Home (and the "N in progress" count stopped at 12).
+  // The row mounts one row of cards and its View-all popup is row-windowed
+  // (CinemaRows.tsx ContinueWatchingRow), so the whole list costs only the
+  // array, which the library already holds.
   [library, manualVersion]);
 
   // Search commit / clear handlers — feed the Stremio-style SearchView.
@@ -949,8 +954,10 @@ function HomeViewBody({
         <div
           ref={setScrollEl}
           // `px-3` is NOT cosmetic padding: this scroll container is the
-          // horizontal clip box (overflow-y-auto forces overflow-x to
-          // compute to clip). Without inner padding, the leftmost catalog
+          // horizontal clip box (overflow-y-auto makes overflow-x compute
+          // to auto, so anything past its padding box, the vertical
+          // scrollbar included, shows a horizontal scrollbar: soft layers
+          // end at `innerBox`, heroAmbient.ts). Without inner padding, the leftmost catalog
           // card's hover `drop-shadow` (~24px reach) is sliced into a hard
           // vertical line at the column edge adjacent to the sidebar. The
           // 12px inset lets the shadow fade naturally inside the clip box;

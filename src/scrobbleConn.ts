@@ -210,10 +210,20 @@ export interface ScrobbleConn extends Record<ScrobbleService, boolean> {
    *  scrobble button (the History tab's per-row buttons are that explicit ask
    *  and bypass this). */
   autoScrobbleEnabled: boolean;
+  /** `anilist_queue_sync`: the Queue is mirrored to AniList Planning
+   *  (listSync.ts). Default ON when the key is absent. */
+  anilistQueueSync: boolean;
+  /** `simkl_queue_sync`: the Queue is mirrored to Simkl Plan to Watch
+   *  (listSync.ts). Default ON when the key is absent. */
+  simklQueueSync: boolean;
+  /** `anilist_private_entries`: entries Aura creates on AniList are private.
+   *  Default OFF when the key is absent. */
+  privateEntries: boolean;
 }
 
 const EMPTY: ScrobbleConn = {
   scope: "guest", ...perService(() => false), autoScrobbleEnabled: false,
+  anilistQueueSync: true, simklQueueSync: true, privateEntries: false,
 };
 
 /** Services with a live token, as the array `markEpisodesSkipped` expects.
@@ -263,6 +273,9 @@ function commit(next: ScrobbleConn): void {
     current.scope === next.scope
     && SCROBBLE_SERVICES.every((service) => current[service] === next[service])
     && current.autoScrobbleEnabled === next.autoScrobbleEnabled
+    && current.anilistQueueSync === next.anilistQueueSync
+    && current.simklQueueSync === next.simklQueueSync
+    && current.privateEntries === next.privateEntries
   ) return;
   current = next;
   emit();
@@ -278,10 +291,20 @@ async function resolve(): Promise<void> {
   }
 
   let autoScrobbleEnabled = false;
+  let anilistQueueSync = true;
+  let simklQueueSync = true;
+  let privateEntries = false;
   try {
     const settings = await invoke<{
       auto_scrobble_enabled?: boolean;
+      anilist_queue_sync?: boolean;
+      simkl_queue_sync?: boolean;
+      anilist_private_entries?: boolean;
     }>("get_settings");
+    // Absent keys (an older backend) take the Rust defaults.
+    anilistQueueSync = settings?.anilist_queue_sync !== false;
+    simklQueueSync = settings?.simkl_queue_sync !== false;
+    privateEntries = settings?.anilist_private_entries === true;
     // The same switch Rust's automatic path reads (scrobble.rs
     // `!s.auto_scrobble_enabled`). skipActions.ts gates a user-initiated
     // skip's push on this, since the commands it calls
@@ -301,9 +324,12 @@ async function resolve(): Promise<void> {
       scope,
       ...perService((service) => available.has(service) && summaryFor(status, service) !== null),
       autoScrobbleEnabled,
+      anilistQueueSync,
+      simklQueueSync,
+      privateEntries,
     });
   } catch {
-    commit({ ...EMPTY, scope, autoScrobbleEnabled });
+    commit({ ...EMPTY, scope, autoScrobbleEnabled, anilistQueueSync, simklQueueSync, privateEntries });
   }
 }
 
@@ -361,6 +387,19 @@ function subscribe(onChange: () => void): () => void {
 }
 
 const getSnapshot = () => current;
+
+/** The current snapshot, for non-React callers (listSync, anilistStore). It
+ *  is only kept fresh while someone is subscribed, so a module that reads it
+ *  should also hold a `subscribeScrobbleConnections` subscription. */
+export function getScrobbleConnections(): ScrobbleConn {
+  return current;
+}
+
+/** Subscribe outside React. The first subscriber triggers a resolve; the
+ *  returned function unsubscribes. */
+export function subscribeScrobbleConnections(cb: () => void): () => void {
+  return subscribe(cb);
+}
 
 /**
  * Live connection state. Re-resolves when the account changes or a token is

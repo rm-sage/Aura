@@ -27,7 +27,7 @@
 // ---------------------------------------------------------------------------
 
 import { useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import type { AddonEntry, MetaPreview, MetaDetail } from "./types";
 import { getMetaDetail, getMetaDetailFallback, peekCachedDetailById } from "./metaCache";
@@ -53,6 +53,16 @@ import { computeReleaseCountdowns, describeReleaseBasis, formatCountdown, format
 import { describeMovieEarly, earlyRecordFor, earlyTag, earlyUncheckedHover, earlyUncheckedLabel, isOutEarly, type MovieEarlyRecord } from "./movieEarly";
 import ReleaseBasisTag, { EarlyReleaseTag } from "./ReleaseBasisTag";
 import { useMovieReleaseDates } from "./releaseDates";
+import { isAnimeMeta } from "./aiometadata";
+import {
+  formatScore,
+  rawToFormat,
+  statusLabel,
+  useAnilistTitle,
+  type AnilistStatus,
+  type AnilistTitleState,
+  type ScoreFormat,
+} from "./anilistStore";
 
 const PANEL_W = 360;
 const GAP = 12;
@@ -132,27 +142,183 @@ function chipKeyLabel(source: string): { key: string; label: string } {
   return { key: "_", label: source.toUpperCase().slice(0, 6) };
 }
 
-function RatingChip({ source, value, kind }: { source: string; value: string; kind?: string }) {
+/** How tight a rating chip is drawn (RatingChipsRow's fit ladder): 0 the
+ *  normal chip, 1 tighter padding, 2 a smaller logo and figure. */
+type ChipDensity = 0 | 1 | 2;
+
+function RatingChip({ source, value, kind, density = 0, popularity }: {
+  source: string;
+  value: string;
+  kind?: string;
+  density?: ChipDensity;
+  /** The MAL popularity row folded into this MAL rank chip (fit level 3). */
+  popularity?: { source: string; value: string };
+}) {
   const { key, label } = chipKeyLabel(source);
   const st = RATING_STYLES[key] ?? NEUTRAL_CHIP;
+  const title = popularity
+    ? `MyAnimeList rank ${value} (by score) · popularity ${popularity.value} (by members)`
+    : source + ratingKindNote(source, kind);
   return (
     <span
-      title={source + ratingKindNote(source, kind)}
-      className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md border ${st.bg} ${st.border}`}
+      title={title}
+      className={`inline-flex flex-none items-center py-1 rounded-md border ${
+        density === 0 ? "gap-1.5 px-2" : "gap-1 px-1.5"
+      } ${st.bg} ${st.border}`}
     >
       <BrandLogo
         domain={ratingDomain(source)}
         alt={label}
         size={48}
-        className="h-3.5 w-auto max-w-[54px] object-contain"
+        className={density === 2
+          ? "h-3 w-auto max-w-[46px] object-contain"
+          : "h-3.5 w-auto max-w-[54px] object-contain"}
         fallback={
           <span className={`text-[10px] font-bold tracking-wide opacity-80 ${st.fg}`}>
             {label}
           </span>
         }
       />
-      <span className={`text-[12px] font-semibold tabular-nums ${st.fg}`}>{value}</span>
+      {popularity ? (
+        <>
+          <span aria-hidden className={`${density === 2 ? "text-[11px]" : "text-[12px]"} font-semibold tabular-nums ${st.fg}`}>
+            {value}
+            <span className="opacity-50 mx-1">·</span>
+            {popularity.value}
+          </span>
+          <span className="sr-only">{`rank ${value}, popularity ${popularity.value}`}</span>
+        </>
+      ) : (
+        <span className={`${density === 2 ? "text-[11px]" : "text-[12px]"} font-semibold tabular-nums ${st.fg}`}>{value}</span>
+      )}
     </span>
+  );
+}
+
+/** Steps a one-line row down a ladder of tighter layouts until its content
+ *  fits: level 0 first, then one level per pass while the row overflows
+ *  (`scrollWidth > clientWidth`), up to `maxLevel`. Every pass runs in a layout
+ *  effect, so the row settles before it paints (no flash). It measures again
+ *  from level 0 only when something can change the answer: the content
+ *  (`contentKey`), the row getting NARROWER (a ResizeObserver: the panel's
+ *  scrollbar appearing; a wider row keeps its level so the fit cannot
+ *  oscillate with the scrollbar) or an image inside it loading or failing (a brand logo
+ *  arriving after the first layout). Nothing runs per frame and nothing is read
+ *  during render. The row must clip (`overflow: hidden`, no wrap) and its
+ *  children must not shrink, or it never reports an overflow. */
+function useFitLevel(
+  ref: React.RefObject<HTMLElement | null>,
+  contentKey: string,
+  maxLevel: number,
+): number {
+  const [gen, setGen] = useState(0);
+  const sig = `${contentKey}\u0001${gen}`;
+  const [fit, setFit] = useState<{ sig: string; level: number }>({ sig: "", level: 0 });
+  const level = fit.sig === sig ? Math.min(fit.level, maxLevel) : 0;
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el || level >= maxLevel) return;
+    if (el.scrollWidth > el.clientWidth) setFit({ sig, level: level + 1 });
+  }, [ref, sig, level, maxLevel]);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    let width: number | null = null;
+    const ro = new ResizeObserver((entries) => {
+      const w = Math.round(entries[entries.length - 1].contentRect.width);
+      if (width === null) { width = w; return; }
+      if (w === width) return;
+      const shrank = w < width;
+      width = w;
+      // Only a SHRINK re-measures. A wider row keeps its level (an over-tight
+      // row is harmless), because a level changes the row's height too: the
+      // panel's scrollbar can come and go with it, and re-fitting on every
+      // width change would flip between two levels once per frame. With
+      // resets only on a shrink, the level at a given content only climbs.
+      if (!shrank) return;
+      // Before this frame paints (an observer runs between layout and paint).
+      flushSync(() => setGen((g) => g + 1));
+    });
+    ro.observe(el);
+    // load / error do not bubble, but a capture listener on an ancestor sees them.
+    const onMedia = () => setGen((g) => g + 1);
+    el.addEventListener("load", onMedia, true);
+    el.addEventListener("error", onMedia, true);
+    return () => {
+      ro.disconnect();
+      el.removeEventListener("load", onMedia, true);
+      el.removeEventListener("error", onMedia, true);
+    };
+  }, [ref]);
+  return level;
+}
+
+const isMalRank = (source: string) =>
+  ratingDomain(source) === "myanimelist.net" && /\brank/i.test(source);
+const isMalPopularity = (source: string) =>
+  ratingDomain(source) === "myanimelist.net" && /popular/i.test(source);
+
+/** The rating chips' fit ladder for one set of rows: whether MAL's rank and
+ *  popularity can share a chip, and the order chips give way in when even the
+ *  compact row overflows (popularity, then rank: they are positions, not
+ *  scores; then a brand's second chip, such as a critic / audience pair; then
+ *  the lowest weight from the end). The first chip always stays. */
+function ratingFitPlan(rows: RatingRow[]): { canMerge: boolean; drops: string[]; maxLevel: number } {
+  const rank = rows.find((r) => isMalRank(r.source));
+  const pop = rows.find((r) => isMalPopularity(r.source));
+  const canMerge = !!rank && !!pop;
+  const drops: string[] = [];
+  const add = (src: string) => { if (!drops.includes(src)) drops.push(src); };
+  if (pop) add(pop.source);
+  if (rank) add(rank.source);
+  const seen = new Set<string>();
+  const dupes: string[] = [];
+  for (const r of rows) {
+    const brand = ratingDomain(r.source) ?? r.source.toLowerCase();
+    if (seen.has(brand)) dupes.push(r.source); else seen.add(brand);
+  }
+  for (let i = dupes.length - 1; i >= 0; i--) add(dupes[i]);
+  for (let i = rows.length - 1; i >= 1; i--) add(rows[i].source);
+  drops.length = Math.min(drops.length, Math.max(0, rows.length - 1));
+  return { canMerge, drops, maxLevel: 2 + (canMerge ? 1 : 0) + drops.length };
+}
+
+/** The rating chips on ONE line, never wrapping (user feedback: with five or
+ *  six sources, anime mostly, the last chip wrapped alone onto a second
+ *  line). The chips keep their normal size whenever they fit; only a row that
+ *  overflows steps down (useFitLevel), each level a whole, intentional layout:
+ *  1 tighter gaps and padding, 2 a smaller logo and figure, 3 MAL's rank and
+ *  popularity in one chip ("#275 · #3042", the title says which is which),
+ *  then chips give way whole (ratingFitPlan), never one left half clipped. */
+function RatingChipsRow({ ratings }: { ratings: RatingRow[] }) {
+  const rowRef = useRef<HTMLDivElement>(null);
+  const plan = ratingFitPlan(ratings);
+  const contentKey = ratings.map((r) => `${r.source}\u0000${r.value}\u0000${r.kind ?? ""}`).join("\u0001");
+  const level = useFitLevel(rowRef, contentKey, plan.maxLevel);
+  const density = Math.min(level, 2) as ChipDensity;
+  const merge = plan.canMerge && level >= 3;
+  const dropped = new Set(plan.drops.slice(0, Math.max(0, level - 2 - (plan.canMerge ? 1 : 0))));
+  const shown = ratings.filter((r) => !dropped.has(r.source));
+  const pop = merge ? shown.find((r) => isMalPopularity(r.source)) : undefined;
+  return (
+    <div
+      ref={rowRef}
+      className={`flex flex-nowrap overflow-hidden mt-2.5 ${density === 0 ? "gap-1.5" : "gap-1"}`}
+    >
+      {shown.map((r) => {
+        if (pop && r === pop) return null;
+        return (
+          <RatingChip
+            key={r.source}
+            source={r.source}
+            value={r.value}
+            kind={r.kind}
+            density={density}
+            popularity={pop && isMalRank(r.source) ? { source: pop.source, value: pop.value } : undefined}
+          />
+        );
+      })}
+    </div>
   );
 }
 
@@ -179,6 +345,201 @@ function Avatar({ src, alt }: { src: string | null; alt: string }) {
         <path d="M12 12a5 5 0 1 0 0-10 5 5 0 0 0 0 10zm0 2c-5 0-9 2.5-9 6v2h18v-2c0-3.5-4-6-9-6z" />
       </svg>
     </span>
+  );
+}
+
+/** The user's own AniList state for the hovered title, read only: what the
+ *  one-line row under the rating chips shows. Built from the cached list
+ *  snapshot (anilistStore.ts), so a hover costs no AniList request. */
+interface AnilistLine {
+  status: AnilistStatus;
+  progress: number;
+  /** The entry's episode count, null when AniList does not know it yet. */
+  total: number | null;
+  /** Raw 0..100 score, 0 = not rated. */
+  scoreRaw: number;
+  scoreFormat: ScoreFormat;
+  favourite: boolean;
+  /** "S2" when the shown entry is one of several seasons of the title,
+   *  "S2 · P2" when that season is split into parts. The visual tag only:
+   *  the spoken summary reads `tagSeason` / `tagPart`. */
+  seasonTag: string | null;
+  /** The season number behind `seasonTag`, null when no tag is shown. */
+  tagSeason: number | null;
+  /** The part number behind `seasonTag`, null when the season is not split
+   *  (or no tag is shown). */
+  tagPart: number | null;
+}
+
+/** The line for a title state; null shows nothing (not connected, not on the
+ *  list, unmatched, or not read yet). */
+function anilistLineOf(t: AnilistTitleState): AnilistLine | null {
+  if (t.state !== "ready" || !t.entry) return null;
+  const tagSeason = t.multiSeason && t.season != null && t.season > 0 ? t.season : null;
+  const tagPart = tagSeason != null && t.part != null ? t.part : null;
+  return {
+    status: t.entry.status,
+    progress: t.entry.progress,
+    total: t.entry.episodes,
+    scoreRaw: t.entry.score100,
+    scoreFormat: t.scoreFormat,
+    favourite: t.favourite,
+    // A split season names its part ("S2 · P2"): title level lists BOTH parts
+    // of Slime Season 2 as candidates (each its own AniList entry), and the
+    // shown one is the entry updated last, so "S2" alone would not say which.
+    seasonTag: tagSeason != null
+      ? (tagPart != null ? `S${tagSeason} · P${tagPart}` : `S${tagSeason}`)
+      : null,
+    tagSeason,
+    tagPart,
+  };
+}
+
+/** The hover line's fit ladder (useFitLevel; the rules in
+ *  glass-anilist-labels.css): 1 `is-compact` (5 px gaps, a star for the SCORE
+ *  key), 2 `is-tight` (the status chip, tag and figures down to the shared
+ *  sizes), 3 `is-tighter` (the EP key hidden too: the score keeps its star, so
+ *  the bare count still reads as the episode). Measured in Edge over every
+ *  status x S2 / S12 x EP and score shapes x heart at the first, larger sizes:
+ *  the worst case (S12, Rewatching, EP 100/1000, SCORE 100/100, heart) needed
+ *  410 px plain (stars), 355 compact, 325 tight and 307 tighter, inside the
+ *  317 px left beside the hover panel's classic scrollbar. The 2026-12-04 step
+ *  down (chip, tag and figures about halfway back, the 14 px logo kept) only
+ *  narrows every level. Watching EP 5/12 SCORE 8/10 stays plain. */
+const LINE_FIT_CLASSES = ["", " is-compact", " is-compact is-tight", " is-compact is-tight is-tighter"];
+
+/** Whether a status shows the EP count: every status where the count is a
+ *  place in the show (not PLANNING, where it is 0, nor COMPLETED, where it is
+ *  the total). The same rule as the Detail hero's AniList dock. */
+function showsProgress(status: AnilistStatus, progress: number): boolean {
+  return progress > 0
+    && (status === "CURRENT" || status === "REPEATING" || status === "PAUSED" || status === "DROPPED");
+}
+
+/** The suffix that says which scale a numeric score is on. */
+function scoreScale(fmt: ScoreFormat): string {
+  return fmt === "POINT_100" ? "/100" : fmt === "POINT_10" || fmt === "POINT_10_DECIMAL" ? "/10" : "";
+}
+
+/** The score as spoken ("8 out of 10", "4 out of 5", "Liked"). */
+function spokenScore(raw: number, fmt: ScoreFormat): string {
+  const text = formatScore(raw, fmt);
+  if (!text) return "";
+  if (fmt === "POINT_3") return text;
+  if (fmt === "POINT_5") return `${rawToFormat(raw, fmt)} out of 5`;
+  return `${text} out of ${fmt === "POINT_100" ? 100 : 10}`;
+}
+
+/** The score in the user's own AniList format, in the shared label
+ *  vocabulary (glass-anilist-labels.css): the value bright and its scale dim
+ *  ("8" + "/10"), stars for POINT_5, the smiley's word for POINT_3. The
+ *  visual part is aria-hidden behind a spoken form. */
+function AnilistScoreValue({ raw, format }: { raw: number; format: ScoreFormat }) {
+  const spoken = spokenScore(raw, format);
+  if (!spoken) return null;
+  let visual: React.ReactNode;
+  if (format === "POINT_5") {
+    const n = rawToFormat(raw, format);
+    visual = (
+      <span aria-hidden className="aura-al-stars inline-flex items-center gap-px self-center">
+        {Array.from({ length: n }, (_, i) => (
+          <svg key={i} width="11.5" height="11.5" viewBox="0 0 24 24" fill="currentColor">
+            <path d="M12 2.5l2.94 6.1 6.56.86-4.8 4.6 1.2 6.54L12 17.4l-5.9 3.2 1.2-6.54-4.8-4.6 6.56-.86z" />
+          </svg>
+        ))}
+      </span>
+    );
+  } else {
+    const scale = scoreScale(format);
+    visual = (
+      <span aria-hidden className="aura-al-num">
+        {formatScore(raw, format)}
+        {scale && <span className="aura-al-of">{scale}</span>}
+      </span>
+    );
+  }
+  return (
+    <>
+      {visual}
+      <span className="sr-only">{spoken}</span>
+    </>
+  );
+}
+
+/** One read-only line under the rating chips, never wrapping (the panel is
+ *  fixed width): AniList logo, [S2], the status chip, EP 5/12, SCORE 8/10 and
+ *  a favourite heart pinned right. Each number carries its own key, so "9/12"
+ *  and "8/10" read without hovering. `title` keeps the full sentence. */
+function AnilistHoverLine({ line }: { line: AnilistLine }) {
+  const label = statusLabel(line.status);
+  const showEp = showsProgress(line.status, line.progress);
+  const scoreText = formatScore(line.scoreRaw, line.scoreFormat);
+  const rated = scoreText !== "";
+  // Measured, not guessed from lengths: the larger chip (user feedback) made
+  // a character count too coarse. Settles before paint (useFitLevel).
+  const lineRef = useRef<HTMLParagraphElement>(null);
+  const fitLevel = useFitLevel(
+    lineRef,
+    [line.status, line.seasonTag, line.progress, line.total, line.scoreRaw, line.scoreFormat, line.favourite].join("|"),
+    LINE_FIT_CLASSES.length - 1,
+  );
+  const summary = [
+    `Your AniList: ${label}`,
+    // Spoken from the numbers, never the compact tag ("S2 · P2" would read
+    // "season 2 · P2"): "season 2, part 2".
+    line.tagSeason != null ? `season ${line.tagSeason}${line.tagPart != null ? `, part ${line.tagPart}` : ""}` : "",
+    showEp ? `episode ${line.progress}${line.total ? ` of ${line.total}` : ""}` : "",
+    rated ? `score ${spokenScore(line.scoreRaw, line.scoreFormat)}` : "not rated",
+    line.favourite ? "favourite" : "",
+  ].filter(Boolean).join(", ");
+  return (
+    <p ref={lineRef} className={`aura-al-line${LINE_FIT_CLASSES[fitLevel]}`} title={summary}>
+      <BrandLogo
+        domain="anilist.co"
+        alt="AniList"
+        size={32}
+        className="h-3.5 w-3.5 flex-none object-contain"
+        fallback={
+          // Wider than the 14 px logo; the line is measured (useFitLevel),
+          // and the failed load re-fits it, so the fallback never wraps.
+          <span className="inline-flex flex-none">
+            <span aria-hidden className="aura-al-key">AL</span>
+            <span className="sr-only">AniList</span>
+          </span>
+        }
+      />
+      {line.seasonTag && <span className="aura-al-tag">{line.seasonTag}</span>}
+      <span className="aura-al-status" data-status={line.status}>{label}</span>
+      {showEp && (
+        <span className="aura-al-stat is-ep">
+          <span className="aura-al-key">EP</span>
+          <span aria-hidden className="aura-al-num">
+            {line.progress}
+            {line.total ? <span className="aura-al-of">/{line.total}</span> : null}
+          </span>
+          <span className="sr-only">
+            {`episode ${line.progress}${line.total ? ` of ${line.total}` : ""}`}
+          </span>
+        </span>
+      )}
+      {rated && (
+        <span
+          className={`aura-al-stat is-score${
+            line.scoreFormat === "POINT_5" ? " is-stars" : line.scoreFormat === "POINT_3" ? " is-word" : ""
+          }`}
+        >
+          <span className="aura-al-key">Score</span>
+          <AnilistScoreValue raw={line.scoreRaw} format={line.scoreFormat} />
+        </span>
+      )}
+      {line.favourite && (
+        <span className="aura-al-fav" role="img" aria-label="Favourite">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden>
+            <path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z" />
+          </svg>
+        </span>
+      )}
+    </p>
   );
 }
 
@@ -335,6 +696,8 @@ interface ShownContent {
   meta: MetaPreview;
   detail: MetaDetail | null;
   aggRatings: RatingRow[];
+  /** The user's AniList line for this title (null: nothing to show). */
+  anilist: AnilistLine | null;
 }
 
 /** The panel's spinner glyph. `spinning` is off while its badge is faded out,
@@ -619,6 +982,23 @@ function HoverPanel({
   }, [meta.id, meta.media_type, meta.name, meta.release_info, landed, detailReady,
       ratingsDetail?.mal_id, ratingsDetail?.kitsu_id, ratingsDetail?.anidb_id]);
 
+  // The user's AniList state (read only), at title level (season null). Asked
+  // only once THIS card's detail has landed and says anime, like the anime
+  // ratings above. The snapshot is fetched once and the ref resolves locally,
+  // so a hover costs no AniList request. The hook answers for the ref it was
+  // given in this very render (its key is the meta id), so it can never hold
+  // the previous card's state. "off" (not connected, unreadable) and
+  // "unmatched" answer at once, which settles the panel without a line.
+  const anilistAnime = detailReady && (
+    isAnimeMeta(meta)
+    || (liveDetail != null && isAnimeMeta(liveDetail))
+    || !!(liveDetail?.mal_id || liveDetail?.kitsu_id || liveDetail?.anidb_id)
+  );
+  const anilistTitle = useAnilistTitle(
+    anilistAnime ? { id: meta.id, mediaType: meta.media_type, season: null } : null,
+  );
+  const anilistDone = !anilistAnime || anilistTitle.state !== "loading";
+
   // The switch timers (the ratings grace, the hold cap), scoped to ONE visit
   // of a card and reset during render the moment the card changes. An id
   // alone is not enough: on A, B, A the grace that ran out on the first visit
@@ -665,8 +1045,11 @@ function HoverPanel({
   // Only a TRUE first open skips the ratings wait. After the cap the panel
   // is already up at its held height, so the 250 ms grace costs nothing and
   // keeps the card from landing and then growing again when its chips come.
+  // The AniList line counts like the chip row: a switch waits (within the
+  // same grace) for both, so neither grows the panel right after the swap.
   const settled = landed
-    && (ratingsDone || graceOver || (lastShownRef.current == null && capHeldRef.current == null));
+    && ((ratingsDone && anilistDone) || graceOver
+      || (lastShownRef.current == null && capHeldRef.current == null));
   if (settled) {
     capHeldRef.current = null;
     const prevShown = lastShownRef.current;
@@ -677,6 +1060,11 @@ function HoverPanel({
       // already on screen, stay rather than blinking out for that render.
       aggRatings: agg.metaId === meta.id ? agg.list
         : prevShown?.meta.id === meta.id ? prevShown.aggRatings : [],
+      // Same for the AniList line: a brief re-read (a snapshot refetch) of
+      // THIS card keeps the line it already shows rather than dropping it.
+      anilist: anilistAnime && anilistTitle.state === "loading"
+        ? (prevShown?.meta.id === meta.id ? prevShown.anilist : null)
+        : anilistLineOf(anilistTitle),
     };
   } else if (!landed && holdOver) {
     // Held past the cap: drop the other card's content. With nothing held,
@@ -956,6 +1344,7 @@ function HoverPanel({
                 meta={shown.meta}
                 detail={shown.detail}
                 aggRatings={shown.aggRatings}
+                anilist={shown.anilist}
                 onSelectMeta={onSelectMeta}
               />
             ) : (
@@ -1031,11 +1420,12 @@ function HoverPanel({
  *  switch remounts it: per-title hook state (release dates, avatar failures)
  *  starts fresh instead of showing the previous title's for a frame. */
 function PanelContent({
-  meta, detail, aggRatings, onSelectMeta,
+  meta, detail, aggRatings, anilist, onSelectMeta,
 }: {
   meta: MetaPreview;
   detail: MetaDetail | null;
   aggRatings: RatingRow[];
+  anilist: AnilistLine | null;
   onSelectMeta?: (m: MetaPreview) => void;
 }) {
   const isEpisodic = meta.media_type === "series" || meta.media_type === "anime";
@@ -1157,13 +1547,11 @@ function PanelContent({
         </div>
       )}
 
-      {ratings.length > 0 && (
-        <div className="flex flex-wrap gap-1.5 mt-2.5">
-          {ratings.map((r) => (
-            <RatingChip key={r.source} source={r.source} value={r.value} kind={r.kind} />
-          ))}
-        </div>
-      )}
+      {ratings.length > 0 && <RatingChipsRow ratings={ratings} />}
+
+      {/* The user's own AniList entry (read only). Nothing when the title is
+          not on their list or not matched: no "Not on list" noise. */}
+      {anilist && <AnilistHoverLine line={anilist} />}
 
       {tags.length > 0 && (
         <>

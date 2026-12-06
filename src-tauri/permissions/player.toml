@@ -188,7 +188,7 @@ commands.allow = ["get_settings", "set_theme", "update_settings", "reset_setting
 [[permission]]
 identifier = "allow-aniskip"
 description = "Allows the frontend to drive AuraSkip: stamp/read the aggregate skip-time windows, fetch op/ed/recap windows from the AniSkip API, and run the layered OP/ED detector used for anime and any series (skip_detect: AnimeThemes theme match + loudness continuity)"
-commands.allow = ["fetch_skip_windows", "fetch_neighbour_skip_profile", "set_skip_windows", "get_skip_windows", "resolve_mal_id", "resolve_mal_id_by_title", "skip_detect", "submit_skip_time", "vote_skip_time", "resolve_cour_mal_id", "resolve_cour_anilist_id", "resolve_anilist_to_mal", "resolve_mal_for_aniskip"]
+commands.allow = ["fetch_skip_windows", "fetch_neighbour_skip_profile", "set_skip_windows", "get_skip_windows", "resolve_mal_id", "resolve_mal_id_by_title", "skip_detect", "submit_skip_time", "vote_skip_time", "resolve_cour_mal_id", "resolve_split_season_mal_parts", "resolve_cour_anilist_id", "resolve_anilist_to_mal", "resolve_mal_for_aniskip"]
 
 # ── publicmetadb (crowd-sourced OP/ED skip source) ──────────────────────────
 [[permission]]
@@ -313,6 +313,8 @@ commands.allow = [
   "open_oauth_popup_webview",
   "get_anilist_id_map",
   "set_anilist_id_map",
+  "anilist_list",
+  "simkl_list",
 ]
 
 # ── Phase 3C: Discord Rich Presence ──────────────────────────────────────────

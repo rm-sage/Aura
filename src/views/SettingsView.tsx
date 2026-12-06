@@ -52,7 +52,8 @@ import { openExternalUrl } from "../externalUrl";
  *  They fade out as soon as Settings is left; errors stay unscoped so
  *  they run their full time. */
 const SETTINGS_TOAST_SCOPE = "settings";
-import { SCROBBLE_ROW_DESCRIPTIONS } from "../scrobbleConn";
+import { SCROBBLE_ROW_DESCRIPTIONS, useScrobbleConnections } from "../scrobbleConn";
+import ListImportRow from "../ListImportRow";
 import {
   DndContext,
   closestCenter,
@@ -104,6 +105,10 @@ import { useListDroplet } from "../glassListDroplet";
  *  incident this prevents (hardcoded constant drifted from the actual
  *  build version, so the updater self-reported as "up to date"). */
 const APP_VERSION = (import.meta.env.VITE_APP_VERSION as string | undefined) ?? "0.0.0";
+/** What About shows: APP_VERSION plus a dev build's tag (app/appVersion.ts). */
+const APP_DISPLAY_VERSION = import.meta.env.VITE_APP_BUILD_TAG
+  ? `${APP_VERSION}-${import.meta.env.VITE_APP_BUILD_TAG}`
+  : APP_VERSION;
 
 // ---------------------------------------------------------------------------
 // Backend-side settings shape - must mirror Rust AppSettings.
@@ -130,6 +135,14 @@ interface BackendSettings {
   minimize_to_tray_on_close: boolean;
   scrobble_addon_url: string;
   auto_scrobble_enabled: boolean;
+  /** Entries Aura creates on AniList are private (default false). Portable
+   *  and cloud-synced: an account-behaviour preference. */
+  anilist_private_entries: boolean;
+  /** Queue to AniList Planning (default true). Portable and cloud-synced. */
+  anilist_queue_sync: boolean;
+  /** Queue to Simkl Plan to Watch (default true), independent of AniList's.
+   *  Portable and cloud-synced. */
+  simkl_queue_sync: boolean;
   opensubtitles_api_key: string;
   /** Legacy HDR toggle. Kept on the wire so older settings survive the
    *  migration, but the new UI talks to `hdr_mode` directly. */
@@ -1013,6 +1026,28 @@ interface AuraStats {
 
 const RERUN_SETUP_DESCRIPTION =
   "Walk through the first-run setup again: theme, playback, addons and tracking. Nothing is reset.";
+
+// ---------------------------------------------------------------------------
+// Scrobbling: list sync rows (spec 2026-12-02-anilist-lists-ratings-favourites)
+// ---------------------------------------------------------------------------
+
+const QUEUE_SYNC_TAIL =
+  " Entries already on that list are left as they are, and removing a title from the Queue removes only an entry Aura added that you have not started.";
+
+const ANILIST_QUEUE_SYNC_DESCRIPTION =
+  "Titles you add to your Queue go to your AniList Planning list (anime only)." + QUEUE_SYNC_TAIL;
+
+const SIMKL_QUEUE_SYNC_DESCRIPTION =
+  "Titles you add to your Queue go to your Simkl Plan to Watch list." + QUEUE_SYNC_TAIL;
+
+const PRIVATE_ENTRIES_DESCRIPTION =
+  "Entries Aura creates on AniList (from watching, rating or your Queue) are private: only you can see them and they post no activity. Existing entries are not changed.";
+
+/** Appended to a Queue sync row's description without a Stremio sign-in: a
+ *  guest can connect AniList or Simkl (scrobbling works), but Queue sync works
+ *  on the account's Queue, so it does not run. ListImportRow says the same
+ *  for the import itself. */
+const LIST_ROWS_GUEST_NOTE = " Sign in to your Stremio account to use this.";
 
 function BackupRestoreSection({
   backend, addons, onApply, onResetComplete,
@@ -2441,7 +2476,7 @@ function formatAgo(diffMs: number): string {
   return `${yr}y ago`;
 }
 
-function AboutSection({ addonCount }: { addonCount: number }) {
+function AboutSection() {
   const [stats, setStats] = useState<AuraStats | null>(null);
   const [changelogOpen, setChangelogOpen] = useState(false);
   useEffect(() => {
@@ -2462,7 +2497,7 @@ function AboutSection({ addonCount }: { addonCount: number }) {
         <div className="flex-1 min-w-0">
           <p className="text-white/95 text-[15px] font-semibold leading-tight">Aura</p>
           <div className="text-white/45 text-[12px] mt-1 font-mono flex items-center gap-2 flex-wrap">
-            <span>v{APP_VERSION}</span>
+            <span>v{APP_DISPLAY_VERSION}</span>
             <button
               type="button"
               onClick={() => setChangelogOpen(true)}
@@ -2470,8 +2505,6 @@ function AboutSection({ addonCount }: { addonCount: number }) {
             >
               Changelog
             </button>
-            <span className="text-white/15">·</span>
-            <span>{addonCount} addon{addonCount === 1 ? "" : "s"}</span>
           </div>
         </div>
         <CheckForUpdatesButton />
@@ -3532,6 +3565,9 @@ export default function SettingsView({ addons, session }: Props) {
   const [backend, setBackend] = useState<BackendSettings | null>(null);
   const backendRef = useRef(backend);
   backendRef.current = backend;
+  // Which scrobble services are connected: the Queue sync, private-entries
+  // and Import rows are disabled (never hidden) without the one they need.
+  const scrobbleConn = useScrobbleConnections();
   // Keybinding rows whose key moved to another row this visit, and the label
   // of the row it went to. Kept here so the red rows clear when Settings is
   // left (this view unmounts) rather than on a timer the user might miss.
@@ -5024,8 +5060,25 @@ export default function SettingsView({ addons, session }: Props) {
               The ScrobbleAuthRows (Simkl included) add no AppSettings /
               AuraSettings field: the connections live in the keyring, per
               account, so export/import and cloud sync carry nothing for
-              them. The toggle below (auto_scrobble_enabled) IS a backend
-              setting, listed in PORTABLE_BACKEND_FIELDS. */}
+              them.
+              Each service's own rows are NESTED under its connection row
+              (AttachedSettings, as under Discord): AniList takes "Send
+              Queue to AniList Planning" (anilist_queue_sync), "Keep new
+              AniList entries private" (anilist_private_entries) and its
+              import; Simkl takes "Send Queue to Simkl Plan to Watch"
+              (simkl_queue_sync) and its import. "Scrobble automatically"
+              (auto_scrobble_enabled) covers both services, so it stays at
+              section level. The four toggles ARE backend settings, all in
+              PORTABLE_BACKEND_FIELDS and cloud-synced: they are
+              account-behaviour preferences, not machine-local. The import
+              rows write no setting (they are actions, ListImportRow.tsx).
+              Dependent rows are DISABLED (dimmed, refusing input) when the
+              service they need is not connected, never unmounted, so
+              Settings search still finds them. An absent key (an older
+              backend) reads as the Rust default: queue sync on, private
+              off. A guest can connect a service but Queue sync and the
+              import need the account's Library and Queue: disabled, and
+              saying so. */}
           {backend && (
             <Section id="sec-scrobble" title="Scrobbling">
               <ScrobbleAuthRow
@@ -5033,12 +5086,54 @@ export default function SettingsView({ addons, session }: Props) {
                 authKey={session?.auth_key ?? null}
                 description={SCROBBLE_ROW_DESCRIPTIONS.anilist}
               />
+              <AttachedSettings>
+                <SettingToggle
+                  label="Send Queue to AniList Planning"
+                  description={scrobbleConn.scope === "guest"
+                    ? ANILIST_QUEUE_SYNC_DESCRIPTION + LIST_ROWS_GUEST_NOTE
+                    : ANILIST_QUEUE_SYNC_DESCRIPTION}
+                  value={backend.anilist_queue_sync !== false}
+                  onChange={(v) => patchBackend({ anilist_queue_sync: v })}
+                  disabled={!scrobbleConn.anilist || scrobbleConn.scope === "guest"}
+                />
+                <div className="h-px bg-white/6" />
+                <SettingToggle
+                  label="Keep new AniList entries private"
+                  description={PRIVATE_ENTRIES_DESCRIPTION}
+                  value={backend.anilist_private_entries === true}
+                  onChange={(v) => patchBackend({ anilist_private_entries: v })}
+                  disabled={!scrobbleConn.anilist}
+                />
+                <div className="h-px bg-white/6" />
+                <ListImportRow
+                  service="anilist"
+                  connected={scrobbleConn.anilist}
+                  guest={scrobbleConn.scope === "guest"}
+                />
+              </AttachedSettings>
               <div className="h-px bg-white/6" />
               <ScrobbleAuthRow
                 service="simkl"
                 authKey={session?.auth_key ?? null}
                 description={SCROBBLE_ROW_DESCRIPTIONS.simkl}
               />
+              <AttachedSettings>
+                <SettingToggle
+                  label="Send Queue to Simkl Plan to Watch"
+                  description={scrobbleConn.scope === "guest"
+                    ? SIMKL_QUEUE_SYNC_DESCRIPTION + LIST_ROWS_GUEST_NOTE
+                    : SIMKL_QUEUE_SYNC_DESCRIPTION}
+                  value={backend.simkl_queue_sync !== false}
+                  onChange={(v) => patchBackend({ simkl_queue_sync: v })}
+                  disabled={!scrobbleConn.simkl || scrobbleConn.scope === "guest"}
+                />
+                <div className="h-px bg-white/6" />
+                <ListImportRow
+                  service="simkl"
+                  connected={scrobbleConn.simkl}
+                  guest={scrobbleConn.scope === "guest"}
+                />
+              </AttachedSettings>
               <div className="h-px bg-white/6" />
               <SettingToggle
                 label="Scrobble automatically"
@@ -5150,17 +5245,16 @@ export default function SettingsView({ addons, session }: Props) {
             </Section>
           )}
 
-          {/* Storage - disk + localStorage cache inspection. Clear
-              buttons remove individual entries; "user data" badge
-              flags the destructive ones (manual marks, settings,
-              etc.). Like everything in System it is advanced, and the
-              row attributes on the wrapper are what let a search find
-              and reveal it. */}
+          {/* Storage - the caches worth clearing (big, or a fix for stale
+              data), each with its size and a Clear. No user data here.
+              Like everything in System it is advanced, and the row
+              attributes on the wrapper are what let a search find and
+              reveal it. */}
           <Section id="sec-storage" title="Storage">
             <div
               data-settings-row=""
               data-settings-label="Storage"
-              data-settings-description="Disk files and localStorage entries Aura keeps, with their sizes and a Clear button for each. Clear caches or user data."
+              data-settings-description="Cached posters and images, the MPV log, the skip detection cache, downloaded tools and in-app caches, with their sizes and a Clear button for each."
             >
               <StorageReport />
             </div>
@@ -5211,7 +5305,7 @@ export default function SettingsView({ addons, session }: Props) {
             />
           )}
 
-          <AboutSection addonCount={addons.length} />
+          <AboutSection />
           </div>{/* /content column */}
 
           {/* Mirror of the TOC width - empty third column. Keeps the

@@ -93,6 +93,10 @@
 //     LIGHT_MIN_MS (every other frame at 240 Hz); far surfaces take their
 //     position in coarser steps (LOD_*). Each light frame repaints and
 //     re-rasters every lit surface, so these are the levers.
+//   - Round 18: a user-driven scroll's start fades the held light to 0 in
+//     about five 30 Hz steps (SCROLL_OUT_MS) and keeps it lit at 0; nothing
+//     runs for the rest of the scroll; the settle relights at the pointer
+//     and fades in (SETTLE_IN_MS). See scrollOut.
 //   - Every written property is @property-registered NON-INHERITING (App.css),
 //     so a write restyles the lit element alone, never its subtree.
 
@@ -123,6 +127,15 @@ const LIVE_ATTR = "data-glass-light-live";
 /** Full fade in / out; a partial fade takes its share of these. */
 const FADE_IN_MS = 260;
 const FADE_OUT_MS = 600;
+/** A user-driven scroll (round 18): the lit surfaces fade to 0 over
+ *  SCROLL_OUT_MS when it starts (the held light would otherwise ride the
+ *  content away from the pointer and jump back at the settle), written in
+ *  SCROLL_STEP_MS steps (about 30 a second, 4 or 5 writes in all: never a
+ *  per-frame repaint during the scroll), and come back at the pointer over
+ *  SETTLE_IN_MS once it settles. */
+const SCROLL_OUT_MS = 140;
+const SCROLL_STEP_MS = 33;
+const SETTLE_IN_MS = 200;
 const easeIn = (p: number) => 1 - (1 - p) ** 3;
 /** In-out sine: an ease-out lost half the light in the first fifth (a cut). */
 const easeOut = (p: number) => 0.5 - 0.5 * Math.cos(Math.PI * p);
@@ -303,8 +316,11 @@ export function previewGlassGlow(t: GlassGlowTune | null): void {
   });
 }
 
-/** One element's fade: `from` to `to` over `dur` ms from `t0`. */
-interface Fade { from: number; to: 0 | 1; t0: number; dur: number; done: boolean }
+/** One element's fade: `from` to `to` over `dur` ms from `t0`. `hold`: a
+ *  fade-out that keeps the element lit at 0 when it ends (a scroll's fade:
+ *  dropping would flip a sheet's `data-glint-lit` and repaint the whole sheet
+ *  mid-scroll; the settle relights it or drops it). */
+interface Fade { from: number; to: 0 | 1; t0: number; dur: number; done: boolean; hold?: boolean }
 /** What a lit element was last written (writes are skipped when unchanged). */
 interface Lit { img: string; tier: Tier; gx: string; gy: string; gnx: string; gny: string }
 /** "rim" and "text" surfaces take no interior image. */
@@ -496,7 +512,7 @@ export function installGlassGlint(): () => void {
       // repaint for the rest of the fade.
       if (!el.isConnected || hidden(el)) { drop(el); continue; }
       const end = now - f.t0 >= f.dur;
-      if (end && f.to === 0) { drop(el); continue; }
+      if (end && f.to === 0 && !f.hold) { drop(el); continue; }
       el.style.setProperty("--lg-glint-a", (end ? f.to : levelAt(f, now)).toFixed(4));
       if (end) f.done = true;
       else running = true;
@@ -504,15 +520,24 @@ export function installGlassGlint(): () => void {
     return running;
   };
 
-  const fadeTo = (el: HTMLElement, to: 0 | 1) => {
+  /** The full fade-in time for the next light step: FADE_IN_MS, or
+   *  SETTLE_IN_MS for the relight after a scroll (reset once that ran). */
+  let inMs = FADE_IN_MS;
+  /** `ms`: the full-span duration (default: inMs in, FADE_OUT_MS out).
+   *  `hold`: see Fade. */
+  const fadeTo = (el: HTMLElement, to: 0 | 1, ms?: number, hold = false) => {
     const now = performance.now();
     const f = fades.get(el);
     const from = f ? levelAt(f, now) : 0;
-    if (to === 0 && from <= 0.001) { drop(el); return; }
+    if (to === 0 && from <= 0.001) {
+      if (!hold) { drop(el); return; }
+      // Already out: keep it held, write nothing.
+      if (f && f.to === 0 && f.done) { f.hold = true; return; }
+    }
     const span = Math.abs(to - from);
     fades.set(el, {
-      from, to, t0: now, done: false,
-      dur: Math.max(1, (to > from ? FADE_IN_MS : FADE_OUT_MS) * span),
+      from, to, t0: now, done: false, hold,
+      dur: Math.max(1, (ms ?? (to > from ? inMs : FADE_OUT_MS)) * span),
     });
     schedule();
   };
@@ -689,10 +714,21 @@ export function installGlassGlint(): () => void {
 
   /** The last frame the light ran (pacing, see tick). */
   let lastTickT = -Infinity;
+  /** The last scroll fade-out write (its SCROLL_STEP_MS pacing, see tick). */
+  let lastScrollStepT = -Infinity;
   /** The ONE animation frame: the light (while live and moving or dirty),
    *  then the fades. Runs only while one of them has work. */
   const tick = (t: number) => {
     raf = 0;
+    // During a user-driven scroll only the scroll fade-out runs (the light
+    // is held), and only in SCROLL_STEP_MS steps: each write repaints every
+    // lit surface, so a per-frame fade would cost a repaint on every scroll
+    // frame of its 140 ms. The frames between write nothing (no damage).
+    if (scrolling() && t - lastScrollStepT < SCROLL_STEP_MS) {
+      raf = requestAnimationFrame(tick);
+      return;
+    }
+    if (scrolling()) lastScrollStepT = t;
     // PACING (round 12 performance): the light runs at most once per
     // LIGHT_MIN_MS. Every light frame repaints each lit surface (and
     // re-rasters it), so on a 240 Hz display it ran 240 times a second while
@@ -716,6 +752,7 @@ export function installGlassGlint(): () => void {
     if (enabled && live && (moving || rectsDirty) && !scrolling()) {
       moving = lightStep(t);
       again = moving;
+      inMs = FADE_IN_MS;
     }
     if (fadeStep(t)) again = true;
     // A fade started inside this tick has already scheduled the next one:
@@ -774,7 +811,34 @@ export function installGlassGlint(): () => void {
     rectsDirty = true;
     if (live && !scrolling()) kick();
   };
-  const scrollMo = new MutationObserver(() => { if (!scrolling() && live) { rectsDirty = true; kick(); } });
+  // Round 18 (the user: on Settings "the cursor light is paused until the
+  // scroll is done"): a held light rides the content away from the pointer
+  // and jumps back at the settle. So the scroll's START fades every lit
+  // surface to 0 (SCROLL_OUT_MS, stepped, see tick) and HOLDS it lit at 0
+  // (no data-glint-lit flip, so no sheet repaints mid-scroll), and the
+  // SETTLE snaps the position to the pointer while it is still at 0 and
+  // fades it in there (SETTLE_IN_MS). A fade-out the settle interrupts
+  // turns round from its current level (fadeTo reads it), and every held
+  // element is either relit (its fade is `to: 0`) or dropped by the
+  // settle's light step, so nothing stays at 0. Reduced motion: instant.
+  const scrollOut = () => {
+    const instant = reduced();
+    const ms = instant ? 0 : SCROLL_OUT_MS;
+    lastScrollStepT = instant ? -Infinity : performance.now();
+    const keepLit = new Set(lit);
+    for (const el of [...fades.keys()]) {
+      if (!el.isConnected) { drop(el); continue; }
+      fadeTo(el, 0, ms, keepLit.has(el));
+    }
+  };
+  const scrollMo = new MutationObserver(() => {
+    if (scrolling()) { scrollOut(); return; }
+    if (!live) return;
+    rectsDirty = true;
+    snap = true;
+    inMs = reduced() ? 0 : SETTLE_IN_MS;
+    kick();
+  });
   scrollMo.observe(document.documentElement, { attributes: true, attributeFilter: ["data-aura-scrolling"] });
   const onResize = () => { rectsDirty = true; };
   const onBlur = () => { if (live) armIdle(); };

@@ -1,8 +1,8 @@
-// Aura — © 2026 rm-sage. AGPL-3.0-or-later. See LICENSE for full notice.
+// Aura - © 2026 rm-sage. AGPL-3.0-or-later. See LICENSE for full notice.
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 // ---------------------------------------------------------------------------
-// animeExtras — data layer for the detail page's metadata HUD tabs.
+// animeExtras - data layer for the detail page's metadata HUD tabs.
 //
 // Everything here is ON DEMAND. Nothing is fetched until a human opens the
 // overlay, and each tab fetches only when that tab is first opened, so a user
@@ -28,6 +28,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { PersistentCache } from "./persistentCache";
 import { dedupedInvoke } from "./invokeDedupe";
+import { parseSplitMalParts, splitSeasonCourLabels } from "./splitCours";
 import type { MetaDetail, VideoEntry } from "./types";
 
 // ── Wire types. Field names mirror the RUST field names, not wire names:
@@ -121,6 +122,33 @@ export interface CourRef {
   malId: number;
   /** "Season 2", or the series name when there is only one cour. */
   label: string;
+  /** One cour of a season split into several entries ("Season 2 Part 2", by
+   *  its real Fribb part): its label is final. */
+  split?: boolean;
+}
+
+/** The MAL entries of a season Fribb splits into several entries, in episode
+ *  order and labelled by their real part (empty when the season is not split
+ *  or no listed episode falls in a cour with a MAL id). One call reads the
+ *  season's parts from the Fribb map (no network, exact ids); the labelling
+ *  is `splitCours.ts`. */
+async function splitSeasonCours(
+  imdb: string,
+  season: number,
+  videos: VideoEntry[],
+): Promise<{ malId: number; label: string }[]> {
+  let raw: unknown = null;
+  try {
+    raw = await invoke<unknown>("resolve_split_season_mal_parts", { imdbId: imdb, season });
+  } catch {
+    raw = null;
+  }
+  const parts = parseSplitMalParts(raw);
+  if (!parts) return [];
+  const eps = videos
+    .filter((v) => v.season === season && typeof v.episode === "number")
+    .map((v) => v.episode as number);
+  return splitSeasonCourLabels(parts, eps, season);
 }
 
 // ── Cache ──
@@ -252,6 +280,26 @@ export async function resolveCourMalIds(
     } catch {
       resolved = null;
     }
+    // No single answer for an IMDb season can mean Fribb splits it into
+    // several entries (Slime Season 2 Part 1 / Part 2, both TVDB season 2):
+    // list each cour, found by its episodes (exact Fribb offsets, no search).
+    if (resolved === null && seriesImdb) {
+      const split = await splitSeasonCours(seriesImdb, season, videos);
+      // Every id here is an exact cour row of a season Fribb really splits
+      // (never the lenient lone-row pick), so a lone answer is taken too: an
+      // airing Part 1 whose listed episodes all fall in one cour. Each label
+      // is the cour's REAL part from the Fribb part list, so a part with no
+      // MAL id never renumbers the parts after it.
+      if (split.length > 0) {
+        for (const { malId, label } of split) {
+          seasonsFor.set(malId, [...(seasonsFor.get(malId) ?? []), season]);
+          if (seen.has(malId)) continue;
+          seen.add(malId);
+          out.push({ malId, label, split: true });
+        }
+        continue;
+      }
+    }
     const malId = resolved ?? (season === 1 ? rootMal : null);
     if (!malId) continue;
     seasonsFor.set(malId, [...(seasonsFor.get(malId) ?? []), season]);
@@ -276,6 +324,7 @@ export async function resolveCourMalIds(
     out[0].label = seriesName;
   } else {
     for (const c of out) {
+      if (c.split) continue;
       const list = seasonsFor.get(c.malId) ?? [];
       if (list.length > 1) {
         c.label = `Seasons ${list[0]}-${list[list.length - 1]}`;

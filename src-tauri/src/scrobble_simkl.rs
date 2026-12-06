@@ -66,8 +66,9 @@
 //! colliding with its own per-user write lock. The History backfill batches up
 //! to `CHUNK_MAX` rows into each request instead of one request per row.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -90,6 +91,18 @@ const AUTHORIZE_URL: &str = "https://simkl.com/oauth2/authorize";
 const TOKEN_PATH: &str = "/oauth2/token";
 const REVOKE_PATH: &str = "/oauth2/revoke";
 const HISTORY_PATH: &str = "/sync/history";
+const HISTORY_REMOVE_PATH: &str = "/sync/history/remove";
+const RATINGS_PATH: &str = "/sync/ratings";
+const RATINGS_REMOVE_PATH: &str = "/sync/ratings/remove";
+const ADD_TO_LIST_PATH: &str = "/sync/add-to-list";
+const ACTIVITIES_PATH: &str = "/sync/activities";
+/// The whole library. No `extended`: the default rows carry `status`,
+/// `user_rating` and the external ids (the docs' "Phase 1" example), while
+/// `extended=ids_only` returns ONLY the ids block (every external id Simkl
+/// knows), without status or rating, so it is merged in by Simkl id.
+const ALL_ITEMS_PATH: &str = "/sync/all-items";
+/// Catalog lookup by external id (needs the user's token under AUTH V2).
+const SEARCH_ID_PATH: &str = "/search/id";
 const USER_SETTINGS_PATH: &str = "/users/settings";
 
 /// The redirect URI registered with Simkl, which compares it as a plain
@@ -139,6 +152,40 @@ const SERVER_RETRY_DELAY: Duration = Duration::from_secs(5);
 
 /// Most rows per backfill request.
 const CHUNK_MAX: usize = 100;
+/// Most items per list write (add-to-list, history remove): "every write
+/// endpoint accepts arrays, 50 items in one request".
+const LIST_CHUNK_MAX: usize = 50;
+/// Minimum gap between two GETs (the documented budget is 10 GET/s).
+const GET_SPACING: Duration = Duration::from_millis(120);
+/// A full-library read can be large.
+const READ_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a list snapshot is served to a status read without asking
+/// `/sync/activities` again. Free accounts have 500 calls a day shared across
+/// every app, and Aura's own writes patch the snapshot, so it does not go
+/// stale on them.
+const ACTIVITIES_MIN_GAP: Duration = Duration::from_secs(5 * 60);
+/// The oldest snapshot a planSync decision may rest on: the never-demote
+/// check of an add and the "still plantowatch" check of a destructive
+/// `/sync/history/remove`. Older, one activities read (cheap, and a no-op
+/// pull when nothing moved) runs first, and again before each write chunk.
+const WRITE_FRESH: Duration = Duration::from_secs(60);
+/// Plain `/search/id` failures in a row (network, an odd 4xx) after which a
+/// planSync run stops looking titles up; the writes already queued still go.
+const LOOKUP_FAIL_STREAK: u32 = 3;
+/// Scopes whose list snapshot is kept (oldest evicted).
+const SNAPSHOT_SCOPES: usize = 2;
+/// Most `/search/id` lookups in one burst window, per scope. Simkl's docs:
+/// "Resolving more than ~20 IDs in a loop? Stop".
+const RESOLVE_BURST: u32 = 20;
+const RESOLVE_BURST_WINDOW: Duration = Duration::from_secs(10 * 60);
+/// Most `/search/id` lookups a day, per scope (a free account has 500 calls a
+/// day for every app it uses).
+const RESOLVE_DAILY: u32 = 100;
+const RESOLVE_DAY: Duration = Duration::from_secs(24 * 3600);
+/// Lookup results kept (oldest evicted), and for how long.
+const RESOLVE_CACHE_MAX: usize = 1000;
+const RESOLVE_HIT_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
+const RESOLVE_MISS_TTL: Duration = Duration::from_secs(24 * 3600);
 
 /// The error every entry point returns in a build with no client_id.
 pub const NOT_CONFIGURED: &str = "Simkl sign-in is not set up in this build";
@@ -221,6 +268,26 @@ async fn send_paced(rb: reqwest::RequestBuilder) -> reqwest::Result<reqwest::Res
     let res = rb.send().await;
     *last = Some(Instant::now());
     res
+}
+
+fn get_gate() -> &'static tokio::sync::Mutex<Option<Instant>> {
+    static GATE: OnceLock<tokio::sync::Mutex<Option<Instant>>> = OnceLock::new();
+    GATE.get_or_init(|| tokio::sync::Mutex::new(None))
+}
+
+/// Send a GET no sooner than `GET_SPACING` after the previous one went out.
+async fn send_get_paced(rb: reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
+    {
+        let mut last = get_gate().lock().await;
+        if let Some(prev) = *last {
+            let since = prev.elapsed();
+            if since < GET_SPACING {
+                tokio::time::sleep(GET_SPACING - since).await;
+            }
+        }
+        *last = Some(Instant::now());
+    }
+    rb.send().await
 }
 
 /// A reqwest error's Display includes the request URL, query and all, so logs
@@ -625,6 +692,8 @@ pub(crate) async fn refresh_token(
 /// refresh token (revoking either half ends the whole grant), capped at
 /// `REVOKE_TIMEOUT`, every failure swallowed: Disconnect never waits on Simkl.
 pub(crate) async fn revoke(scope: &str) {
+    // A disconnect: this scope's library rows belong to the account going away.
+    drop_snapshot(scope).await;
     let Some(client_id) = client_id() else { return };
     let Some(tok) = scrobble_auth::read_token_for("simkl", scope) else { return };
     let token = tok.refresh_token.filter(|r| !r.is_empty()).unwrap_or(tok.access_token);
@@ -858,7 +927,7 @@ fn describe(target: &SimklTarget) -> String {
 
 /// Days since 1970-01-01 to (year, month, day), proleptic Gregorian. Howard
 /// Hinnant's civil_from_days, the inverse of `arc_align::days_from_civil`.
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
+pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = z - era * 146_097;
@@ -987,6 +1056,9 @@ enum Write {
     ClientRejected,
     /// 403 `insufficient_scope`: this token cannot write.
     ReadOnly,
+    /// No status came back (a timeout, a dropped connection): unlike
+    /// `Failed`, the request may have been applied before the answer was lost.
+    NoAnswer(String),
     Failed(String),
 }
 
@@ -1014,32 +1086,72 @@ fn classify(status: u16, raw: String) -> Write {
     }
 }
 
-async fn post_history(client_id: &str, access_token: &str, body: &Value, timeout: Duration) -> Write {
-    let rb = request(http(), reqwest::Method::POST, HISTORY_PATH, client_id)
-        .bearer_auth(access_token)
-        .timeout(timeout)
-        .json(body);
-    match send_paced(rb).await {
+/// One Simkl call: a POST with a JSON body, or a GET with query params (on top
+/// of the identifying three). The path names the endpoint in log lines (never
+/// a URL, never the params).
+#[derive(Clone, Copy)]
+enum Call<'a> {
+    Post(&'static str, &'a Value),
+    Get(&'static str, &'a [(&'static str, String)]),
+}
+
+impl Call<'_> {
+    fn path(&self) -> &'static str {
+        match self {
+            Call::Post(path, _) | Call::Get(path, _) => path,
+        }
+    }
+}
+
+async fn send_call(client_id: &str, access_token: &str, call: Call<'_>, timeout: Duration) -> Write {
+    let sent = match call {
+        Call::Post(path, body) => {
+            let rb = request(http(), reqwest::Method::POST, path, client_id)
+                .bearer_auth(access_token)
+                .timeout(timeout)
+                .json(body);
+            send_paced(rb).await
+        }
+        Call::Get(path, query) => {
+            let rb = request(http(), reqwest::Method::GET, path, client_id)
+                .query(query)
+                .bearer_auth(access_token)
+                .timeout(timeout);
+            send_get_paced(rb).await
+        }
+    };
+    match sent {
         Ok(resp) => {
             let status = resp.status().as_u16();
             let raw = resp.text().await.unwrap_or_default();
             classify(status, raw)
         }
-        Err(e) => Write::Failed(format!("network error, {}", category(&e))),
+        Err(e) => Write::NoAnswer(format!("network error, {}", category(&e))),
     }
 }
 
-/// `post_history` with the single retry a `Busy` answer earns.
-async fn post_history_retrying(client_id: &str, access_token: &str, body: &Value) -> Write {
-    match post_history(client_id, access_token, body, WRITE_TIMEOUT).await {
+/// One POST to `path` (`HISTORY_PATH`, `RATINGS_PATH`, ...).
+async fn post_history(client_id: &str, access_token: &str, path: &'static str, body: &Value, timeout: Duration) -> Write {
+    send_call(client_id, access_token, Call::Post(path, body), timeout).await
+}
+
+/// A call with the single retry a `Busy` answer earns. It re-sends the SAME
+/// request after the wait, so it is never used for a list write whose body
+/// rests on the snapshot (`simkl_plan_sync` steps through `guard_step`).
+async fn call_retrying(client_id: &str, access_token: &str, call: Call<'_>) -> Write {
+    let timeout = match call {
+        Call::Post(..) => WRITE_TIMEOUT,
+        Call::Get(..) => READ_TIMEOUT,
+    };
+    match send_call(client_id, access_token, call, timeout).await {
         Write::Busy(delay) => {
             crate::devlog!(
                 info, "scrobble",
-                "Simkl /sync/history busy (write lock, rate limit or server error); retrying once in {}s",
-                delay.as_secs(),
+                "Simkl {} busy (write lock, rate limit or server error); retrying once in {}s",
+                call.path(), delay.as_secs(),
             );
             tokio::time::sleep(delay).await;
-            match post_history(client_id, access_token, body, WRITE_TIMEOUT).await {
+            match send_call(client_id, access_token, call, timeout).await {
                 Write::Busy(_) => Write::Failed("Simkl stayed busy after a retry".to_string()),
                 other => other,
             }
@@ -1059,49 +1171,136 @@ enum Authed {
     Failed(String),
 }
 
+/// A POST to `path` with token handling (see `call_authed`).
 async fn write_authed(
     client_id: &str,
     scope:     &str,
     token:     &mut ScrobbleAuthToken,
+    path:      &'static str,
     body:      &Value,
 ) -> Authed {
-    let mut write = post_history_retrying(client_id, &token.access_token, body).await;
+    call_authed(client_id, scope, token, Call::Post(path, body)).await
+}
 
-    // Reactive refresh on a 401, then the write once more.
+/// A call with token handling: a 401 refreshes the token and tries once more;
+/// a second 401 clears the sign-in.
+async fn call_authed(
+    client_id: &str,
+    scope:     &str,
+    token:     &mut ScrobbleAuthToken,
+    call:      Call<'_>,
+) -> Authed {
+    let path = call.path();
+    let mut write = call_retrying(client_id, &token.access_token, call).await;
+
+    // Reactive refresh on a 401, then the call once more.
     if let Write::Unauthorized = write {
-        match scrobble_auth::refresh_access_token("simkl", scope, Some(&token.access_token)).await {
-            Ok(refreshed) => {
-                crate::devlog!(info, "scrobble", "Simkl 401: token refreshed, retrying /sync/history once");
-                match scrobble_auth::read_token_for("simkl", scope) {
-                    Some(fresh) => *token = fresh,
-                    None => token.access_token = refreshed.access_token,
-                }
-                write = post_history_retrying(client_id, &token.access_token, body).await;
-                if let Write::Unauthorized = write {
-                    crate::devlog!(
-                        warn, "scrobble",
-                        "Simkl /sync/history 401 even after refresh; clearing token for scope={scope}",
-                    );
-                    scrobble_auth::clear_token_for("simkl", scope);
-                    return Authed::SignedOut;
-                }
-            }
-            // Refresh token dead; refresh_token() already cleared the entry.
-            Err(RefreshError::Rejected) => return Authed::SignedOut,
-            Err(RefreshError::Transient(reason)) => {
-                crate::devlog!(
-                    warn, "scrobble",
-                    "Simkl 401 + transient refresh failure ({reason}); token left intact",
-                );
-                return Authed::Failed("token refresh failed".to_string());
-            }
-            Err(RefreshError::NoRefreshToken) => {
-                scrobble_auth::clear_token_for("simkl", scope);
-                return Authed::SignedOut;
-            }
+        if let Err(stopped) = refresh_after_401(scope, token, path).await {
+            return stopped;
+        }
+        write = call_retrying(client_id, &token.access_token, call).await;
+        if let Write::Unauthorized = write {
+            return signed_out_after_refresh(scope, path);
         }
     }
+    finish_call(path, write)
+}
 
+/// The token refresh a 401 earns. `Ok` with `token` refreshed in place, else
+/// the answer the call ends with.
+async fn refresh_after_401(scope: &str, token: &mut ScrobbleAuthToken, path: &'static str) -> Result<(), Authed> {
+    match scrobble_auth::refresh_access_token("simkl", scope, Some(&token.access_token)).await {
+        Ok(refreshed) => {
+            crate::devlog!(info, "scrobble", "Simkl 401: token refreshed, trying {path} once more");
+            match scrobble_auth::read_token_for("simkl", scope) {
+                Some(fresh) => *token = fresh,
+                None => token.access_token = refreshed.access_token,
+            }
+            Ok(())
+        }
+        // Refresh token dead; refresh_token() already cleared the entry.
+        Err(RefreshError::Rejected) => Err(Authed::SignedOut),
+        Err(RefreshError::Transient(reason)) => {
+            crate::devlog!(
+                warn, "scrobble",
+                "Simkl 401 + transient refresh failure ({reason}); token left intact",
+            );
+            Err(Authed::Failed("token refresh failed".to_string()))
+        }
+        Err(RefreshError::NoRefreshToken) => {
+            scrobble_auth::clear_token_for("simkl", scope);
+            Err(Authed::SignedOut)
+        }
+    }
+}
+
+/// A refreshed token that still 401s: the sign-in is cleared.
+fn signed_out_after_refresh(scope: &str, path: &'static str) -> Authed {
+    crate::devlog!(
+        warn, "scrobble",
+        "Simkl {path} 401 even after refresh; clearing token for scope={scope}",
+    );
+    scrobble_auth::clear_token_for("simkl", scope);
+    Authed::SignedOut
+}
+
+/// What a guarded list write does with one attempt's answer. A guarded write
+/// is never re-sent as it was: its body rests on the snapshot, so every
+/// further attempt re-reads and re-checks first.
+#[derive(Debug, PartialEq)]
+enum Guard {
+    /// The answer stands (`finish_call` maps it).
+    Final,
+    /// The write lock, the per-second limit or a server error: wait this
+    /// long, then mark the snapshot stale (a concurrent write is the likely
+    /// cause, and a server error may have applied this one), re-read,
+    /// re-check, and send again.
+    Recheck(Duration),
+    /// A 401: refresh the token, then re-read, re-check and send again.
+    Refresh,
+    /// Busy a second time.
+    GiveUp,
+    /// A 401 after a refresh: the sign-in is gone.
+    SignOut,
+}
+
+/// What a guarded write has already spent: the one Busy wait and the one
+/// refresh an unguarded call gets (`call_retrying`, `call_authed`).
+#[derive(Clone, Copy, Debug, Default)]
+struct Tries {
+    waited: bool,
+    refreshed: bool,
+}
+
+fn guard_step(write: &Write, tries: &mut Tries) -> Guard {
+    match write {
+        Write::Busy(delay) if !tries.waited => {
+            tries.waited = true;
+            Guard::Recheck(*delay)
+        }
+        Write::Busy(_) => Guard::GiveUp,
+        Write::Unauthorized if !tries.refreshed => {
+            tries.refreshed = true;
+            Guard::Refresh
+        }
+        Write::Unauthorized => Guard::SignOut,
+        _ => Guard::Final,
+    }
+}
+
+/// Whether a guarded add's last answer leaves it unknown if the add landed:
+/// no status at all, or a give-up after a server error (on this try or on an
+/// earlier one, `earlier_5xx`). A lock or a 429 means nothing was applied.
+fn answer_unclear(write: &Write, step: &Guard, earlier_5xx: bool) -> bool {
+    match (write, step) {
+        (Write::NoAnswer(_), _) => true,
+        (Write::Busy(delay), Guard::GiveUp) => earlier_5xx || *delay == SERVER_RETRY_DELAY,
+        _ => false,
+    }
+}
+
+/// A call's last answer, with token handling done.
+fn finish_call(path: &'static str, write: Write) -> Authed {
     match write {
         Write::Reply(reply) => Authed::Reply(reply),
         Write::Unauthorized => Authed::SignedOut,
@@ -1124,8 +1323,8 @@ async fn write_authed(
             Authed::Failed("read-only access, reconnect Simkl".to_string())
         }
         Write::Busy(_) => Authed::Failed("Simkl was busy".to_string()),
-        Write::Failed(reason) => {
-            crate::devlog!(warn, "scrobble", "Simkl /sync/history failed: {reason}");
+        Write::NoAnswer(reason) | Write::Failed(reason) => {
+            crate::devlog!(warn, "scrobble", "Simkl {path} failed: {reason}");
             Authed::Failed(reason)
         }
     }
@@ -1204,8 +1403,9 @@ pub async fn push_completion(scope: &str, sess: &ScrobbleSession) -> SimklSyncRe
             );
         }
         let body = history_body(&[history_entry(target, Some(&watched_at))]);
-        match write_authed(client_id, scope, &mut token, &body).await {
+        match write_authed(client_id, scope, &mut token, HISTORY_PATH, &body).await {
             Authed::Reply(reply) if reply.parsed && reply.not_found.is_empty() => {
+                mark_scope_stale(scope).await;
                 crate::devlog!(
                     info, "scrobble",
                     "Simkl /sync/history OK (status={}, added movies={} episodes={}, statuses={}) for {} as {}",
@@ -1224,6 +1424,10 @@ pub async fn push_completion(scope: &str, sess: &ScrobbleSession) -> SimklSyncRe
                 return SimklSyncResult::Fired;
             }
             Authed::Reply(reply) => {
+                // An unreadable body may still have filed something.
+                if !reply.parsed {
+                    mark_scope_stale(scope).await;
+                }
                 let preview: String = reply.raw.chars().take(400).collect();
                 if reply.parsed {
                     crate::devlog!(
@@ -1240,7 +1444,13 @@ pub async fn push_completion(scope: &str, sess: &ScrobbleSession) -> SimklSyncRe
                     );
                 }
             }
-            Authed::SignedOut | Authed::Quota | Authed::ClientRejected | Authed::Failed(_) => {
+            // A timeout or a server error after the retry may still have
+            // filed the completion: the next list read asks activities.
+            Authed::Failed(_) => {
+                mark_scope_stale(scope).await;
+                return SimklSyncResult::Failed;
+            }
+            Authed::SignedOut | Authed::Quota | Authed::ClientRejected => {
                 return SimklSyncResult::Failed;
             }
         }
@@ -1266,7 +1476,7 @@ pub async fn flush_on_shutdown(scope: &str, sess: &ScrobbleSession, progress_pct
     let body = history_body(&[history_entry(&target, Some(&iso_utc(now_secs())))]);
     let _ = tokio::time::timeout(
         SHUTDOWN_TIMEOUT,
-        post_history(client_id, &token.access_token, &body, SHUTDOWN_TIMEOUT),
+        post_history(client_id, &token.access_token, HISTORY_PATH, &body, SHUTDOWN_TIMEOUT),
     )
     .await;
 }
@@ -1522,8 +1732,9 @@ pub async fn history_batch(
                     .map(|&i| history_entry(&plans[i].0[pass], plans[i].1.as_deref()))
                     .collect();
                 let body = history_body(&entries);
-                match write_authed(client_id, scope, &mut token, &body).await {
+                match write_authed(client_id, scope, &mut token, HISTORY_PATH, &body).await {
                     Authed::Reply(reply) => {
+                        mark_scope_stale(scope).await;
                         let answers = attribute(&entries, &reply);
                         let missed = answers.iter().filter(|a| a.0 == SimklItemStatus::NotFound).count();
                         crate::devlog!(
@@ -1551,6 +1762,10 @@ pub async fn history_batch(
                         }
                     }
                     Authed::Failed(reason) => {
+                        // It may have landed (a client-side timeout, a server
+                        // error after the retry): the next list read asks
+                        // activities.
+                        mark_scope_stale(scope).await;
                         let message = format!("Simkl request failed ({reason}). Try again.");
                         for &i in chunk {
                             verdicts[i] = Some((SimklItemStatus::Failed, message.clone()));
@@ -1572,6 +1787,2092 @@ pub async fn history_batch(
             SimklHistoryResult { id: item.id, played_at: item.played_at, status, message }
         })
         .collect())
+}
+
+// ---------------------------------------------------------------------------
+// Lists and ratings (`simkl_list`)
+//
+// The user's Simkl library is held in a per-scope SNAPSHOT (at most
+// `SNAPSHOT_SCOPES`, oldest evicted), tagged with the Simkl account it was
+// read for (`account_key`), so a reconnect to another account never reuses
+// the old rows. It follows Simkl's documented sync loop: ONE full
+// `/sync/all-items` pull per account, then on each read (at most every
+// `ACTIVITIES_MIN_GAP`) `/sync/activities`, and only for the buckets that
+// moved a `date_from` delta: the watchlist rows, the ratings delta, or a
+// simkl-ids-only diff for removals (Simkl suspends a client_id that pulls the
+// whole library repeatedly). Aura's own writes patch the snapshot from their
+// replies instead of forcing a refetch; the next activities check brings the
+// delta in anyway.
+//
+// Rules: add-to-list MOVES an item between statuses, so the Queue sync adds
+// only items absent from every Simkl list (never demotes). A library row is
+// matched on ANY id it shares with the title. When nothing matches, that
+// alone does not prove absence (a row need not carry the key Aura holds: an
+// anime row often has no imdb), so unless the title carries a Simkl id it is
+// first resolved to one with `/search/id` (paced, budgeted, cached) and
+// matched on that, and the add then names exactly that Simkl id. A title that
+// cannot be resolved is not sent. A removal is `/sync/history/remove` with
+// the row's own Simkl id, which deletes the whole library entry, so it is
+// sent only while that one row is still `plantowatch`. The Queue sync's
+// removal names the Simkl id its add created (each planSync row reports it),
+// and is honoured only for the Simkl account the caller's records were made
+// under (each reply reports `account_key`).
+// ---------------------------------------------------------------------------
+
+/// The id keys a list item is matched on, best first; any other key the title
+/// carries is tried after these. TMDB is handled apart (`match_groups`): a
+/// TMDB id is not unique across movies and shows.
+const LIST_MATCH_KEYS: &[&str] = &["simkl", "anidb", "mal", "anilist", "kitsu", "imdb", "tvdb"];
+/// Id keys accepted from the frontend for a write.
+const LIST_WRITE_KEYS: &[&str] = &["simkl", "imdb", "tmdb", "tvdb", "anilist", "mal", "kitsu", "anidb"];
+
+/// One item of the user's Simkl library.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SimklItem {
+    /// "movie", "show" or "anime".
+    pub kind: &'static str,
+    /// A film for TMDB purposes: a movie, or an anime whose `anime_type` is
+    /// movie (TMDB files those under its movie ids).
+    pub is_film: bool,
+    pub status: String,
+    pub user_rating: Option<u8>,
+    /// `watched_episodes_count` / `total_episodes_count` of a default
+    /// `/sync/all-items` series row (None for a film, an ids_only row, a row
+    /// Aura created, or when Simkl left them out). Shown by the Detail hero's
+    /// Simkl row; a removal keeps a row with watched episodes (`remove_target`).
+    pub watched: Option<u32>,
+    pub total: Option<u32>,
+    /// Ids normalised to strings (`"16498"` and `16498` compare equal).
+    pub ids: BTreeMap<String, String>,
+}
+
+impl SimklItem {
+    fn simkl(&self) -> Option<&str> {
+        self.ids.get("simkl").map(String::as_str)
+    }
+}
+
+/// An id value as text: strings trimmed, numbers printed. Anything else is not
+/// an id.
+fn id_text(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn normalize_ids(ids: &Map<String, Value>) -> BTreeMap<String, String> {
+    ids.iter()
+        .filter(|(k, _)| k.as_str() != "slug")
+        .filter_map(|(k, v)| id_text(v).map(|t| (k.to_ascii_lowercase(), t)))
+        .collect()
+}
+
+/// Parse `/sync/all-items` (any `extended`) or the `/sync/ratings` delta,
+/// which has the same shape. `None` when the body is not the documented shape.
+fn parse_all_items(raw: &str) -> Option<Vec<SimklItem>> {
+    #[derive(Deserialize)]
+    struct Stub {
+        #[serde(default)]
+        ids: Option<Map<String, Value>>,
+    }
+    #[derive(Deserialize)]
+    struct Row {
+        #[serde(default)]
+        status: Option<String>,
+        #[serde(default)]
+        user_rating: Option<Value>,
+        #[serde(default)]
+        anime_type: Option<String>,
+        #[serde(default)]
+        watched_episodes_count: Option<Value>,
+        #[serde(default)]
+        total_episodes_count: Option<Value>,
+        #[serde(default)]
+        show: Option<Stub>,
+        #[serde(default)]
+        movie: Option<Stub>,
+    }
+    #[derive(Deserialize)]
+    struct AllItems {
+        #[serde(default)]
+        shows: Option<Vec<Row>>,
+        #[serde(default)]
+        anime: Option<Vec<Row>>,
+        #[serde(default)]
+        movies: Option<Vec<Row>>,
+    }
+    // An empty library is `{}` (and tolerated as `null` / `[]`).
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "null" || trimmed == "[]" {
+        return Some(Vec::new());
+    }
+    let all: AllItems = serde_json::from_str(trimmed).ok()?;
+    let mut out = Vec::new();
+    for (kind, rows) in [("show", all.shows), ("anime", all.anime), ("movie", all.movies)] {
+        for row in rows.unwrap_or_default() {
+            let Some(ids) = row.show.or(row.movie).and_then(|s| s.ids) else { continue };
+            let ids = normalize_ids(&ids);
+            if ids.is_empty() {
+                continue;
+            }
+            let user_rating = row
+                .user_rating
+                .as_ref()
+                .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.round() as u64)))
+                .filter(|r| (1..=10).contains(r))
+                .map(|r| r as u8);
+            let is_film = kind == "movie" || row.anime_type.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("movie"));
+            let count = |v: &Option<Value>| {
+                v.as_ref().and_then(Value::as_u64).filter(|n| *n <= 100_000).map(|n| n as u32)
+            };
+            let (watched, total) = if is_film {
+                (None, None)
+            } else {
+                (count(&row.watched_episodes_count), count(&row.total_episodes_count).filter(|n| *n > 0))
+            };
+            out.push(SimklItem { kind, is_film, status: row.status.unwrap_or_default(), user_rating, watched, total, ids });
+        }
+    }
+    Some(out)
+}
+
+/// The TMDB namespace a title's kind names: `Some(true)` the movie ids,
+/// `Some(false)` the TV ids. The frontend sends "movie" for every film (an
+/// anime film included) and "anime" only for a series, so an anime title is a
+/// TV id. `None` (no kind, or one Aura does not know) names neither.
+fn tmdb_film(kind: Option<&str>) -> Option<bool> {
+    match kind {
+        Some("movie") => Some(true),
+        Some("show") | Some("anime") => Some(false),
+        _ => None,
+    }
+}
+
+/// Every library row sharing an id with `query`, one group per id key in
+/// `LIST_MATCH_KEYS` order (then the title's other keys, then TMDB). A TMDB id
+/// only counts within the title's TMDB namespace (`tmdb_film`): a movie title
+/// matches only film rows, a show or an anime only series rows. With no known
+/// kind the namespace is unknown: `any_namespace` (a status read, whose
+/// callers require a unique group) then takes every row, and otherwise (a
+/// destructive write) the TMDB id is not matched at all. Empty groups are left
+/// out.
+fn match_groups(items: &[SimklItem], query: &Map<String, Value>, kind: Option<&str>, any_namespace: bool) -> Vec<Vec<usize>> {
+    let q = normalize_ids(query);
+    let mut keys: Vec<&str> = LIST_MATCH_KEYS.iter().copied().filter(|k| q.contains_key(*k)).collect();
+    keys.extend(q.keys().map(String::as_str).filter(|k| *k != "tmdb" && !LIST_MATCH_KEYS.contains(k)));
+    let mut groups: Vec<Vec<usize>> = keys
+        .into_iter()
+        .map(|key| {
+            let v = &q[key];
+            items.iter().enumerate().filter(|(_, i)| i.ids.get(key) == Some(v)).map(|(n, _)| n).collect::<Vec<_>>()
+        })
+        .filter(|g| !g.is_empty())
+        .collect();
+    let film = tmdb_film(kind);
+    if let Some(tmdb) = q.get("tmdb").filter(|_| film.is_some() || any_namespace) {
+        let g: Vec<usize> = items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.ids.get("tmdb") == Some(tmdb) && film.map_or(true, |f| i.is_film == f))
+            .map(|(n, _)| n)
+            .collect();
+        if !g.is_empty() {
+            groups.push(g);
+        }
+    }
+    groups
+}
+
+/// The library item a title names, for a status read: the first key whose
+/// match is a single row (a key shared by several rows, such as one TVDB id on
+/// every cour of an anime, says nothing about which one).
+fn find_list_item<'a>(items: &'a [SimklItem], query: &Map<String, Value>, kind: Option<&str>) -> Option<&'a SimklItem> {
+    match_groups(items, query, kind, true).into_iter().find(|g| g.len() == 1).map(|g| &items[g[0]])
+}
+
+/// The ONE row every shared id agrees on, for a destructive write. `None` when
+/// nothing matches or two ids point at different rows. A TMDB id counts only
+/// inside the title's known namespace.
+fn unique_list_index(items: &[SimklItem], query: &Map<String, Value>, kind: Option<&str>) -> Option<usize> {
+    let mut rows: Vec<usize> = match_groups(items, query, kind, false).into_iter().flatten().collect();
+    rows.sort_unstable();
+    rows.dedup();
+    match rows.as_slice() {
+        [one] => Some(*one),
+        _ => None,
+    }
+}
+
+fn unique_list_item<'a>(items: &'a [SimklItem], query: &Map<String, Value>, kind: Option<&str>) -> Option<&'a SimklItem> {
+    unique_list_index(items, query, kind).map(|n| &items[n])
+}
+
+/// Any row the title might be, for the never-demote check: a unique match
+/// when there is one, else the first row any id names.
+fn any_list_item<'a>(items: &'a [SimklItem], query: &Map<String, Value>, kind: Option<&str>) -> Option<&'a SimklItem> {
+    find_list_item(items, query, kind)
+        .or_else(|| match_groups(items, query, kind, true).first().map(|g| &items[g[0]]))
+}
+
+/// A Simkl id for a request body: the integer the docs show, or the text
+/// when it is not one.
+fn simkl_json(simkl: &str) -> Value {
+    simkl.parse::<u64>().map_or_else(|_| json!(simkl), |n| json!(n))
+}
+
+fn find_by_simkl<'a>(items: &'a [SimklItem], simkl: &str) -> Option<&'a SimklItem> {
+    items.iter().find(|i| i.simkl() == Some(simkl))
+}
+
+/// The ids a write sends: the known keys with a scalar value only.
+fn write_ids(ids: &Map<String, Value>) -> Map<String, Value> {
+    ids.iter()
+        .filter(|(k, _)| LIST_WRITE_KEYS.contains(&k.as_str()))
+        .filter(|(_, v)| id_text(v).is_some())
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+// ── Snapshot maintenance (pure, tested) ──
+
+/// Merge delta rows (watchlist or ratings delta, each a full entry) into the
+/// library: a row with a known Simkl id replaces the old one, keeping any id
+/// only the old row had (the ids_only enrichment); anything else is added.
+fn merge_rows(items: &mut Vec<SimklItem>, rows: Vec<SimklItem>) {
+    for row in rows {
+        let at = row.simkl().and_then(|s| items.iter().position(|i| i.simkl() == Some(s)));
+        match at {
+            Some(n) => {
+                let mut ids = std::mem::take(&mut items[n].ids);
+                ids.extend(row.ids);
+                items[n] = SimklItem { ids, ..row };
+            }
+            None => items.push(row),
+        }
+    }
+}
+
+/// Fold an `extended=ids_only` pull into the rows: every id Simkl knows for a
+/// title joins the row with the same Simkl id. Status and rating are untouched
+/// (ids_only rows carry neither).
+fn enrich_ids(items: &mut [SimklItem], id_rows: &[SimklItem]) {
+    let by_simkl: HashMap<&str, &BTreeMap<String, String>> =
+        id_rows.iter().filter_map(|r| r.simkl().map(|s| (s, &r.ids))).collect();
+    for item in items.iter_mut() {
+        let Some(extra) = item.simkl().and_then(|s| by_simkl.get(s)) else { continue };
+        for (k, v) in extra.iter() {
+            item.ids.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    }
+}
+
+/// Set every row's rating from the FULL `/sync/ratings` list: a row the list
+/// does not name has no rating any more (removed outside Aura; a `date_from`
+/// delta lists only rated titles, so it can never say so). Status and the
+/// episode counts are untouched. A rated title the library lacks is added, as
+/// the delta merge did. Rows without a Simkl id cannot be matched: kept as
+/// they are, and a rated row without one is skipped (it would pile up).
+fn apply_ratings(items: &mut Vec<SimklItem>, rated: Vec<SimklItem>) {
+    let by_simkl: HashMap<&str, Option<u8>> =
+        rated.iter().filter_map(|r| r.simkl().map(|s| (s, r.user_rating))).collect();
+    let mut present: HashSet<String> = HashSet::new();
+    for item in items.iter_mut() {
+        let Some(simkl) = item.simkl() else { continue };
+        let rating = by_simkl.get(simkl).copied().flatten();
+        present.insert(simkl.to_string());
+        item.user_rating = rating;
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    items.extend(rated.into_iter().filter(|r| {
+        r.simkl().is_some_and(|s| !present.contains(s) && seen.insert(s.to_string()))
+    }));
+}
+
+/// Drop rows a removals diff no longer lists. Rows without a Simkl id stay.
+fn retain_listed(items: &mut Vec<SimklItem>, listed: &HashSet<String>) {
+    items.retain(|i| i.simkl().map_or(true, |s| listed.contains(s)));
+}
+
+/// Which parts of the library moved between two `/sync/activities` replies.
+#[derive(Debug, Default, PartialEq)]
+struct Moved {
+    lists: bool,
+    rated: bool,
+    removed: bool,
+}
+
+fn moved_buckets(old: &Value, new: &Value) -> Moved {
+    const DOMAINS: &[&str] = &["tv_shows", "anime", "movies"];
+    const LISTS: &[&str] = &["plantowatch", "watching", "completed", "hold", "dropped"];
+    let ts = |v: &Value, d: &str, k: &str| v.get(d).and_then(|b| b.get(k)).and_then(id_text);
+    let differs = |k: &str| DOMAINS.iter().any(|d| ts(old, *d, k) != ts(new, *d, k));
+    // An activities reply without the domain blocks is not the documented
+    // shape: pull the watchlist delta rather than miss a change.
+    let known = DOMAINS.iter().any(|d| new.get(*d).is_some_and(Value::is_object));
+    Moved {
+        lists: !known || LISTS.iter().any(|k| differs(*k)),
+        rated: differs("rated_at"),
+        removed: differs("removed_from_list"),
+    }
+}
+
+// ── The snapshot store ──
+
+struct ListSnapshot {
+    scope: String,
+    /// The Simkl account the rows were read for (`account_key`).
+    account: String,
+    /// The `/sync/activities` reply the rows are current to.
+    activities: Value,
+    items: Arc<Vec<SimklItem>>,
+    checked: Instant,
+    /// Ask activities on the next read, inside the gap too (a write whose
+    /// reply could not be read, a rating of a title not in the library).
+    stale: bool,
+}
+
+fn snapshots() -> &'static tokio::sync::Mutex<Vec<ListSnapshot>> {
+    static SNAPSHOTS: OnceLock<tokio::sync::Mutex<Vec<ListSnapshot>>> = OnceLock::new();
+    SNAPSHOTS.get_or_init(|| tokio::sync::Mutex::new(Vec::new()))
+}
+
+/// Who a token belongs to, as far as the snapshot is concerned: a short hash
+/// of the grant's refresh token (Simkl's refresh is non-rotating, so it stays
+/// put across refreshes), else of the access token. A new sign-in is a new
+/// grant, so another account never matches.
+fn account_key(token: &ScrobbleAuthToken) -> String {
+    let basis = token.refresh_token.as_deref().filter(|r| !r.is_empty()).unwrap_or(&token.access_token);
+    Sha256::digest(basis.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+/// Forget a scope's library (disconnect, sign-out).
+async fn drop_snapshot(scope: &str) {
+    snapshots().lock().await.retain(|s| s.scope != scope);
+    season_counts_cache().lock().await.retain(|c| c.scope != scope);
+}
+
+/// Apply a write's own outcome to the cached rows.
+async fn patch_snapshot(scope: &str, account: &str, f: impl FnOnce(&mut Vec<SimklItem>)) {
+    let mut g = snapshots().lock().await;
+    if let Some(s) = g.iter_mut().find(|s| s.scope == scope && s.account == account) {
+        f(Arc::make_mut(&mut s.items));
+    }
+}
+
+/// Ask activities on the scope's next read, whatever account it holds: a
+/// history write (a completion, a backfill) can move a title off
+/// plantowatch, which the snapshot does not know.
+pub(crate) async fn mark_scope_stale(scope: &str) {
+    for s in snapshots().lock().await.iter_mut().filter(|s| s.scope == scope) {
+        s.stale = true;
+    }
+}
+
+async fn mark_stale(scope: &str, account: &str) {
+    let mut g = snapshots().lock().await;
+    if let Some(s) = g.iter_mut().find(|s| s.scope == scope && s.account == account) {
+        s.stale = true;
+    }
+}
+
+enum ListFail {
+    SignedOut,
+    Quota,
+    Failed,
+}
+
+impl ListFail {
+    fn code(&self) -> String {
+        match self {
+            ListFail::SignedOut => "signed_out",
+            ListFail::Quota => "quota",
+            ListFail::Failed => "failed",
+        }
+        .to_string()
+    }
+}
+
+/// A GET with token handling; the raw body of a 2xx.
+async fn get_raw(
+    client_id: &str,
+    scope: &str,
+    token: &mut ScrobbleAuthToken,
+    path: &'static str,
+    query: &[(&'static str, String)],
+) -> Result<String, ListFail> {
+    // Never touches the snapshot store: `list_snapshot` holds its lock.
+    match call_authed(client_id, scope, token, Call::Get(path, query)).await {
+        Authed::Reply(reply) => Ok(reply.raw),
+        Authed::SignedOut => Err(ListFail::SignedOut),
+        Authed::Quota => Err(ListFail::Quota),
+        Authed::ClientRejected | Authed::Failed(_) => Err(ListFail::Failed),
+    }
+}
+
+/// A library read that must parse.
+async fn get_rows(
+    client_id: &str,
+    scope: &str,
+    token: &mut ScrobbleAuthToken,
+    path: &'static str,
+    query: &[(&'static str, String)],
+) -> Result<Vec<SimklItem>, ListFail> {
+    let raw = get_raw(client_id, scope, token, path, query).await?;
+    parse_all_items(&raw).ok_or_else(|| {
+        crate::devlog!(warn, "scrobble", "Simkl {path}: unreadable body ({} bytes)", raw.len());
+        ListFail::Failed
+    })
+}
+
+/// The `extended=ids_only` rows for `query` (plus `date_from` on a delta).
+/// Best effort: the ids only widen matching, so a plain failure is logged and
+/// skipped; quota and sign-out still stop the read.
+async fn ids_only_rows(
+    client_id: &str,
+    scope: &str,
+    token: &mut ScrobbleAuthToken,
+    date_from: Option<&str>,
+) -> Result<Option<Vec<SimklItem>>, ListFail> {
+    let mut query = vec![("extended", "ids_only".to_string())];
+    if let Some(from) = date_from {
+        query.push(("date_from", from.to_string()));
+    }
+    match get_rows(client_id, scope, token, ALL_ITEMS_PATH, &query).await {
+        Ok(rows) => Ok(Some(rows)),
+        Err(ListFail::Failed) => {
+            crate::devlog!(info, "scrobble", "Simkl {ALL_ITEMS_PATH} ids_only read failed; matching on the default ids");
+            Ok(None)
+        }
+        Err(other) => Err(other),
+    }
+}
+
+/// The one-time full pull for an account: the default rows (status, rating),
+/// then every external id merged in.
+async fn full_pull(client_id: &str, scope: &str, token: &mut ScrobbleAuthToken) -> Result<Vec<SimklItem>, ListFail> {
+    let mut items = get_rows(client_id, scope, token, ALL_ITEMS_PATH, &[]).await?;
+    if !items.is_empty() {
+        if let Some(id_rows) = ids_only_rows(client_id, scope, token, None).await? {
+            enrich_ids(&mut items, &id_rows);
+        }
+    }
+    crate::devlog!(info, "scrobble", "Simkl list snapshot: full pull, {} item(s)", items.len());
+    Ok(items)
+}
+
+/// Bring `items` up to `new` activities from `old`, with deltas from `from`
+/// (the saved top-level `all`, exactly as returned).
+async fn apply_delta(
+    client_id: &str,
+    scope: &str,
+    token: &mut ScrobbleAuthToken,
+    old: &Value,
+    new: &Value,
+    from: &str,
+    items: &[SimklItem],
+) -> Result<Vec<SimklItem>, ListFail> {
+    let moved = moved_buckets(old, new);
+    let mut out = items.to_vec();
+    let since = [("date_from", from.to_string())];
+    if moved.lists {
+        let rows = get_rows(client_id, scope, token, ALL_ITEMS_PATH, &since).await?;
+        if !rows.is_empty() {
+            let n = rows.len();
+            merge_rows(&mut out, rows);
+            if let Some(id_rows) = ids_only_rows(client_id, scope, token, Some(from)).await? {
+                enrich_ids(&mut out, &id_rows);
+            }
+            crate::devlog!(info, "scrobble", "Simkl list snapshot: {n} changed row(s)");
+        }
+    }
+    if moved.rated {
+        // A rating-only change never shows in the watchlist delta, and a
+        // `date_from` ratings delta never lists a rating removed outside
+        // Aura: read the whole (small) rated set and set every row from it.
+        let rows = get_rows(client_id, scope, token, RATINGS_PATH, &[]).await?;
+        let n = rows.len();
+        apply_ratings(&mut out, rows);
+        crate::devlog!(info, "scrobble", "Simkl list snapshot: ratings re-read, {n} rated");
+    }
+    if moved.removed {
+        // Removals are not in any date_from delta: diff the Simkl ids.
+        let query = [("extended", "simkl_ids_only".to_string())];
+        let listed: HashSet<String> = get_rows(client_id, scope, token, ALL_ITEMS_PATH, &query)
+            .await?
+            .iter()
+            .filter_map(|r| r.simkl().map(String::from))
+            .collect();
+        let before = out.len();
+        retain_listed(&mut out, &listed);
+        crate::devlog!(info, "scrobble", "Simkl list snapshot: {} row(s) removed", before - out.len());
+    }
+    Ok(out)
+}
+
+/// The user's library for `scope`, read through the activities gate.
+/// A snapshot checked longer than `max_age` ago (or marked stale) asks
+/// activities first.
+async fn list_snapshot(
+    client_id: &str,
+    scope: &str,
+    account: &str,
+    token: &mut ScrobbleAuthToken,
+    max_age: Duration,
+) -> Result<Arc<Vec<SimklItem>>, ListFail> {
+    // Held across the reads: one snapshot fetch at a time, and two callers
+    // never both pull the library.
+    let mut g = snapshots().lock().await;
+    let res = refresh_snapshot(&mut g, client_id, scope, account, token, max_age).await;
+    if let Err(ListFail::SignedOut) = res {
+        g.retain(|s| s.scope != scope);
+    }
+    res
+}
+
+async fn refresh_snapshot(
+    g: &mut Vec<ListSnapshot>,
+    client_id: &str,
+    scope: &str,
+    account: &str,
+    token: &mut ScrobbleAuthToken,
+    max_age: Duration,
+) -> Result<Arc<Vec<SimklItem>>, ListFail> {
+    // Another account's rows are never served for this scope.
+    g.retain(|s| s.scope != scope || s.account == account);
+    let cached = g
+        .iter()
+        .find(|s| s.scope == scope)
+        .map(|s| (s.activities.clone(), s.items.clone(), s.stale, s.checked));
+    if let Some((_, items, false, checked)) = &cached {
+        if checked.elapsed() < max_age {
+            return Ok(items.clone());
+        }
+    }
+    // Read the activities BEFORE the pulls they anchor (a change made while
+    // the rows download then moves `all` past what is saved).
+    let raw = get_raw(client_id, scope, token, ACTIVITIES_PATH, &[]).await?;
+    let Some(acts) = serde_json::from_str::<Value>(&raw).ok().filter(Value::is_object) else {
+        crate::devlog!(warn, "scrobble", "Simkl {ACTIVITIES_PATH}: unreadable body ({} bytes)", raw.len());
+        return Err(ListFail::Failed);
+    };
+    let new_all = acts.get("all").and_then(id_text);
+    let items = match cached {
+        Some((old_acts, items, _, _)) => {
+            // A null `all` (a fresh account) matching a null is "unchanged".
+            let old_all = old_acts.get("all").and_then(id_text);
+            if old_all == new_all {
+                if let Some(s) = g.iter_mut().find(|s| s.scope == scope) {
+                    s.checked = Instant::now();
+                    s.stale = false;
+                }
+                return Ok(items);
+            }
+            match (old_all, &new_all) {
+                (Some(from), Some(_)) => apply_delta(client_id, scope, token, &old_acts, &acts, &from, &items).await?,
+                _ => full_pull(client_id, scope, token).await?,
+            }
+        }
+        None => full_pull(client_id, scope, token).await?,
+    };
+    // Saved only now, after every read succeeded: a failed one keeps the old
+    // activities, so the next check asks for the same delta again.
+    let items = Arc::new(items);
+    g.retain(|s| s.scope != scope);
+    g.push(ListSnapshot {
+        scope: scope.to_string(),
+        account: account.to_string(),
+        activities: acts,
+        items: items.clone(),
+        checked: Instant::now(),
+        stale: false,
+    });
+    while g.len() > SNAPSHOT_SCOPES {
+        g.remove(0);
+    }
+    Ok(items)
+}
+
+// ── Catalog lookups (`/search/id`) ──
+
+/// A catalog title a lookup found: its Simkl id and kind ("movie", "show",
+/// "anime").
+#[derive(Clone, Debug, PartialEq)]
+struct Resolved {
+    simkl: String,
+    kind: &'static str,
+}
+
+/// The ONE external id a lookup sends (and `type` for TMDB, whose movie and
+/// TV ids overlap). Anime-database ids first for an anime title (AniDB alone
+/// is enough for Simkl), IMDb first otherwise.
+fn resolve_query(ids: &Map<String, Value>, kind: &str) -> Option<Vec<(&'static str, String)>> {
+    const ANIME_FIRST: &[&str] = &["anidb", "mal", "anilist", "kitsu", "imdb", "tvdb"];
+    const OTHER_FIRST: &[&str] = &["imdb", "tvdb", "anidb", "mal", "anilist", "kitsu"];
+    let q = normalize_ids(ids);
+    let order = if kind == "anime" { ANIME_FIRST } else { OTHER_FIRST };
+    for key in order {
+        if let Some(v) = q.get(*key) {
+            if *key == "imdb" && !is_imdb(v) {
+                continue;
+            }
+            return Some(vec![(*key, v.clone())]);
+        }
+    }
+    let tmdb = q.get("tmdb")?;
+    Some(vec![("tmdb", tmdb.clone()), ("type", if kind == "movie" { "movie" } else { "tv" }.to_string())])
+}
+
+/// A `/search/id` reply: every title it names. `None` when it is not the
+/// documented array (`[]` is the not-found answer).
+fn parse_search_reply(raw: &str) -> Option<Vec<Resolved>> {
+    let v: Value = serde_json::from_str(raw.trim()).ok()?;
+    let arr = v.as_array()?;
+    Some(
+        arr.iter()
+            .filter_map(|item| {
+                let simkl = item.get("ids").and_then(|ids| ids.get("simkl")).and_then(id_text)?;
+                let kind = match item.get("type").and_then(Value::as_str)? {
+                    "movie" => "movie",
+                    "tv" | "show" => "show",
+                    "anime" => "anime",
+                    _ => return None,
+                };
+                Some(Resolved { simkl, kind })
+            })
+            .collect(),
+    )
+}
+
+fn resolve_cache() -> &'static std::sync::Mutex<HashMap<String, (Instant, Vec<Resolved>)>> {
+    static CACHE: OnceLock<std::sync::Mutex<HashMap<String, (Instant, Vec<Resolved>)>>> = OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn resolve_cache_key(query: &[(&'static str, String)]) -> String {
+    query.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("&")
+}
+
+fn resolve_cache_get(key: &str) -> Option<Vec<Resolved>> {
+    let g = resolve_cache().lock().ok()?;
+    let (at, found) = g.get(key)?;
+    let ttl = if found.is_empty() { RESOLVE_MISS_TTL } else { RESOLVE_HIT_TTL };
+    (at.elapsed() < ttl).then(|| found.clone())
+}
+
+fn resolve_cache_put(key: String, found: Vec<Resolved>) {
+    let Ok(mut g) = resolve_cache().lock() else { return };
+    if g.len() >= RESOLVE_CACHE_MAX {
+        g.retain(|_, (at, f)| at.elapsed() < if f.is_empty() { RESOLVE_MISS_TTL } else { RESOLVE_HIT_TTL });
+    }
+    while g.len() >= RESOLVE_CACHE_MAX {
+        let Some(oldest) = g.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| k.clone()) else { break };
+        g.remove(&oldest);
+    }
+    g.insert(key, (Instant::now(), found));
+}
+
+/// What the lookup budget allows right now.
+#[derive(Debug, PartialEq)]
+enum Spend {
+    Ok,
+    /// The burst window is used up: try again in a few minutes.
+    Burst,
+    /// The day's lookups are used up.
+    Day,
+}
+
+struct ResolveBudget {
+    scope: String,
+    burst_start: Instant,
+    burst: u32,
+    day_start: Instant,
+    day: u32,
+}
+
+impl ResolveBudget {
+    fn new(scope: &str, now: Instant) -> Self {
+        ResolveBudget { scope: scope.to_string(), burst_start: now, burst: 0, day_start: now, day: 0 }
+    }
+
+    fn spend(&mut self, now: Instant) -> Spend {
+        if now.duration_since(self.day_start) >= RESOLVE_DAY {
+            self.day_start = now;
+            self.day = 0;
+        }
+        if now.duration_since(self.burst_start) >= RESOLVE_BURST_WINDOW {
+            self.burst_start = now;
+            self.burst = 0;
+        }
+        if self.day >= RESOLVE_DAILY {
+            return Spend::Day;
+        }
+        if self.burst >= RESOLVE_BURST {
+            return Spend::Burst;
+        }
+        self.day += 1;
+        self.burst += 1;
+        Spend::Ok
+    }
+}
+
+/// Take one lookup from `scope`'s budget (a handful of scopes kept).
+fn spend_resolve(scope: &str) -> Spend {
+    static BUDGETS: OnceLock<std::sync::Mutex<Vec<ResolveBudget>>> = OnceLock::new();
+    let Ok(mut g) = BUDGETS.get_or_init(|| std::sync::Mutex::new(Vec::new())).lock() else { return Spend::Burst };
+    let now = Instant::now();
+    if !g.iter().any(|b| b.scope == scope) {
+        while g.len() >= 4 {
+            g.remove(0);
+        }
+        g.push(ResolveBudget::new(scope, now));
+    }
+    g.iter_mut().find(|b| b.scope == scope).map_or(Spend::Burst, |b| b.spend(now))
+}
+
+// ── Action shapes ──
+
+/// A title for `status`: the caller's key, its kind when known, and every id
+/// it knows.
+#[derive(Deserialize, Debug, Default)]
+pub struct SimklStatusQuery {
+    pub key: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub ids: Map<String, Value>,
+    /// The Detail page's selected season of an anime (`season_scope`): Simkl
+    /// keeps one anime row per cour, so the season (and, for a season Fribb
+    /// splits, the episode's cour) decides which row the title is.
+    #[serde(default)]
+    pub season: Option<u32>,
+    /// The season's current / next episode, or a picked part's first episode
+    /// (offset + 1): it picks the cour of a split season.
+    #[serde(default)]
+    pub episode: Option<u32>,
+}
+
+/// A title to rate.
+#[derive(Deserialize, Debug)]
+pub struct SimklRateItem {
+    /// "movie", "show" or "anime".
+    pub kind: String,
+    #[serde(default)]
+    pub ids: Map<String, Value>,
+}
+
+#[derive(Deserialize, Debug)]
+pub struct SimklPlanAdd {
+    pub key: String,
+    pub kind: String,
+    /// Accepted from the frontend but never sent: a title / year fallback can
+    /// make Simkl match (and move) a different library entry.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub title: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub year: Option<i64>,
+    #[serde(default)]
+    pub ids: Map<String, Value>,
+}
+
+#[derive(Deserialize, Debug)]
+pub struct SimklPlanRemove {
+    pub key: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub ids: Map<String, Value>,
+    /// The Simkl id the add that created the entry named (the `simkl` of its
+    /// "created" row). When set, the removal matches the library by that id
+    /// alone: the title's own ids need not be on the row (a default
+    /// `/sync/all-items` anime row often lacks kitsu), and a row with that id
+    /// gone means the entry is gone.
+    #[serde(default)]
+    pub simkl: Option<Value>,
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum SimklAction {
+    Status {
+        #[serde(default)]
+        items: Vec<SimklStatusQuery>,
+        /// Also report the matched row's own Simkl id, its kind and its
+        /// episode counts (the Detail hero's Simkl row, which rates by that
+        /// Simkl id alone so the write lands on exactly the row it shows).
+        #[serde(default)]
+        detail: bool,
+    },
+    Rate {
+        item: SimklRateItem,
+        rating: u32,
+    },
+    PlanSync {
+        #[serde(default)]
+        add: Vec<SimklPlanAdd>,
+        #[serde(default)]
+        remove: Vec<SimklPlanRemove>,
+        /// The Simkl account (the `account` of an earlier reply) the caller's
+        /// ownership records were made under. Removals are sent only when it
+        /// is the account connected now: entries Aura created for another
+        /// Simkl account are never deleted from this one.
+        #[serde(default)]
+        account: Option<String>,
+    },
+    /// The Watching and Plan to Watch rows for "Import from Simkl"
+    /// (`{ entries: [...] }`, see `ImportRow`). A read only.
+    ImportLists,
+    /// One show's per-season episode counts (`{ seasons: [{ number, watched,
+    /// total, aired }] }`) by its Simkl id, for the Detail hero's Simkl row.
+    /// Cached until `/sync/activities` moves (`simkl_season_counts`).
+    Seasons { simkl: Value },
+}
+
+/// The body bucket for a kind on add endpoints.
+fn add_bucket(kind: &str) -> Option<&'static str> {
+    match kind {
+        "movie" => Some("movies"),
+        "show" => Some("shows"),
+        "anime" => Some("anime"),
+        _ => None,
+    }
+}
+
+fn bucket_kind(bucket: &str) -> &'static str {
+    match bucket {
+        "movies" => "movie",
+        "anime" => "anime",
+        _ => "show",
+    }
+}
+
+fn push_to_bucket(body: &mut Map<String, Value>, bucket: &str, entry: Value) {
+    if let Value::Array(arr) = body.entry(bucket.to_string()).or_insert_with(|| Value::Array(Vec::new())) {
+        arr.push(entry);
+    }
+}
+
+/// Every `not_found` echo of a reply, whatever bucket.
+fn not_found_echoes(v: &Value) -> Vec<&Value> {
+    v.get("not_found")
+        .and_then(Value::as_object)
+        .map(|b| b.values().filter_map(Value::as_array).flatten().collect())
+        .unwrap_or_default()
+}
+
+/// Every `added` echo of an add-to-list reply (`added.shows[]`, ...).
+fn added_echoes(v: &Value) -> Vec<&Value> {
+    v.get("added")
+        .and_then(Value::as_object)
+        .map(|b| b.values().filter_map(Value::as_array).flatten().collect())
+        .unwrap_or_default()
+}
+
+fn echo_names(sent_ids: &Map<String, Value>, echo: &Value) -> bool {
+    echo.get("ids").is_some_and(|e| same_ids(&Value::Object(sent_ids.clone()), e))
+}
+
+/// The add-to-list verdict for one sent item: `not_found` -> "unmatched"; an
+/// `added` echo whose `to` is not plantowatch (Simkl rewrites some statuses)
+/// -> "exists" with that status; an echo whose Simkl id the library already
+/// held under another status -> "exists" with THAT status (the add moved it:
+/// it must never be recorded as created, or a later removal would delete a
+/// title the user had on another list); otherwise "created".
+fn add_verdict(sent_ids: &Map<String, Value>, reply: &Value, items: &[SimklItem]) -> (&'static str, Option<String>) {
+    if not_found_echoes(reply).into_iter().any(|e| echo_names(sent_ids, e)) {
+        return ("unmatched", None);
+    }
+    let echo = added_echoes(reply).into_iter().find(|e| echo_names(sent_ids, e));
+    let echo_simkl = echo
+        .and_then(|e| e.get("ids"))
+        .and_then(|ids| ids.get("simkl"))
+        .and_then(id_text)
+        .or_else(|| sent_ids.get("simkl").and_then(id_text));
+    if let Some(held) = echo_simkl.as_deref().and_then(|s| find_by_simkl(items, s)) {
+        if held.status != "plantowatch" {
+            crate::devlog!(
+                warn, "scrobble",
+                "Simkl {ADD_TO_LIST_PATH}: a title already on '{}' was re-filed; reported as existing",
+                held.status,
+            );
+            return ("exists", Some(held.status.clone()));
+        }
+    }
+    match echo.and_then(|e| e.get("to").and_then(Value::as_str)) {
+        Some(t) if t != "plantowatch" => ("exists", Some(t.to_string())),
+        _ => ("created", Some("plantowatch".to_string())),
+    }
+}
+
+/// The library row an add created, from its echo (or the ids sent).
+fn created_row(sent_ids: &Map<String, Value>, bucket: &str, reply: &Value) -> SimklItem {
+    let mut ids = normalize_ids(sent_ids);
+    if let Some(echo_ids) = added_echoes(reply)
+        .into_iter()
+        .find(|e| echo_names(sent_ids, e))
+        .and_then(|e| e.get("ids"))
+        .and_then(Value::as_object)
+    {
+        ids.extend(normalize_ids(echo_ids));
+    }
+    let kind = bucket_kind(bucket);
+    SimklItem {
+        kind,
+        is_film: kind == "movie",
+        status: "plantowatch".to_string(),
+        user_rating: None,
+        watched: None,
+        total: None,
+        ids,
+    }
+}
+
+#[derive(Serialize, Debug, Default)]
+struct SimklPlanResult {
+    key: String,
+    outcome: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
+    /// The Simkl id of the library entry an add created or found: what a
+    /// later removal names (`SimklPlanRemove::simkl`), and how listSync
+    /// tells two Queue titles that are one Simkl entry apart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    simkl: Option<String>,
+}
+
+/// A detail query narrowed to its selected season's cour (`season_scope`).
+#[derive(Debug, PartialEq)]
+struct SeasonScope {
+    /// The ids the row is matched on instead of the query's.
+    ids: Map<String, Value>,
+    /// Several cours and none is exactly this season's: "Not matched", never
+    /// the IMDb id's row (that is another season's).
+    unresolved: bool,
+    /// The parts of a split season, for the Detail page's part switch.
+    parts: Option<Vec<crate::anilist_list::CourPart>>,
+    /// The id map is not loaded yet, so a season past the first cannot be
+    /// told from season 1's row: no answer yet (the frontend asks again),
+    /// never the IMDb id's row.
+    not_ready: bool,
+}
+
+/// Narrow an anime's detail query to the selected season (Simkl keeps one
+/// anime row per cour, and the IMDb id is on one of them only, usually the
+/// first: matching on it showed season 1's row for every season). `cour` is
+/// `anilist_list::season_cour_ids` (the AniList row's exact Fribb rules),
+/// injected for tests. None leaves the query as it is: not an anime, no
+/// season, no IMDb id, or a title a LOADED Fribb map does not know (unless
+/// the query carries the season's exact AniList id past season 1). While the
+/// map is not loaded (`map_loaded` false: it knows no title at all), a season
+/// past the first with no exact id answers not ready instead: its IMDb id
+/// would name season 1's row. Exact ids only.
+fn season_scope(
+    q: &SimklStatusQuery,
+    map_loaded: bool,
+    cour: impl FnOnce(&str, u32, Option<u32>) -> (crate::anilist_list::SeasonCour, Option<Vec<crate::anilist_list::CourPart>>),
+) -> Option<SeasonScope> {
+    use crate::anilist_list::SeasonCour;
+    if q.kind.as_deref() != Some("anime") {
+        return None;
+    }
+    let s = q.season?;
+    let imdb = q.ids.get("imdb").and_then(id_text).filter(|v| is_imdb(v))?;
+    // The frontend's exact season id (AIOMetadata's shared `anilist_id`).
+    let exact = q.ids.get("anilist").and_then(id_text);
+    let (answer, parts) = cour(&imdb, s, q.episode.filter(|e| *e > 0));
+    let strict = |anilist: Option<String>, mal: Option<String>| {
+        let mut ids = Map::new();
+        if let Some(a) = anilist {
+            ids.insert("anilist".to_string(), json!(a));
+        }
+        if let Some(m) = mal {
+            ids.insert("mal".to_string(), json!(m));
+        }
+        ids
+    };
+    let num = |n: Option<u64>| n.map(|n| n.to_string());
+    let scope = match answer {
+        SeasonCour::Unknown => {
+            if s <= 1 {
+                return None;
+            }
+            match exact {
+                Some(e) => SeasonScope { ids: strict(Some(e), None), unresolved: false, parts, not_ready: false },
+                None if !map_loaded => SeasonScope { ids: Map::new(), unresolved: false, parts: None, not_ready: true },
+                None => return None,
+            }
+        }
+        SeasonCour::OneEntry { anilist, mal } => {
+            // One Simkl row for the show: the title's own ids still name it;
+            // the entry's anime ids only widen the match.
+            let mut ids = q.ids.clone();
+            if let Some(a) = num(anilist) {
+                ids.entry("anilist").or_insert_with(|| json!(a));
+            }
+            if let Some(m) = num(mal) {
+                ids.entry("mal").or_insert_with(|| json!(m));
+            }
+            SeasonScope { ids, unresolved: false, parts, not_ready: false }
+        }
+        SeasonCour::Cour { anilist, mal } => {
+            let cour_anilist = num(anilist);
+            // The frontend's exact id wins (the AniList row's rule); the cour's
+            // MAL id joins it only when both name the same entry.
+            let mal = match &exact {
+                Some(e) if Some(e) != cour_anilist.as_ref() => None,
+                _ => num(mal),
+            };
+            SeasonScope { ids: strict(exact.or(cour_anilist), mal), unresolved: false, parts, not_ready: false }
+        }
+        SeasonCour::Unresolved => match exact {
+            Some(e) => SeasonScope { ids: strict(Some(e), None), unresolved: false, parts, not_ready: false },
+            None => SeasonScope { ids: Map::new(), unresolved: true, parts, not_ready: false },
+        },
+    };
+    Some(scope)
+}
+
+fn status_results(items: &[SimklItem], queries: &[SimklStatusQuery], detail: bool) -> Value {
+    // Read once per call: the map does not know any title until it loads.
+    let map_loaded = !detail || crate::anime_id_map::entry_count() > 0;
+    status_results_with(items, queries, detail, map_loaded, crate::anilist_list::season_cour_ids)
+}
+
+fn status_results_with(
+    items: &[SimklItem],
+    queries: &[SimklStatusQuery],
+    detail: bool,
+    map_loaded: bool,
+    cour: impl Fn(&str, u32, Option<u32>) -> (crate::anilist_list::SeasonCour, Option<Vec<crate::anilist_list::CourPart>>),
+) -> Value {
+    let results: Vec<Value> = queries
+        .iter()
+        .map(|q| {
+            let scope = if detail { season_scope(q, map_loaded, &cour) } else { None };
+            let ids = scope.as_ref().map_or(&q.ids, |s| &s.ids);
+            let hit = if ids.is_empty() { None } else { find_list_item(items, ids, q.kind.as_deref()) };
+            let mut row = match hit {
+                Some(hit) if detail => json!({
+                    "key": q.key,
+                    "status": hit.status,
+                    "rating": hit.user_rating,
+                    "simkl": hit.simkl(),
+                    "itemKind": hit.kind,
+                    "watched": hit.watched,
+                    "total": hit.total,
+                }),
+                Some(hit) => json!({ "key": q.key, "status": hit.status, "rating": hit.user_rating }),
+                None => json!({ "key": q.key }),
+            };
+            if let (Some(scope), Some(obj)) = (scope, row.as_object_mut()) {
+                if scope.unresolved {
+                    obj.insert("unresolved".to_string(), json!(true));
+                }
+                if scope.not_ready {
+                    obj.insert("notReady".to_string(), json!(true));
+                }
+                if let Some(parts) = scope.parts {
+                    obj.insert("parts".to_string(), json!(parts));
+                }
+            }
+            row
+        })
+        .collect();
+    json!({ "results": results })
+}
+
+async fn simkl_rate(
+    client_id: &str,
+    scope: &str,
+    account: &str,
+    token: &mut ScrobbleAuthToken,
+    item: SimklRateItem,
+    rating: u32,
+) -> Result<Value, String> {
+    // Simkl answers 0, 11 and negatives with a 201 and files them under
+    // not_found, so the range is checked here.
+    if rating > 10 {
+        return Err("not_found".to_string());
+    }
+    let Some(bucket) = add_bucket(&item.kind) else { return Err("failed".to_string()) };
+    let ids = write_ids(&item.ids);
+    if ids.is_empty() {
+        return Err("not_found".to_string());
+    }
+    let (path, body) = if rating == 0 {
+        // Remove: anime goes under shows (the remove-ratings docs).
+        let bucket = if bucket == "movies" { "movies" } else { "shows" };
+        (RATINGS_REMOVE_PATH, json!({ bucket: [{ "ids": ids }] }))
+    } else {
+        (
+            RATINGS_PATH,
+            json!({ bucket: [{ "rating": rating, "ids": ids, "rated_at": iso_utc(now_secs()) }] }),
+        )
+    };
+    match write_authed(client_id, scope, token, path, &body).await {
+        Authed::Reply(reply) => {
+            let v: Value = serde_json::from_str(&reply.raw).unwrap_or(Value::Null);
+            if !v.is_object() {
+                crate::devlog!(warn, "scrobble", "Simkl {path}: unreadable reply (status={})", reply.status);
+                mark_stale(scope, account).await;
+                return Err("failed".to_string());
+            }
+            if !not_found_echoes(&v).is_empty() {
+                crate::devlog!(info, "scrobble", "Simkl {path}: not_found for a {} item", item.kind);
+                return Err("not_found".to_string());
+            }
+            crate::devlog!(info, "scrobble", "Simkl {path}: rating {rating} saved for a {} item", item.kind);
+            // The new score goes into the cached row. Rating a title that is
+            // not in the library files it somewhere, which only the next
+            // activities check can tell.
+            let mut matched = false;
+            patch_snapshot(scope, account, |items| {
+                if let Some(n) = unique_list_index(items, &item.ids, Some(&item.kind)) {
+                    items[n].user_rating = u8::try_from(rating).ok().filter(|r| *r > 0);
+                    matched = true;
+                }
+            })
+            .await;
+            if !matched {
+                mark_stale(scope, account).await;
+            }
+            Ok(json!({ "rating": rating }))
+        }
+        Authed::SignedOut => {
+            drop_snapshot(scope).await;
+            Err("signed_out".to_string())
+        }
+        Authed::Quota => Err("quota".to_string()),
+        Authed::ClientRejected => Err("failed".to_string()),
+        // It may have landed: the next read asks activities.
+        Authed::Failed(_) => {
+            mark_stale(scope, account).await;
+            Err("failed".to_string())
+        }
+    }
+}
+
+// ── Per-season counts (`seasons`) ──
+//
+// A show's library row (default `/sync/all-items`) carries only whole-show
+// counts (`watched_episodes_count` / `total_episodes_count`) and no season
+// breakdown; per-season episode arrays need `extended=full`, a large payload
+// for the whole library that Simkl asks clients to pull once at most. The
+// cheapest documented per-season source is `POST /sync/watched` with
+// `extended=counters` for ONE item: `seasons[]` with `episodes_total` /
+// `episodes_aired` / `episodes_watched`, no episode arrays. The Detail hero's
+// Simkl row asks it for a non-anime show only (an anime row is one cour
+// already), only for a row in progress (watching / on hold / dropped), and the
+// answer is cached per account and Simkl id until `/sync/activities` moves
+// (the snapshot's gate: a watch anywhere moves `all`).
+
+/// `/sync/watched` with season counters (no per-episode arrays).
+const WATCHED_COUNTERS_PATH: &str = "/sync/watched?extended=counters";
+/// Shows whose season counts are kept (a few Detail pages' worth).
+const SEASON_COUNTS_CAP: usize = 24;
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+struct SeasonCount {
+    number: u32,
+    watched: u32,
+    /// Episodes in the season (None when Simkl left it out).
+    total: Option<u32>,
+    aired: Option<u32>,
+}
+
+struct SeasonCountsCached {
+    scope: String,
+    account: String,
+    simkl: String,
+    /// The activities `all` the counts are current to.
+    all: Option<String>,
+    seasons: Vec<SeasonCount>,
+}
+
+fn season_counts_cache() -> &'static tokio::sync::Mutex<Vec<SeasonCountsCached>> {
+    static CACHE: OnceLock<tokio::sync::Mutex<Vec<SeasonCountsCached>>> = OnceLock::new();
+    CACHE.get_or_init(|| tokio::sync::Mutex::new(Vec::new()))
+}
+
+/// The first item's `seasons[]` of a `/sync/watched?extended=counters` reply.
+/// `Some(empty)` for an item Simkl did not match or has no season data for;
+/// `None` when the body is not the documented array.
+fn parse_watched_counters(raw: &str) -> Option<Vec<SeasonCount>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "null" {
+        return Some(Vec::new());
+    }
+    let v: Value = serde_json::from_str(trimmed).ok()?;
+    let first = match v.as_array()?.first() {
+        Some(f) => f,
+        None => return Some(Vec::new()),
+    };
+    let count = |s: &Value, k: &str| s.get(k).and_then(Value::as_u64).filter(|n| *n <= 100_000).map(|n| n as u32);
+    let mut out: Vec<SeasonCount> = first
+        .get("seasons")
+        .and_then(Value::as_array)
+        .map(|seasons| {
+            seasons
+                .iter()
+                .filter_map(|s| {
+                    let number = count(s, "number")?;
+                    Some(SeasonCount {
+                        number,
+                        watched: count(s, "episodes_watched").unwrap_or(0),
+                        total: count(s, "episodes_total"),
+                        aired: count(s, "episodes_aired"),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort_by_key(|s| s.number);
+    out.dedup_by_key(|s| s.number);
+    Some(out)
+}
+
+/// The scope's snapshot `all` activities stamp (what the counts cache keys on).
+async fn snapshot_all(scope: &str, account: &str) -> Option<String> {
+    let g = snapshots().lock().await;
+    g.iter()
+        .find(|s| s.scope == scope && s.account == account)
+        .and_then(|s| s.activities.get("all").and_then(id_text))
+}
+
+async fn simkl_season_counts(
+    client_id: &str,
+    scope: &str,
+    account: &str,
+    token: &mut ScrobbleAuthToken,
+    simkl: &str,
+) -> Result<Value, String> {
+    if simkl.is_empty() || !simkl.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("failed".to_string());
+    }
+    // The activities gate first (at most every ACTIVITIES_MIN_GAP): the counts
+    // stay valid for exactly as long as the library snapshot does.
+    list_snapshot(client_id, scope, account, token, ACTIVITIES_MIN_GAP).await.map_err(|f| f.code())?;
+    let all = snapshot_all(scope, account).await;
+    {
+        let g = season_counts_cache().lock().await;
+        if let Some(hit) = g.iter().find(|c| c.scope == scope && c.account == account && c.simkl == simkl) {
+            if hit.all.is_some() && hit.all == all {
+                return Ok(json!({ "seasons": hit.seasons }));
+            }
+        }
+    }
+    let body = json!([{ "ids": { "simkl": simkl_json(simkl) } }]);
+    let seasons = match call_authed(client_id, scope, token, Call::Post(WATCHED_COUNTERS_PATH, &body)).await {
+        Authed::Reply(reply) => parse_watched_counters(&reply.raw).ok_or_else(|| {
+            crate::devlog!(warn, "scrobble", "Simkl /sync/watched: unreadable body ({} bytes)", reply.raw.len());
+            "failed".to_string()
+        })?,
+        Authed::SignedOut => {
+            drop_snapshot(scope).await;
+            return Err("signed_out".to_string());
+        }
+        Authed::Quota => return Err("quota".to_string()),
+        Authed::ClientRejected | Authed::Failed(_) => return Err("failed".to_string()),
+    };
+    let mut g = season_counts_cache().lock().await;
+    g.retain(|c| !(c.scope == scope && c.simkl == simkl));
+    g.push(SeasonCountsCached {
+        scope: scope.to_string(),
+        account: account.to_string(),
+        simkl: simkl.to_string(),
+        all,
+        seasons: seasons.clone(),
+    });
+    while g.len() > SEASON_COUNTS_CAP {
+        g.remove(0);
+    }
+    Ok(json!({ "seasons": seasons }))
+}
+
+/// Why a planSync run stopped early.
+#[derive(Clone, Copy, PartialEq)]
+enum Stop {
+    Quota,
+    Failed,
+}
+
+/// What a queued write must still hold for when it is sent, re-checked
+/// against the snapshot read right before its chunk.
+#[derive(Clone, Debug)]
+enum Recheck {
+    /// An add (its index in `add`): the title is still on no list.
+    Add(usize),
+    /// A removal (its index in `remove`): still the one row, still
+    /// plantowatch, still this Simkl id.
+    Remove(usize, String),
+}
+
+/// One queued write: (result index, body bucket, ids sent, what to re-check).
+type Queued = (usize, &'static str, Map<String, Value>, Recheck);
+
+/// The library row that makes an add a demotion: the title itself on any
+/// list, or the Simkl id the add would send already in the library.
+fn add_blocker<'a>(items: &'a [SimklItem], a: &SimklPlanAdd, sent: &Map<String, Value>) -> Option<&'a SimklItem> {
+    any_list_item(items, &a.ids, Some(&a.kind))
+        .or_else(|| sent.get("simkl").and_then(id_text).and_then(|s| find_by_simkl(items, &s)))
+}
+
+/// Two Queue titles can be one Simkl entry (a Cinemeta tt and an AIOMetadata
+/// kitsu id of the same show both resolve to it). Sent together, both would
+/// come back "created", and removing either from the Queue would delete the
+/// entry the other still queues. Keeps the first add per Simkl id and returns
+/// (dropped result index, kept result index) pairs: a dropped row takes its
+/// verdict from the kept one after the writes (`dup_outcome`).
+fn dedupe_adds(to_send: &mut Vec<Queued>) -> Vec<(usize, usize)> {
+    let mut first: HashMap<String, usize> = HashMap::new();
+    let mut dups = Vec::new();
+    to_send.retain(|(idx, _, sent, _)| {
+        let Some(simkl) = sent.get("simkl").and_then(id_text) else { return true };
+        match first.get(&simkl) {
+            Some(&kept) => {
+                dups.push((*idx, kept));
+                false
+            }
+            None => {
+                first.insert(simkl, *idx);
+                true
+            }
+        }
+    });
+    dups
+}
+
+/// A dropped duplicate's outcome from the add that was sent for its Simkl id:
+/// only that one owns the entry, so the duplicate is never "created".
+fn dup_outcome(kept: &'static str) -> &'static str {
+    match kept {
+        "created" | "exists" => "exists",
+        other => other,
+    }
+}
+
+/// The Simkl id a removal may delete: the ONE row the title names, while it
+/// is plantowatch and carries its own Simkl id. Otherwise the status to report
+/// (`None` when no single row matched). A removal that names the Simkl id its
+/// add created is matched on that id alone, and every library row carries its
+/// Simkl id, so no row with it means the entry is gone (never a gap in the
+/// external ids a row happens to carry). A plantowatch row that carries user
+/// data (watched episodes, a rating) is kept too: the removal deletes the
+/// whole library entry, and that data may not be Aura's.
+fn remove_target(items: &[SimklItem], r: &SimklPlanRemove) -> Result<String, Option<String>> {
+    let owned = r.simkl.as_ref().and_then(id_text);
+    let hit = match owned.as_deref() {
+        Some(simkl) => find_by_simkl(items, simkl),
+        None => unique_list_item(items, &r.ids, r.kind.as_deref()),
+    };
+    let Some(hit) = hit else { return Err(None) };
+    if hit.status != "plantowatch" {
+        return Err(Some(hit.status.clone()));
+    }
+    if hit.watched.is_some_and(|w| w > 0) || hit.user_rating.is_some() {
+        return Err(Some(hit.status.clone()));
+    }
+    // The row's own Simkl id names exactly what is removed; a row without
+    // one is left alone.
+    hit.simkl().map(String::from).ok_or_else(|| Some(hit.status.clone()))
+}
+
+/// Queue sync. Never demotes (see the section comment). Reply contract with
+/// `listSync.ts`: rows already answered come back in `results`; a daily-quota
+/// refusal (or Aura's own lookup budget for the day) stops the run and returns
+/// Ok with `"quota": true`, every row not answered staying "failed". A lookup
+/// that fails leaves only its own row "failed". When the FIRST write is
+/// refused as a whole the call fails (`failed` or `quota`); a later write
+/// refused as a whole stops the run, returning what was answered, the rest
+/// "failed". The snapshot changes only on a 2xx reply. Every never-demote and
+/// "still plantowatch" decision rests on a snapshot checked within
+/// `WRITE_FRESH`, re-checked before each write chunk AND before each re-send
+/// of it: a Busy answer (write lock, rate limit, server error) waits, marks
+/// the snapshot stale and re-checks; a 401 refreshes and re-checks
+/// (`guard_step`). A write that fails (a timeout may have landed) marks the
+/// snapshot stale too, and an add that got no answer, or gave up on a server
+/// error, is re-checked once (never re-sent) so a row that did land is
+/// reported "created", not left to read as "exists" on the next pass.
+///
+/// Ownership: the reply carries `account` (`account_key`, an opaque hash,
+/// never the token), which listSync stores beside its records; removals run
+/// only when the request's `account` is that same account. Two adds that
+/// resolve to one Simkl id are sent once: the first owns the entry, the other
+/// takes its verdict as "exists".
+async fn simkl_plan_sync(
+    client_id: &str,
+    scope: &str,
+    account: &str,
+    token: &mut ScrobbleAuthToken,
+    add: Vec<SimklPlanAdd>,
+    remove: Vec<SimklPlanRemove>,
+    owner: Option<&str>,
+) -> Result<Value, String> {
+    // Records made under another Simkl account (a disconnect and a sign-in to
+    // a different one, same Aura scope) name entries that account owns: a
+    // removal from them would delete this account's own Plan to Watch rows.
+    // They are answered "kept" without a read or a write.
+    let owner_ok = owner == Some(account);
+    if !owner_ok && !remove.is_empty() {
+        crate::devlog!(
+            info, "scrobble",
+            "Simkl planSync: {} removal(s) recorded under another Simkl account skipped",
+            remove.len(),
+        );
+    }
+    let max_age = if add.is_empty() && (remove.is_empty() || !owner_ok) { ACTIVITIES_MIN_GAP } else { WRITE_FRESH };
+    let mut items = list_snapshot(client_id, scope, account, token, max_age).await.map_err(|f| f.code())?;
+    let mut results: Vec<SimklPlanResult> = Vec::with_capacity(add.len() + remove.len());
+    let mut stop: Option<Stop> = None;
+    let mut budget_spent = false;
+
+    // ── Adds: only items on NO Simkl list ──
+    let mut to_send: Vec<Queued> = Vec::new();
+    // (result index, add index) of adds that need a catalog lookup first.
+    let mut to_resolve: Vec<(usize, usize)> = Vec::new();
+    for (ai, a) in add.iter().enumerate() {
+        let idx = results.len();
+        results.push(SimklPlanResult { key: a.key.clone(), outcome: "failed", ..Default::default() });
+        if let Some(hit) = any_list_item(&items, &a.ids, Some(&a.kind)) {
+            results[idx].outcome = "exists";
+            results[idx].status = Some(hit.status.clone());
+            results[idx].simkl = hit.simkl().map(String::from);
+            continue;
+        }
+        let ids = write_ids(&a.ids);
+        let Some(bucket) = add_bucket(&a.kind).filter(|_| !ids.is_empty()) else {
+            results[idx].outcome = "unmatched";
+            continue;
+        };
+        // A Simkl id names exactly one title, and every library row carries
+        // its own: no row with it means absent. Sent alone, so no other key
+        // can make Simkl pick a different title.
+        if let Some(simkl) = ids.get("simkl").and_then(id_text) {
+            let sent = [("simkl".to_string(), simkl_json(&simkl))].into_iter().collect();
+            to_send.push((idx, bucket, sent, Recheck::Add(ai)));
+        } else {
+            to_resolve.push((idx, ai));
+        }
+    }
+
+    // Plain lookup failures in a row: past `LOOKUP_FAIL_STREAK` the lookups
+    // stop (the link is likely down), the queued writes still go.
+    let mut fail_streak: u32 = 0;
+    for (idx, ai) in to_resolve {
+        if stop.is_some() || fail_streak >= LOOKUP_FAIL_STREAK {
+            break;
+        }
+        let a = &add[ai];
+        let Some(query) = resolve_query(&a.ids, &a.kind) else {
+            results[idx].outcome = "unmatched";
+            continue;
+        };
+        let key = resolve_cache_key(&query);
+        let found = match resolve_cache_get(&key) {
+            Some(found) => found,
+            None => {
+                match spend_resolve(scope) {
+                    Spend::Ok => {}
+                    // Left "failed": the next pass (after listSync's hold)
+                    // takes the next few.
+                    Spend::Burst => continue,
+                    Spend::Day => {
+                        budget_spent = true;
+                        continue;
+                    }
+                }
+                match call_authed(client_id, scope, token, Call::Get(SEARCH_ID_PATH, &query)).await {
+                    Authed::Reply(reply) => match parse_search_reply(&reply.raw) {
+                        Some(found) => {
+                            fail_streak = 0;
+                            resolve_cache_put(key, found.clone());
+                            found
+                        }
+                        None => {
+                            crate::devlog!(warn, "scrobble", "Simkl {SEARCH_ID_PATH}: unreadable reply (status={})", reply.status);
+                            continue;
+                        }
+                    },
+                    Authed::SignedOut => {
+                        drop_snapshot(scope).await;
+                        return Err("signed_out".to_string());
+                    }
+                    Authed::Quota => {
+                        stop = Some(Stop::Quota);
+                        break;
+                    }
+                    // 412: the client_id itself is refused or throttled, so
+                    // every later call (the writes too) would be as well.
+                    Authed::ClientRejected => {
+                        stop = Some(Stop::Failed);
+                        break;
+                    }
+                    // This title only: its row stays "failed" (listSync's
+                    // per-id backoff) and the run goes on.
+                    Authed::Failed(reason) => {
+                        fail_streak += 1;
+                        crate::devlog!(info, "scrobble", "Simkl {SEARCH_ID_PATH}: lookup for a {} item failed ({reason})", a.kind);
+                        continue;
+                    }
+                }
+            }
+        };
+        // Already in the library under any title the lookup names: never
+        // touched. Else only an unambiguous answer is added, by its Simkl id.
+        if let Some(hit) = found.iter().find_map(|r| find_by_simkl(&items, &r.simkl)) {
+            results[idx].outcome = "exists";
+            results[idx].status = Some(hit.status.clone());
+            results[idx].simkl = hit.simkl().map(String::from);
+            continue;
+        }
+        let mut simkl_ids: Vec<&str> = found.iter().map(|r| r.simkl.as_str()).collect();
+        simkl_ids.sort_unstable();
+        simkl_ids.dedup();
+        match (simkl_ids.as_slice(), found.first()) {
+            ([simkl], Some(first)) => {
+                let bucket = add_bucket(first.kind).unwrap_or("shows");
+                let sent = [("simkl".to_string(), simkl_json(simkl))].into_iter().collect();
+                to_send.push((idx, bucket, sent, Recheck::Add(ai)));
+            }
+            _ => results[idx].outcome = "unmatched",
+        }
+    }
+    if fail_streak >= LOOKUP_FAIL_STREAK {
+        crate::devlog!(info, "scrobble", "Simkl planSync: {fail_streak} lookups failed in a row; the rest wait for the next pass");
+    }
+    // Every add names exactly one Simkl id: report it, and send each id once.
+    for (idx, _, sent, _) in &to_send {
+        results[*idx].simkl = sent.get("simkl").and_then(id_text);
+    }
+    let dups = dedupe_adds(&mut to_send);
+
+    // ── Removes: only the one row, while still plantowatch ──
+    let mut to_remove: Vec<Queued> = Vec::new();
+    for (ri, r) in remove.iter().enumerate() {
+        let idx = results.len();
+        results.push(SimklPlanResult { key: r.key.clone(), outcome: "kept", ..Default::default() });
+        if !owner_ok {
+            continue;
+        }
+        match remove_target(&items, r) {
+            Ok(simkl) => {
+                let bucket = if find_by_simkl(&items, &simkl).is_some_and(|h| h.kind == "movie") { "movies" } else { "shows" };
+                results[idx].outcome = "failed";
+                results[idx].status = Some("plantowatch".to_string());
+                let sent = [("simkl".to_string(), simkl_json(&simkl))].into_iter().collect();
+                to_remove.push((idx, bucket, sent, Recheck::Remove(ri, simkl)));
+            }
+            Err(status) => results[idx].status = status,
+        }
+    }
+
+    // ── Writes ──
+    let mut answered = false;
+    let add_chunks = to_send.chunks(LIST_CHUNK_MAX).map(|c| (ADD_TO_LIST_PATH, c));
+    let remove_chunks = to_remove.chunks(LIST_CHUNK_MAX).map(|c| (HISTORY_REMOVE_PATH, c));
+    'chunks: for (path, chunk) in add_chunks.chain(remove_chunks) {
+        if stop.is_some() {
+            break;
+        }
+        let adding = path == ADD_TO_LIST_PATH;
+        // The rows still to send; a re-check only ever narrows it.
+        let mut live: Vec<&Queued> = chunk.iter().collect();
+        let mut tries = Tries::default();
+        // A server error (5xx) may have applied the add before it answered.
+        // A row the re-check then finds in Plan to Watch, absent before the
+        // send (it passed add_blocker), is Aura's own write: "created", so a
+        // later Queue removal may still delete it. A lock / 429 answer means
+        // nothing was applied, so it never sets this.
+        let mut maybe_applied = false;
+        // Set when an add got no clear answer (no status at all, or a server
+        // error on its last try): the next turn re-reads and re-checks once
+        // more, then stops with this reason instead of sending again.
+        let mut last_check: Option<String> = None;
+        // Every attempt (the first, and each one after a Busy wait or a token
+        // refresh) re-reads the snapshot and re-checks before it sends: a
+        // write is never re-sent on the decision of an older read.
+        let answer = loop {
+            // Lookups and waits take time: the decisions are re-made on a
+            // snapshot checked within WRITE_FRESH (no call inside the gap;
+            // Aura's own earlier writes are patched in).
+            match list_snapshot(client_id, scope, account, token, WRITE_FRESH).await {
+                Ok(now) => items = now,
+                Err(ListFail::SignedOut) => return Err("signed_out".to_string()),
+                Err(ListFail::Quota) if !answered => return Err("quota".to_string()),
+                Err(ListFail::Failed) if !answered => return Err("failed".to_string()),
+                Err(ListFail::Quota) => {
+                    stop = Some(Stop::Quota);
+                    break 'chunks;
+                }
+                Err(ListFail::Failed) => {
+                    stop = Some(Stop::Failed);
+                    break 'chunks;
+                }
+            }
+            live.retain(|q| {
+                let (idx, _, sent, check) = q;
+                match check {
+                    Recheck::Add(ai) => match add_blocker(&items, &add[*ai], sent) {
+                        Some(hit) if maybe_applied && hit.status == "plantowatch" => {
+                            results[*idx].outcome = "created";
+                            results[*idx].status = Some(hit.status.clone());
+                            results[*idx].simkl = hit.simkl().map(String::from).or(results[*idx].simkl.take());
+                            // A verdict to hand back: a later failure must not
+                            // turn the run into an Err that drops it (the next
+                            // pass would read Aura's own entry as "exists").
+                            answered = true;
+                            false
+                        }
+                        Some(hit) => {
+                            results[*idx].outcome = "exists";
+                            results[*idx].status = Some(hit.status.clone());
+                            results[*idx].simkl = hit.simkl().map(String::from).or(results[*idx].simkl.take());
+                            false
+                        }
+                        None => true,
+                    },
+                    Recheck::Remove(ri, simkl) => match remove_target(&items, &remove[*ri]) {
+                        Ok(now) if now == *simkl => true,
+                        Ok(_) => {
+                            results[*idx].outcome = "kept";
+                            false
+                        }
+                        Err(status) => {
+                            results[*idx].outcome = "kept";
+                            results[*idx].status = status;
+                            false
+                        }
+                    },
+                }
+            });
+            if live.is_empty() {
+                continue 'chunks;
+            }
+            if let Some(reason) = last_check.take() {
+                // The one re-check after an unclear answer still finds these
+                // rows absent: they stay "failed", never re-sent on a guess.
+                break Authed::Failed(reason);
+            }
+            let mut body = Map::new();
+            for (_, bucket, ids, _) in &live {
+                // `to` is per item: a top-level `to` is a 400. A removal sends
+                // ids only, no seasons: the whole library entry goes.
+                let entry = if adding { json!({ "to": "plantowatch", "ids": ids }) } else { json!({ "ids": ids }) };
+                push_to_bucket(&mut body, bucket, entry);
+            }
+            let body = Value::Object(body);
+            let write = send_call(client_id, &token.access_token, Call::Post(path, &body), WRITE_TIMEOUT).await;
+            let step = guard_step(&write, &mut tries);
+            // An add with no clear answer may have landed as much as one that
+            // got a 5xx: a timeout or a dropped connection, or a server error
+            // on its last try. Left at that, a row that did land would read as
+            // "exists" on the next pass and Aura's own entry would never be
+            // removed. One re-read after the server delay settles it (the
+            // top of the loop): a row now in Plan to Watch, absent before the
+            // send, is "created"; the rest stay "failed".
+            if adding && answer_unclear(&write, &step, maybe_applied) {
+                let reason = match &write {
+                    Write::NoAnswer(reason) => reason.clone(),
+                    _ => "Simkl stayed busy after a retry".to_string(),
+                };
+                crate::devlog!(
+                    info, "scrobble",
+                    "Simkl {path}: no clear answer ({reason}); re-checking once in {}s",
+                    SERVER_RETRY_DELAY.as_secs(),
+                );
+                maybe_applied = true;
+                last_check = Some(reason);
+                tokio::time::sleep(SERVER_RETRY_DELAY).await;
+                mark_stale(scope, account).await;
+                continue;
+            }
+            match step {
+                Guard::Final => break finish_call(path, write),
+                Guard::Recheck(delay) => {
+                    crate::devlog!(
+                        info, "scrobble",
+                        "Simkl {path} busy (write lock, rate limit or server error); re-checking in {}s before sending again",
+                        delay.as_secs(),
+                    );
+                    if adding && delay == SERVER_RETRY_DELAY {
+                        maybe_applied = true;
+                    }
+                    tokio::time::sleep(delay).await;
+                    mark_stale(scope, account).await;
+                }
+                Guard::Refresh => {
+                    if let Err(stopped) = refresh_after_401(scope, token, path).await {
+                        break stopped;
+                    }
+                }
+                Guard::GiveUp => break Authed::Failed("Simkl stayed busy after a retry".to_string()),
+                Guard::SignOut => break signed_out_after_refresh(scope, path),
+            }
+        };
+        if let Authed::Failed(_) = answer {
+            // A timeout or a server error may have applied it: the next read
+            // asks activities.
+            mark_stale(scope, account).await;
+        }
+        match answer {
+            Authed::Reply(reply) => {
+                answered = true;
+                let v: Value = serde_json::from_str(&reply.raw).unwrap_or(Value::Null);
+                if !v.is_object() {
+                    // It may have happened: the rows stay "failed" and the
+                    // next read asks activities.
+                    crate::devlog!(warn, "scrobble", "Simkl {path}: unreadable reply (status={})", reply.status);
+                    mark_stale(scope, account).await;
+                    continue;
+                }
+                if adding {
+                    let mut created: Vec<SimklItem> = Vec::new();
+                    for (idx, bucket, ids, _) in &live {
+                        let (outcome, status) = add_verdict(ids, &v, &items);
+                        results[*idx].outcome = outcome;
+                        results[*idx].status = status;
+                        if outcome == "created" {
+                            created.push(created_row(ids, bucket, &v));
+                        }
+                    }
+                    if !created.is_empty() {
+                        patch_snapshot(scope, account, |rows| merge_rows(rows, created)).await;
+                    }
+                } else {
+                    let missed = not_found_echoes(&v);
+                    let mut gone: HashSet<String> = HashSet::new();
+                    for (idx, _, ids, _) in &live {
+                        let deleted = !missed.iter().any(|e| echo_names(ids, e));
+                        results[*idx].outcome = if deleted { "deleted" } else { "kept" };
+                        if deleted {
+                            results[*idx].status = None;
+                            if let Some(s) = ids.get("simkl").and_then(id_text) {
+                                gone.insert(s);
+                            }
+                        }
+                    }
+                    if !gone.is_empty() {
+                        patch_snapshot(scope, account, |rows| rows.retain(|i| i.simkl().map_or(true, |s| !gone.contains(s))))
+                            .await;
+                    }
+                }
+            }
+            Authed::SignedOut => {
+                drop_snapshot(scope).await;
+                return Err("signed_out".to_string());
+            }
+            Authed::Quota if !answered => return Err("quota".to_string()),
+            Authed::ClientRejected | Authed::Failed(_) if !answered => return Err("failed".to_string()),
+            Authed::Quota => stop = Some(Stop::Quota),
+            Authed::ClientRejected | Authed::Failed(_) => stop = Some(Stop::Failed),
+        }
+    }
+    for (dup, kept) in dups {
+        results[dup].outcome = dup_outcome(results[kept].outcome);
+        results[dup].status = results[kept].status.clone();
+    }
+
+    let quota = stop == Some(Stop::Quota) || budget_spent;
+    let count = |o: &str| results.iter().filter(|r| r.outcome == o).count();
+    crate::devlog!(
+        info, "scrobble",
+        "Simkl planSync: created={} exists={} unmatched={} deleted={} kept={} failed={}{}{}",
+        count("created"), count("exists"), count("unmatched"), count("deleted"), count("kept"), count("failed"),
+        if stop == Some(Stop::Quota) { " (daily allowance used up)" } else { "" },
+        if budget_spent { " (lookup budget for today used up)" } else { "" },
+    );
+    let mut out = json!({ "results": results, "account": account });
+    if quota {
+        out["quota"] = Value::Bool(true);
+    }
+    Ok(out)
+}
+
+// ── List import (`importLists`) ──
+//
+// "Import from Simkl": the account's Watching and Plan to Watch rows, with
+// the title, year and poster the Settings import lists and writes. Read with
+// one status-filtered `/sync/all-items/{type}/{status}` call per bucket (the
+// default rich summary carries title, year, poster and ids), plus the same
+// path with `extended=ids_only` for every external id, joined on the Simkl id.
+// Status-filtered reads keep it small: this is never a full-library pull, and
+// it never touches the snapshot (an import is a rare, user-started read).
+
+/// The buckets the import reads: (default path, kind, status). Movies have no
+/// `watching` bucket.
+const IMPORT_BUCKETS: &[(&str, &str, &str)] = &[
+    ("/sync/all-items/shows/watching", "show", "watching"),
+    ("/sync/all-items/anime/watching", "anime", "watching"),
+    ("/sync/all-items/shows/plantowatch", "show", "plantowatch"),
+    ("/sync/all-items/anime/plantowatch", "anime", "plantowatch"),
+    ("/sync/all-items/movies/plantowatch", "movie", "plantowatch"),
+];
+/// At most this many import rows per bucket (a library is capped at 20,000
+/// items per call by Simkl itself).
+const IMPORT_ROWS_MAX: usize = 5000;
+const IMPORT_TITLE_MAX: usize = 300;
+const POSTER_BASE: &str = "https://simkl.in/posters/";
+
+/// One import row, as the frontend reads it.
+#[derive(Serialize, Debug, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ImportRow {
+    /// "watching" or "plantowatch".
+    pub status: &'static str,
+    /// "show", "anime" or "movie" (the top-level key Simkl filed it under).
+    pub kind: &'static str,
+    pub title: String,
+    pub year: Option<u32>,
+    /// `https://simkl.in/posters/<path>_m.jpg`, or None.
+    pub poster: Option<String>,
+    pub ids: ImportIds,
+    /// Simkl's anime subtype (`tv`, `movie`, `ova`, `ona`, `special`, ...).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anime_type: Option<String>,
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq, Default)]
+pub(crate) struct ImportIds {
+    pub simkl: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub imdb: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tmdb: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kitsu: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mal: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anilist: Option<u64>,
+}
+
+/// A Simkl poster path (`74/7414113ec8ff1cbd4`) as an https URL. Anything
+/// that is not a plain relative path is dropped, never passed through.
+fn poster_url(path: &str) -> Option<String> {
+    let p = path.trim();
+    if p.is_empty() || p.len() > 128 || p.starts_with('/') || p.contains("..") {
+        return None;
+    }
+    if !p.chars().all(|c| c.is_ascii_alphanumeric() || c == '/' || c == '_' || c == '-') {
+        return None;
+    }
+    Some(format!("{POSTER_BASE}{p}_m.jpg"))
+}
+
+/// A positive integer id, from a number or a numeric string.
+fn id_number(v: Option<&String>) -> Option<u64> {
+    v.and_then(|s| s.trim().parse::<u64>().ok()).filter(|n| *n > 0)
+}
+
+/// An IMDb id's `tt` root, or None.
+fn imdb_root(v: Option<&String>) -> Option<String> {
+    let s = v?.trim();
+    let digits: String = s.strip_prefix("tt")?.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() || digits.len() > 12 {
+        return None;
+    }
+    Some(format!("tt{digits}"))
+}
+
+fn clean_title(raw: Option<&str>) -> Option<String> {
+    let t: String = raw?.chars().filter(|c| !c.is_control()).collect::<String>().trim().to_string();
+    if t.is_empty() {
+        return None;
+    }
+    Some(t.chars().take(IMPORT_TITLE_MAX).collect())
+}
+
+/// Parse one status-filtered `/sync/all-items` read (default mode) into
+/// import rows. `kind` and `status` are the bucket asked for; a row filed
+/// under another top-level key or carrying another status is skipped. Rows
+/// with no Simkl id are skipped (nothing can join or dedupe them). `None` when
+/// the body is not the documented shape.
+fn parse_import_rows(raw: &str, kind: &'static str, status: &'static str) -> Option<Vec<ImportRow>> {
+    #[derive(Deserialize)]
+    struct Media {
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        year: Option<Value>,
+        #[serde(default)]
+        poster: Option<String>,
+        #[serde(default)]
+        ids: Option<Map<String, Value>>,
+    }
+    #[derive(Deserialize)]
+    struct Row {
+        #[serde(default)]
+        status: Option<String>,
+        #[serde(default)]
+        anime_type: Option<String>,
+        #[serde(default)]
+        show: Option<Media>,
+        #[serde(default)]
+        anime: Option<Media>,
+        #[serde(default)]
+        movie: Option<Media>,
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "null" || trimmed == "[]" {
+        return Some(Vec::new());
+    }
+    let all: Map<String, Value> = serde_json::from_str(trimmed).ok()?;
+    let key = match kind {
+        "show" => "shows",
+        "anime" => "anime",
+        _ => "movies",
+    };
+    let Some(list) = all.get(key) else { return Some(Vec::new()) };
+    let rows: Vec<Row> = serde_json::from_value(list.clone()).ok()?;
+    let mut out = Vec::new();
+    for row in rows {
+        if out.len() >= IMPORT_ROWS_MAX {
+            break;
+        }
+        if let Some(s) = row.status.as_deref() {
+            if !s.eq_ignore_ascii_case(status) {
+                continue;
+            }
+        }
+        let Some(media) = row.show.or(row.anime).or(row.movie) else { continue };
+        let ids = media.ids.as_ref().map(normalize_ids).unwrap_or_default();
+        let Some(simkl) = id_number(ids.get("simkl")) else { continue };
+        let year = media
+            .year
+            .as_ref()
+            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
+            .filter(|y| (1870..=2200).contains(y))
+            .map(|y| y as u32);
+        let anime_type = row
+            .anime_type
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty() && t.len() <= 24);
+        out.push(ImportRow {
+            status,
+            kind,
+            title: clean_title(media.title.as_deref()).unwrap_or_else(|| format!("Simkl {simkl}")),
+            year,
+            poster: media.poster.as_deref().and_then(poster_url),
+            ids: ImportIds { simkl, ..Default::default() },
+            anime_type: if kind == "anime" { anime_type } else { None },
+        });
+        apply_import_ids(out.last_mut().expect("just pushed"), &ids);
+    }
+    Some(out)
+}
+
+/// Fill a row's external ids from a normalized id map (only the ones it lacks).
+fn apply_import_ids(row: &mut ImportRow, ids: &BTreeMap<String, String>) {
+    let r = &mut row.ids;
+    if r.imdb.is_none() {
+        r.imdb = imdb_root(ids.get("imdb"));
+    }
+    if r.tmdb.is_none() {
+        r.tmdb = id_number(ids.get("tmdb"));
+    }
+    if r.kitsu.is_none() {
+        r.kitsu = id_number(ids.get("kitsu"));
+    }
+    if r.mal.is_none() {
+        r.mal = id_number(ids.get("mal"));
+    }
+    if r.anilist.is_none() {
+        r.anilist = id_number(ids.get("anilist"));
+    }
+}
+
+/// Merge the `ids_only` rows of the same bucket into `rows`, joined on the
+/// Simkl id.
+fn merge_import_ids(rows: &mut [ImportRow], id_rows: &[SimklItem]) {
+    let by_simkl: HashMap<&str, &BTreeMap<String, String>> =
+        id_rows.iter().filter_map(|r| r.simkl().map(|s| (s, &r.ids))).collect();
+    for row in rows.iter_mut() {
+        let key = row.ids.simkl.to_string();
+        if let Some(extra) = by_simkl.get(key.as_str()) {
+            apply_import_ids(row, extra);
+        }
+    }
+}
+
+/// Read every import bucket. Errors are the list codes (`signed_out`,
+/// `quota`, `failed`).
+async fn simkl_import_lists(client_id: &str, scope: &str, token: &mut ScrobbleAuthToken) -> Result<Value, String> {
+    let mut entries: Vec<ImportRow> = Vec::new();
+    for &(path, kind, status) in IMPORT_BUCKETS {
+        let raw = match get_raw(client_id, scope, token, path, &[]).await {
+            Ok(raw) => raw,
+            Err(f) => {
+                if let ListFail::SignedOut = f {
+                    drop_snapshot(scope).await;
+                }
+                return Err(f.code());
+            }
+        };
+        let Some(mut rows) = parse_import_rows(&raw, kind, status) else {
+            crate::devlog!(warn, "scrobble", "Simkl importLists {kind}/{status}: unreadable body ({} bytes)", raw.len());
+            return Err("failed".to_string());
+        };
+        if !rows.is_empty() {
+            // Every external id; best effort (a failed read leaves the ids the
+            // default rows carried), but quota and sign-out still stop.
+            match get_rows(client_id, scope, token, path, &[("extended", "ids_only".to_string())]).await {
+                Ok(id_rows) => merge_import_ids(&mut rows, &id_rows),
+                Err(ListFail::Failed) => {
+                    crate::devlog!(info, "scrobble", "Simkl importLists {kind}/{status}: ids_only read failed; default ids only");
+                }
+                Err(f) => {
+                    if let ListFail::SignedOut = f {
+                        drop_snapshot(scope).await;
+                    }
+                    return Err(f.code());
+                }
+            }
+        }
+        entries.extend(rows);
+    }
+    let watching = entries.iter().filter(|e| e.status == "watching").count();
+    crate::devlog!(
+        info, "scrobble",
+        "Simkl importLists: {watching} watching, {} plan to watch",
+        entries.len() - watching,
+    );
+    Ok(json!({ "entries": entries }))
+}
+
+/// Simkl lists and ratings. Errors are short codes: `not_configured`,
+/// `not_connected`, `signed_out`, `quota`, `failed`, and `not_found` (rate).
+#[tauri::command]
+pub async fn simkl_list(scope: String, action: SimklAction) -> Result<Value, String> {
+    let Some(client_id) = client_id() else { return Err("not_configured".to_string()) };
+    if scrobble_auth::read_token_for("simkl", &scope).is_none() {
+        drop_snapshot(&scope).await;
+        return Err("not_connected".to_string());
+    }
+    let Some(mut token) = live_token(&scope).await else {
+        drop_snapshot(&scope).await;
+        return Err("signed_out".to_string());
+    };
+    let account = account_key(&token);
+    match action {
+        SimklAction::Status { items: queries, detail } => {
+            let items = list_snapshot(client_id, &scope, &account, &mut token, ACTIVITIES_MIN_GAP)
+                .await
+                .map_err(|f| f.code())?;
+            Ok(status_results(&items, &queries, detail))
+        }
+        SimklAction::Rate { item, rating } => simkl_rate(client_id, &scope, &account, &mut token, item, rating).await,
+        SimklAction::PlanSync { add, remove, account: owner } => {
+            simkl_plan_sync(client_id, &scope, &account, &mut token, add, remove, owner.as_deref()).await
+        }
+        SimklAction::ImportLists => simkl_import_lists(client_id, &scope, &mut token).await,
+        SimklAction::Seasons { simkl } => {
+            let simkl = id_text(&simkl).unwrap_or_default();
+            simkl_season_counts(client_id, &scope, &account, &mut token, &simkl).await
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1902,5 +4203,730 @@ mod tests {
             assert_eq!(item.media_type, "series");
             assert_eq!(item.played_at, "2026-01-01T00:00:00.000Z");
         }
+    }
+
+    fn library() -> Vec<SimklItem> {
+        parse_all_items(
+            r#"{
+              "shows": [
+                {"status":"plantowatch","user_rating":null,"show":{"title":"Charmed","ids":{"simkl":297,"slug":"charmed","imdb":"tt0158552","tvdb":"70626","tmdb":"1981"}}}
+              ],
+              "anime": [
+                {"status":"completed","user_rating":9,"show":{"title":"Cowboy Bebop","ids":{"simkl":37089,"slug":"cowboy-bebop","mal":"1","anidb":"23","anilist":"1"}},"anime_type":"tv","watched_episodes_count":26,"total_episodes_count":26},
+                {"status":"watching","user_rating":null,"show":{"title":"Other","ids":{"simkl":5,"tmdb":"1981"}}}
+              ],
+              "movies": [
+                {"status":"completed","user_rating":10,"movie":{"title":"The Godfather","ids":{"simkl":53434,"imdb":"tt0068646","tmdb":"238"}}}
+              ]
+            }"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn all_items_parse_with_ids_as_strings() {
+        let items = library();
+        assert_eq!(items.len(), 4);
+        let bebop = items.iter().find(|i| i.ids.get("anilist").map(String::as_str) == Some("1")).unwrap();
+        assert_eq!((bebop.kind, bebop.status.as_str(), bebop.user_rating), ("anime", "completed", Some(9)));
+        assert_eq!(bebop.ids.get("simkl").map(String::as_str), Some("37089"), "the integer simkl id as text");
+        assert!(!bebop.ids.contains_key("slug"));
+        assert_eq!(parse_all_items("{}"), Some(Vec::new()));
+        assert_eq!(parse_all_items(""), Some(Vec::new()));
+        assert_eq!(parse_all_items("not json"), None);
+    }
+
+    #[test]
+    fn list_status_matches_ids_across_string_and_number_forms() {
+        let items = library();
+        let q = |pairs: &[(&str, Value)]| -> Map<String, Value> { ids(pairs) };
+        // A number from the frontend matches Simkl's string.
+        let hit = find_list_item(&items, &q(&[("anilist", json!(1))]), None).unwrap();
+        assert_eq!(hit.status, "completed");
+        let hit = find_list_item(&items, &q(&[("mal", json!("1"))]), None).unwrap();
+        assert_eq!(hit.user_rating, Some(9));
+        // Any shared key matches, whatever else the query carries.
+        let hit = find_list_item(&items, &q(&[("kitsu", json!(999)), ("imdb", json!("tt0158552"))]), None).unwrap();
+        assert_eq!(hit.status, "plantowatch");
+        // TMDB alone with no kind matches only when unique: 1981 is on two items.
+        assert!(find_list_item(&items, &q(&[("tmdb", json!(1981))]), None).is_none());
+        assert_eq!(find_list_item(&items, &q(&[("tmdb", json!("238"))]), None).unwrap().kind, "movie");
+        assert!(find_list_item(&items, &q(&[("imdb", json!("tt1"))]), None).is_none());
+        assert!(find_list_item(&items, &q(&[]), None).is_none());
+
+        let queries = vec![
+            SimklStatusQuery { key: "a".into(), kind: None, ids: q(&[("anilist", json!("1"))]), ..Default::default() },
+            SimklStatusQuery { key: "b".into(), kind: None, ids: q(&[("imdb", json!("tt404"))]), ..Default::default() },
+        ];
+        let out = status_results(&items, &queries, false);
+        assert_eq!(out["results"][0], json!({ "key": "a", "status": "completed", "rating": 9 }));
+        assert_eq!(out["results"][1], json!({ "key": "b" }));
+        // The detail form adds the row's own Simkl id and kind (what the
+        // Detail hero rates by) and its episode counts.
+        let out = status_results(&items, &queries, true);
+        assert_eq!(out["results"][0]["simkl"], json!("37089"));
+        assert_eq!(out["results"][0]["itemKind"], json!("anime"));
+        assert_eq!((out["results"][0]["watched"].clone(), out["results"][0]["total"].clone()), (json!(26), json!(26)));
+        assert_eq!(out["results"][1], json!({ "key": "b" }));
+    }
+
+    #[test]
+    fn a_detail_query_follows_the_selected_season_cour() {
+        use crate::anilist_list::{CourPart, SeasonCour};
+        // Slime: Simkl keeps one anime row per cour; the IMDb id is on S1 only.
+        let items = parse_all_items(
+            r#"{ "anime": [
+                {"status":"completed","user_rating":8,"show":{"ids":{"simkl":1,"mal":"37430","anilist":"101280","imdb":"tt9054364"}}},
+                {"status":"completed","user_rating":9,"show":{"ids":{"simkl":2,"mal":"39551","anilist":"108511"}}},
+                {"status":"watching","user_rating":null,"show":{"ids":{"simkl":3,"mal":"41487"}}}
+            ] }"#,
+        )
+        .unwrap();
+        let parts = vec![
+            CourPart { offset: 0, anilist_id: Some(108511), mal_id: Some(39551) },
+            CourPart { offset: 12, anilist_id: Some(116742), mal_id: Some(41487) },
+        ];
+        let fribb = |imdb: &str, s: u32, e: Option<u32>| -> (SeasonCour, Option<Vec<CourPart>>) {
+            assert_eq!(imdb, "tt9054364");
+            match (s, e) {
+                (1, _) => (SeasonCour::Cour { anilist: Some(101280), mal: Some(37430) }, None),
+                (2, Some(e)) if e > 12 => (SeasonCour::Cour { anilist: Some(116742), mal: Some(41487) }, Some(parts.clone())),
+                (2, Some(_)) => (SeasonCour::Cour { anilist: Some(108511), mal: Some(39551) }, Some(parts.clone())),
+                (2, None) => (SeasonCour::Unresolved, Some(parts.clone())),
+                _ => (SeasonCour::Unresolved, None),
+            }
+        };
+        let q = |season: Option<u32>, episode: Option<u32>| SimklStatusQuery {
+            key: "t".into(),
+            kind: Some("anime".into()),
+            ids: ids(&[("imdb", json!("tt9054364"))]),
+            season,
+            episode,
+        };
+        let one = |season: Option<u32>, episode: Option<u32>| {
+            status_results_with(&items, &[q(season, episode)], true, true, fribb)["results"][0].clone()
+        };
+        // Season 1: its own cour.
+        assert_eq!(one(Some(1), Some(3))["simkl"], json!("1"));
+        // Season 2 Part 1 and Part 2 (episode = offset + 1 picks a part).
+        let p1 = one(Some(2), Some(1));
+        assert_eq!((p1["simkl"].clone(), p1["rating"].clone()), (json!("2"), json!(9)));
+        assert_eq!(p1["parts"][1], json!({ "offset": 12, "anilistId": 116742, "malId": 41487 }));
+        assert_eq!(one(Some(2), Some(13))["simkl"], json!("3"), "matched on the cour's MAL id");
+        // A split season with no episode is "Not matched", never S1's IMDb row.
+        let none = one(Some(2), None);
+        assert_eq!((none.get("simkl"), none["unresolved"].clone()), (None, json!(true)));
+        // Not a detail read, or not an anime: unchanged (the IMDb row).
+        let plain = status_results_with(&items, &[q(Some(2), None)], false, true, fribb);
+        assert_eq!(plain["results"][0]["status"], json!("completed"));
+        assert!(plain["results"][0].get("unresolved").is_none());
+        let show = SimklStatusQuery { kind: Some("show".into()), ..q(Some(2), None) };
+        assert_eq!(status_results_with(&items, &[show], true, true, fribb)["results"][0]["simkl"], json!("1"));
+        // A title Fribb does not know keeps its ids, unless the query carries
+        // the season's exact AniList id past season 1.
+        let unknown = |_: &str, _: u32, _: Option<u32>| (SeasonCour::Unknown, None);
+        assert_eq!(status_results_with(&items, &[q(Some(2), None)], true, true, unknown)["results"][0]["simkl"], json!("1"));
+        let exact = SimklStatusQuery { ids: ids(&[("imdb", json!("tt9054364")), ("anilist", json!(108511))]), ..q(Some(2), None) };
+        assert_eq!(status_results_with(&items, &[exact], true, true, unknown)["results"][0]["simkl"], json!("2"));
+        // The map not loaded yet: past season 1 the IMDb id would name S1's
+        // row, so the answer is "not ready" (no row); season 1 and an exact id
+        // still answer.
+        let early = status_results_with(&items, &[q(Some(2), Some(3))], true, false, unknown)["results"][0].clone();
+        assert_eq!((early.get("simkl"), early["notReady"].clone(), early.get("unresolved")), (None, json!(true), None));
+        assert_eq!(status_results_with(&items, &[q(Some(1), Some(3))], true, false, unknown)["results"][0]["simkl"], json!("1"));
+        let exact = SimklStatusQuery { ids: ids(&[("imdb", json!("tt9054364")), ("anilist", json!(108511))]), ..q(Some(2), None) };
+        assert_eq!(status_results_with(&items, &[exact], true, false, unknown)["results"][0]["simkl"], json!("2"));
+        // One entry for the whole title: the IMDb id still names it.
+        let single = |_: &str, _: u32, _: Option<u32>| (SeasonCour::OneEntry { anilist: Some(5), mal: None }, None);
+        assert_eq!(status_results_with(&items, &[q(Some(3), None)], true, true, single)["results"][0]["simkl"], json!("1"));
+        // The wire shape.
+        let a: SimklAction = serde_json::from_value(json!({
+            "kind": "status", "detail": true,
+            "items": [{ "key": "t", "kind": "anime", "ids": { "imdb": "tt9054364" }, "season": 2, "episode": 13 }]
+        }))
+        .unwrap();
+        assert!(matches!(a, SimklAction::Status { ref items, .. } if items[0].season == Some(2) && items[0].episode == Some(13)));
+    }
+
+    #[test]
+    fn season_counts_come_from_the_watched_counters_reply() {
+        let raw = r#"[{"result":true,"simkl":17465,"list":"watching","last_watched_at":"2026-11-02T20:00:00Z",
+            "episodes_total":20,"episodes_aired":20,"episodes_to_be_aired":0,"episodes_watched":13,
+            "seasons":[{"number":2,"episodes_total":10,"episodes_aired":10,"episodes_to_be_aired":0,"episodes_watched":3},
+                       {"number":1,"episodes_total":10,"episodes_aired":10,"episodes_to_be_aired":0,"episodes_watched":10}]}]"#;
+        let got = parse_watched_counters(raw).unwrap();
+        assert_eq!(got, vec![
+            SeasonCount { number: 1, watched: 10, total: Some(10), aired: Some(10) },
+            SeasonCount { number: 2, watched: 3, total: Some(10), aired: Some(10) },
+        ]);
+        assert_eq!(parse_watched_counters(r#"[{"result":"not_found"}]"#), Some(Vec::new()));
+        assert_eq!(parse_watched_counters("null"), Some(Vec::new()));
+        assert_eq!(parse_watched_counters("[]"), Some(Vec::new()));
+        assert_eq!(parse_watched_counters(r#"{"error":"x"}"#), None);
+        let a: SimklAction = serde_json::from_value(json!({ "kind": "seasons", "simkl": 17465 })).unwrap();
+        assert!(matches!(a, SimklAction::Seasons { ref simkl } if id_text(simkl).as_deref() == Some("17465")));
+    }
+
+    #[test]
+    fn list_match_uses_every_id_a_row_carries() {
+        let items = library();
+        let q = |pairs: &[(&str, Value)]| -> Map<String, Value> { ids(pairs) };
+        // Bebop carries simkl / mal / anidb / anilist: each one alone finds it.
+        for key in [("simkl", json!(37089)), ("anidb", json!(23)), ("mal", json!(1)), ("anilist", json!("1"))] {
+            let hit = any_list_item(&items, &q(&[key.clone()]), Some("anime")).unwrap();
+            assert_eq!(hit.status, "completed", "{key:?}");
+        }
+        // A key no row carries finds nothing (and is then never taken for
+        // absent: planSync resolves it first).
+        assert!(any_list_item(&items, &q(&[("kitsu", json!(1))]), Some("anime")).is_none());
+        // tvdb matches too.
+        assert_eq!(any_list_item(&items, &q(&[("tvdb", json!(70626))]), Some("show")).unwrap().status, "plantowatch");
+        // A key outside the priority list still counts.
+        let mut extra = library();
+        extra[0].ids.insert("livechart".into(), "77".into());
+        assert_eq!(any_list_item(&extra, &q(&[("livechart", json!(77))]), None).unwrap().status, "plantowatch");
+    }
+
+    #[test]
+    fn conflicting_ids_never_name_one_row_for_a_removal() {
+        let items = library();
+        let q = |pairs: &[(&str, Value)]| -> Map<String, Value> { ids(pairs) };
+        // imdb names Charmed, mal names Bebop: no single row.
+        let both = q(&[("imdb", json!("tt0158552")), ("mal", json!(1))]);
+        assert!(unique_list_item(&items, &both, Some("show")).is_none());
+        // But the never-demote check still sees a row.
+        assert!(any_list_item(&items, &both, Some("show")).is_some());
+        // Two ids agreeing on one row are fine.
+        let agree = q(&[("anidb", json!(23)), ("mal", json!(1))]);
+        assert_eq!(unique_list_item(&items, &agree, Some("anime")).unwrap().simkl(), Some("37089"));
+    }
+
+    #[test]
+    fn tmdb_match_stays_inside_its_namespace() {
+        let items = parse_all_items(
+            r#"{ "shows": [ {"status":"plantowatch","show":{"title":"Charmed","ids":{"simkl":297,"tmdb":"1981"}}} ] }"#,
+        )
+        .unwrap();
+        let q = |pairs: &[(&str, Value)]| -> Map<String, Value> { ids(pairs) };
+        let tmdb = q(&[("tmdb", json!(1981))]);
+        // A MOVIE with tmdb 1981 is not the show Charmed.
+        assert!(find_list_item(&items, &tmdb, Some("movie")).is_none());
+        assert!(unique_list_item(&items, &tmdb, Some("movie")).is_none());
+        assert!(any_list_item(&items, &tmdb, Some("movie")).is_none());
+        // The show is.
+        assert_eq!(find_list_item(&items, &tmdb, Some("show")).unwrap().simkl(), Some("297"));
+        // An anime film is a film for TMDB.
+        let films = parse_all_items(
+            r#"{ "anime": [ {"status":"completed","anime_type":"movie","show":{"title":"F","ids":{"simkl":9,"tmdb":"129"}}} ] }"#,
+        )
+        .unwrap();
+        assert!(films[0].is_film);
+        assert!(find_list_item(&films, &q(&[("tmdb", json!(129))]), Some("movie")).is_some());
+        assert!(find_list_item(&films, &q(&[("tmdb", json!(129))]), Some("show")).is_none());
+    }
+
+    #[test]
+    fn anime_tmdb_is_a_tv_id_and_no_kind_never_removes_by_tmdb() {
+        // The library holds an unrelated MOVIE with tmdb 1981 on plantowatch.
+        let items = parse_all_items(
+            r#"{ "movies": [ {"status":"plantowatch","movie":{"title":"M","ids":{"simkl":55,"tmdb":"1981"}}} ] }"#,
+        )
+        .unwrap();
+        let tmdb = ids(&[("tmdb", json!(1981))]);
+        // An anime SERIES tmdb id is a TV id: never the movie.
+        assert!(unique_list_item(&items, &tmdb, Some("anime")).is_none());
+        assert!(any_list_item(&items, &tmdb, Some("anime")).is_none());
+        let rm = SimklPlanRemove { key: "k".into(), kind: Some("anime".into()), ids: tmdb.clone(), simkl: None };
+        assert_eq!(remove_target(&items, &rm), Err(None));
+        // With no kind the namespace is unknown: a destructive match ignores
+        // the TMDB id, a status read still takes a unique row.
+        assert!(unique_list_item(&items, &tmdb, None).is_none());
+        let rm = SimklPlanRemove { key: "k".into(), kind: None, ids: tmdb.clone(), simkl: None };
+        assert_eq!(remove_target(&items, &rm), Err(None));
+        assert_eq!(find_list_item(&items, &tmdb, None).unwrap().simkl(), Some("55"));
+        // The movie itself still removes while plantowatch.
+        let rm = SimklPlanRemove { key: "k".into(), kind: Some("movie".into()), ids: tmdb, simkl: None };
+        assert_eq!(remove_target(&items, &rm), Ok("55".to_string()));
+        // An anime series tmdb id matches an anime series row.
+        let shows = parse_all_items(
+            r#"{ "anime": [ {"status":"watching","show":{"title":"A","ids":{"simkl":7,"tmdb":"1981"}}} ] }"#,
+        )
+        .unwrap();
+        assert_eq!(any_list_item(&shows, &ids(&[("tmdb", json!(1981))]), Some("anime")).unwrap().simkl(), Some("7"));
+    }
+
+    #[test]
+    fn remove_target_needs_one_plantowatch_row_with_a_simkl_id() {
+        let items = parse_all_items(
+            r#"{ "shows": [
+                {"status":"completed","show":{"title":"A","ids":{"simkl":1,"imdb":"tt1"}}},
+                {"status":"plantowatch","show":{"title":"B","ids":{"imdb":"tt2"}}}
+            ] }"#,
+        )
+        .unwrap();
+        let rm = |imdb: &str| SimklPlanRemove { key: "k".into(), kind: Some("show".into()), ids: ids(&[("imdb", json!(imdb))]), simkl: None };
+        assert_eq!(remove_target(&items, &rm("tt1")), Err(Some("completed".to_string())));
+        assert_eq!(remove_target(&items, &rm("tt2")), Err(Some("plantowatch".to_string())));
+        assert_eq!(remove_target(&items, &rm("tt9")), Err(None));
+    }
+
+    #[test]
+    fn remove_target_keeps_a_plantowatch_row_with_user_data() {
+        // Back on Plan to Watch after episodes watched elsewhere, or rated:
+        // the removal would delete the whole entry, so it is kept.
+        let items = parse_all_items(
+            r#"{ "shows": [
+                {"status":"plantowatch","watched_episodes_count":3,"total_episodes_count":10,"show":{"ids":{"simkl":1}}},
+                {"status":"plantowatch","user_rating":7,"show":{"ids":{"simkl":2}}},
+                {"status":"plantowatch","watched_episodes_count":0,"total_episodes_count":10,"show":{"ids":{"simkl":3}}}
+            ],
+              "movies": [ {"status":"plantowatch","user_rating":6,"movie":{"ids":{"simkl":4}}} ] }"#,
+        )
+        .unwrap();
+        let rm = |simkl: i64| SimklPlanRemove { key: "k".into(), kind: None, ids: ids(&[]), simkl: Some(json!(simkl)) };
+        assert_eq!(remove_target(&items, &rm(1)), Err(Some("plantowatch".to_string())));
+        assert_eq!(remove_target(&items, &rm(2)), Err(Some("plantowatch".to_string())));
+        assert_eq!(remove_target(&items, &rm(4)), Err(Some("plantowatch".to_string())));
+        // No episodes watched and no rating: still removable.
+        assert_eq!(remove_target(&items, &rm(3)), Ok("3".to_string()));
+    }
+
+    #[test]
+    fn a_removal_of_an_aura_created_entry_matches_its_simkl_id() {
+        // The default all-items row carries no kitsu: the title's own ids
+        // name nothing, the Simkl id the add created names the row.
+        let items = parse_all_items(
+            r#"{ "anime": [
+                {"status":"plantowatch","show":{"title":"F","ids":{"simkl":37089,"mal":"52991"}}},
+                {"status":"completed","show":{"title":"G","ids":{"simkl":5,"mal":"6"}}}
+            ] }"#,
+        )
+        .unwrap();
+        let rm = |simkl: Option<Value>| SimklPlanRemove {
+            key: "kitsu:46474".into(),
+            kind: Some("anime".into()),
+            ids: ids(&[("kitsu", json!(46474))]),
+            simkl,
+        };
+        assert_eq!(remove_target(&items, &rm(None)), Err(None));
+        assert_eq!(remove_target(&items, &rm(Some(json!("37089")))), Ok("37089".to_string()));
+        assert_eq!(remove_target(&items, &rm(Some(json!(37089)))), Ok("37089".to_string()));
+        // Moved off Plan to Watch: kept, with its status (graduated).
+        assert_eq!(remove_target(&items, &rm(Some(json!(5)))), Err(Some("completed".to_string())));
+        // No row with the id: the entry is gone.
+        assert_eq!(remove_target(&items, &rm(Some(json!(99)))), Err(None));
+    }
+
+    #[test]
+    fn two_adds_for_one_simkl_id_send_once_and_only_one_owns_it() {
+        let q = |idx: usize, simkl: u64| -> Queued {
+            (idx, "anime", ids(&[("simkl", json!(simkl))]), Recheck::Add(idx))
+        };
+        let mut to_send = vec![q(0, 37089), q(1, 7), q(2, 37089)];
+        let dups = dedupe_adds(&mut to_send);
+        assert_eq!(to_send.iter().map(|t| t.0).collect::<Vec<_>>(), vec![0, 1]);
+        assert_eq!(dups, vec![(2, 0)]);
+        // The duplicate takes the sent add's verdict, never "created".
+        assert_eq!(dup_outcome("created"), "exists");
+        assert_eq!(dup_outcome("exists"), "exists");
+        assert_eq!(dup_outcome("unmatched"), "unmatched");
+        assert_eq!(dup_outcome("failed"), "failed");
+    }
+
+    #[test]
+    fn an_add_without_a_clear_answer_is_rechecked_once() {
+        let mut t = Tries::default();
+        let none = Write::NoAnswer("network error, timeout".into());
+        assert!(answer_unclear(&none, &guard_step(&none, &mut t), false));
+        // A server error on the last try, or after one on an earlier try.
+        let mut t = Tries { waited: true, refreshed: false };
+        let busy5 = classify(503, String::new());
+        assert!(answer_unclear(&busy5, &guard_step(&busy5, &mut t), false));
+        let mut t = Tries { waited: true, refreshed: false };
+        let lock = classify(409, String::new());
+        assert!(answer_unclear(&lock, &guard_step(&lock, &mut t), true));
+        // A lock both times, a refused write, a reply: clear answers.
+        let mut t = Tries { waited: true, refreshed: false };
+        assert!(!answer_unclear(&lock, &guard_step(&lock, &mut t), false));
+        let refused = classify(400, r#"{"error":"wrong_parameter"}"#.into());
+        assert!(!answer_unclear(&refused, &Guard::Final, true));
+        let ok = classify(201, "{}".into());
+        assert!(!answer_unclear(&ok, &Guard::Final, true));
+        // The first 5xx is a Recheck (it re-sends), not the unclear path.
+        let mut t = Tries::default();
+        assert!(!answer_unclear(&busy5, &guard_step(&busy5, &mut t), false));
+    }
+
+    #[test]
+    fn guarded_writes_never_resend_without_a_recheck() {
+        let lock = || classify(400, r#"{"error":"rate_limit"}"#.into());
+        let mut t = Tries::default();
+        // The write lock: wait, then re-check (never a blind re-send).
+        assert_eq!(guard_step(&lock(), &mut t), Guard::Recheck(LOCK_RETRY_DELAY));
+        // Busy again after the one wait: give up on the chunk.
+        assert_eq!(guard_step(&lock(), &mut t), Guard::GiveUp);
+
+        let mut t = Tries::default();
+        assert_eq!(guard_step(&classify(409, String::new()), &mut t), Guard::Recheck(LOCK_RETRY_DELAY));
+        let mut t = Tries::default();
+        assert_eq!(guard_step(&classify(503, String::new()), &mut t), Guard::Recheck(SERVER_RETRY_DELAY));
+        let mut t = Tries::default();
+        assert_eq!(guard_step(&classify(429, String::new()), &mut t), Guard::Recheck(RATE_RETRY_DELAY));
+
+        // A 401 refreshes (then re-checks); a second one signs out.
+        let mut t = Tries::default();
+        assert_eq!(guard_step(&Write::Unauthorized, &mut t), Guard::Refresh);
+        // The refresh does not spend the Busy wait, nor the wait the refresh.
+        assert_eq!(guard_step(&lock(), &mut t), Guard::Recheck(LOCK_RETRY_DELAY));
+        assert_eq!(guard_step(&Write::Unauthorized, &mut t), Guard::SignOut);
+
+        // Answers that stand.
+        let mut t = Tries::default();
+        assert_eq!(guard_step(&classify(201, "{}".into()), &mut t), Guard::Final);
+        assert_eq!(guard_step(&classify(429, r#"{"error":"user_limit_exceeded"}"#.into()), &mut t), Guard::Final);
+        assert_eq!(guard_step(&classify(412, String::new()), &mut t), Guard::Final);
+        assert_eq!(guard_step(&classify(400, r#"{"error":"wrong_parameter"}"#.into()), &mut t), Guard::Final);
+        assert_eq!(guard_step(&Write::NoAnswer("network error, timeout".into()), &mut t), Guard::Final);
+    }
+
+    #[test]
+    fn a_remove_held_by_the_write_lock_is_dropped_once_the_other_write_lands() {
+        // Before the lock: X is plantowatch, so the removal is queued.
+        let before = parse_all_items(
+            r#"{ "movies": [ {"status":"plantowatch","movie":{"title":"X","ids":{"simkl":7,"imdb":"tt7"}}} ] }"#,
+        )
+        .unwrap();
+        let rm = SimklPlanRemove { key: "k".into(), kind: Some("movie".into()), ids: ids(&[("imdb", json!("tt7"))]), simkl: None };
+        assert_eq!(remove_target(&before, &rm), Ok("7".to_string()));
+        // Simkl answers the write lock: another client is moving X.
+        let mut t = Tries::default();
+        assert!(matches!(guard_step(&classify(400, r#"{"error":"RATE_LIMIT"}"#.into()), &mut t), Guard::Recheck(_)));
+        // The re-read after the wait shows X completed: nothing is sent.
+        let after = parse_all_items(
+            r#"{ "movies": [ {"status":"completed","movie":{"title":"X","ids":{"simkl":7,"imdb":"tt7"}}} ] }"#,
+        )
+        .unwrap();
+        assert_eq!(remove_target(&after, &rm), Err(Some("completed".to_string())));
+        // An add held the same way becomes "exists" once the row is there.
+        let a = SimklPlanAdd { key: "k".into(), kind: "movie".into(), title: None, year: None, ids: ids(&[("kitsu", json!(1))]) };
+        let sent = ids(&[("simkl", json!(7))]);
+        assert!(add_blocker(&before, &a, &ids(&[("simkl", json!(8))])).is_none());
+        assert_eq!(add_blocker(&after, &a, &sent).map(|h| h.status.as_str()), Some("completed"));
+    }
+
+    #[test]
+    fn add_blocker_sees_the_title_or_its_resolved_simkl_id() {
+        let items = parse_all_items(
+            r#"{ "anime": [ {"status":"completed","show":{"title":"A","ids":{"simkl":42,"mal":"5"}}} ] }"#,
+        )
+        .unwrap();
+        let a = |pairs: &[(&str, Value)]| SimklPlanAdd {
+            key: "k".into(),
+            kind: "anime".into(),
+            title: None,
+            year: None,
+            ids: ids(pairs),
+        };
+        let none = Map::new();
+        // The title names the row.
+        assert_eq!(add_blocker(&items, &a(&[("mal", json!(5))]), &none).unwrap().status, "completed");
+        // A lookup resolved it to a Simkl id the library holds.
+        let sent = ids(&[("simkl", json!(42))]);
+        assert_eq!(add_blocker(&items, &a(&[("kitsu", json!(9))]), &sent).unwrap().status, "completed");
+        // Absent both ways.
+        assert!(add_blocker(&items, &a(&[("kitsu", json!(9))]), &ids(&[("simkl", json!(43))])).is_none());
+    }
+
+    #[test]
+    fn write_ids_keep_known_scalar_keys() {
+        let w = write_ids(&ids(&[("imdb", json!("tt1")), ("anilist", json!(5)), ("slug", json!("x")), ("mal", Value::Null)]));
+        assert_eq!(w.len(), 2);
+        assert!(w.contains_key("imdb") && w.contains_key("anilist"));
+    }
+
+    #[test]
+    fn add_to_list_verdicts() {
+        let items = library();
+        let sent = ids(&[("anilist", json!(16498)), ("mal", json!(16498))]);
+        let created = json!({ "added": { "shows": [{ "to": "plantowatch", "ids": { "anilist": "16498", "mal": "16498", "simkl": 1 }, "type": "show" }] }, "not_found": { "shows": [] } });
+        assert_eq!(add_verdict(&sent, &created, &items), ("created", Some("plantowatch".to_string())));
+        let rewritten = json!({ "added": { "shows": [{ "to": "watching", "ids": { "anilist": 16498, "mal": 16498 } }] } });
+        assert_eq!(add_verdict(&sent, &rewritten, &items), ("exists", Some("watching".to_string())));
+        let missing = json!({ "added": { "shows": [] }, "not_found": { "shows": [{ "to": "plantowatch", "ids": { "anilist": 16498, "mal": 16498 } }] } });
+        assert_eq!(add_verdict(&sent, &missing, &items).0, "unmatched");
+        // Another item's not_found does not touch this one.
+        let other = json!({ "not_found": { "movies": [{ "ids": { "imdb": "tt1" } }] } });
+        assert_eq!(add_verdict(&sent, &other, &items).0, "created");
+        // The echo names a title the library held as completed: the add moved
+        // it, and it is never recorded as created.
+        let kitsu = ids(&[("kitsu", json!(1))]);
+        let moved = json!({ "added": { "anime": [{ "to": "plantowatch", "ids": { "kitsu": 1, "simkl": 37089 } }] } });
+        assert_eq!(add_verdict(&kitsu, &moved, &items), ("exists", Some("completed".to_string())));
+        // A created row carries the echo's ids.
+        let row = created_row(&sent, "anime", &created);
+        assert_eq!((row.kind, row.status.as_str(), row.simkl()), ("anime", "plantowatch", Some("1")));
+    }
+
+    #[test]
+    fn deltas_merge_by_simkl_id_and_keep_extra_ids() {
+        let mut items = library();
+        enrich_ids(
+            &mut items,
+            &parse_all_items(r#"{ "anime": [ {"show":{"ids":{"simkl":37089,"kitsu":"1","imdb":"tt0213338"}}} ] }"#).unwrap(),
+        );
+        let bebop = find_by_simkl(&items, "37089").unwrap();
+        assert_eq!(bebop.ids.get("kitsu").map(String::as_str), Some("1"));
+        assert_eq!(bebop.status, "completed", "ids_only rows never touch status");
+        // Enriched: the kitsu / imdb query now finds Bebop.
+        assert!(any_list_item(&items, &ids(&[("kitsu", json!(1))]), Some("anime")).is_some());
+
+        // A delta row replaces status and rating, keeps the extra ids.
+        let delta = parse_all_items(
+            r#"{ "anime": [ {"status":"dropped","user_rating":null,"show":{"ids":{"simkl":37089,"mal":"1"}}} ],
+                 "movies": [ {"status":"plantowatch","movie":{"ids":{"simkl":1,"imdb":"tt1"}}} ] }"#,
+        )
+        .unwrap();
+        merge_rows(&mut items, delta);
+        let bebop = find_by_simkl(&items, "37089").unwrap();
+        assert_eq!((bebop.status.as_str(), bebop.user_rating), ("dropped", None));
+        assert_eq!(bebop.ids.get("kitsu").map(String::as_str), Some("1"));
+        assert_eq!(items.len(), 5, "a new row is added");
+
+        // A removals diff drops what it no longer lists.
+        let listed: HashSet<String> = ["297", "37089", "53434", "1"].iter().map(|s| s.to_string()).collect();
+        retain_listed(&mut items, &listed);
+        assert!(find_by_simkl(&items, "5").is_none());
+        assert_eq!(items.len(), 4);
+    }
+
+    #[test]
+    fn the_full_ratings_list_clears_a_rating_removed_elsewhere() {
+        let mut items = parse_all_items(
+            r#"{ "shows": [
+                {"status":"watching","user_rating":7,"watched_episodes_count":3,"show":{"ids":{"simkl":1,"imdb":"tt1"}}},
+                {"status":"plantowatch","user_rating":5,"show":{"ids":{"simkl":2}}},
+                {"status":"completed","show":{"ids":{"simkl":3}}},
+                {"status":"plantowatch","user_rating":4,"show":{"ids":{"imdb":"tt4"}}}
+            ] }"#,
+        )
+        .unwrap();
+        // Simkl 1 was un-rated on simkl.com, 3 newly rated, 9 rated but not in
+        // the library; a rated row with no Simkl id is skipped.
+        let rated = parse_all_items(
+            r#"{ "shows": [
+                {"status":"plantowatch","user_rating":8,"show":{"ids":{"simkl":2}}},
+                {"status":"dropped","user_rating":6,"show":{"ids":{"simkl":3}}},
+                {"status":"completed","user_rating":9,"show":{"ids":{"simkl":9}}},
+                {"status":"completed","user_rating":9,"show":{"ids":{"imdb":"tt8"}}}
+            ] }"#,
+        )
+        .unwrap();
+        apply_ratings(&mut items, rated);
+        let one = find_by_simkl(&items, "1").unwrap();
+        assert_eq!((one.user_rating, one.status.as_str(), one.watched), (None, "watching", Some(3)));
+        assert_eq!(find_by_simkl(&items, "2").unwrap().user_rating, Some(8));
+        let three = find_by_simkl(&items, "3").unwrap();
+        assert_eq!((three.user_rating, three.status.as_str()), (Some(6), "completed"), "status is untouched");
+        assert_eq!(find_by_simkl(&items, "9").unwrap().user_rating, Some(9));
+        // The row without a Simkl id keeps what it had.
+        assert_eq!(items.iter().find(|i| i.simkl().is_none()).unwrap().user_rating, Some(4));
+        assert_eq!(items.len(), 5);
+        // An empty rated set clears every rating it can match.
+        apply_ratings(&mut items, Vec::new());
+        assert!(items.iter().filter(|i| i.simkl().is_some()).all(|i| i.user_rating.is_none()));
+        assert_eq!(items.len(), 5);
+    }
+
+    #[test]
+    fn activities_buckets_pick_the_delta_calls() {
+        let old = json!({ "all": "1", "tv_shows": { "plantowatch": "a", "rated_at": "r", "removed_from_list": "x" }, "anime": {}, "movies": {} });
+        // Only a custom list moved: nothing to pull.
+        let custom = json!({ "all": "2", "tv_shows": { "plantowatch": "a", "rated_at": "r", "removed_from_list": "x" }, "anime": {}, "movies": {} });
+        assert_eq!(moved_buckets(&old, &custom), Moved::default());
+        let list = json!({ "all": "2", "tv_shows": { "plantowatch": "b", "rated_at": "r", "removed_from_list": "x" }, "anime": {}, "movies": {} });
+        assert_eq!(moved_buckets(&old, &list), Moved { lists: true, rated: false, removed: false });
+        let rated = json!({ "all": "2", "tv_shows": { "plantowatch": "a", "rated_at": "s", "removed_from_list": "y" }, "anime": {}, "movies": {} });
+        assert_eq!(moved_buckets(&old, &rated), Moved { lists: false, rated: true, removed: true });
+        // An unknown shape pulls the watchlist delta rather than miss it.
+        assert!(moved_buckets(&old, &json!({ "all": "2" })).lists);
+    }
+
+    #[test]
+    fn lookups_send_one_id_and_read_the_catalog_answer() {
+        let q = resolve_query(&ids(&[("imdb", json!("tt0213338")), ("kitsu", json!(1))]), "show").unwrap();
+        assert_eq!(q, vec![("imdb", "tt0213338".to_string())]);
+        let q = resolve_query(&ids(&[("imdb", json!("tt0213338")), ("kitsu", json!(1))]), "anime").unwrap();
+        assert_eq!(q, vec![("kitsu", "1".to_string())]);
+        let q = resolve_query(&ids(&[("tmdb", json!(1981))]), "movie").unwrap();
+        assert_eq!(q, vec![("tmdb", "1981".to_string()), ("type", "movie".to_string())]);
+        let q = resolve_query(&ids(&[("tmdb", json!(1981))]), "show").unwrap();
+        assert_eq!(q[1], ("type", "tv".to_string()));
+        assert!(resolve_query(&ids(&[("imdb", json!("nope"))]), "movie").is_none());
+
+        let found = parse_search_reply(r#"[{"type":"anime","title":"x","ids":{"simkl":37089,"slug":"x"}}]"#).unwrap();
+        assert_eq!(found, vec![Resolved { simkl: "37089".into(), kind: "anime" }]);
+        assert_eq!(parse_search_reply("[]"), Some(Vec::new()));
+        assert_eq!(parse_search_reply(r#"{"error":"x"}"#), None);
+        let tv = parse_search_reply(r#"[{"type":"tv","ids":{"simkl":"2090"}}]"#).unwrap();
+        assert_eq!(tv[0].kind, "show");
+        assert_eq!(simkl_json("2090"), json!(2090));
+    }
+
+    #[test]
+    fn lookup_budget_has_a_burst_and_a_daily_cap() {
+        let t0 = Instant::now();
+        let mut b = ResolveBudget::new("s", t0);
+        for _ in 0..RESOLVE_BURST {
+            assert_eq!(b.spend(t0), Spend::Ok);
+        }
+        assert_eq!(b.spend(t0), Spend::Burst);
+        let mut t = t0;
+        let mut spent = RESOLVE_BURST;
+        while spent < RESOLVE_DAILY {
+            t += RESOLVE_BURST_WINDOW;
+            for _ in 0..RESOLVE_BURST.min(RESOLVE_DAILY - spent) {
+                assert_eq!(b.spend(t), Spend::Ok);
+                spent += 1;
+            }
+        }
+        t += RESOLVE_BURST_WINDOW;
+        assert_eq!(b.spend(t), Spend::Day);
+        assert_eq!(b.spend(t0 + RESOLVE_DAY), Spend::Ok, "a new day");
+    }
+
+    #[test]
+    fn account_key_follows_the_grant() {
+        let tok = |access: &str, refresh: Option<&str>| ScrobbleAuthToken {
+            access_token: access.into(),
+            refresh_token: refresh.map(String::from),
+            expires_at: None,
+            username: None,
+        };
+        // A refresh replaces the access token but keeps the grant.
+        assert_eq!(account_key(&tok("a1", Some("r"))), account_key(&tok("a2", Some("r"))));
+        assert_ne!(account_key(&tok("a1", Some("r"))), account_key(&tok("a1", Some("other"))));
+        assert_eq!(account_key(&tok("a1", None)).len(), 16);
+    }
+
+    #[test]
+    fn list_actions_deserialize_from_the_frontend_shape() {
+        let a: SimklAction = serde_json::from_value(json!({
+            "kind": "rate", "item": { "kind": "anime", "ids": { "anilist": 21 } }, "rating": 8
+        }))
+        .unwrap();
+        assert!(matches!(a, SimklAction::Rate { rating: 8, .. }));
+        let a: SimklAction = serde_json::from_value(json!({
+            "kind": "planSync",
+            "add": [{ "key": "tt1", "kind": "show", "title": "T", "year": 2020, "ids": { "imdb": "tt1" } }],
+            "remove": [{ "key": "tt2", "kind": "movie", "ids": { "imdb": "tt2" }, "simkl": "37089" }],
+            "account": "0123456789abcdef"
+        }))
+        .unwrap();
+        assert!(matches!(
+            a,
+            SimklAction::PlanSync { ref add, ref remove, ref account }
+                if add.len() == 1 && remove.len() == 1
+                    && remove[0].simkl == Some(json!("37089"))
+                    && account.as_deref() == Some("0123456789abcdef")
+        ));
+        // Records from before the account binding send no account.
+        let a: SimklAction = serde_json::from_value(json!({ "kind": "planSync", "add": [] })).unwrap();
+        assert!(matches!(a, SimklAction::PlanSync { account: None, .. }));
+        let a: SimklAction = serde_json::from_value(json!({ "kind": "status", "items": [{ "key": "k", "ids": {} }] })).unwrap();
+        assert!(matches!(a, SimklAction::Status { ref items, detail: false } if items.len() == 1));
+        let a: SimklAction =
+            serde_json::from_value(json!({ "kind": "status", "items": [], "detail": true })).unwrap();
+        assert!(matches!(a, SimklAction::Status { detail: true, .. }));
+    }
+
+    #[test]
+    fn import_lists_action_deserializes() {
+        let a: SimklAction = serde_json::from_value(json!({ "kind": "importLists" })).unwrap();
+        assert!(matches!(a, SimklAction::ImportLists));
+    }
+
+    #[test]
+    fn import_rows_parse_the_default_summary() {
+        let raw = r#"{
+          "anime": [
+            { "status": "watching", "anime_type": "TV",
+              "show": { "title": " Frieren ", "year": 2023, "poster": "14/1415dd7b5e6b0f1a9",
+                        "ids": { "simkl": 2135321, "slug": "frieren", "mal": "52991" } } },
+            { "status": "watching", "anime_type": "movie",
+              "show": { "title": "A Film", "year": "2019", "poster": "../evil",
+                        "ids": { "simkl": "77", "imdb": "tt1234567/" } } },
+            { "status": "plantowatch", "show": { "title": "Wrong bucket", "ids": { "simkl": 5 } } },
+            { "status": "watching", "show": { "title": "No simkl id", "ids": { "mal": 1 } } }
+          ],
+          "shows": [ { "status": "watching", "show": { "title": "Not this key", "ids": { "simkl": 9 } } } ]
+        }"#;
+        let rows = parse_import_rows(raw, "anime", "watching").unwrap();
+        assert_eq!(rows.len(), 2);
+        let f = &rows[0];
+        assert_eq!(f.kind, "anime");
+        assert_eq!(f.status, "watching");
+        assert_eq!(f.title, "Frieren");
+        assert_eq!(f.year, Some(2023));
+        assert_eq!(f.poster.as_deref(), Some("https://simkl.in/posters/14/1415dd7b5e6b0f1a9_m.jpg"));
+        assert_eq!(f.ids.simkl, 2135321);
+        assert_eq!(f.ids.mal, Some(52991));
+        assert_eq!(f.ids.imdb, None);
+        assert_eq!(f.anime_type.as_deref(), Some("tv"));
+        let m = &rows[1];
+        assert_eq!(m.year, Some(2019));
+        assert_eq!(m.poster, None, "a path that climbs is dropped");
+        assert_eq!(m.ids.imdb.as_deref(), Some("tt1234567"));
+        assert_eq!(m.anime_type.as_deref(), Some("movie"));
+    }
+
+    #[test]
+    fn import_rows_tolerate_empty_and_reject_garbage() {
+        assert_eq!(parse_import_rows("{}", "movie", "plantowatch"), Some(Vec::new()));
+        assert_eq!(parse_import_rows("", "movie", "plantowatch"), Some(Vec::new()));
+        assert_eq!(parse_import_rows("null", "show", "watching"), Some(Vec::new()));
+        assert_eq!(parse_import_rows("not json", "show", "watching"), None);
+        assert_eq!(parse_import_rows(r#"{"movies": 3}"#, "movie", "plantowatch"), None);
+    }
+
+    #[test]
+    fn import_rows_take_movies_and_drop_anime_type_off_anime() {
+        let raw = r#"{ "movies": [ { "status": "plantowatch", "anime_type": "movie",
+            "movie": { "title": "Dune", "year": 2021, "poster": "a/b_c-d",
+                       "ids": { "simkl": 1, "imdb": "tt1160419", "tmdb": "438631" } } } ] }"#;
+        let rows = parse_import_rows(raw, "movie", "plantowatch").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].ids.tmdb, Some(438631));
+        assert_eq!(rows[0].ids.imdb.as_deref(), Some("tt1160419"));
+        assert_eq!(rows[0].anime_type, None);
+        assert_eq!(rows[0].poster.as_deref(), Some("https://simkl.in/posters/a/b_c-d_m.jpg"));
+        let out = serde_json::to_value(&rows[0]).unwrap();
+        assert_eq!(out["ids"]["simkl"], json!(1));
+        assert!(out.get("animeType").is_none());
+    }
+
+    #[test]
+    fn import_ids_merge_on_the_simkl_id_and_keep_what_is_there() {
+        let raw = r#"{ "shows": [ { "status": "plantowatch",
+            "show": { "title": "Show", "ids": { "simkl": 42, "imdb": "tt0000001" } } } ] }"#;
+        let mut rows = parse_import_rows(raw, "show", "plantowatch").unwrap();
+        let id_rows = parse_all_items(r#"{ "shows": [
+            { "show": { "ids": { "simkl": 42, "imdb": "tt9999999", "tmdb": 7, "kitsu": "3", "anilist": 4 } } },
+            { "show": { "ids": { "simkl": 43, "mal": 8 } } } ] }"#).unwrap();
+        merge_import_ids(&mut rows, &id_rows);
+        let ids = &rows[0].ids;
+        assert_eq!(ids.imdb.as_deref(), Some("tt0000001"), "the row's own imdb stays");
+        assert_eq!(ids.tmdb, Some(7));
+        assert_eq!(ids.kitsu, Some(3));
+        assert_eq!(ids.anilist, Some(4));
+        assert_eq!(ids.mal, None);
+    }
+
+    #[test]
+    fn poster_paths_are_validated() {
+        assert_eq!(poster_url("12/abc"), Some("https://simkl.in/posters/12/abc_m.jpg".to_string()));
+        assert_eq!(poster_url("/12/abc"), None);
+        assert_eq!(poster_url("https://evil.example/x"), None);
+        assert_eq!(poster_url("12/a b"), None);
+        assert_eq!(poster_url(""), None);
     }
 }

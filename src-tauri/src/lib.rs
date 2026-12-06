@@ -45,6 +45,7 @@ mod downloads;
 mod history_store;
 mod log_export;
 mod manga_chapters;
+mod anilist_list;
 mod anime_id_map;
 mod api_keyring;
 mod media_controls;
@@ -92,6 +93,9 @@ mod win32;
 #[cfg(all(target_os = "windows", debug_assertions))]
 mod win_probe;
 mod window_logic;
+// Test-only: generate_handler! / player.toml / default.json stay in step.
+#[cfg(test)]
+mod registration_check;
 
 use std::sync::{Arc, Mutex};
 
@@ -383,7 +387,7 @@ async fn set_audio_loudnorm(app: tauri::AppHandle, enabled: bool) -> Result<(), 
 ///
 /// Direct `set_property` FFI — NOT `command("set_property", …)` (that's
 /// the silent-no-op landmine #1). These are persistent per-instance mpv
-/// options, so App.tsx re-firing this on every `load_video` is
+/// options, so the frontend re-firing this on every `load_video` is
 /// idempotent. Tunable knobs for "dialing in": `tscale` (oversample /
 /// mitchell / catmull_rom / box …), `video-sync`
 /// (display-resample / display-resample-vdrop …).
@@ -1698,9 +1702,28 @@ pub fn run() {
     // process ran with wry's arguments only). The arguments go through the
     // webview builders instead (`webview_browser_args`).
     let gpu_off = settings::load_pre_init().map(|s| !s.gpu_acceleration).unwrap_or(false);
-    let _ = WEBVIEW_BROWSER_ARGS.set(
-        gpu_off.then(|| format!("{WRY_DEFAULT_BROWSER_ARGS} --disable-gpu --disable-gpu-compositing")),
-    );
+    // Dev-only Chrome DevTools Protocol port for the screenshot tooling
+    // (`scripts/screenshots/`): `AURA_CDP_PORT=9333 pnpm tauri dev` lets
+    // playwright-core attach to the REAL signed-in webview. It rides on the
+    // same shared argument string (never a second option set), so the OAuth
+    // popup still matches the main webview's environment. Release builds never
+    // read the variable (the `cfg!` short-circuits), and ports below 1024 are
+    // refused.
+    let cdp_port = if cfg!(debug_assertions) {
+        std::env::var("AURA_CDP_PORT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .filter(|p| *p >= 1024)
+    } else {
+        None
+    };
+    let mut browser_args = gpu_off
+        .then(|| format!("{WRY_DEFAULT_BROWSER_ARGS} --disable-gpu --disable-gpu-compositing"));
+    if let Some(port) = cdp_port {
+        let base = browser_args.take().unwrap_or_else(|| WRY_DEFAULT_BROWSER_ARGS.to_string());
+        browser_args = Some(format!("{base} --remote-debugging-port={port}"));
+    }
+    let _ = WEBVIEW_BROWSER_ARGS.set(browser_args);
 
     // ── Panic hook ────────────────────────────────────────────────────────
     // Capture every unhandled panic to %USERPROFILE%\aura-panic.log so a
@@ -2621,6 +2644,7 @@ pub fn run() {
             aniskip::resolve_anilist_to_mal,
             aniskip::resolve_mal_for_aniskip,
             anime_id_map::resolve_cour_mal_id,
+            anime_id_map::resolve_split_season_mal_parts,
             anime_id_map::resolve_cour_anilist_id,
             aniskip::get_skip_windows,
             aniskip::resolve_mal_id,
@@ -2685,6 +2709,8 @@ pub fn run() {
             per_title::set_all_title_state,
             scrobble_anilist::get_anilist_id_map,
             scrobble_anilist::set_anilist_id_map,
+            anilist_list::anilist_list,
+            scrobble_simkl::simkl_list,
             // ── Phase 3C: Discord RPC ─────────────────────────────────────────
             window_logic::discord_set_presence,
             window_logic::discord_clear_presence,
@@ -2748,7 +2774,8 @@ const WRY_DEFAULT_BROWSER_ARGS: &str =
     "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required";
 
 /// Browser arguments for EVERY webview Aura creates, decided once at startup:
-/// None = wry's defaults; Some when "Hardware acceleration" is off. Every
+/// None = wry's defaults; Some when "Hardware acceleration" is off or (debug
+/// builds only) `AURA_CDP_PORT` asks for a DevTools port. Every
 /// webview must get the same value: WebView2 refuses a second environment on
 /// the same user data folder with different options, so a webview built
 /// without them (the OAuth popup) would fail to open.

@@ -276,10 +276,11 @@ export function NextUpTailPill({
 /** The stack's text shadow: tight, like every player surface's
  *  (styles/glass-player.css). The 0.9 face carries legibility now; the old
  *  4 px 0.85 halo smudged the small caps. */
-const STACK_TEXT_SHADOW = "0 1px 1px rgb(0 0 0 / 0.35)";
+export const STACK_TEXT_SHADOW = "0 1px 1px rgb(0 0 0 / 0.35)";
 
-/** A key hint on one of the card's buttons: the skip prompt's key cap, small. */
-function KeyHint({ children }: { children: ReactNode }) {
+/** A key hint on one of the stack's action buttons (this card's and the skip
+ *  prompt's): a small key cap at the button's right end. */
+export function KeyHint({ children }: { children: ReactNode }) {
   return (
     <kbd className="ml-auto inline-flex items-center h-[20px] px-1.5 rounded-md
                     border border-white/30 bg-white/10 text-white/80
@@ -691,13 +692,15 @@ export default function NextUpCta({
 }
 
 /** The card's two actions: full-width rows at the player menus' 13.5 px, with
- *  room for a key cap on the right. */
-const ACTION_BUTTON = `group relative w-full h-10 px-3.5 rounded-xl overflow-hidden border
+ *  room for a key cap on the right. The skip prompt above the card draws its
+ *  Skip button with the same classes (PlayerOverlay.tsx SkipPromptToast), so
+ *  the stack's actions read as one set. */
+export const ACTION_BUTTON = `group relative w-full h-10 px-3.5 rounded-xl overflow-hidden border
   text-[13.5px] font-semibold tracking-wide text-left flex items-center
   transition-[background-color,border-color,color,transform] duration-200
   active:scale-[0.985]`;
 /** The icon nudges forward on hover: a small "this moves you on". */
-const ACTION_ICON = "flex-shrink-0 transition-transform duration-200 group-hover:translate-x-0.5";
+export const ACTION_ICON = "flex-shrink-0 transition-transform duration-200 group-hover:translate-x-0.5";
 
 function PlayIcon() {
   return (
@@ -725,7 +728,7 @@ function AutoplayIcon() {
   );
 }
 
-function SkipIcon() {
+export function SkipIcon() {
   return (
     <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden>
       <path d="M6 18l8.5-6L6 6v12zM16 6h2v12h-2z" />

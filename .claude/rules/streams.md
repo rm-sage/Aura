@@ -7,11 +7,13 @@ paths:
   - "src/nextUp.ts"
   - "src/SourceSwitcher.tsx"
   - "src/views/DetailView.tsx"
+  - "src/app/playStream.ts"
+  - "src/app/useStreamRecovery.ts"
 ---
 
 # Stream lists and stream chips
 
-> Moved verbatim out of the root CLAUDE.md (2026-11-17). Path-scoped: Claude Code loads it when a file matching `paths` is read or edited; for anything else, read it before changing: fetch_streams / sanitize_stream in src-tauri/src/stremio.rs, src/nextUp.ts, src/streamFreshness.ts, handlePlayStream in src/App.tsx, src/streamMeta.ts, the stream rows in src/views/DetailView.tsx.
+> Moved verbatim out of the root CLAUDE.md (2026-11-17). Path-scoped: Claude Code loads it when a file matching `paths` is read or edited; for anything else, read it before changing: fetch_streams / sanitize_stream in src-tauri/src/stremio.rs, src/nextUp.ts, src/streamFreshness.ts, handlePlayStream (its body is src/app/playStream.ts), the auto-retry re-resolve in src/app/useStreamRecovery.ts, src/streamMeta.ts, the stream rows in src/views/DetailView.tsx.
 
 ### Two stream-list invariants that auto-advance depends on
 

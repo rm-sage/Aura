@@ -1,6 +1,6 @@
-// The skip chain's MAL cour resolution, shared by the live chain (App.tsx's
-// skip chain, every episode load) and the next-episode pre-scan (App.tsx,
-// nextPrescan.ts). Both MUST pick the same cour: the detector's result cache
+// The skip chain's MAL cour resolution, shared by the live chain (the skip
+// chain in src/app/playStream.ts, every episode load) and the next-episode
+// pre-scan (src/app/useNextEpisodePrescan.ts, nextPrescan.ts). Both MUST pick the same cour: the detector's result cache
 // serves a request only for the MAL id it was computed for, so a pre-scan that
 // resolved the cour any other way would warm an entry the load never reads.
 //
@@ -10,6 +10,22 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import type { MetaDetail } from "./types";
+import { readSplitCour, splitCourQuery, type SplitCourAnswer, type SplitCourQuery } from "./skipCourSplit";
+
+/** The split-season step (`skip_detect` `cour`, skipCourSplit.ts): the cour
+ *  and LOCAL episode of an episode of an IMDb season Fribb splits into several
+ *  entries. Null when the call fails (read as not split: the cascade runs as
+ *  before). Reads the in-memory Fribb map; the network only for a cour row
+ *  with an AniList id and no MAL id. */
+export async function resolveSplitCour(q: SplitCourQuery): Promise<SplitCourAnswer | null> {
+  try {
+    return readSplitCour(await invoke<unknown>("skip_detect", {
+      action: { op: "cour", imdb_id: q.imdb, season: q.season, episode: q.episode },
+    }));
+  } catch {
+    return null;
+  }
+}
 
 /** The parts of a playback target the cascade reads. */
 export interface SkipCourTarget {
@@ -28,9 +44,15 @@ export interface SkipCour {
   malSource: string | null;
   /** The episode LOCAL to the cour, from Step 0's pair; null otherwise. */
   courEpisode: number | null;
-  /** A tt-keyed season > 1: the series-level steps (2 and 3) were skipped,
-   *  since every one of them names the first cour. */
+  /** The series-level steps (2 and 3) were skipped, since every one of them
+   *  names the first cour: a tt-keyed season > 1, or a tt-keyed season Fribb
+   *  splits into several cours (`splitSeason`, any season number). */
   laterSeasonTt: boolean;
+  /** A tt-keyed season Fribb splits into several entries (Slime S2): the cour
+   *  and `courEpisode` are the episode's own, from Step 0 or the split step
+   *  (none at all when that has no answer). The next episode can be in
+   *  another cour, so the Next-Up theme prefetch asks again for it. */
+  splitSeason: boolean;
   /** The id's last segment as a number (NaN when it is not one). */
   idEpisode: number;
   /** The addon's own episode number within its season (TVDB / TMDB
@@ -56,13 +78,15 @@ export interface SkipCour {
  *      cour-specific show id from target.id and resolve via yuna.moe.
  *      AIOMetadata's cour-aggregation patch encodes the cour-specific provider
  *      id directly, so this is exact.
- *   1.5. A tt-keyed season > 1: the season-aware resolver.
+ *   1.25. A tt-keyed season Fribb splits into several entries: the episode's
+ *      own cour and its LOCAL episode (skipCourSplit.ts), any season number.
+ *   1.5. A tt-keyed season > 1 (not split): the season-aware resolver.
  *   2. detail.mal_id / detail.kitsu_id / detail.anidb_id / detail.anilist_id:
  *      show-root anime ids from the meta detail. These are typically cour 1's
  *      ids for multi-cour shows, so they only match for cour 1 playback.
  *   3. Title-based search: last-resort exact-title match.
- * 2 and 3 never run for a tt-keyed season > 1 (laterSeasonTt): they name the
- * first cour.
+ * 2 and 3 never run for a tt-keyed season > 1 or a split season
+ * (laterSeasonTt): they name the first cour.
  *
  * `log: false` silences the cascade's `[aniskip]` lines (the pre-scan logs its
  * own summary instead, so a background resolve is not mistaken for the
@@ -128,6 +152,42 @@ export async function resolveSkipCour(
       }
     }
   }
+  // Step 1.25: a SPLIT season (one IMDb season, several MAL entries: Slime
+  // S2 is MAL 39551 for episodes 1-12 and MAL 41487 from S2E13, its own
+  // episode 1). The cour is the EPISODE's, and AniSkip, its cache key, the
+  // theme match, theme songs and the detector's mal_episode all read the
+  // episode LOCAL to it, exactly like Step 0's pair. Asked for every tt-keyed
+  // season (season 1 splits too: Spy x Family). When the season is split and
+  // the episode has no cour, nothing below may stand in (they all name the
+  // first cour): the detector then runs without a MAL id, as for any
+  // unresolved later season. Unsplit seasons answer `split: false` and the
+  // cascade below runs exactly as before.
+  let splitSeason = false;
+  if (!malId) {
+    const q = splitCourQuery(target);
+    const split = q ? await resolveSplitCour(q) : null;
+    if (q && split?.split) {
+      splitSeason = true;
+      if (split.malId != null && split.episode != null) {
+        malId = split.malId;
+        courEpisode = split.episode;
+        malSource = "fribb-split";
+      }
+      if (log) {
+        console.info(
+          malId
+            ? `[aniskip] split season s${q.season}: e${q.episode} -> mal=${malId} local ep=${courEpisode}`
+            : `[aniskip] split season s${q.season}: no cour for e${q.episode ?? "?"}; ` +
+              `not borrowing a season-level id, which names the first cour`,
+        );
+      }
+    }
+  } else {
+    // Step 0 named the cour (an anime-provider id never has a query): the
+    // season is still split for the prefetch's next-episode shortcut.
+    const q = splitCourQuery(target);
+    if (q) splitSeason = (await resolveSplitCour({ ...q, episode: null }))?.split === true;
+  }
   // Step 1.5: SEASON-AWARE resolver for IMDb-keyed multi-season
   // anime. `detail.mal_id` (Step 2) is the SERIES-ROOT entry, which
   // MAL treats as season 1: for a season-2 IMDb id (tt...:2:E) it would
@@ -142,9 +202,11 @@ export async function resolveSkipCour(
   // prefix ids (Step 1) already resolve correctly. When it fails, the
   // series-level steps below are SKIPPED for these ids (see
   // laterSeasonTt): every one of them names the first cour.
-  const laterSeasonTt = target.id.startsWith("tt")
-    && Number.isFinite(target.season as number) && (target.season as number) > 1;
-  if (!malId && laterSeasonTt) {
+  const laterSeasonTt = splitSeason || (target.id.startsWith("tt")
+    && Number.isFinite(target.season as number) && (target.season as number) > 1);
+  // A split season already asked the episode's cour above; the season-level
+  // resolver has no answer for it (resolve_mal_for_aniskip returns null).
+  if (!malId && laterSeasonTt && !splitSeason) {
     const seriesImdb = target.series_id?.startsWith("tt")
       ? target.series_id
       : target.id.split(":")[0];
@@ -200,7 +262,7 @@ export async function resolveSkipCour(
       });
     } catch { /* leave null, falls through to skip log */ }
   }
-  return { malId, malSource, courEpisode, laterSeasonTt, ...skipCourEpisodes(target, courEpisode) };
+  return { malId, malSource, courEpisode, laterSeasonTt, splitSeason, ...skipCourEpisodes(target, courEpisode) };
 }
 
 /**

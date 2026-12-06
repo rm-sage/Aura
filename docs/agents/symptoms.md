@@ -64,7 +64,7 @@
   with the wrong episode. AniSkip timings belong to ONE MAL entry and its LOCAL episode, and a
   multi-season show's series-level ids (`detail.mal_id`, kitsu/anidb/anilist, the title search) all
   name the FIRST cour: Bleach TYBW S3E7 was stamped with part 1 ep 7's opening. The pipeline
-  (`App.tsx`, "Step 0") now prefers the playing video's own pair from the addon (`mal_id` +
+  (the skip chain, `src/app/playStream.ts`, "Step 0") now prefers the playing video's own pair from the addon (`mal_id` +
   `mal_episode` from AIOMetadata's `_malId` / `_malEpisode`, else `anilist_id` + `anilist_episode`),
   used only whole; for a tt-keyed season > 1 it NEVER falls back to series-level ids
   (`laterSeasonTt`), and the Fribb resolver uses the strict `lookup_mal_for_season`. Keep two

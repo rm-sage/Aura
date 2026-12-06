@@ -86,7 +86,27 @@ export function withTypeSuffix(name: string, rawType: string): string {
 const ANIME_ID_PREFIXES = ["kitsu:", "anilist:", "mal:", "anidb:"];
 const ANIME_CACHE_KEY = "aura:anime-id-cache:v1";
 
+/** Cap on the persisted anime-id set. Only ids that are not anime by prefix
+ *  (mostly IMDb tt ids) are ever stamped, so this is generous for a real
+ *  library and still bounds the blob (about 15 bytes an id, ~75 KB at the
+ *  cap). Eviction is oldest first: a Set keeps insertion order, the blob is
+ *  stored in that order, and a hit re-inserts its id to refresh it. */
+const ANIME_CACHE_MAX = 5000;
+
 let _animeCache: Set<string> | null = null;
+
+/** Drop the oldest ids until the set is within the cap. Returns whether any
+ *  id was dropped. */
+function trimAnimeCache(cache: Set<string>): boolean {
+  if (cache.size <= ANIME_CACHE_MAX) return false;
+  let excess = cache.size - ANIME_CACHE_MAX;
+  for (const id of cache) {
+    if (excess <= 0) break;
+    cache.delete(id);
+    excess -= 1;
+  }
+  return true;
+}
 
 function loadAnimeCache(): Set<string> {
   if (_animeCache) return _animeCache;
@@ -96,19 +116,22 @@ function loadAnimeCache(): Set<string> {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) {
         _animeCache = new Set(parsed.filter((s): s is string => typeof s === "string"));
+        // A blob written before the cap existed is trimmed once, here.
+        if (trimAnimeCache(_animeCache)) saveAnimeCache();
         return _animeCache;
       }
     }
-  } catch { /* corrupted — fall through to empty */ }
+  } catch { /* corrupted: fall through to empty */ }
   _animeCache = new Set();
   return _animeCache;
 }
 
 function saveAnimeCache(): void {
   if (!_animeCache) return;
+  trimAnimeCache(_animeCache);
   try {
     localStorage.setItem(ANIME_CACHE_KEY, JSON.stringify([..._animeCache]));
-  } catch { /* quota exceeded — non-fatal */ }
+  } catch { /* quota exceeded: non-fatal */ }
 }
 
 // Reactive version so views classifying by the anime cache (Library's
@@ -135,10 +158,28 @@ export function useAnimeCacheVersion(): number {
  *  the next time a CW card or library entry references this id we can
  *  classify it correctly without needing a fresh meta fetch. */
 export function markAnimeId(id: string): void {
-  if (!id) return;
+  markAnimeIds([id]);
+}
+
+/** Stamp many ids at once (an import): the set is written to storage and the
+ *  subscribers are told ONCE, and only when at least one id was new. Marking
+ *  ids one at a time re-serializes the whole growing set for every id. */
+export function markAnimeIds(ids: Iterable<string>): void {
   const cache = loadAnimeCache();
-  if (cache.has(id)) return;
-  cache.add(id);
+  let added = false;
+  for (const id of ids) {
+    if (!id) continue;
+    if (cache.has(id)) {
+      // Refresh recency in memory only (no write for a hit): the new order
+      // reaches storage with the next write that adds an id.
+      cache.delete(id);
+      cache.add(id);
+      continue;
+    }
+    cache.add(id);
+    added = true;
+  }
+  if (!added) return;
   saveAnimeCache();
   bumpAnimeCache();
 }

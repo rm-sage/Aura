@@ -346,18 +346,185 @@ html[data-aura-scrolling] .aura-tile:hover .aura-tile-name { color: rgb(255 255 
   box-shadow: inset 0 0 8px rgb(255 255 255 / 0.03);
 }
 
-/* ---- Hero strip chips (D9) --------------------------------------------- */
-/* The Anime / type chips on the key art: REAL frost (two or three, bounded),
-   7 px corners. Anime keeps its pink label with a faint pink inset edge. */
-.aura-hero-chip {
+/* ---- Hero meta plate ---------------------------------------------------- */
+/* The title facts under the logo (DetailView `HeroMetaPlate`): ONE real
+   frost plate, `.aura-hero-head` (was a black gradient strip plus two or
+   three frost chips), so a series costs one backdrop pass and a film in
+   theaters with countdowns two. The plate is a column: the wrapping facts row
+   (`.aura-hero-meta`, role=list) and, for an anime with AniList connected, the
+   AniList dock as a second TIER under a hairline (glass-anilist.css
+   `.aura-al-dock`, no backdrop of its own: it shares this plate's pass).
+   Built on `.aura-frost` (glass-cards.css), so it keeps the badge material,
+   draws the same in Matte and Clear and takes the rim-only cursor light; its
+   background starts with the rim layer. The tags inside take NO backdrop
+   pass (nested frost would only sample the plate). The 0.70 tint is what
+   holds the text over a white frame (about 86 luma under it, computed: values
+   at white 0.96 about 6.3:1, keys at 0.74 about 4.9:1, the "to" at 0.70 about
+   4.6:1; at the first-drafted 0.66 the keys fell to 4.35:1). If a measurement
+   falls short, raise the tint, never lower the text. */
+.aura-frost.aura-hero-head {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  max-width: 100%;
+  min-width: 0;
+  border-radius: 12px;
+  background: var(--lg-rim-layer, linear-gradient(transparent, transparent)), rgb(12 14 20 / 0.70);
+  border-color: rgb(255 255 255 / 0.14);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  backdrop-filter: blur(18px) saturate(140%);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.30), 0 10px 28px -10px rgb(0 0 0 / 0.45);
+  --lg-idle-tl: 0.26;
+  --lg-idle-mid: 0.04;
+  --lg-idle-br: 0.14;
+  text-shadow: 0 1px 2px rgb(0 0 0 / 0.45);
+}
+.aura-hero-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  column-gap: 12px;
+  row-gap: 6px;
+  max-width: 100%;
+  min-height: 32px;
+  padding: 5px 14px 5px 6px;
+}
+.aura-frost.aura-hero-head.is-sub {
+  border-radius: 10px;
+}
+.aura-hero-head.is-sub > .aura-hero-meta {
+  min-height: 28px;
+  padding: 4px 12px;
+}
+html[data-glass-gpu="off"] .aura-frost.aura-hero-head {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background: var(--lg-rim-layer, linear-gradient(transparent, transparent)), rgb(22 25 33 / 0.84);
+}
+/* High Contrast turns the idle rim off: a firm edge instead (the card
+   bezel's 0.35 floor). */
+html[data-theme="contrast"] .aura-frost.aura-hero-head,
+html[data-theme="contrast-azure"] .aura-frost.aura-hero-head {
+  border-color: rgb(255 255 255 / 0.35);
+}
+/* The hairline between items is the following item's own ::before, centred
+   in the 12 px column gap before it (never a flex item of its own, so it can
+   never be left at the end of a wrapped line). Facts take one after any item
+   (a tag or another fact); a countdown after another countdown. The item that
+   starts a wrapped line (`data-line-start`, DetailView HeroMetaPlate) draws
+   none. Absolutely positioned, so it never moves the layout it is read from. */
+.aura-hero-meta > :is(.aura-hero-fact, .aura-hero-meta-item) {
+  position: relative;
+}
+.aura-hero-meta > * + :is(.aura-hero-fact, .aura-hero-meta-item)::before {
+  content: "";
+  position: absolute;
+  left: -6.5px;
+  top: 50%;
+  width: 1px;
+  height: 14px;
+  margin-top: -7px;
+  background: rgb(255 255 255 / 0.16);
+  pointer-events: none;
+}
+.aura-hero-meta > [data-line-start]::before {
+  display: none;
+}
+.aura-hero-meta-item {
+  display: inline-flex;
+  align-items: center;
+}
+/* Kind tags: no glass, a faint wash and an inset hairline. */
+.aura-hero-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 22px;
+  padding: 0 8px;
   border-radius: 7px;
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.10em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: rgb(255 255 255 / 0.92);
+  background: rgb(255 255 255 / 0.08);
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.12);
+  text-shadow: none;
 }
-.aura-hero-chip.is-anime {
-  box-shadow: inset 0 0 0 1px rgb(244 114 182 / 0.18);
+.aura-hero-tag.is-anime {
+  color: rgb(251 207 232);
+  background: rgb(244 114 182 / 0.16);
+  box-shadow: inset 0 0 0 1px rgb(244 114 182 / 0.30);
 }
-.aura-hero-chip.is-theaters {
-  box-shadow: inset 0 0 0 1px rgb(251 191 36 / 0.22);
+.aura-hero-tag.is-theaters {
+  color: rgb(253 230 138);
+  background: rgb(251 191 36 / 0.14);
+  box-shadow: inset 0 0 0 1px rgb(251 191 36 / 0.30);
+  cursor: help;
 }
+/* A fact: mono caps key, larger sans value (face, case, size, brightness). */
+.aura-hero-fact {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 7px;
+  white-space: nowrap;
+}
+.aura-hero-fact-key {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: rgb(255 255 255 / 0.74);
+}
+.aura-hero-fact-key.is-accent { color: var(--ln-accent-mark-text); }
+.aura-hero-fact-val {
+  font-size: 13.5px;
+  font-weight: 550;
+  color: rgb(255 255 255 / 0.96);
+  font-variant-numeric: tabular-nums;
+}
+.aura-hero-fact-to {
+  color: rgb(255 255 255 / 0.70);
+  font-weight: 400;
+  padding: 0 1px;
+}
+.aura-hero-fact.is-alert {
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  /* red-200: red-300 measured about 3.9:1 on the plate over white. */
+  color: rgb(254 202 202);
+}
+.aura-hero-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex: none;
+}
+/* A film's countdown, one segment of the `.is-sub` plate. Only its value
+   ticks (CountdownStat's own 1 s leaf). */
+.aura-hero-countdown {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  max-width: 100%;
+}
+.aura-hero-countdown-glyph { color: var(--ln-accent-mark-text); flex: none; }
+.aura-hero-countdown-val {
+  font-size: 13.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: var(--ln-accent-mark-text);
+}
+.aura-hero-countdown-val.is-out { color: rgb(110 231 183); }
 
 /* ---- Notice badges (D8) ------------------------------------------------ */
 /* AIOStreams notice badges on the key art: real frost (0 to 4), the kind's

@@ -18,6 +18,7 @@ paths:
   - "src/*Panel*.tsx"
   - "src/*Toast*.tsx"
   - "src/NotificationsBell.tsx"
+  - "src/notifFuse.ts"
   - "src/NavSidebar.tsx"
   - "src/RailRow.tsx"
   - "src/railLayout.ts"
@@ -55,6 +56,9 @@ paths:
   - "src/settingsControls.tsx"
   - "src/FilterBar.tsx"
   - "src/mediaTypePills.tsx"
+  - "src/app/NotificationsBridge.tsx"
+  - "src/app/PageColumn.tsx"
+  - "src/app/useCardContextMenu.tsx"
 ---
 
 # Floating surfaces and the glass system
@@ -162,10 +166,22 @@ A card that opens with an inline CSS transition driven by React state uses `useP
 batch the mount and the flip into one commit and skip the transition). An anchor snapshot goes in a
 layout effect declared before the hook.
 
-The player's top-left stack (skip prompt, Next-Up card, tail pill) is
+The player's top-left stack (skip notice, Next-Up card, tail pill) is
 `.aura-glass-player.aura-stack-surface` (round 11): the player A face at a denser 0.9 tint, so the
-prompt's large type reads over any frame (the old black 0.9 fill, white 0.3 border and 40 px backdrop
-blur are gone). DevConsole is out of scope. The title block above the stack is NOT a stack surface
+notice's type reads over any frame (the old black 0.9 fill, white 0.3 border and 40 px backdrop
+blur are gone). The skip notice is INTERACTIVE since 2026-12-02 (the control bar's Skip OP / ED /
+Recap / Preview pill moved into it): drawn like the card under it (kind, confidence badge and close
+X on the header line, the song as title, then one full-width Skip button in the card's
+`ACTION_BUTTON` + `.aura-glass-flat.is-primary` style with the Skip Segment key cap), so both
+materials draw it with shared classes. It takes the pointer only while visible (inert while faded),
+stops only `click` / `dblclick` (never `mousedown`, so a player menu still closes on an outside
+press; the video's click layer ignores clicks for 500 ms after one the notice took, since Skip and
+Hide take it away in that commit and the rest of a double-click fell through), and Escape with focus inside it closes it (window capture listener). After a hand skip of
+the (not Risky) ending that raised the Next-Up card, the card is pinned (it stays up until used,
+closed, the end screen, a seek back before its trigger or a new file); a skipped notice never
+reserves its slot while hidden, and a closed one only once it is offered again with the controls,
+so the card never sits under a gap. When each shows, and why:
+`.claude/rules/skip-detection.md` (Next-Up). DevConsole is out of scope. The title block above the stack is NOT a stack surface
 since 2026-11-22 (the user's call): see "The top bar" under "The player A face" below.
 
 **Never `.glass-panel-elevated` / `.glass-panel` for a floating surface.** They composite
@@ -769,8 +785,9 @@ unbinds every element and drops every filter.
   width or height (the springs write every frame): a flight leaves the inline `transition` alone,
   because blanking it would cancel the target's running opacity / scale transitions (the droplet's
   grow) and jump them to their end. Options: `snap`, and `spring: "hover"` (the
-  snappier, bouncier pair for hover droplets: lead k900/c36, trail k560/c32). The rail pill and
-  segmented thumbs keep the default pair. A MOVING bound element is UNBOUND (CSS face) for the flight
+  snappier, bouncier pair for hover droplets: lead k900/c36, trail k560/c32), and `bounds` (walls the
+  span squashes against instead of overshooting past, in both materials: "A SLIDE NEVER LEAVES THE
+  LIST" under the left rail). The rail pill and segmented thumbs keep the default pair. A MOVING bound element is UNBOUND (CSS face) for the flight
   and rebinds the exact size at rest. Never hold a lens on a larger map: the map and shade sit at the
   element's top-left at the map's size, so the far edge loses its rim, meniscus and pooled colour and
   they pop back in one `url()` swap. `holdLensForMorph` (a CSS width transition, 380 ms; a no-op on a
@@ -1149,6 +1166,25 @@ Mechanics and cost:
   light while the attribute is set. Before, a moving pointer kept the light running, and since every
   scroll step dirties the rects it re-read about 50 rects a frame and repainted every lit surface:
   moving while scrolling ran at 64 fps on Home at 2575 x 1038 against 141 for scrolling alone.
+- SCROLL FADE (round 18; the user, Settings: "the cursor light is paused until the scroll is done.
+  Maybe it should fade out when a scroll starts and come back when it's done?"). A held light rides
+  the content away from the pointer (its `--gx` / `--gy` are relative to the surface) and jumped back
+  at the settle. Now `data-aura-scrolling` appearing runs `scrollOut` (glassGlint.ts): every lit or
+  fading surface fades `--lg-glint-a` to 0 over `SCROLL_OUT_MS` (140 ms, x the remaining level), and
+  the lit ones are HELD at 0 (`Fade.hold`: still `data-glint-lit`, so no sheet flips its overlay and
+  repaints its whole content mid-scroll). Its removal sets `snap` (the position jumps to the pointer
+  while invisible), re-measures and fades in over `SETTLE_IN_MS` (200 ms) through the ordinary light
+  step, which relights a held surface still in reach (its fade is `to: 0`) and drops one that is not.
+  An interrupted fade turns round from its current level, so nothing stays at 0. Reduced motion:
+  both instant. COST: no compositor-only path exists for this light (it is the surface's own
+  background, the worklet ring and the interior image; the sheet overlay also carries the border and
+  the idle rim, so fading its opacity would fade those too), so the fade-out writes `--lg-glint-a`
+  in `SCROLL_STEP_MS` (33 ms) steps while scrolling: 4 or 5 repaints of the lit set at the start of
+  a scroll (each about one paced pointer-move light frame minus the distance test and rect reads),
+  the rAF frames between write nothing, and nothing at all runs for the rest of the scroll (before:
+  nothing during the scroll, one catch-up at the settle; the settle cost is unchanged, plus the
+  200 ms fade-in at the normal pacing). Not yet measured in the harness: re-measure Home's wheel
+  scroll (`cost.cjs`) before lengthening the fade or the step rate.
 - PERFORMANCE RULES (round 12, the user: keep a high frame rate while scrolling and moving the pointer
   with Cursor glow on). Every light frame repaints each lit surface, and a repaint re-rasters every
   tile under it (the card art, a sheet's text) plus every other paint-worklet image in those tiles,
@@ -1160,7 +1196,7 @@ Mechanics and cost:
     was lit and repainted on every pointer frame while the pointer crossed the CW row (Home, 2575:
     pointer sweep 59 to 98 fps, moving slowly 76 to 137, from this alone). The observer ignores
     OCCLUSION, so a candidate under a `[data-glass-covered]` ancestor is never lit: App.tsx marks the
-    view wrapper and the rail's aside (NavSidebar `covered`) while a Detail page is open
+    view wrapper (`PageColumn`, `src/app/PageColumn.tsx`) and the rail's aside (NavSidebar `covered`) while a Detail page is open
     (`selectedMeta && !isPlayerActive`, so the page lights again during the exit fade). The
     `[data-rail-popups]` host is NOT marked (the notifications sheet sits above the Detail page). The
     body MutationObserver watches the attribute.
@@ -1532,8 +1568,8 @@ as a blob url and revoked when dropped.
 
 ## The Home cards (`CinemaRows.tsx`, `cardGlow.ts`, `styles/glass-cards.css`, round 9)
 
-CatalogCard (Home rows, Search rows, the View-all popup) and ContinueWatchingCard (Home CW, the Airing
-page). Cards are CONTENT (the user's round 2 call): no backdrop pass on a card, ever. Both materials.
+CatalogCard (Home rows, Search rows, the View-all popup) and ContinueWatchingCard (Home CW, its View-all
+popup, the Airing page). Cards are CONTENT (the user's round 2 call): no backdrop pass on a card, ever. Both materials.
 
 - BEZEL: `.aura-card-bezel`, a rim-only light surface (`data-glass-light="rim"`) laid over the art box
   (absolute, inset 0, radius inherited, z 25, pointer-events none). Idle rim 0.18 / 0.06 / 0.10; lit by
@@ -1577,7 +1613,7 @@ page). Cards are CONTENT (the user's round 2 call): no backdrop pass on a card, 
   in the gaps and around the row, never over a neighbour's art); the two crossfade when the hover moves.
   One delegated `pointerover` on the document, a 90 ms hover intent, no React state; geometry is laid out
   for the hovered scale (1.02) about the card's centre whatever the transition has reached; the halo fades
-  instead of being cut where the page scroller's clip box is closer than the pad (left / right). Palettes
+  instead of being cut where the page scroller's clip box is closer than the pad (left / right). That clip box is the scroller's PADDING box (`heroAmbient.ts` `innerBox`), never its border box, for the card glow and the hero underglow alike (2026-12-01; the user: hovering the rightmost CW card showed a horizontal scrollbar). The scroller's overflow-x computes to auto, so a layer reaching under the vertical scrollbar (the card glow by its whole width, the hero underglow 2 px past an 8 px guess) widened the page. Continue Watching shows ONE row ("CONTINUE WATCHING ROW AND VIEW ALL" below). Palettes
   come from `heroPalette` (LRU 32, shared with the hero); images from an LRU of 12 blob urls, revoked on
   eviction. A card the pointer rests on while the page scrolls glows once the scroll settles (unless it is
   `data-hover-held`, which glows at once). Outside a host (Airing page, View-all popup) and on High
@@ -1589,6 +1625,33 @@ page). Cards are CONTENT (the user's round 2 call): no backdrop pass on a card, 
   flat glass control (`.aura-glass-flat.aura-row-viewall`, `data-glass-light="control"`: 30 px pill, mono
   13 px, accent chevron that springs 2 px right on hover), so the cursor light reaches it. The header is
   `items-center`, 32 px in every row state (the reserved invisible button keeps the same markup).
+- CONTINUE WATCHING ROW AND VIEW ALL (2026-12-02; the user: titles past the row were unreachable). NEVER
+  STRAND A TITLE: every in-progress title is reachable from Home and counted in "N in progress".
+  - The row MOUNTS exactly `--cw-cols` cards (8, or 6 at or under 2400 px; `useCwColumns` in
+    CinemaRows.tsx reads the same media query, `CONTINUE_VISIBLE(_NARROW)` must match). Past that the
+    header shows "View all", which opens the CW popup: every title as normal CW cards (hover, remove,
+    context menu, bars), row-windowed by `useRowWindow` in `--cw-popup-cols` columns (4, or 3 at or under
+    2400 px), so a long list mounts only the rows in view. `.aura-cw-row > :nth-child(n+7)` is only a
+    guard against a 7th card wrapping; never a slice or a hide rule that drops titles.
+  - NO CAP: HomeView's `continueWatching` memo has no `.slice` (a `.slice(0, 12)` made the 13th title on
+    unreachable), and the row no longer filters on art: a title with no landscape, background or poster
+    (or whose image fails) shows the `.aura-cw-noart` tile (App.css: its name on a theme-accent gradient
+    over the skeleton base, content, the same in both materials) instead of being dropped.
+  - The popup and a catalog's View all share ONE frame, `RowOverlayShell` (a modal dialog, menu-tier
+    `.aura-float-glass`, the dim a sibling): Escape in a window CAPTURE listener, stopped, yielding to a
+    layer above it (an open `[data-aura-context-menu]`: Esc closes only the menu first; another
+    `aria-modal` dialog; a Detail page, `data-glass-covered`; the player); focus moves into the
+    scrolling body on open and back to the opener (View all) on close (the opener is recorded once, in
+    a ref, never from inside the card: StrictMode's second effect run in dev would record the body);
+    Tab wraps inside the card; the scroll keys (PageUp / PageDown / Home / End / Space / arrows) scroll
+    the body, never Home (the popup sits inside Home's scroller), except from inside a scroller of its
+    own in the header (the Filter & Sort panel), which keeps them (at its end the key is stopped, never chained to Home); and the body is
+    `overscroll-behavior: contain`. Focus that DROPS to `<body>` while the popup is on top (a card's
+    context menu closing, its focused item unmounted; a removed card's X) is taken back by the same
+    window listener on the next key: focus returns to the body, Tab lands on the card's first (Shift:
+    last) stop and a scroll key scrolls the body, so nothing walks out behind the dialog. An emptied list
+    closes the popup for good. Text on it is white 0.55 or brighter (the subtitle, the CW year line via
+    `inPopup`).
 - ROW TITLES (`.aura-row-title`, round 11; the user: they should "react to the bleeding colour around
   them and the cursor glow primarily", the animated accent gradient "should probably go"). The 20 s
   accent shimmer is GONE everywhere the class is used (Home rows and every page title), with its
@@ -1640,7 +1703,7 @@ page). Cards are CONTENT (the user's round 2 call): no backdrop pass on a card, 
   white/70, not aired white/15. The long-runner (continuous) bar draws white/70 up to the last aired
   episode over a white/15 track, under its fill. The countdown pill (bottom 28) clears the track (top at
   20 px) by 8 px.
-- RESET PROGRESS (round 12, App.tsx card menu): any card whose library record has `state.timeOffset > 0`
+- RESET PROGRESS (round 12, the card menu in `src/app/useCardContextMenu.tsx`): any card whose library record has `state.timeOffset > 0`
   (catalog, poster, Library, Queue, Discover, Airing) offers "Reset Progress" after the divider, with a
   hint that the title leaves Continue Watching. It dispatches the same `aura:cw-clear` as the CW card's X
   (optimistic zero in `library` and the raw snapshot, then a FRESH `library_get` and
@@ -1796,6 +1859,77 @@ re-rasters its row's tile, with every other bezel's and badge's worklet image in
 worked (a layer per lit bezel) resamples the scaled bezel (see "Measured and rejected" in "The cursor
 light"); a next attempt would need the bezel off the scaled card or a cheaper idle rim than a
 worklet image.
+
+## Containment (CSS `contain` / `content-visibility`, 2026-12-04)
+
+A containment pass for layout and paint work. NOT A RASTER FIX: `contain: paint` is a clip and a
+stacking context, never a compositor layer, so it does not change which tiles a lit surface
+re-rasters (the round 12 cost above). Only a layer does that, and a layer on a scaled bezel was
+measured and rejected. Not yet A/B measured in the harness: measure before building on it.
+
+The rules (every one carries a comment saying what it contains and why overflow is untouched):
+
+| Rule | Where | Contains | Why it is safe |
+|------|-------|----------|----------------|
+| `.card-contain` (older) | App.css; Home CW and poster cards, Library, Queue, Catalog page, Search grid, History cards | `layout paint style` | Everything that bleeds out of a card (the hover underglow, `cardGlow.ts`) is drawn in the ROW's slots, outside the card. The hover scale and drop shadow are the card's own (not clipped by its own containment). Never put a `fixed` child (a dialog, an inline menu) inside a card: it would be confined to the card. |
+| `.cv-auto-hero` (older) | App.css; the Home hero box | `content-visibility: auto`, `auto 480px` | Always at the top of the page; the hero bleed and underglow are siblings, not children. |
+| `.aura-window-spacer` | App.css; the row-window spacer (`position: relative; height: totalHeight`) of Library, Catalog page and Discover | `size layout style` | A relayout boundary in Chromium (it needs layout AND size containment on a positioned box that is not a flex or grid item): a row crossing's mount / unmount no longer lays out the page scroller, header and shell. Height is the inline `totalHeight`, width comes from the block parent, so size containment changes no size. No `paint`: edge cards scale, ring and light past the spacer. The grid holds only cards (no `fixed` child possible). |
+
+Considered and REJECTED (do not add containment here without solving the reason):
+
+- Settings sections and sheets (`Section` in SettingsView.tsx, `sheet()`): sections render `fixed`
+  z-[200] dialogs INLINE (under the next section), and `contain: layout` / `paint` /
+  `content-visibility` make the contained box their containing block (the dialog would cover only
+  the section and scroll with it). `content-visibility: auto` would also put placeholder heights
+  above a target, so the TOC jump and the settings search scroll (`fastScrollToSettingsEl`, a
+  spring writing `scrollTop`) would land off by the estimate error. The sheets' cursor light is
+  already an overlay layer (R2).
+- Home row sections (`<section data-card-glow-host>`) and Home's row-window spacer: the hover
+  underglow is the section's own child and reaches about 66 px past the cards and the section, a
+  catalog's View-all popup (`fixed inset-0`) renders INSIDE Home's row-window spacer, and the rows
+  are already windowed (no offscreen rows to skip). Home rows and Library once had
+  `content-visibility: auto` and lost it: WebView2 left `loading="lazy"` images unfetched in rows
+  it treated as offscreen (App.css "GPU layer promotion", "aura-lib-card").
+- Library, Catalog and Discover grids and cards beyond the spacer: windowed already, cards contained
+  already (Discover's poster card has no `card-contain`; adding it is possible but unmeasured).
+- Detail episode TITLES (`content-visibility: auto` on the `line-clamp-2` title, tried 2026-12-04, scoped to
+  lists over 200 rows, then REMOVED): measured in the dev app on One Piece's Seasons view (1180 rows,
+  30 wheel notches, 3 alternating pairs in one page load), scrolling ran 31.6 fps / 20.9 ms median frame
+  with it against 55.4 fps / 12.6 ms without, layout 2439 ms vs 1158 ms per run, and 1.8 vs 6.4 fps at
+  4x CPU throttle: every contained title is a relevance target re-checked on each scroll frame. Even
+  without it this list relayouts on almost every scroll frame (about 450 layouts per run), a separate
+  open issue.
+- Detail episode ROWS / items and the thumbs: the hairline between rows sits 3.5 px above the row
+  (its `::before`), the Liquid selected row drops a shadow, and a narrow column's date line can
+  overflow; the thumbs hold lazy images. Stream rows: few (about 40) and their chip lines measure
+  themselves (`fitChipRows`, a ResizeObserver), which skipped content would starve.
+
+DANGERS to check for every new rule (read the real DOM and CSS first):
+
+- `contain: paint` and `content-visibility` CLIP overflowing children: hover cards (portalled, fine),
+  card lift / scale, the cursor light's rim and the card underglow, the hero bleed, the Detail
+  droplet, focus rings and outlines, dropdowns rendered inline, sticky headers.
+- `contain: layout` or `paint` (and `content-visibility`) make the element the containing block for
+  `position: fixed` descendants and create a stacking context. Inline `fixed` dialogs live in
+  Settings sections, Home's row window (the View-all popup) and modals inside page scrollers.
+- Layout containment turns a child's overflow into ink overflow: it no longer extends the
+  scroller's scroll area.
+- Size containment collapses a box whose size comes from its content (shrink to fit parents, flex
+  `items-center`, an auto height). Only with an explicit height and a block width.
+- A containment boundary between a backdrop-filter element and what it samples can change the
+  backdrop (a Backdrop Root); keep it off frost / glass ancestors.
+- `content-visibility: auto` needs `contain-intrinsic-size: auto <size>` near the real size, or the
+  scrollbar jumps and rect-based landing (season landing, settings search, TOC) misses; and it
+  must never hold lazy images in WebView2 (above).
+
+How to A/B (the old `cost.cjs` is gone from disk; the Vite harness in scratchpad
+`8da75c30-.../scratchpad/h/` (`common.cjs`: `open(b, { page, view })`, views `library`, `discover`)
+renders the real views): alternate an override inside ONE page load, never across launches
+(`.aura-window-spacer{contain:none!important}`).
+The harness has no Detail view: a Detail rule needs the real dev app
+(`$env:AURA_CDP_PORT=9333; pnpm tauri dev`, Playwright `connectOverCDP`, `scripts/screenshots/README.md`).
+Spacer: Library with 500+ items, wheel scroll through many row crossings, DevTools trace: the
+`Layout` events' root should be the spacer and their total time per crossing drop.
 
 ## Over the video: material only
 
@@ -1983,12 +2117,15 @@ Notifications fixed bottom-left) and the under-800px `.aura-nav-rail` padding ha
   `color-mix(accent 34%, white)`. A section row also takes a faint wash (it has no pill).
 - The active pill `.aura-rail-pill` (`data-glass-light="rim"`) is a NESTED inner pill with no backdrop
   pass (inside the rail it would sample only the rail: Backdrop Root). Liquid: white 0.075, `inset 0 0
-  12px` white 0 (0.015 until round 17: a +1 to +2 band inside the pill, "The A control tier"), `0 2px
-  8px` black 0.28, 13 px corners, no accent; the cursor-light system draws its
+  12px` white 0 (0.015 until round 17: a +1 to +2 band inside the pill, "The A control tier"), `0 1px
+  5px` black 0.28 (the mockup's `0 2px 8px` reached about 10 px down and the nav scroller's 6 px
+  padding cut it 1 sigma out, a 2 to 3 level line under Settings; 5 px blur is 2 sigma at the cut, under
+  one level; the pill-face copies elsewhere sit in no such clip and keep `0 2px 8px`), 13 px corners,
+  no accent; the cursor-light system draws its
   rim, so both pill rules put `var(--lg-rim-layer)` FIRST in their `background` (a pill face set alone
   replaced the ring: no lit or idle rim); Liquid idle strengths 0.30 / 0.04 / 0.16 (the mockup's pill).
-  Frosted: the old style A accent wash and inset hairline, glow cut to 12 px (the nav scroller clips
-  it). The rail's count badges (`.aura-rail-count`, `.aura-rail-unread`) fill with the accent MARK
+  Frosted: the old style A accent wash and inset hairline, glow `0 0 6px` (sigma 3: 2 sigma at the nav
+  scroller's 6 px clip; the old 12 px glow was 1 sigma there and drew a hard line). The rail's count badges (`.aura-rail-count`, `.aura-rail-unread`) fill with the accent MARK
   (`--ln-accent-mark`, see "Custom accent colour") and take `--ln-accent-mark-ink-rgb` (dark: a mark is
   always light); a raw dark custom accent fill vanished on the rail (review round 10). The User Panel
   monogram (`.aura-rail-monogram`, the account initials) is coloured with the same `--ln-accent-mark`
@@ -2000,6 +2137,53 @@ Notifications fixed bottom-left) and the under-800px `.aura-nav-rail` padding ha
 - Pill geometry is MEASURED (`offsetTop` / `offsetHeight` of `[data-nav-id]`), never derived from row
   constants: a ResizeObserver on the list and its scroller bumps a layout generation and the pill
   snaps. A route change slides (animateSpan), a click on the droplet's row hands off (above).
+- A SLIDE NEVER LEAVES THE LIST (2026-12-05; the user, Matte: the pill "clips a bit at the top and
+  bottom when it's furthest/fastest animation plays, causing a scroll bar to appear momentarily").
+  Matte's curve, `cubic-bezier(0.34, 1.56, 0.64, 1)` over 380 ms, overshoots by 9.78% of the distance
+  at about 218 ms: 48 px past Home on Settings to Home (489 px at full size), 33 px at 900 x 560. The
+  nav scroller (`overflow-y: auto`, 6 px of padding) cut the pill flat at its top, and at its bottom
+  the pill's translate grew the scrollable overflow (harness, Settings / Home at 900 x 560: scrollHeight
+  minus clientHeight 17 at rest, up to 44 mid-slide): a scrollbar flashed, and at full size that
+  scrollbar's own width re-laid the list out, so the layout ResizeObserver SNAPPED the pill to Settings
+  mid-slide (its timeline jumped from 7 px past the end to the target at 195 ms). Clear's leading
+  spring (k520 / c34) overshoots about 0.2% at 60 Hz and 2.2% at 240 Hz (about 11 px, past the 6 px
+  padding). Rule: NavPill passes `bounds` (the first row's top, the last row's bottom) to animateSpan,
+  and an edge that would cross one stops ON it while the overshoot SQUASHES the pill (`squashSpan`,
+  liquidGlass.ts: the give is 0.25 x the row height x (1 - exp(-over / (3 x that))), so the far edge
+  carries on by the give and comes back; at most a quarter of the row, about 9 px of 48 on Settings to
+  Home). A move that never reaches a wall is drawn exactly as before (Settings to Library still
+  overshoots 42.5 px, height 48 throughout). Matte keeps its CSS transition as the CURVE: animateSpan
+  reads the `translate` entry's easing and length from the computed style, and the curve's own
+  overshoot and undershoot (`bezierRange`: 0 and 1.0978 for this curve) decide the path. A move that
+  stays inside the walls at both is the PLAIN CSS transition, as before (compositor-driven
+  `translate`, so it keeps sliding through a route change's main-thread work: never run every move
+  through a script). A move that can reach a wall (every slide TO Home or Settings, the most common
+  targets) runs the squashed path, sampled from the curve every 5 ms, as TWO Web Animations
+  (`wallSlides`): `translate` alone, which stays on the compositor (trace: `compositeFailed` 0), and
+  the height, main thread (a CSS transition cannot be clamped mid-flight, and one animation holding
+  both would not composite). The inline values are the target, with the pill's translate and height
+  transitions off inline (a transition outranks an animation) and every other transition (the fade)
+  on its own timing; the animations' start time is the frame they start on, so a slow first frame
+  (the new view mounting) does not skip the start of the curve. A blocked main thread only delays
+  the squash, never the slide: at the top wall a stale height is the full row or less (inside the
+  list); at the bottom wall the pill can draw up to the give past the last row for the blocked frames
+  only, and the scroller's overflow is laid out only on main-thread frames, where both agree, so no
+  scrollbar. (Round 1 of this fix ran the whole wall slide as a rAF tween writing both inline: every
+  slide to Home or Settings froze under the new view's mount work.) `cancelSpan` keeps a wall slide
+  where it is DRAWN (computed style) before dropping it. Keep the curve a
+  cubic-bezier with the height transition the same as translate's (anything else falls back to the
+  sampled path for every move, or with no bezier to the plain transition and the old overshoot). Clear: the
+  springs run free and only the drawn span is squashed. The Liquid hover droplet takes the same
+  `bounds`, the rail's padding box (0 to `clientHeight`): its long slides were cut flat by
+  `.aura-rail-hlclip` at the rail's ends, and now squash there (the clip stays for the corners: the
+  droplet fits the rail's 22 px corner down to the padding box edge). Never fix this with more scroller
+  padding: 48 px of padding (and the negative margin) would lay the nav's box over Watch Party and take
+  its pointer events, and the pill would still fly past Home over the hairline. Measured (harness, real
+  NavSidebar, every frame of a Settings to Home and Home to Settings click, scratchpad `railfix`
+  `rail.cjs`): 1600 x 900 scrollHeight minus clientHeight 0 in every frame (before: 1, the flash and
+  the snap), 900 x 560 a constant 17 (before: up to 44 Matte, 25 Clear), the pill inside the list in
+  every frame in both materials (before: 39.8 px above Home and 7.4 px below Settings Matte, 2.1 px
+  below Settings Clear at 60 Hz), scroll positions unchanged; reduced motion still snaps.
 - Hover: ONE droplet for the whole rail (`.aura-glass-hl.aura-rail-hl`, Liquid only, NavSidebar
   `useRailDroplet`), so it slides between ANY two rows across both hairlines and the divider, both
   ways. Round 11 had one per list (`useNavDroplet` for the nav, `useListDroplet` per section): crossing
@@ -2007,7 +2191,8 @@ Notifications fixed bottom-left) and the under-800px `.aura-nav-rail` padding ha
   History <-> Addons slid while Settings <-> Notifications did not. The droplet is the rail's first
   child inside `.aura-rail-hlclip` (absolute, inset 0, `border-radius: inherit`, `overflow: hidden`:
   a long slide on the hover spring overshoots its row by up to about 26 px, which poked out past the
-  rail's top). `translate` + `height` through animateSpan, `left` + `width` inline from the row's rect
+  rail's top; since 2026-12-05 it squashes against the padding box instead, animateSpan `bounds`,
+  above). `translate` + `height` through animateSpan, `left` + `width` inline from the row's rect
   (a nav row narrows while the nav shows a scrollbar); a nav row's span is CLAMPED to the nav
   scroller's box and follows its row while the nav scrolls (a row scrolled fully out hides it).
   Native listeners on the rail (pointermove, pointerleave, click; scroll on the nav), never React
@@ -2111,44 +2296,183 @@ px down. The light bridge stays at the row's middle (`rowMidY`).
 - Toasts: while the sheet is mounted `.aura-app-toast-host` lifts to z 10050
   (`:root:has(.aura-notif-sheet)`, glass-notify.css): the sheet's own actions raise app toasts, and at
   900 x 600 the toast lane (56..96) lay under the sheet.
+- THE CHAIN (2026-12-05; the user: the row's shimmer and the bubble's fuse must "read as one
+  continuous, chained animation"): ONE light runs from the Notifications row into the bubble, timed
+  from the arrival. 0 to 440 ms the row's SHIMMER crosses the row, speeding up (`aura-notif-sweep`,
+  cubic-bezier(0.45, 0, 0.8, 0.6)), a crisp white-hot core on a wide faint halo that tapers off
+  BEHIND it, and runs out at the rail's edge; 380 to 900 ms a SPARK lights there (the bridge's
+  `::before`, an 8 px radial point: flares, settles to a faint point); 420 to 560 ms the BEAM draws
+  across the 10 px gap, accelerating (a 1 px core with a soft halo, keyframes, not a transition);
+  at 560 ms (`RIM_LAND_MS`) it lands on the middle of the bubble's left edge and the FUSE ignites
+  there with a flash. Every new content (an arrival, a merge, a showing after a hold) replays the
+  whole chain: the shimmer restarts (its animation name alternates, `.is-b`) and `RailBridge` is
+  keyed by the bubble's `mergeKey`. No end post on the bubble's side any more: with the bubble
+  centred the old 1 px post and the old stem (below) read as a stray vertical line; the star is the
+  landing. Reduced motion: no shimmer, a static beam and spark, no star. Hidden on High Contrast.
 - LIGHT BRIDGE (`RailBridge`, the ARRIVAL BUBBLE only: the side sheet's bridge was dropped in round 17,
-  user's call): a 12 px wide element over the 10 px gap at the row's middle, the row's
-  height less 6 px (at most 44, inline), so its posts never reach past the row: a 1 px lit point on the
-  rail's edge (origin) and on the popup's edge (end), vertical fades, and ONE 2 px beam between, white
-  with 40% of the accent mark. Opening in step with the popup's grow (full size about 225 ms in): the
-  origin lights at 40 to 120 ms, the beam draws out of it (scaleX on the beam only, 70 to 260 ms, landing
-  as the spring peaks), the end point flashes once as it lands (peak about 300 ms) and settles by 650 ms;
-  one shot, no loop. Closing, it fades first. Nothing else in the gap: a full-height seam
-  (haze, scan lines, long edge lines) was tried and dropped as clutter (user's call, 2026-11-22).
-  Hidden on High Contrast. Too small to band.
+  user's call): a 12 px wide element over the 10 px gap at the row's middle holding the spark and
+  the beam above. Closing, it fades first. Nothing else in the gap: a full-height seam (haze, scan
+  lines, long edge lines) was tried and dropped as clutter (user's call, 2026-11-22). Too small to
+  band.
 - ARRIVAL BUBBLE (`ArrivalBubble`): when a popup arrives with the sheet closed, a 304 px menu-tier
   card (16 px corners, z 31: over the Home search focus dim z 30, under the detail page z 60) grows out
-  of the row to the right and down, top flush with the rail's top (1600 x 900: 103.5..175.5 beside a
-  row at 115..159; same motion, its content fading in a beat later). On a narrow window (900 px) it
+  of the row to the right, CENTRED on the row (2026-12-05, the user: the beam must hit "the exact
+  vertical center of the left side"): `top = rowMidY - height / 2` from its measured border-box
+  height (`useRimBox` `oh`, applied before paint), never above `CHROME_TOP_PX`; growing out of the
+  rail's edge at the row's middle. NOT `overflow: hidden` since 2026-12-05 (the fuse's halo and stars
+  bleed past the edge; the glass layers are backgrounds, cut by the radius anyway). On a narrow window
+  (900 px) it
   overlaps the left part of the Home search box for its 5 s hold (the box's right part stays
   clickable; focusing it raises the dim, which retracts the bubble): poster thumb, title, one
-  detail line (`notifDetail`: the subtitle, else the kind), a dismiss X. Holds 5 s (10 s until round 17; paused while
-  hovered OR focused, tracked separately so a blur under the pointer does not start the retract, then
-  3 s; a merge restarts the full 5 s), then retracts into the row and clears the popup. Clicking
+  detail line (`notifDetail`: the subtitle, else the kind), a dismiss X. Holds 5 s (10 s until round 17), PAUSED while
+  hovered OR keyboard-focused (`:focus-visible` on the focus event; a mouse press focuses a button
+  too, and a press with no click held it with the fuse paused), tracked separately so a blur under the pointer does not start the retract;
+  a blur from the WINDOW losing focus (Alt+Tab: no `relatedTarget`, `document.hasFocus()` false) keeps
+  the focus hold, as a resting pointer keeps its hover. Letting go RESUMES with the time it had
+  left (never less than `BUBBLE_RESUME_MIN_MS`, 1.5 s); a merge restarts the full 5 s. Then it
+  retracts into the row and clears the popup (only if it
+  still shows what it retracted: an arrival merging in during the retract reverses it, never lost). Clicking
   opens the sheet AT that item (scrolled to the middle, focused, one accent wash fades over 1.6 s).
   Escape with focus in it, or its X, retracts it and hands focus to the row first (an unmounting
-  bubble dropped it on `<body>`). While the sheet is open no bubble shows and every pending one is
+  bubble dropped it on `<body>`); so does a popup cleared under it from outside (`dismissNotification`,
+  a layout cleanup on unmount). While the sheet is open no bubble shows and every pending one is
   dropped (`dismissPopup({ pending: true })`). While the Home search focus dim is up
   (`data-aura-search-dim="on"`, change signal `aura:search-dim`, SearchBar.tsx; `useSearchDim` also reads the attribute synchronously at render, so a popup arriving
   under the dim never shows a first frame) the bubble waits
-  retracted (`suspended`) and grows, with a fresh hold and the row sweep, when it clears.
+  retracted (`suspended`) and grows, with a fresh hold and the chain, when it clears.
   Screen readers: the bubble is a plain `role="group"`; the arrival is written into ONE persistent
   `sr-only` live region the bell always renders (a status region inserted already filled is not
-  read), on every arrival or merge.
-- MERGE, never stack: `NotificationsContext` counts the arrivals behind the current popup
-  (`popupCount`: a coalesced batch, a suppressed backlog, an arrival while the bubble is up). The
-  bubble shows the latest item, a mono "N new" chip, restarts its hold, revives if retracting and plays
+  read), on every arrival or merge, when the bubble shows (not while it waits).
+- HOLD RIM, the bubble's timer, a lit FUSE (2026-12-04, reworked 2026-12-05; the user: a timer that
+  runs round the top and bottom "until it meets at the right edge just before the popup disappears",
+  then "reads like a lit fuse", a star-like twinkling tip, an unclipped glow, symmetric arms).
+  Geometry and curves are pure in `src/notifFuse.ts` (node-checked); the svg is `.aura-notif-rim`
+  (glass-notify.css "The hold rim"), absolute over the padding box, overflow visible.
+  - ARMS: two MIRRORED arms (`armPath`) from the LEFT EDGE'S MIDDLE (`h / 2`, exactly where the beam
+    lands now the bubble is centred) round the top and the bottom to the right edge's middle, the
+    same length, in step; the bottom STAR is the top one drawn mirrored (`matrix(1 0 0 -1 0 h)`), so
+    the two can never drift. No stem. (The arms once started at the row's middle, a few px above the
+    bubble's: the bottom arm was longer and ran ahead, "lopsided". Later a stem bridged the gap and
+    read as a stray vertical line. Keep the bubble centred and the arms on the middle.)
+  - THREE LAYERS (the user: "a crisp, high-intensity inner core with a wider, low-opacity outer
+    halo"): the CORE, under an SVG `clipPath` to the padding box's rounded rect, the dim lit trail
+    (both arms in ONE group at 0.36, so any overlap merges instead of doubling) and the fuse's taper
+    (`RIM_FUSE_PX`, eleven stacked dashes 84 px down to 4 px, 11% each, two hot steps, a white
+    point); the HALO, a 5 px blurred stroke on the last 40 px (`RIM_HALO_PX`), unclipped and faint
+    (0.2 plus a little twinkle and surge) so text and the X stay clean; the STAR on each tip (white
+    core, radial bloom, a thin four-point glint, its arms EQUAL, 7.5 px each way: the horizontal one
+    was 11 and, lying along the top and bottom edges, read as a streak across the border; the user,
+    2026-12-05: "a crisp, concentrated star"). The core is ONE DEVICE PIXEL (`rimStrokePx`,
+    max(1, floor(dpr)) / dpr CSS px; re-read on a scale change) on the first device pixel inside the
+    border: the paths run ON the padding box's outline two device pixels wide (`--nb-rim-w`) and the
+    clipPath cuts the outer half exactly, antialiased once on the arcs (a stroke inset half its width
+    antialiased the arcs twice and dimmed every corner: 0.57 of the straight edge at 100% against 0.75
+    centred, headless Edge 304 x 72 / 16 px). The hairline rule ("The rim is a hairline": raise the
+    alpha, never the width). Paths from `rimPaths`, re-read only when the LAYOUT size changes
+    (`useRimBox`, a ResizeObserver, applied with `flushSync` so paths and the centred top change in
+    the same frame as the layout).
+  - ONE DRIVER, ONE CLOCK (`createRimDriver`, one per bubble): about 30 writes a second
+    (`RIM_STEP_MS` 33, frame-gated like glassGlint's `SCROLL_STEP_MS`, minus `RIM_STEP_SLACK_MS`;
+    rAF stops while the document is hidden) of `--nb-rim` (reach = `fuseEase` of the burn's time:
+    catches slowly, burns fastest mid-run, eases into the meeting point, always 0 to exactly 1),
+    `--nb-sx` / `--nb-sy` (`armPoint`, the top tip), `--nb-surge` (`fuseSurge`: rounding a corner,
+    the last 14%, and the landing flash), `--nb-ignite` (0 until the chain lands, then a 180 ms
+    ignition) and the twinkle `--nb-tw` / `--nb-fl` (`starTwinkle`: a 1.5 s pulse plus a 530 ms
+    shimmer that never line up; the glint only round the pulse's peak). All the CSS reads those, so
+    there is no CSS animation loop. The twinkle holds still while the page scrolls
+    (`data-aura-scrolling`); the burn does not (it is a timer).
+  - THE MEETING (2026-12-05; the user: the tips should "converge cleanly with a brief, subtle merge
+    flare before smoothly fading out as the toast finishes its cycle"). Every burn ends `RIM_MEET_MS`
+    (280) before the hold's timeout, the two tips (one mirrored star) on the right edge's middle. The
+    driver then sets `data-met` (cleared by a new burn, a merge's reset): the stars and the halo give
+    way (160 ms) to ONE flare there (`.aura-notif-meet`, a bloom, a compact glint, 7 by 8 px, and a
+    white core; a 420 ms CSS animation, once per meeting: up to about 0.9 at 120 ms, settling to a
+    faint 0.4 glow), and the retract fades the whole rim with the bubble (the rim's fade out is 240 ms
+    now, was 120). Met only at the end of a RUNNING burn: a hover in those last 280 ms brings the
+    stars back at the meeting point (twinkling), and the resumed hold (at least 1.5 s, from u = 1)
+    meets again at its own end, replaying the flare just before the retract.
+    None under reduced motion; nothing on High Contrast (no rim). Static preview checked (scratchpad
+    `meet.html`); not yet watched in the app.
+  - HOLD SYNC: the HOLD EFFECT runs the driver with the timeout's own duration. A FULL hold (first
+    showing, after a merge, after any suspension) burns from empty over 5 s (to the meeting, 280 ms
+    early), unlit and at zero for the first `RIM_LAND_MS` (560). Pointer or keyboard focus PAUSES only the burn (`driver.pause()`,
+    written exactly; the star keeps twinkling, "do NOT freeze the star-like pulse"); letting go
+    RESUMES from that exact point over the WALL TIME the hold had left (`driver.remaining()`,
+    taken at the pause; a pause before the landing keeps the rest of the lead too), never under
+    `BUBBLE_RESUME_MIN_MS` (then a little slower, so the tips still meet as the retract starts).
+    The old fixed 3 s grace and its slide are gone (the user: never reset to a full timer). The
+    IGNITION has its own clock (`landAt`, when the chain lands): a pause never delays it, so a
+    bubble that shows under the pointer, or is hovered before the beam lands, still lights as the
+    beam arrives (`driver.pause(RIM_LAND_MS)` schedules the landing when none is). A hold that
+    never ran since its showing or merge is a full one on release. A merge ARMS the landing at
+    once (`driver.arm`: now + `RIM_LAND_MS`, in step with the replayed chain; null while the
+    bubble is collapsed, so it lands when it grows), FADES the lit fuse, halo and stars
+    (`data-resetting`, 150 ms), then `driver.reset()` and the burn starts from empty; under the
+    pointer it ignites with the chain and burns nothing until the pointer leaves, then a full,
+    already lit hold. Leaving or a suspension (`driver.idle()`) forgets the landing, so the next
+    showing replays it. The merge effect is declared BEFORE the hold effect so a merge's hold sees
+    `wasHeld` cleared. The driver is disposed on unmount and never restarts its loop after.
+  - COST: each write restyles the svg (about 30 small paths and two stars) and repaints the bubble's
+    layer, so for the 5 s hold (and while hovered) the page's backdrop passes redraw at 30 Hz. The
+    halo's blur is one small filter. Not yet measured in the harness.
+  - Reduced motion: no taper, halo or star; the arms advance in 1 s steps (`RIM_STEP_REDUCED_MS`),
+    each step showing the value at its END (so they close during the final second), no landing
+    wait, no merge fade; a pause writes nothing (the stepped value stays). `aria-hidden`; no
+    live-region change. Both materials (the strokes sit on the menu-tier face).
+  - High Contrast (`contrast`, `contrast-azure`): NO rim, like the bridge (`display: none`). Drawn
+    it doubled the forced 0.35 white border. The driver does not tick while the svg is not
+    rendered (`getClientRects()` read when a run or pause starts, never per frame); the timer
+    runs on. A theme switch INTO High Contrast mid-hold leaves the loop running until the next
+    pause or run (a restyle of a hidden svg, no paint); out of it, the rim shows from the next one.
+- THE GATE: A BUBBLE SHOWS WHERE THE RAIL IS VISIBLE (2026-12-04, widened 2026-12-05; the user first:
+  "Fix the notifications hidden windows bug, and gate pop-ups from appearing until the home page is
+  visible", then: "They don't need to wait on the home page; any page where the menu bar is visible
+  is fine, it should just wait to display until then (e.g. during playback/looking at an item's
+  detail page)"). An episode found with Aura in the tray or minimized played its bubble there and
+  retracted unseen. `NotificationsContext`
+  `setPopupHold(hold)`, fed by `NotificationsBridge` (`src/app/NotificationsBridge.tsx`, one effect): `"window"` while the
+  window is hidden (`useWindowHidden`, read in the memoized bridge so App does not re-render on it),
+  else `"page"` while the rail is not visible (a Detail page open: it covers the rail; the player:
+  the rail is hidden; onboarding, the landing screen, the login modal (`showLogin`), the boot
+  splash), else `"none"`: Home, Library, Settings and every other page show it. Two more holds live on the bell side: the Home search dim (above) and ANY open
+  `aria-modal="true"` dialog outside the notifications surfaces (`useModalOpen`: a row's or Continue
+  Watching's View all, a confirm dialog, the update popup; one MutationObserver on `<body>`,
+  childList + the `aria-modal` attribute only, its check coalesced to one query a frame, connected
+  only while a bubble exists and no other hold is up). A new dialog over a page needs nothing more than
+  `aria-modal="true"` (since the bubble shows on every page, the Calendar day overlay, the Live TV
+  playlist form and Multiview channel picker, and SourcePopup while not minimized carry it). Both wait without dropping (like `"window"`). The entry reaches the list and
+  the badge at once on every page; only the bubble waits.
+  - A bubble that is not shown (growing in, retracting, or waiting under any hold) is `inert`, so
+    its two buttons leave the Tab order and its group the accessibility tree; when a hold starts
+    with focus inside it, a LAYOUT effect hands focus to the rail row first (a passive effect runs
+    after the inert commit, when the browser has already dropped focus on `<body>`).
+  - While held, arrivals QUEUE and merge: the newest is the candidate, their count adds up, and a
+    coalesce timer already armed moves into the queue. When the hold ends the queue arms through
+    the live path's wait (`livePopupWait`: the 150 ms coalesce or the rest of the 5 s boot grace, so
+    a bubble queued at startup shows once the rail is visible AND the grace is over), or, when a
+    bubble is already up waiting, merges into it in the same render (it grows once, with the
+    newest item and the whole count). Anything read or removed during the hold (another device, a
+    cloud rehydrate) is dropped first (`unreadIdsRef`, which `addNotification` also fills at once).
+  - A bubble ON SCREEN when a hold starts retracts and waits (`suspended`), then grows with a fresh
+    hold when the hold ends. Under a `"page"` hold (`dropIfSeen`) one already SEEN, shown
+    for `BUBBLE_SEEN_MS` (1.5 s) since its content last changed, retracts for good instead (the
+    badge still counts it): opening a Detail page or playing and coming back never replays it. Under `"window"` it
+    always waits (it was not seen; it shows on return). Its rail anchor is measured only while it
+    shows (the rail is `hidden` in playback, and a rect read there was all zeros).
+  - Opening the sheet on any page still drops the queue (`dismissPopup({ pending: true })`).
+- MERGE, never stack: `NotificationsContext` counts the DISTINCT arrivals (by id) behind the current
+  popup (`popupCount`: a coalesced batch, a held backlog, an arrival while the bubble is up; the
+  same id added again updates the bubble without raising the count). The bubble's merge key is the
+  id, the count AND the wording (`popupContentKey`, NotificationsBell.tsx; the row's arrival and the
+  live region use it too), so a same-id re-word (a scrobble alert re-raised under its fixed id) is a
+  merge like any other and is announced; an id + count key threw one landing during the retract away.
+  The bubble shows the latest item, a mono "N new" chip, restarts its hold, revives if retracting and plays
   AppToast's `playRepeat` (exported) for the bump. `dismissPopup()` (the retract's end) clears ONLY
   the popup on screen: an arrival pending behind it (the 150 ms coalesce timer, the boot grace, the
-  suppression queue) and its count survive, so one landing in the retract's last 150 ms still shows.
-- The row: on each arrival (a new popup id or count) ONE accent light sweep crosses it (`::after`,
-  a band about a third of the row wide moving 84% to 16% of a 300% background, 1.1 s, once; a merge
-  during it does not restart it; none under reduced motion) and the badge pops (WAAPI scale on the
+  hold's queue) and its count survive, so one landing in the retract's last 150 ms still shows.
+- The row: on each arrival (a new popup id, count or wording) ONE light shimmer crosses it (`::after`,
+  the first link of THE CHAIN above: a crisp core on a faint halo tapering behind it, 84% to 25% of a
+  300% background in 440 ms, speeding up; every new content restarts it; none under reduced motion) and the badge pops (WAAPI scale on the
   bouncy spring, skipped while its mount pop runs and under reduced motion). While a dismissable item
   is unread the row keeps a STATIC accent 0.04 wash (`.aura-notif-unread`). The round 9 breathing wash,
   the 5 s bell ring and badge bounce, the icon double-pop and the old bubble breathe are gone (and out
@@ -2213,12 +2537,189 @@ px down. The light bridge stays at the row's middle (`rowMidY`).
   `.aura-card-bezel` as the last child of the art box (no border, no hover ring), the hovered tile's
   name (`.aura-tile` / `.aura-tile-name`) takes accent 34% into white. Badges on art inside a panel or the
   arc grid are `.aura-frost` made FAUX by `:is(.aura-detail-panel, .aura-arc-grid) .aura-frost` (no
-  backdrop: inside a glass panel a real one samples only the panel, and there can be dozens). The hero's
-  Anime / type / In Theaters chips (`.aura-hero-chip`, 7 px, tone inset hairlines) and the AIOStreams
-  notice badges (`.aura-notice-badge.is-<kind>`, kind colour on glyph and count only) are REAL frost:
-  bounded (2 to 3 and 0 to 4) and on the key art. The notice cluster (StreamMetaBadges, portalled) sits
+  backdrop: inside a glass panel a real one samples only the panel, and there can be dozens). The
+  AIOStreams notice badges (`.aura-notice-badge.is-<kind>`, kind colour on glyph and count only) are
+  REAL frost: bounded (0 to 4) and on the key art.
+- HERO META PLATE (2026-12-03; the user wanted the black strip under the logo redesigned): ONE real
+  frost plate, `.aura-frost.aura-hero-head` (glass-detail.css, `HeroMetaPlate` in DetailView.tsx), a
+  COLUMN: the wrapping facts row `.aura-hero-meta` (role=list) and an optional second tier (`tier` prop,
+  the AniList dock below). It replaces the old inline black gradient strip and the per-chip
+  `.aura-hero-chip` frost (gone). The row: kind tags first (`.aura-hero-tag`, no backdrop of their own:
+  `.is-anime` pink, `.is-theaters` amber with the ticket glyph), then facts (`.aura-hero-fact`: a mono
+  caps key BESIDE a larger sans value, `.is-alert` for "N episodes behind"). The tint is 0.70 so the text
+  holds over a white frame (values about 6.3:1, keys at white 0.74 about 4.9:1; raise the tint, never
+  lower the text). A film's countdowns share ONE `.is-sub` plate below (one backdrop pass, not one per
+  countdown; items `.aura-hero-meta-item`). Hairlines sit only BETWEEN items: each is the following
+  fact's or countdown's own absolutely positioned `::before` in the 12 px gap, never a flex item, and the
+  item that starts a wrapped line (`data-line-start`, set after layout by `markHeroLineStarts` on the
+  row) draws none, so no line begins or ends with a tick. Year ranges go through `dashSafe` (an addon's
+  en / em dash shown as a hyphen).
+- ANILIST HERO DOCK (`.aura-al-dock`, glass-anilist.css, `AnilistHeroDock` in AnilistDetailBlock.tsx):
+  the user's AniList entry for the selected season. Since 2026-12-04 (the user: move it under the meta
+  strip, above the ratings, "connected to the meta strip's capsule") it is the hero meta plate's SECOND
+  TIER, not an action-row capsule: no glass of its own (it shares the plate's one backdrop pass; the old
+  `.aura-float-glass.aura-glass-control` capsule was a pass of its own, so an anime hero went from two
+  passes to one), `align-self: stretch` with its own 1 px white 0.10 top border as the full-bleed hairline
+  between the tiers (0.30 in High Contrast), segments centred. When AniList is not connected the dock
+  returns null, so there is no tier and no hairline; the action row no longer counts it. Transparent
+  segments inside (status, EP, score, the AniList link), never glass on glass; 9 px segment
+  padding so the hairline between segments matches the 8 px gaps inside them. The link segment's
+  "opens in the browser" mark (`.aura-al-ext`, 7 px) is ABSOLUTE in the link segment's 10 px right
+  padding, vertically centred (where the 30 px pill's edge is straight, so it stays inside the hover
+  wash, 1 px clear of the last item and of the -2 px focus outline): as a
+  hidden flex item it reserved about 16 px after the status chip, which with the old 12 px paddings was
+  the wide gap before SCORE the user flagged. Keys at white 0.76 on the plate's 0.70 tint (about 5.1:1
+  over white). It shows a skeleton only while the meta probe can still answer: once it ends with no
+  detail (`metaProbeGaveUp`), DetailView does not mount it. Once the tier has drawn for a title it
+  keeps its height: a skeleton that resolves to the store's "off" (AniList could not be read) draws a
+  static "Unavailable" segment (`data-state="unavailable"`), never null, so the hero and the HUD below
+  do not jump up under the pointer. The ScorePicker portals to the body,
+  anchored to the score button.
+  SEGMENT HOVER (2026-12-04; the user: "something about the round hovers being so close to the straight
+  vertical lines looks off"): the rail's rule, one droplet and no hairline beside it. A hovered, focused
+  or open (`aria-expanded`) segment is a capsule (white 0.07 wash, 0.10 open, plus a 1 px white 0.06 /
+  0.08 inner ring so it reads as a shape), and the `.aura-al-dock-sep` hairline on EITHER side of it fades
+  out (150 ms; `:has(+ ...)` for the one before, `+` for the one after); each hairline keeps 3 px of air
+  both sides at rest. The same on every interactive segment (link + status chip, the season tag, SCORE)
+  in both rows; nothing material-specific, so Matte and Clear match; the focus outline stays over the
+  capsule.
+  FAVOURITE IN THE SCORE MENU (2026-12-04; the user: move the heart into the score menu). The dock has no
+  heart segment any more: the ScorePicker's AniList mode carries a "Favourite" row (`FavouriteRow` in
+  ScorePicker.tsx: a `role="switch"` button with the heart glyph, the state text and a decorative
+  `ToggleSwitch` sm), with the same optimistic toggle and rollback as the old segment (`onHeart`) and the
+  same block reasons. Keyboard: it is in the picker's Tab order after the score chips. A favourited entry
+  shows a small filled heart badge (`.aura-al-fav-badge`) beside the score, and the score button's
+  aria-label says "in your favourites".
+  FAVOURITE READ LAG (2026-12-04; the user: the switch "gets auto-set back to false after a few
+  seconds"). AniList serves `Media.isFavourite` (and the Viewer favourites list) from a cache that lags a
+  `ToggleFavourite` by 15 s or more, so the old re-read after the toggle reported the OLD state and the
+  switch flipped back, and a second click inside the lag read the old state again and toggled the WRONG
+  way. Rule: a favourite outcome never comes from a read right after a toggle. Rust (`anilist_list.rs`)
+  takes it from the mutation's own payload (aliased pages of the user's favourites, `payload_membership`).
+  Only a payload showing the state ASKED FOR confirms it: that result is kept per (grant, title) for
+  2 min (`fav_recent`, `FavMark::Known`, capped at 64), decides the next toggle's direction before any
+  read for its first 90 s (`FAV_DIRECTION_TTL`; past it a read that disagrees wins and drops the mark,
+  since the title was changed on another device and toggling from the mark would undo the user's ask),
+  and holds the snapshot's favourites and the Media read's `isFavourite`, so no surface (score
+  menu, dock badge, hover card) flips back from a stale read. Anything else that may have landed (the
+  payload shows the other state or nothing conclusive, a timeout, a lost body, a 5xx, a 200 with
+  `errors[]`) is `FavMark::Unknown` for 2 min: it NEVER picks a direction, no toggle of that title is
+  sent meanwhile (Err("unconfirmed"), its own toast pointing at AniList), and the state Aura reported
+  (if any) holds the reads. The frontend never claims a change "made elsewhere", drops a click queued
+  behind an unconfirmed write, and never retries a toggle. Spec: "Favourite read lag".
+  ONE GRID FOR BOTH ROWS (`.aura-al-tier`, DetailView wraps the AniList dock and the Simkl row in it). The
+  tier is a grid `minmax(0, 1fr) repeat(6, auto) minmax(0, 1fr)` (gutter | mark | status | EP | tag |
+  sep | score | gutter) and each row is a `subgrid` spanning it, so the logo, status, EP, tag and SCORE
+  columns line up across AniList and Simkl in both materials; the link segment is itself a subgrid over
+  columns 2 to 5 (mark + status), so its hover capsule still wraps both. A row places its cells by column
+  class (`.aura-al-c-mark`, `-status`, `-ep`, `-tag`, `-score`); a missing cell leaves its column empty
+  and `auto` collapses it to 0, so a lone row centres as before. `.aura-al-tier:empty` is `display:
+  none` (no hairline when neither row draws). NOT yet verified in the running app (subgrid inside a
+  button and a link): check both materials and both one-row and two-row cases before changing it.
+  SPLIT SEASONS (2026-12-04). A season Fribb splits into parts (Slime S2: Part 1 and Part 2, each its own
+  AniList entry) still AUTO-ADAPTS: the part follows the episode in focus (`partIndexFor`, offsets from
+  Rust). The tag reads "S2 · Part 2" and is a quick switch (`SeasonTag`: a button that toggles between
+  2 parts, or toggles the picker on its part switch for more, with `aria-expanded`, exempt from the
+  picker's outside click and given focus back on close through ScorePicker's `returnFocusRef`);
+  `data-manual` lights its label in `--ln-accent-mark-text` while a manual pick holds, plus the
+  accent-mark ring in Matte only (Clear never draws a selection ring). The picker shows a "Part"
+  control above the score (a `SegmentedControl` for 2 parts, an in-panel listbox of `.aura-glass-row`
+  options for more, never a native select; the selected option takes the glass row's own selected
+  colour, never the raw accent) with "Follows your progress" or "You are on Part N" plus "Back to Part
+  N". A pick re-targets BOTH rows (the AniList entry by the part's exact AniList id, the Simkl row
+  through the part's first episode, offset + 1). The pick is held in memory only (`useSeasonPart`,
+  AnilistDetailBlock.tsx: 50 entries, LRU, keyed title + season), cleared when the season changes,
+  when the user picks the auto part, or when progress reaches the picked part (it then follows
+  progress again). While a re-targeted read is pending the picker's score section is `inert`
+  (`.aura-score-busy`) and writes are blocked, so a rating never lands on the previous part's entry:
+  the AniList store flags its held answer `pending` across a re-key (this covers a part whose Fribb row
+  has only a MAL id), and the id comparison against the shown part covers the rest. A score is never
+  copied to Simkl for a split season (Simkl keeps a row per part and the IMDb id names Part 1's), nor
+  for an IMDb-rooted season before either row has said whether it is split (`partsKnown`).
+- SIMKL HERO ROW (2026-12-04, `SimklHeroRow` in AnilistDetailBlock.tsx, data `src/simklStore.ts`): the
+  plate's THIRD tier (under the AniList dock, or the second when the title is not anime or AniList is
+  not connected), for ANY title Simkl can match by exact id (movies and shows too). Same markup family:
+  `.aura-al-dock[data-service="simkl"]` with its own hairline, the Simkl mark (logo.dev `simkl.com`,
+  14 px box, text fallback), the shared status chip (Simkl's watching / plantowatch / completed / hold /
+  dropped mapped to the AniList chip colours: CURRENT / PLANNING / COMPLETED / PAUSED / DROPPED), EP
+  `watched/total` when Simkl reports a count, and SCORE `N/10` opening the ScorePicker in its Simkl-only
+  mode (chips 1 to 10, Clear removes the rating only). No heart (Simkl has no favourites). States:
+  disconnected or a guest scope: null (no tier, no hairline); loading: the skeleton; a read failure:
+  "Unavailable"; no row on any of the user's Simkl lists: "Not on list" and NO score (Simkl's
+  `/sync/ratings` auto-files an unlisted title: completed for a released movie, watching for a series),
+  so a rating is only ever written to a row already on a list, by that row's own Simkl id and kind
+  (it never moves a listed row).
+  FOLLOWS THE SEASON (2026-12-04; the user: it did not). Root cause: Simkl keeps ONE anime row per cour
+  and the IMDb id usually sits on the first cour only, so a match on the series `tt` found the same row
+  (or none) for every season. Now the read sends the selected season and episode (`SimklSeasonScope`),
+  and Rust (`scrobble_simkl.rs` `season_scope`, through `anilist_list.rs` `season_cour_ids` and the Fribb
+  map) matches an anime season by its cour's EXACT AniList / MAL ids: the frontend's exact AniList id
+  (AIOMetadata's, or the picked part's) wins; a show Fribb maps as one entry keeps the title-row match;
+  a season Fribb cannot place is "Not matched" (`unresolved`), never the S1 row. Never a title search.
+  While the Fribb map is not loaded at all (`entry_count() == 0`), a season past the first with no
+  exact id answers `notReady` (never the IMDb id's row): the row shows its skeleton, the answer is
+  never cached as fresh, and a retry tick re-reads it (15 s, 60 s after 2 min) only while a row shows
+  it. The read is cached by season and COUR (`SimklSeasonScope.cour`, the shown part's offset once the
+  season is known split), never by episode, so watching an episode or learning a season is unsplit
+  costs no second read; a first read that reports parts is also filed under its episode's cour key.
+  The row holds its last answer while a re-keyed read loads (`pending`), so it does not flash a
+  skeleton on a season switch. NON-ANIME shows keep the show's status and score (Simkl has one row per
+  show) and show the SELECTED season's progress: EP = that season's watched / total and an `S{n}` tag
+  (while those counts load, a fixed-width EP placeholder holds the column so the row does not widen),
+  from `simkl_list { kind: "seasons" }` (POST `/sync/watched?extended=counters` for that one item, the
+  cheapest documented per-season source; `/sync/all-items` has whole-show counts only and its
+  `extended=full` episode arrays are far heavier), cached in Rust per account and Simkl id while the
+  activities stamp is unchanged (24 entries) and in `simklStore.ts` (20 entries, 3 min).
+  With neither service connected the plate is the facts row alone. The notice cluster (StreamMetaBadges, portalled) sits
   in the GUTTER between the two panels, 38 px left of the aside (the left section's 48 px right padding
   plus the aside's 12 px): at 48 px it sat on the info panel's rounded corner and rim.
+- LIBRARY / QUEUE TOGGLES AND THE ACTION ROW (`styles/swap-label.css`, 2026-12-04). Selected ("In
+  Library" / "In Queue", `.aura-swap-host`) the button is COMPACT at rest (the resting label's width)
+  and GROWS into "Remove from Library" / "Remove from Queue" on hover and on `:focus-visible`, then
+  shrinks back: the two labels are one flex item (`.aura-swap-labels`, so the collapsed one adds no
+  phantom gap-2), A `width: auto` to 0 and B 0 to `auto` over 260 ms through `interpolate-size:
+  allow-keywords`, the text cross-faded (the incoming one 70 ms late), the check / X icon turned. The
+  host keeps `.aura-glass-morph-w` so a Clear lens stays bound (sliced filter) while it grows; its own
+  width is `auto` and never transitions. Rose remove cues (wash via the registered
+  `--aura-remove-a`, label, Matte hairline) on hover AND keyboard focus, never on a mouse click.
+  HELD AFTER A PRESS: a pointer press, or a keyboard press on a hovered button, sets `data-swap-hold`
+  (cleared when a mouse or pen leaves, never a
+  touch pointer, whose leave fires before its click; or on blur), every press sets the row's other
+  toggles to `data-swap-hold="row"` (cleared on their first real pointermove or leave; a keyboard
+  focus that opens a selected toggle's swap, and the blur that closes it, set it too, since that grow
+  re-centres the row the same way: DetailView `releaseSwapFocus` / `releaseSwapHolds`; so does a mouse
+  or pen leaving a selected toggle that hover had opened, whose shrink slides a neighbour under the
+  still pointer: `releaseSwapHover`), every click
+  after the first of a multi-click (`detail >= 2`) on the row is dropped (DetailView `isMultiClick`;
+  never a time window, which swallowed a deliberate click or tap on a neighbour), and every press sets `data-swap-focus-hold` (cleared
+  on blur or a fresh focus) on the button (DetailView `holdSwapLabel`), and the hover / focus halves
+  of every swap and rose selector (swap-label.css and glass-misc.css's selected `:hover` rules) are
+  gated on them inside `:where()` (specificity unchanged, so the faded wash still wins). Without it an
+  add left the hovered or keyboard-focused button already in the rose "Remove from ..." state, "In
+  Library" / "In Queue" never showed and a second Enter removed the title; a tapped button stayed rose
+  under Chromium's sticky touch `:hover`; and a mouse-focused button matched `:focus-visible` on any
+  later key press (measured, headless Chromium: a press of "a" after a click) and grew into the remove
+  label with the pointer elsewhere. Not selected ("Add to ...") is unchanged. Reduced motion: an instant swap. A first audit fix stacked the
+  labels in one grid cell so the button ALWAYS took the wide label's width (two ~190 px pills with the
+  short label lost in the middle); the user rejected it: never reserve the wide width at rest.
+  THE ROW IS ONE CENTRED LINE THAT NEVER WRAPS (`flex items-center justify-center gap-3`, no
+  `flex-wrap`, exactly v2.4.1's row), at every window width and in every state. In such a line a grow
+  moves the hovered button's two edges OUTWARD by half the grow each, so it stays under the pointer
+  while its neighbours slide aside. NEVER add `flex-wrap`: an audit after v2.4.1 (never released) did,
+  and a grow past the wrap point pushed Watch Trailer to a new line and re-centred the first one,
+  moving the hovered button out from under a still pointer, so Chromium's hover re-test un-hovered it
+  and the grow and shrink looped (harness, a 426 px column, pointer 2 px inside In Library's left
+  edge: over one second its left edge kept jumping between about 22 and 90 px and the hover flipped
+  on and off about ten times). Its first fix (a 560 px container query stacking Watch Trailer under
+  the pair) was also rejected: it moved Watch Trailer to a second line AT REST below about a 1130 px
+  window, the "Add to ..." state included, and took about 44 px from the height-capped HUD. Overflow
+  instead: the identity stack centres an overflowing line on both sides, into the section's 48 px
+  side padding (`overflow-hidden` clips at the padding box). At the 900 px minimum window (column
+  about 426 px, measured in the app's font): "Add to" at rest 437 px (5 px a side, as in v2.4.1), one
+  grow 446 px (10 px a side), and only the rare worst case (both Remove labels open, one hovered and
+  the other keyboard-focused, 178 + 176, plus "Setting up... 100%" 160 + 24 of gaps = 538 px, 56 px a
+  side) clips about 8 px of the two outer buttons while it lasts. Harness (scratchpad `swap/h.html`):
+  rest 110 / 108 px, grow to 178 / 176 over about 250 ms.
 - ArcGrid's grouping switcher is `.aura-glass-flat.aura-filter-chip` buttons with `aria-pressed` (a
   wrapping group cannot be a SegmentedControl).
 - The in-player Episodes drawer (EpisodePanel) keeps `.aura-glass-item` rows so the player's

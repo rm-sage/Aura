@@ -132,6 +132,14 @@ export function setManualWatchedScope(scope: string | null): void {
   window.dispatchEvent(new CustomEvent(CHANGE_EVENT));
 }
 
+/** The scope reads and writes go to right now (`user-<auth prefix>` or
+ *  "guest"). App moves it at once on an account switch, before the
+ *  scrobbleConn snapshot catches up, so a writer that captured an account
+ *  earlier checks this before it writes. */
+export function getManualWatchedScope(): string {
+  return _activeScope;
+}
+
 /** Re-read the localStorage-backed map for the current scope into the
  *  in-memory mirror. Called by the cloud sync layer (sync.ts) after it
  *  writes a merged blob: without this, `_activeMap` stays at its pre-

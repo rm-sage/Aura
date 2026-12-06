@@ -1369,8 +1369,9 @@ pub async fn submit_skip_time<R: Runtime>(
 // AniList GraphQL → MAL id resolver. yuna.moe's relations API doesn't
 // always have recent anime (Frieren cour 2 fell through that gap),
 // but AniList itself stores the corresponding MAL id on every Media
-// record as `idMal`. Public read; no auth required. One small query
-// per call — only used by the AniSkipMenu's last-resort chain.
+// record as `idMal`. Public read; no auth required. One small query,
+// cached and paced (see `resolve_anilist_to_mal`): used by the AniSkip
+// chain, the split-season cour resolver and the AniSkipMenu.
 // ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
@@ -1486,6 +1487,37 @@ pub async fn resolve_mal_for_aniskip(
         }
     }
 
+    // A season Fribb splits into several entries (Slime Season 2 Part 1 /
+    // Part 2) has no single MAL id: the cour is the EPISODE's
+    // (`resolve_skip_cour`). Steps 3 to 5 would each name the first cour
+    // (the strict pick takes season 1's first row, the title search the
+    // series), so none of them runs for it.
+    //
+    // Whether a season is split is known only once the id map is loaded. An
+    // IMDb-keyed show asked before that (the startup parse, a first launch
+    // still fetching, or no snapshot and a failed fetch) waits a bounded time
+    // for it, and with no map still answers None: step 5 would title-search
+    // a split season 1 (Spy x Family) to Part 1's MAL id, and an AuraSkip
+    // submit or vote under it lands on the wrong public AniSkip entry.
+    let imdb_keyed = series_imdb.as_deref().is_some_and(|s| s.starts_with("tt"))
+        || target_id.starts_with("tt");
+    if imdb_keyed && !crate::anime_id_map::wait_until_loaded(SKIP_MAP_WAIT).await {
+        crate::devlog!(
+            warn, "aniskip",
+            "step 3-5: the anime id map is not loaded, so a split season cannot be told apart; no season answer",
+        );
+        return None;
+    }
+    if let Some(imdb) = series_imdb.as_deref() {
+        if crate::anime_id_map::is_split_season(imdb, season) {
+            crate::devlog!(
+                info, "aniskip",
+                "step 3-5: {imdb}/{season:?} is split into several cours; the episode decides (no season answer)",
+            );
+            return None;
+        }
+    }
+
     // Step 3 + 4 — Fribb fallback via the cour-aware anime_id_map.
     if let Some(imdb) = series_imdb.as_deref() {
         // The STRICT season lookups: a lone Fribb row is accepted for a later
@@ -1531,29 +1563,152 @@ pub async fn resolve_mal_for_aniskip(
     None
 }
 
+/// How long an IMDb-keyed skip resolve waits for the anime id map while it is
+/// loading (the startup parse takes about a second; a first launch fetches
+/// it). Past this, or once the warm-up has given up, the answer is "no cour".
+const SKIP_MAP_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The skip cour of one episode of an IMDb-keyed season that Fribb splits
+/// into several entries. `split` false = not split (the caller's own cascade
+/// applies, unchanged). `split` true with no `mal_id` = no answer, and the
+/// caller must not fall back to a season-level id. An episode asked while
+/// the id map is not loaded gets that "no answer" too: nothing tells a split
+/// season from an unsplit one then.
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+pub struct SkipCourAnswer {
+    pub split: bool,
+    pub mal_id: Option<u64>,
+    /// The episode LOCAL to that cour (AniSkip, its submit, the theme match).
+    pub episode: Option<u32>,
+}
+
+/// Resolve [`SkipCourAnswer`]: Fribb's exact rows only (`anime_id_map::
+/// skip_cour`), the cour's AniList id mapped through AniList's `idMal` when
+/// its row has no MAL id (step 4's rule). Never a title search.
+pub async fn resolve_skip_cour(imdb_id: &str, season: Option<u32>, episode: Option<u32>) -> SkipCourAnswer {
+    use crate::anime_id_map::SkipCour;
+    let mut cour = crate::anime_id_map::skip_cour(imdb_id, season, episode);
+    if cour == SkipCour::NotReady {
+        // Wait (bounded, no poll) for the map rather than answer "not split":
+        // the caller's season-level cascade would then name a split season's
+        // first cour (the series MAL, the title search).
+        crate::anime_id_map::wait_until_loaded(SKIP_MAP_WAIT).await;
+        cour = crate::anime_id_map::skip_cour(imdb_id, season, episode);
+    }
+    let answer = match cour {
+        SkipCour::NotSplit => SkipCourAnswer::default(),
+        SkipCour::NotReady => {
+            crate::devlog!(
+                warn, "aniskip",
+                "{imdb_id}/{season:?}: the anime id map is not loaded, so a split season cannot be \
+                 told apart; no cour (no season-level id may stand in)",
+            );
+            SkipCourAnswer { split: true, ..Default::default() }
+        }
+        SkipCour::Unresolved => SkipCourAnswer { split: true, ..Default::default() },
+        SkipCour::Cour { mal_id, anilist_id, local } => {
+            let mal = match (mal_id, anilist_id) {
+                (Some(m), _) => Some(m),
+                (None, Some(a)) => resolve_anilist_to_mal(a).await,
+                (None, None) => None,
+            };
+            SkipCourAnswer { split: true, mal_id: mal, episode: mal.map(|_| local) }
+        }
+    };
+    if answer.split {
+        crate::devlog!(
+            info, "aniskip",
+            "split season {imdb_id}/{season:?} episode {episode:?} -> mal={:?} local episode {:?}",
+            answer.mal_id, answer.episode,
+        );
+    }
+    answer
+}
+
+// AniList id -> MAL id answers. The same id is asked by the live skip chain,
+// the Next-Up prefetch, the next-episode pre-scan and every AniSkip menu open,
+// so answers are kept: a MAL id for 24 h, a miss (no idMal, an HTTP or network
+// error, a pacer refusal) for 10 min. Capped; the oldest quarter goes on
+// overflow (the `MAL_RESOLVE_CACHE` pattern).
+const ANILIST_IDMAL_CACHE_CAP: usize = 256;
+const ANILIST_IDMAL_HIT_TTL: Duration = Duration::from_secs(24 * 3600);
+const ANILIST_IDMAL_MISS_TTL: Duration = Duration::from_secs(10 * 60);
+
+static ANILIST_IDMAL_CACHE: OnceLock<Mutex<HashMap<u64, (Option<u64>, Instant)>>> = OnceLock::new();
+
+fn anilist_idmal_cache() -> &'static Mutex<HashMap<u64, (Option<u64>, Instant)>> {
+    ANILIST_IDMAL_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The cached answer for `anilist_id` while it is fresh: `Some(answer)`.
+fn anilist_idmal_cached(anilist_id: u64) -> Option<Option<u64>> {
+    let mut lock = anilist_idmal_cache().lock().ok()?;
+    let (answer, at) = *lock.get(&anilist_id)?;
+    let ttl = if answer.is_some() { ANILIST_IDMAL_HIT_TTL } else { ANILIST_IDMAL_MISS_TTL };
+    if at.elapsed() < ttl {
+        Some(answer)
+    } else {
+        lock.remove(&anilist_id);
+        None
+    }
+}
+
+fn anilist_idmal_insert(anilist_id: u64, answer: Option<u64>) {
+    let Ok(mut lock) = anilist_idmal_cache().lock() else { return };
+    if lock.len() >= ANILIST_IDMAL_CACHE_CAP && !lock.contains_key(&anilist_id) {
+        let mut ages: Vec<(u64, Instant)> = lock.iter().map(|(k, (_, at))| (*k, *at)).collect();
+        ages.sort_by_key(|(_, at)| *at);
+        for (k, _) in ages.into_iter().take(ANILIST_IDMAL_CACHE_CAP / 4) {
+            lock.remove(&k);
+        }
+    }
+    lock.insert(anilist_id, (answer, Instant::now()));
+}
+
+/// Serialises the network half of `resolve_anilist_to_mal`, so concurrent asks
+/// for one id (the live chain and the pre-scan) share ONE request: the second
+/// finds the first's answer in the cache. Costs nothing extra, since every
+/// AniList request in the process already goes out one at a time through the
+/// shared pacer.
+fn anilist_idmal_flight() -> &'static tokio::sync::Mutex<()> {
+    static FLIGHT: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    FLIGHT.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 #[tauri::command]
 pub async fn resolve_anilist_to_mal(anilist_id: u64) -> Option<u64> {
+    if let Some(answer) = anilist_idmal_cached(anilist_id) {
+        return answer;
+    }
+    let _flight = anilist_idmal_flight().lock().await;
+    if let Some(answer) = anilist_idmal_cached(anilist_id) {
+        return answer;
+    }
+    let answer = fetch_anilist_id_mal(anilist_id).await;
+    anilist_idmal_insert(anilist_id, answer);
+    answer
+}
+
+async fn fetch_anilist_id_mal(anilist_id: u64) -> Option<u64> {
     let query = "query ($id: Int) { Media(id: $id, type: ANIME) { idMal } }";
     let body = serde_json::json!({
         "query": query,
         "variables": { "id": anilist_id },
     });
-    let cli = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .https_only(true)
-        .user_agent(concat!("Aura/", env!("CARGO_PKG_VERSION"), " anilist-idmal"))
-        .build()
-        .ok()?;
-    let resp = match cli
-        .post("https://graphql.anilist.co")
-        .header("Content-Type", "application/json")
-        .json(&body)
-        .send()
-        .await
-    {
+    // The shared AniList client and pacer (scrobble_anilist.rs), so this read
+    // spends the per-IP budget in line with list writes and scrobbles.
+    let resp = match crate::scrobble_anilist::post_public_paced(&body).await {
         Ok(r) => r,
-        Err(e) => {
-            crate::devlog!(warn, "aniskip", "anilist idMal request failed for {anilist_id}: {e}");
+        Err(Some(e)) => {
+            crate::devlog!(
+                warn, "aniskip",
+                "anilist idMal request failed for {anilist_id}: {}",
+                crate::stremio::reqwest_err_for_log(&e),
+            );
+            return None;
+        }
+        Err(None) => {
+            crate::devlog!(warn, "aniskip", "anilist idMal for {anilist_id}: AniList rate limit, not sent");
             return None;
         }
     };
@@ -1567,16 +1722,52 @@ pub async fn resolve_anilist_to_mal(anilist_id: u64) -> Option<u64> {
     let parsed: AnilistIdMalResponse = match resp.json().await {
         Ok(v) => v,
         Err(e) => {
-            crate::devlog!(warn, "aniskip", "anilist idMal parse error: {e}");
+            crate::devlog!(
+                warn, "aniskip",
+                "anilist idMal parse error for {anilist_id}: {}",
+                crate::stremio::reqwest_err_for_log(&e),
+            );
             return None;
         }
     };
     let id_mal = parsed.data.and_then(|d| d.media).and_then(|m| m.id_mal);
     crate::devlog!(
         info, "aniskip",
-        "resolve_anilist_to_mal({anilist_id}) → {id_mal:?}",
+        "resolve_anilist_to_mal({anilist_id}) -> {id_mal:?}",
     );
     id_mal
+}
+
+#[cfg(test)]
+mod anilist_idmal_cache_tests {
+    use super::*;
+
+    #[test]
+    fn hits_last_a_day_and_misses_ten_minutes() {
+        // Ids far outside AniList's range so no other test shares them.
+        anilist_idmal_insert(4_000_000_001, Some(39551));
+        anilist_idmal_insert(4_000_000_002, None);
+        assert_eq!(anilist_idmal_cached(4_000_000_001), Some(Some(39551)));
+        assert_eq!(anilist_idmal_cached(4_000_000_002), Some(None));
+
+        let old = Instant::now().checked_sub(Duration::from_secs(11 * 60)).unwrap();
+        {
+            let mut lock = anilist_idmal_cache().lock().unwrap();
+            lock.insert(4_000_000_003, (None, old));
+            lock.insert(4_000_000_004, (Some(41487), old));
+        }
+        // An 11-minute-old miss is stale and asked again; a hit is not.
+        assert_eq!(anilist_idmal_cached(4_000_000_003), None);
+        assert_eq!(anilist_idmal_cached(4_000_000_004), Some(Some(41487)));
+    }
+
+    #[test]
+    fn the_cache_stays_capped() {
+        for i in 0..(ANILIST_IDMAL_CACHE_CAP as u64 + 50) {
+            anilist_idmal_insert(4_100_000_000 + i, Some(i));
+        }
+        assert!(anilist_idmal_cache().lock().unwrap().len() <= ANILIST_IDMAL_CACHE_CAP);
+    }
 }
 
 // ---------------------------------------------------------------------------

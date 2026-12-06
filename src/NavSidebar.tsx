@@ -321,10 +321,14 @@ function NavList({ active, onNavigate, handoff }: {
 // NavPill: the active-row indicator (`.aura-rail-pill`, the nested inner glass
 // pill: a faint raised face with no backdrop pass, rim-lit by the cursor-light
 // system through data-glass-light="rim"). Moved by liquidGlass.animateSpan,
-// which writes translate + height inline: in Frosted a single write that the
-// CSS transition animates (with the spatial overshoot), in Liquid two springs
-// (leading edge fast, trailing edge slow) so the pill stretches toward the new
-// row and settles. A re-layout (a breakpoint changing the row heights) snaps.
+// which writes translate + height inline: in Frosted the CSS transition's
+// curve (with its spatial overshoot), the plain transition for a move that
+// stays inside the list and followed by a script for one whose overshoot
+// would reach its first or last row, in Liquid two
+// springs (leading edge fast, trailing edge slow) so the pill stretches toward
+// the new row and settles. In both the overshoot never carries the pill past
+// the first or last row: it squashes against them (animateSpan `bounds`). A
+// re-layout (a breakpoint changing the row heights) snaps.
 //
 // Two twin pills, shown by `.is-on` (opacity + visibility). A pointer click on
 // the row under the Liquid hover droplet HANDS OFF instead of flying: the
@@ -363,6 +367,16 @@ function NavPill({ listRef, activeId, handoff }: {
       return;
     }
     const span = { a: row.offsetTop, b: row.offsetTop + row.offsetHeight };
+    // The walls of a slide: the first row's top and the last row's bottom. The
+    // pill's overshoot (Matte's curve about 9.8% of the distance, 48 px from
+    // Settings to Home; Clear's leading spring 2% at 240 Hz) squashes the pill
+    // against them instead of carrying it past the list, where the nav
+    // scroller cut it flat and (at the bottom) grew its scrollable overflow:
+    // a scrollbar flashed, and the scrollbar's own width change re-laid the
+    // list out, which snapped the pill mid-slide.
+    const rows = list.querySelectorAll<HTMLElement>("[data-nav-id]");
+    const first = rows[0], last = rows[rows.length - 1];
+    const bounds = { min: first.offsetTop, max: last.offsetTop + last.offsetHeight };
     const moved = placed.current !== null && placed.current !== activeId;
     // A window short enough that the nav section scrolls: keep the active
     // row in view (a route change from a shortcut, or a resize).
@@ -382,7 +396,7 @@ function NavPill({ listRef, activeId, handoff }: {
       cur.current = 1 - cur.current;
     } else {
       // First placement and a re-layout snap; a route change slides.
-      animateSpan(live, "y", span, { snap: !moved });
+      animateSpan(live, "y", span, { snap: !moved, bounds });
       live.classList.add("is-on");
     }
     placed.current = activeId;
@@ -636,8 +650,9 @@ const n3 = (v: number) => +v.toFixed(3);
 // Settings <-> Notifications never slid while History <-> Addons did.
 //
 // Positioned in the rail's padding box (inside `.aura-rail-hlclip`, the
-// rail's first child, under the pill and the rows, which clips a slide's
-// overshoot to the rail's rounded box): `translate` + `height` through animateSpan, `left` +
+// rail's first child, under the pill and the rows, which clips it to the
+// rail's rounded box; a slide's overshoot squashes against that box's top and
+// bottom, animateSpan `bounds`): `translate` + `height` through animateSpan, `left` +
 // `width` inline from the row's rect (a nav row is narrower while the nav
 // shows a scrollbar). A nav row is CLAMPED to the nav scroller's box, so the
 // droplet never paints past the scroller's clip on a short window, and it
@@ -698,7 +713,10 @@ function useRailDroplet(
       if (left !== lastLeft) { hl.style.left = left; lastLeft = left; }
       if (width !== lastWidth) { hl.style.width = width; lastWidth = width; }
       const a = top - box.top - rail.clientTop;
-      animateSpan(hl, "y", { a, b: a + (bottom - top) }, { snap, spring: "hover" });
+      // A long slide's overshoot squashes against the rail's padding box (the
+      // clip's edge) instead of being cut flat by it.
+      animateSpan(hl, "y", { a, b: a + (bottom - top) },
+        { snap, spring: "hover", bounds: { min: 0, max: rail.clientHeight } });
       return true;
     };
     const hide = () => {

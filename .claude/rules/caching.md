@@ -134,7 +134,9 @@ Bound every cache (see "Performance and memory" in the root CLAUDE.md).
   `type`; one with an address stays a stream.
 - **sessionRoute.ts** (`sessionStorage`): active nav tab + open detail target so Ctrl+R/F5 restores
   the page you were on; cleared on app close (cold start opens Home).
-- **Notifications** (`aura:notifications:v1`): ring buffer capped at 200 entries.
+- **Notifications** (`aura:notifications:v1`): ring buffer capped at 200 entries. Device-local entries
+  (update notices, the HDR offer, the material and audio order notices, DevConsole `notifysend` tests
+  under `devtest:`) never leave the device: `isDeviceLocalNotification` in sync.ts.
 - **Watch history** (`history_store.rs` + `src/historyStore.ts`): user data, NOT a cache, and
   deliberately UNCAPPED. One gzip file per scope, `app_data_dir()/history/<scope>.history.gz`:
   a versioned compact form (every string interned once, field names and kinds stored once per
@@ -166,8 +168,8 @@ Bound every cache (see "Performance and memory" in the root CLAUDE.md).
   its time in `<scope>.history.setaside` (guests too, up to 3), and backup.rs `prune_dir` keeps the
   newest auto snapshot older than each time, so snapshots of a near-empty history cannot roll out
   the last good one. A history Clear PUBLISHES the empty list and takes a snapshot first
-  (`clearHistoryChecked`, which aborts without one); the Storage clears of manual-state, skip-marks
-  and notifications stay local.
+  (`clearHistoryChecked`, which aborts without one); Settings > Storage no longer clears history, manual-state, skip-marks
+  or notifications (2026-12 trim).
   The frontend keeps the synchronous API over an array hydrated by `load` and sends only small
   mutations, all through ONE promise chain; while a load / carry-over / cloud merge is in flight
   later writes are logged and replayed onto its result (do not "simplify" that away: it is what
@@ -213,6 +215,27 @@ Bound every cache (see "Performance and memory" in the root CLAUDE.md).
   on so floats survive the Rust round trip exactly; the migration's read-back depends on it.
   `scrobbledStore.ts`'s mark cap follows the history size (floor 4500, ceiling 30k, orphans
   evicted first).
+- **AniList and Simkl lists**: the AniList list snapshot is frontend memory (`src/anilistStore.ts`,
+  ONE scope, 10 min, refetched after a write and dropped on an account change; an invalidation, from a
+  listSync pass or Rust's `anilist-list-changed` after a scrobble saved progress, debounced 3 s, also
+  expires the media reads, re-reading the ones on screen, because the Detail block shows the media
+  read's entry over the snapshot's); the per-title
+  resolve cache holds 600 entries for 1 h, and a resolve that failed because the Fribb map was not
+  loaded yet (`not_ready`) is never cached as a miss; neither is a failed yuna.moe lookup, which
+  Rust answers `notReady` too (and `"failed"` in planSync). Rust keeps a yuna.moe id cache (512 entries, answers only),
+  Aura's own favourite toggle results (`fav_recent` in `anilist_list.rs`: 64 entries, keyed by a grant hash
+  and the AniList id; a confirmed result lives 2 min and beats AniList's lagging favourite reads (the
+  next toggle's direction only for 90 s, then a disagreeing read wins and drops it), an
+  unconfirmed one lives 2 min and blocks any toggle of that title; spec "Favourite read lag")
+  and a Simkl list snapshot for at most 2 scopes, re-pulled only when `/sync/activities` moves.
+  `aura:list-sync:v1:<scope>` (`src/listSync.ts`, localStorage, device-local, capped at 3000 ids per service, oldest evicted,
+  plus at most 1000 deletion tombstones of 30 days) records which planning entries Aura CREATED, which is
+  what makes a Queue removal safe to mirror: a local clear or a backup restore resets it, so neither can
+  count as a removal. Only the two most recently used scopes keep a record (`aura:list-sync-scopes:v1`;
+  the scope is the auth key's prefix, which every Stremio sign-in rotates). Simkl ownership is bound to
+  the Simkl account (`sa`, an opaque `account_key` hash from Rust): a reply from another account wipes
+  the Simkl records (after a Simkl reconnect one call goes out even with nothing to send, to learn the
+  account), and Rust refuses removals sent under another account's records.
 - **EPG** (`src/iptv/epgStore.ts`): localStorage, ~4-week retention, parsed off-thread in a worker.
 - **Story arcs**: `aura:story-arcs:v8` (24 h TTL, cap 60) holds the joined arcs per series; the TTL is
   short deliberately because an ongoing show gains an episode weekly and a stale arc would be missing
@@ -237,9 +260,17 @@ Bound every cache (see "Performance and memory" in the root CLAUDE.md).
 - **Hero backdrop choice**: `aura:hero-backdrop:v1` (365 d TTL, cap 300) holds the backdrop URL the
   user picked for a title's detail hero (`heroBackdrop.ts`), validated on read, and forgets one whose
   image failed to load on two opens in a row (the count is stored with it). Device-local like
-  `aura:arc-mode:v1`: not cloud-synced, not in settings export/import. Settings > Storage clears it
-  through `clearPersistentCache` (every `PersistentCache` registers by storage key), because a bare `removeItem` under a live `PersistentCache` is written
+  `aura:arc-mode:v1`: not cloud-synced, not in settings export/import. Not in Settings > Storage since
+  the 2026-12 trim; any clear of a `PersistentCache` key goes through `clearPersistentCache` (every
+  `PersistentCache` registers by storage key), because a bare `removeItem` under a live `PersistentCache` is written
   back, cleared entries included, by the cache's next save.
+- **Settings > Storage** (`storage.rs` + `src/StorageReport.tsx`, trimmed 2026-12, user's call): only what
+  is big or worth clearing for stale data or testing. Disk: poster cache (`img-cache`, cap 256 MB, plus
+  WebView2's HTTP disk cache, cleared with `ClearBrowsingData` DISK_CACHE only, never cookies or
+  localStorage, and the image epoch bumped), the MPV log pair (the live one is emptied, mpv holds it
+  open), the skip detection cache, the downloaded tools. localStorage: title details, ratings, anime
+  extras, story arcs, AniSkip, scrobbled and refused-scrobble records. No user data (history, marks,
+  Queue, notifications) and no preference store: those clear from their own surfaces.
 - **Addon manifest fields**: `AddonEntry`'s capability fields (`resources`, `types`, `id_prefixes`,
   `stream_types`, `stream_id_prefixes`, `has_search`) are populated at install/sync time and REBUILT
   by a manifest refresh (`refresh_addon_manifest`: the Refresh button, or the silent refresh after

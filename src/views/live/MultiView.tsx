@@ -476,6 +476,9 @@ function ChannelPicker({
           from the centre. Multiview tiles are <video> elements inside the
           webview, so the backdrop pass has real pixels to blur here. */}
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Add channel"
         className="aura-float-glass aura-glass-pop-in relative w-[460px] max-w-[92vw] max-h-[70vh] flex flex-col rounded-2xl p-4"
         style={{ "--lg-origin": "50% 50%" } as React.CSSProperties}
         onClick={(e) => e.stopPropagation()}

@@ -238,7 +238,7 @@ interface Props {
 
 /** Window event the scanner listens for to force an immediate scan
  *  pass regardless of whether the release-signal store version has
- *  changed. Wired up by the DevConsole `notifytest` command so the
+ *  changed. Wired up by the DevConsole `releasescan` command so the
  *  user can validate the gate path end-to-end even when the cloud
  *  signal is byte-identical to its cached copy (the normal store
  *  bump path short-circuits in that case — by design — leaving the
@@ -252,7 +252,7 @@ export default function NotificationsScanner({ library }: Props) {
   const version = useReleaseSignalsVersion();
   // Bumps any time a `aura:notifications-force-scan` event fires.
   // The main scan effect re-runs on this counter (in addition to the
-  // store's `version`) so notifytest etc. always exercise the gate
+  // store's `version`) so releasescan etc. always exercise the gate
   // path, even when the underlying signal data didn't move.
   const [forceTick, setForceTick] = useState(0);
   useEffect(() => {
@@ -280,7 +280,7 @@ export default function NotificationsScanner({ library }: Props) {
   // refresh below).
   //
   // Heavy console.info instrumentation: every gate logs a short label.
-  // Run `notifytest <imdb_id>` in DevConsole and the trail tells you
+  // Run `releasescan <imdb_id>` in DevConsole and the trail tells you
   // exactly which gate swallowed the signal. The lines are intentionally
   // prefixed `[notif-scan]` so DevConsole's source filter picks them up
   // as a coherent set.

@@ -5607,8 +5607,18 @@ fn cast_members_from_objects(
 // "Continue Watching" (state.timeOffset > 0) and the calendar source set.
 // ---------------------------------------------------------------------------
 
+/// `include_removed` (default false) keeps the `removed: true` rows too.
+/// Stremio never deletes a library record: a removed title stays as a row
+/// with its state (timesWatched, the watched bitfield, video_id, ...), and a
+/// writer that re-adds it must echo that state back rather than send an
+/// empty one over it (the list import does). Every other reader wants only
+/// the live rows, so they leave it unset.
 #[tauri::command]
-pub async fn library_get(auth_key: String) -> Result<Vec<LibraryItem>, String> {
+pub async fn library_get(
+    auth_key: String,
+    include_removed: Option<bool>,
+) -> Result<Vec<LibraryItem>, String> {
+    let include_removed = include_removed.unwrap_or(false);
     let body = serde_json::json!({
         "authKey":    auth_key,
         "collection": "libraryItem",
@@ -5645,7 +5655,7 @@ pub async fn library_get(auth_key: String) -> Result<Vec<LibraryItem>, String> {
     Ok(items
         .iter()
         .filter_map(|v| serde_json::from_value::<LibraryItem>(v.clone()).ok())
-        .filter(|i| !i.removed)
+        .filter(|i| include_removed || !i.removed)
         .map(|mut i| {
             // Sanitize URLs & cap text on the way out so a malformed library
             // entry can't blow up the UI.

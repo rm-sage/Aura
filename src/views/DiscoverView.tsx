@@ -371,7 +371,7 @@ function DiscoverBody({ addons, onSelectMeta }: Props) {
               </p>
             </div>
           ) : (
-            <div ref={gridWrapperRef} style={{ position: "relative", height: win.totalHeight }}>
+            <div ref={gridWrapperRef} className="aura-window-spacer" style={{ position: "relative", height: win.totalHeight }}>
               <div
                 ref={gridRef}
                 className="grid gap-5 aura-poster-grid"
@@ -553,7 +553,7 @@ const DiscoverPosterCard = memo(function DiscoverPosterCard({
       // page). The `data-meta-card` attribute is used by the global
       // capture-phase contextmenu listener installed in main.tsx for
       // diagnostic logging; the dispatch is what actually opens the
-      // menu via App.tsx's card-context handler.
+      // menu via the card-context handler (src/app/useCardContextMenu.tsx).
       onContextMenu={(e) => {
         e.preventDefault();
         window.dispatchEvent(new CustomEvent("aura:card-context", {

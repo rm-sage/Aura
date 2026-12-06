@@ -2,6 +2,7 @@ import { defineConfig, loadEnv, type PluginOption } from "vite";
 import react from "@vitejs/plugin-react";
 import { sentryVitePlugin } from "@sentry/vite-plugin";
 import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 
@@ -23,8 +24,28 @@ const pkgVersion: string = (() => {
   }
 })();
 
+/** The dev server's build tag: a SemVer pre-release + build-metadata suffix
+ *  from `git describe` against the last release tag, e.g. "dev.3+282e962.dirty"
+ *  (3 commits past the tag, uncommitted changes on top). Shown after the
+ *  version in Settings > About and by the DevConsole `version` command, so two
+ *  dev rounds can be told apart. Display only: the updater and Sentry keep the
+ *  bare package.json version (a "-dev" tag would sort BELOW its own release
+ *  and make the updater offer it). Empty for every build (`vite build`). */
+function devBuildTag(): string {
+  try {
+    const d = execFileSync("git", ["describe", "--tags", "--long", "--dirty", "--match", "v*"], {
+      cwd: __dirname, encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"], timeout: 3000,
+    }).trim();
+    const m = /^v[^-]+-(\d+)-g([0-9a-f]+)(-dirty)?$/.exec(d);
+    if (m) return `dev.${m[1]}+${m[2]}${m[3] ? ".dirty" : ""}`;
+  } catch {
+    // No git, or no release tag reachable: the bare tag still marks it.
+  }
+  return "dev";
+}
+
 // https://vite.dev/config/
-export default defineConfig(async ({ mode }) => {
+export default defineConfig(async ({ mode, command }) => {
   // ── Sentry source map upload ────────────────────────────────────────────
   // The plugin runs only when (a) SENTRY_AUTH_TOKEN, SENTRY_ORG, and
   // SENTRY_PROJECT are all present, and (b) we're building (not serving
@@ -49,7 +70,92 @@ export default defineConfig(async ({ mode }) => {
   // https://de.sentry.io/. Default sentry.io is the US region.
   const sentryUrl       = env.SENTRY_URL ?? "https://sentry.io/";
 
-  const plugins: PluginOption[] = [react()];
+  // ── React Compiler trial (OFF by default) ───────────────────────────────
+  // `AURA_REACT_COMPILER=1` runs babel-plugin-react-compiler (1.x, React 19
+  // target) through plugin-react's Babel pass. `panicThreshold: "none"` means
+  // a function the compiler cannot handle is left exactly as written (a
+  // bail-out), never a broken build. A build prints one summary line
+  // (compiled / bailed / skipped, bail-outs grouped by category);
+  // `AURA_REACT_COMPILER_LOG=1` also lists every bail-out with file:line.
+  // Opt one component out with a `"use no memo";` directive at its top.
+  // A store hook that reads module-level state during render and re-renders
+  // only through a useSyncExternalStore VERSION number MUST opt out (or return
+  // the data itself from getSnapshot): the compiler compiles it without a
+  // bail-out, drops the unread version and caches the store read on the
+  // hook's arguments, so it silently goes stale (useAnilistMedia,
+  // useAnilistTitle, useMovieEarly and the Simkl hooks opt out for this).
+  const compilerOn = process.env.AURA_REACT_COMPILER === "1";
+  const compilerVerbose = process.env.AURA_REACT_COMPILER_LOG === "1";
+  const compilerStats = { compiled: 0, bailed: 0, skipped: 0, pipeline: 0 };
+  const compilerReasons = new Map<string, number>();
+  // One function can report several errors: count bailed FUNCTIONS by their
+  // location (bounded by the number of functions in src/).
+  const compilerBailedFns = new Set<string>();
+  const rel = (f: string | null) =>
+    (f ?? "?").replace(/\\/g, "/").replace(__dirname.replace(/\\/g, "/") + "/", "");
+  const compilerLogger = {
+    logEvent(filename: string | null, event: any) {
+      const line = event?.fnLoc?.start?.line ?? "?";
+      switch (event?.kind) {
+        case "CompileSuccess":
+          compilerStats.compiled++;
+          break;
+        case "CompileError": {
+          compilerStats.bailed++;
+          compilerBailedFns.add(`${rel(filename)}:${line}:${event?.fnLoc?.start?.column ?? "?"}`);
+          const d = event.detail;
+          const key = `${d?.category ?? "?"}: ${d?.reason ?? "?"}`;
+          compilerReasons.set(key, (compilerReasons.get(key) ?? 0) + 1);
+          if (compilerVerbose) {
+            const loc = d?.primaryLocation?.()?.start?.line ?? line;
+            console.log(`[react-compiler] bail ${rel(filename)}:${line} (at ${loc}) ${key}`);
+          }
+          break;
+        }
+        case "CompileSkip":
+          compilerStats.skipped++;
+          if (compilerVerbose) {
+            console.log(`[react-compiler] skip ${rel(filename)}:${line} ${event.reason}`);
+          }
+          break;
+        case "PipelineError":
+          compilerStats.pipeline++;
+          console.warn(`[react-compiler] pipeline error ${rel(filename)}:${line} ${event.data}`);
+          break;
+        default:
+          break;
+      }
+    },
+  };
+  const plugins: PluginOption[] = [
+    compilerOn
+      ? react({
+          babel: {
+            plugins: [
+              [
+                "babel-plugin-react-compiler",
+                { target: "19", panicThreshold: "none", logger: compilerLogger },
+              ],
+            ],
+          },
+        })
+      : react(),
+  ];
+  if (compilerOn) {
+    plugins.push({
+      name: "aura-react-compiler-report",
+      apply: "build",
+      closeBundle() {
+        const s = compilerStats;
+        console.log(
+          `[react-compiler] compiled ${s.compiled}, bailed ${compilerBailedFns.size} (${s.bailed} errors), skipped ${s.skipped}, pipeline errors ${s.pipeline}`,
+        );
+        [...compilerReasons.entries()]
+          .sort((a, b) => b[1] - a[1])
+          .forEach(([k, n]) => console.log(`[react-compiler]   ${n} x ${k}`));
+      },
+    });
+  }
   const sentryEnabled =
     mode === "production" &&
     sentryAuthToken !== "" &&
@@ -82,6 +188,7 @@ export default defineConfig(async ({ mode }) => {
   plugins,
   define: {
     "import.meta.env.VITE_APP_VERSION": JSON.stringify(pkgVersion),
+    "import.meta.env.VITE_APP_BUILD_TAG": JSON.stringify(command === "serve" ? devBuildTag() : ""),
   },
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`

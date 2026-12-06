@@ -160,6 +160,9 @@ sentry-rust-minidump = "0.14"
 # format + context, and the opengl32.dll proc-address fallback. They only
 # add code-generation for symbols we reference — no extra runtime cost.
 [target.'cfg(target_os = "windows")'.dependencies]
+# Already in the tree through wry (same version). Named here only for the
+# WebView2 profile's ClearBrowsingData (storage.rs, Settings > Storage).
+webview2-com = "0.38"
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_System_Com",

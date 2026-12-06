@@ -42,6 +42,8 @@ import {
   introDbPrimaryNumbering, submitToIntroDb,
 } from "./introdb";
 import { peekCachedDetailById } from "./metaCache";
+import { resolveSplitCour } from "./skipCour";
+import { splitCourQuery } from "./skipCourSplit";
 import {
   skipConfidenceInfo, skipHeldReason, skipKindLabel, skipSourceHint, skipSourceLabel,
 } from "./skipSource";
@@ -203,7 +205,7 @@ export default function AniSkipMenu({
       return;
     }
     (async () => {
-      // The same order as the skip pipeline in App.tsx (its Step 0): the
+      // The same order as the skip pipeline (src/app/playStream.ts, its Step 0): the
       // playing episode's OWN cour ids from the addon come first, used only
       // as a whole pair. Without this the menu and the stamped windows could
       // name different AniSkip entries for a tt-keyed later season.
@@ -227,6 +229,22 @@ export default function AniSkipMenu({
           setPairEpisode(pair.episode);
           setMalResolving(false);
         }
+        return;
+      }
+      // The skip pipeline's split-season step (resolveSkipCour's Step 1.25):
+      // one IMDb season can be two MAL entries (Slime S2E13 is MAL 41487
+      // episode 1). For such a season the episode's own cour and LOCAL
+      // episode are the answer, for the vote arrows and a submission alike,
+      // and with no cour for the episode there is no AniSkip entry at all:
+      // the chain below would name the first cour.
+      const splitQ = splitCourQuery(activeTarget);
+      const split = splitQ ? await resolveSplitCour(splitQ) : null;
+      if (cancelled) return;
+      if (split?.split) {
+        console.info(`[aniskip] menu: split season -> mal=${split.malId} ep=${split.episode}`);
+        setMalId(split.malId);
+        setPairEpisode(split.episode);
+        setMalResolving(false);
         return;
       }
       // Single server-side call walks the entire resolution chain

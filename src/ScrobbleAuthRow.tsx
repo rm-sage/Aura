@@ -27,7 +27,8 @@ import {
 // Connect button that opens the OAuth authorize URL in the user's
 // default browser, and a Disconnect button when authenticated. The
 // connection state is read on mount + whenever `aura:scrobble-auth-
-// changed` fires (the deep-link handler in App.tsx dispatches it
+// changed` fires (the deep-link handler in src/app/useDeepLinkRouting.ts
+// dispatches it
 // after persisting a token, the Disconnect handler dispatches it
 // after clearing one).
 //
@@ -177,7 +178,8 @@ export default function ScrobbleAuthRow({
 
   useEffect(() => {
     refresh();
-    // Deep-link arrival: App.tsx persists the token, then dispatches
+    // Deep-link arrival: src/app/useDeepLinkRouting.ts persists the token,
+    // then dispatches
     // this event.
     const onChanged = (e: Event) => {
       refresh();
@@ -221,7 +223,8 @@ export default function ScrobbleAuthRow({
       // Rust for 15 minutes (NONCE_TTL in oauth_callback.rs, for AniList's
       // proxy nonce and Simkl's PKCE state alike), so an approval can still
       // land after this and deliver a token: the scope stash stays for it,
-      // or App.tsx would file that token under "guest" instead of the
+      // or the deep-link handler (src/app/useDeepLinkRouting.ts) would file
+      // that token under "guest" instead of the
       // signed-in account. Cancel, the token's arrival and the next Connect
       // still clear or replace it.
       showAppToast(
@@ -283,7 +286,9 @@ export default function ScrobbleAuthRow({
     setBusy(true);
     try {
       await invoke("clear_scrobble_auth_token", { service, scope });
-      window.dispatchEvent(new CustomEvent("aura:scrobble-auth-changed"));
+      // Named, so a store that holds another service's data (the AniList
+      // list) leaves it alone, and other rows keep their sign-in in flight.
+      window.dispatchEvent(new CustomEvent("aura:scrobble-auth-changed", { detail: { service } }));
     } catch (e) {
       showAppToast(`Disconnect failed: ${String(e)}`, { duration: 5000 });
     } finally {

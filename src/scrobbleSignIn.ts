@@ -13,7 +13,8 @@
 //
 // What has to hold, because it is why a token lands under the right account:
 //   - The scope is stashed in sessionStorage BEFORE the browser can come back.
-//     App.tsx's `deep-link` handler reads it to pick the keyring slot, and
+//     The `deep-link` handler (src/app/useDeepLinkRouting.ts) reads it to
+//     pick the keyring slot, and
 //     falls back to "guest" without it. Nothing here clears it on success: a
 //     caller's waiting UI may give up after two minutes, but the sign-in stays
 //     redeemable in Rust for 15 minutes (NONCE_TTL in oauth_callback.rs).
@@ -34,8 +35,8 @@ import {
   type ScrobbleService,
 } from "./scrobbleConn";
 
-/** The sessionStorage slot App.tsx's `deep-link` handler reads the account
- *  scope from. */
+/** The sessionStorage slot the `deep-link` handler
+ *  (src/app/useDeepLinkRouting.ts) reads the account scope from. */
 export function oauthPendingKey(service: ScrobbleService): string {
   return `aura:oauth:pending:${service}`;
 }

@@ -34,7 +34,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Runtime};
@@ -48,6 +48,27 @@ const MAX_RETRIES: u32 = 3;
 /// Longest `Retry-After` a 429 is honoured for. AniList's rate-limit timeout is
 /// about a minute; a retry before it ends is refused again.
 const RETRY_AFTER_CAP: Duration = Duration::from_secs(60);
+/// Shortest spacing between two AniList requests from anywhere in the process
+/// (the burst limiter AniList keeps on top of the per-minute budget). Every
+/// caller (the scrobbler, the list commands) shares ONE pacer.
+const PACE: Duration = Duration::from_millis(700);
+/// Floor while the last `X-RateLimit-Remaining` was low.
+const PACE_LOW: Duration = Duration::from_millis(2100);
+/// `X-RateLimit-Remaining` below this switches to the `PACE_LOW` floor.
+const LOW_REMAINING: u32 = 15;
+/// The per-minute budget assumed until AniList reports `X-RateLimit-Limit`
+/// (its degraded budget; 90 normally), so a first burst never overruns it.
+const DEFAULT_LIMIT: u32 = 30;
+/// The rate-limit window AniList counts the budget over.
+const RATE_WINDOW: Duration = Duration::from_secs(60);
+/// Requests an ordinary caller leaves unspent in a window: they are the
+/// shutdown flush's (which skips the spacing, see `flush_on_shutdown`). Its
+/// cheapest save is TWO requests (`fetch_media`, then `save_entry`, on the
+/// embedded fast path), so one left over would let the fetch spend it and
+/// the save draw a 429. The heuristic path can need more; it is not covered.
+const RESERVE: u32 = 2;
+/// The window-close flush's whole budget (window close waits on it).
+const SHUTDOWN_BUDGET: Duration = Duration::from_secs(2);
 
 // ---------------------------------------------------------------------------
 // HTTP client
@@ -221,7 +242,7 @@ pub async fn set_anilist_id_map<R: Runtime>(
 // Errors
 // ---------------------------------------------------------------------------
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum AnilistError {
     /// Token revoked or lapsed. Caller must clear the keyring entry
     /// and surface a Reconnect prompt; AniList has no refresh path.
@@ -232,11 +253,23 @@ pub enum AnilistError {
     NotFound,
     /// 429 / 5xx after exhausting retry budget.
     RateLimited,
+    /// A transport error that may have followed the request leaving (a
+    /// timeout, a reset, a body that never came): it may have run on AniList.
     Network(String),
+    /// A transport error before any request bytes left: the connection was
+    /// never opened (`reqwest::Error::is_connect`: DNS, TCP or TLS failed, or
+    /// the pooled checkout was closed before the request started), and no
+    /// earlier attempt of the same call reached AniList. Nothing ran there.
+    /// Transient like `Network` for every retry decision.
+    NotSent(String),
     HttpStatus(u16),
     Decode(String),
     GraphQL(String),
     MissingData,
+    /// A guarded write (`WriteCheck`) found that another Aura writer saved one
+    /// of its ids after the caller's read, or that the read grew older than
+    /// its `max_age` while the request queued, so it sent nothing.
+    Superseded,
 }
 
 impl std::fmt::Display for AnilistError {
@@ -246,10 +279,12 @@ impl std::fmt::Display for AnilistError {
             Self::NotFound       => write!(f, "not found"),
             Self::RateLimited    => write!(f, "rate-limited"),
             Self::Network(s)     => write!(f, "network: {s}"),
+            Self::NotSent(s)     => write!(f, "network (not sent): {s}"),
             Self::HttpStatus(s)  => write!(f, "http {s}"),
             Self::Decode(s)      => write!(f, "decode: {s}"),
             Self::GraphQL(s)     => write!(f, "graphql: {s}"),
             Self::MissingData    => write!(f, "no data"),
+            Self::Superseded     => write!(f, "superseded by a newer write"),
         }
     }
 }
@@ -274,99 +309,478 @@ struct GraphQLResp<T> {
 
 #[derive(Deserialize, Debug)]
 struct GraphQLError {
+    #[serde(default)]
     message: String,
     #[serde(default = "Option::default")]
     status:  Option<i64>,
 }
 
+/// The process-wide AniList pacer: when the last request went out, the budget
+/// AniList last reported (`X-RateLimit-Limit` / `-Remaining`), when the
+/// current window opened, the end of a spent window, and the end of a 429
+/// timeout.
+#[derive(Default, Debug)]
+struct PacerState {
+    last_send:     Option<Instant>,
+    remaining:     Option<u32>,
+    limit:         Option<u32>,
+    /// The first send of the current rate-limit window (the budget refilled).
+    window_start:  Option<Instant>,
+    /// The budget is spent down to `RESERVE`: ordinary callers wait for the
+    /// window to roll over instead of drawing a 429 and its timeout.
+    spent_until:   Option<Instant>,
+    /// A real 429 timeout: everyone waits, the shutdown flush gives up.
+    blocked_until: Option<Instant>,
+}
+
+/// The rate-limit headers of one response.
+#[derive(Default, Debug)]
+struct RateHeaders {
+    status:      u16,
+    remaining:   Option<u32>,
+    limit:       Option<u32>,
+    /// `X-RateLimit-Reset` as a delay from now.
+    reset_in:    Option<Duration>,
+    retry_after: Option<Duration>,
+}
+
+impl RateHeaders {
+    fn read(resp: &reqwest::Response) -> Self {
+        let num = |name: &str| {
+            resp.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        };
+        RateHeaders {
+            status: resp.status().as_u16(),
+            remaining: num("x-ratelimit-remaining").map(|n| n.min(u32::MAX as u64) as u32),
+            limit: num("x-ratelimit-limit").map(|n| n.min(u32::MAX as u64) as u32),
+            reset_in: num("x-ratelimit-reset").map(|at| Duration::from_secs(at.saturating_sub(now_secs()))),
+            retry_after: num("retry-after").map(Duration::from_secs),
+        }
+    }
+}
+
+fn pacer() -> &'static tokio::sync::Mutex<PacerState> {
+    static PACER: OnceLock<tokio::sync::Mutex<PacerState>> = OnceLock::new();
+    PACER.get_or_init(|| tokio::sync::Mutex::new(PacerState::default()))
+}
+
+/// A copy of `blocked_until` readable without the pacer lock, so the shutdown
+/// flush can give up on a live 429 timeout even while another caller holds
+/// the pacer.
+fn block_mirror() -> &'static Mutex<Option<Instant>> {
+    static BLOCK: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+    BLOCK.get_or_init(|| Mutex::new(None))
+}
+
+/// The spacing between two requests: the reported budget spread over its
+/// minute (2 s at 30/min, about 667 ms at 90/min), never under `PACE`, and
+/// never under `PACE_LOW` while the remaining budget is low. An unknown limit
+/// is taken as the degraded 30, so a reset never snaps the gap back to `PACE`
+/// while AniList is still degraded.
+fn pace_gap(limit: Option<u32>, remaining: Option<u32>) -> Duration {
+    let limit = limit.filter(|l| *l > 0).unwrap_or(DEFAULT_LIMIT);
+    let gap = (RATE_WINDOW / limit).max(PACE);
+    if remaining.is_some_and(|r| r < LOW_REMAINING) { gap.max(PACE_LOW) } else { gap }
+}
+
+/// When the next request may go out. `None`: an urgent (shutdown) request
+/// that should give up at once because a real 429 timeout is running. An
+/// urgent request skips the spacing and the spent-window wait.
+fn ready_at(p: &PacerState, now: Instant, urgent: bool) -> Option<Instant> {
+    let blocked = p.blocked_until.filter(|u| *u > now);
+    if urgent {
+        return if blocked.is_some() { None } else { Some(now) };
+    }
+    let mut ready = p.last_send.map_or(now, |t| t + pace_gap(p.limit, p.remaining));
+    for t in [blocked, p.spent_until].into_iter().flatten() {
+        ready = ready.max(t);
+    }
+    Some(ready.max(now))
+}
+
+/// Fold one response's rate-limit headers into the pacer.
+fn observe(p: &mut PacerState, sent: Instant, h: &RateHeaders, backoff: Duration) {
+    p.last_send = Some(sent);
+    if let Some(l) = h.limit.filter(|l| *l > 0) {
+        p.limit = Some(l);
+    }
+    if let Some(rem) = h.remaining {
+        // A budget that went UP opened a new window with this request.
+        if p.window_start.is_none() || p.remaining.map_or(true, |prev| rem > prev) {
+            p.window_start = Some(sent);
+        }
+        p.remaining = Some(rem);
+        p.spent_until = if rem <= RESERVE {
+            // Wait for the reported reset, else a minute after the window
+            // opened; never longer than one window.
+            let roll = h
+                .reset_in
+                .map(|d| sent + d.min(RATE_WINDOW))
+                .unwrap_or_else(|| p.window_start.unwrap_or(sent) + RATE_WINDOW);
+            Some(roll.clamp(sent, sent + RATE_WINDOW))
+        } else {
+            None
+        };
+    }
+    if h.status == 429 {
+        // A 429 says how long the timeout lasts; retrying inside it is
+        // refused again, so every caller waits it out.
+        p.blocked_until = Some(sent + block_wait(h, backoff));
+    }
+}
+
+/// How long a 429 parks every caller: its `Retry-After` (else the reset),
+/// never under `backoff` and never over `RETRY_AFTER_CAP`.
+fn block_wait(h: &RateHeaders, backoff: Duration) -> Duration {
+    h.retry_after.or(h.reset_in).map_or(backoff, |d| d.clamp(backoff, RETRY_AFTER_CAP))
+}
+
+/// Raise the lock-free 429 mirror to `until` (never lowers it, so a caller
+/// that saw no 429 cannot wipe one another caller recorded).
+fn raise_block_mirror(until: Option<Instant>) {
+    let Some(until) = until else { return };
+    if let Ok(mut g) = block_mirror().lock() {
+        if g.map_or(true, |cur| cur < until) {
+            *g = Some(until);
+        }
+    }
+}
+
+fn block_mirror_until() -> Option<Instant> {
+    block_mirror().lock().ok().and_then(|g| *g)
+}
+
+tokio::task_local! {
+    /// Set for the window-close flush only (`flush_on_shutdown`).
+    static URGENT: ();
+}
+
+fn is_urgent() -> bool {
+    URGENT.try_with(|_| ()).is_ok()
+}
+
+/// Why `send_paced` sent nothing, or the transport error.
+enum PacedError {
+    Http(reqwest::Error),
+    /// An urgent request met a live 429 timeout.
+    Blocked,
+    /// The `before_send` hook refused (a guarded write was superseded).
+    Refused,
+}
+
+/// Send one request through the pacer. The pacer is held across the send (up
+/// to the response headers), so AniList requests from anywhere in the process
+/// go out one at a time, spaced by `pace_gap`. A 429 parks every caller until
+/// its `Retry-After` has passed, and a budget spent down to `RESERVE` parks
+/// ordinary callers until the window rolls over.
+///
+/// An urgent request (the shutdown flush) never queues: it takes the pacer only
+/// when it is free, skips the spacing, and gives up at once on a 429 timeout.
+///
+/// `before_send` runs right before the request leaves (after any pacer wait);
+/// `false` sends nothing and answers `Refused`.
+async fn send_paced(
+    rb: reqwest::RequestBuilder,
+    backoff: Duration,
+    before_send: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<reqwest::Response, PacedError> {
+    let urgent = is_urgent();
+    if urgent && block_mirror_until().is_some_and(|u| u > Instant::now()) {
+        return Err(PacedError::Blocked);
+    }
+    let mut guard = if urgent { pacer().try_lock().ok() } else { Some(pacer().lock().await) };
+    if let Some(p) = guard.as_deref_mut() {
+        // A 429 an urgent request met without the pacer lands in the mirror
+        // only: fold it in, so ordinary callers wait it out too.
+        if let Some(m) = block_mirror_until() {
+            if p.blocked_until.map_or(true, |b| b < m) {
+                p.blocked_until = Some(m);
+            }
+        }
+        let now = Instant::now();
+        let Some(ready) = ready_at(p, now, urgent) else { return Err(PacedError::Blocked) };
+        if ready > now {
+            tokio::time::sleep(ready - now).await;
+        }
+    }
+    if before_send.is_some_and(|f| !f()) {
+        return Err(PacedError::Refused);
+    }
+    let res = rb.send().await;
+    let sent = Instant::now();
+    match (guard.as_deref_mut(), &res) {
+        (Some(p), Ok(resp)) => {
+            observe(p, sent, &RateHeaders::read(resp), backoff);
+            raise_block_mirror(p.blocked_until);
+        }
+        (Some(p), Err(_)) => p.last_send = Some(sent),
+        // An urgent request sent without the pacer still records a 429, so
+        // its own retry (and every other caller) waits the timeout out.
+        (None, Ok(resp)) => {
+            let h = RateHeaders::read(resp);
+            if h.status == 429 {
+                raise_block_mirror(Some(sent + block_wait(&h, backoff)));
+            }
+        }
+        (None, Err(_)) => {}
+    }
+    res.map_err(PacedError::Http)
+}
+
+/// One unauthenticated AniList GraphQL POST (a public read such as the skip
+/// chain's `idMal` lookup) on this module's shared client, through the SAME
+/// process-wide pacer the scrobbler and the list commands use, so it spends
+/// the per-IP budget in line with them. No retry. `Err(None)`: the pacer sent
+/// nothing (a live 429 timeout); `Err(Some(e))`: the transport error (log it
+/// through `stremio::reqwest_err_for_log`, its Display carries the URL).
+pub(crate) async fn post_public_paced(
+    body: &serde_json::Value,
+) -> Result<reqwest::Response, Option<reqwest::Error>> {
+    let rb = client()
+        .post(ANILIST_API)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .json(body);
+    match send_paced(rb, Duration::from_secs(1), None).await {
+        Ok(r) => Ok(r),
+        Err(PacedError::Http(e)) => Err(Some(e)),
+        Err(PacedError::Blocked) | Err(PacedError::Refused) => Err(None),
+    }
+}
+
+/// The window-close flush of the playing session's progress (the
+/// `Push::Shutdown` arm of `scrobble::dispatch`): `save_progress` with the
+/// pacer's spacing skipped (fetch and save go back to back), under
+/// `SHUTDOWN_BUDGET`. A lost flush is logged at warn.
+pub async fn flush_on_shutdown<R: Runtime>(app: &AppHandle<R>, scope: &str, sess: &ScrobbleSession) {
+    let run = URGENT.scope((), save_progress(app, scope, sess, None));
+    match tokio::time::timeout(SHUTDOWN_BUDGET, run).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => crate::devlog!(
+            warn, "scrobble",
+            "AniList shutdown flush failed for \"{}\": {}",
+            sess.title,
+            match &e {
+                AnilistError::Network(_) | AnilistError::NotSent(_) => "network error".to_string(),
+                other => other.to_string(),
+            },
+        ),
+        Err(_) => crate::devlog!(
+            warn, "scrobble",
+            "AniList shutdown flush timed out after {} s for \"{}\"; progress not saved",
+            SHUTDOWN_BUDGET.as_secs(), sess.title,
+        ),
+    }
+}
+
+/// Map a GraphQL `errors[]` to an error. `http` is the HTTP status the body came
+/// with when it was not a 2xx (AniList answers a missing Media with a 404 and a
+/// bad token with a 400, each carrying an `errors[]` body).
+fn classify_graphql_errors(errors: Vec<GraphQLError>, http: Option<u16>) -> AnilistError {
+    let unauthorized = errors.iter().any(|e| {
+        let msg = e.message.to_lowercase();
+        matches!(e.status, Some(401) | Some(403))
+            || msg.contains("unauthorized")
+            || msg.contains("invalid token")
+    }) || matches!(http, Some(401) | Some(403));
+    if unauthorized {
+        return AnilistError::Unauthorized;
+    }
+    if errors.iter().any(|e| matches!(e.status, Some(404))) || http == Some(404) {
+        return AnilistError::NotFound;
+    }
+    if errors.iter().any(|e| matches!(e.status, Some(429))) || http == Some(429) {
+        return AnilistError::RateLimited;
+    }
+    let joined = errors
+        .into_iter()
+        .map(|e| e.message)
+        .filter(|m| !m.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ");
+    match (joined.is_empty(), http) {
+        (true, Some(code)) => AnilistError::HttpStatus(code),
+        _ => AnilistError::GraphQL(joined),
+    }
+}
+
+/// A non-2xx body (other than 401 / 403 / 429 / 5xx, which are decided by
+/// status alone): read it as a GraphQL error envelope and classify it the same
+/// way as a 200 that carries `errors[]`. Anything unreadable stays HttpStatus.
+fn classify_error_body(status: u16, body: &str) -> AnilistError {
+    match serde_json::from_str::<GraphQLResp<serde_json::Value>>(body) {
+        Ok(GraphQLResp { errors: Some(errors), .. }) if !errors.is_empty() => {
+            classify_graphql_errors(errors, Some(status))
+        }
+        _ => AnilistError::HttpStatus(status),
+    }
+}
+
+/// A 2xx body: the `data`, or the classified `errors[]`.
+fn parse_success<T: for<'de> Deserialize<'de>>(body: &str) -> Result<T, AnilistError> {
+    let parsed: GraphQLResp<T> =
+        serde_json::from_str(body).map_err(|e| AnilistError::Decode(e.to_string()))?;
+    if let Some(errors) = parsed.errors.filter(|e| !e.is_empty()) {
+        return Err(classify_graphql_errors(errors, None));
+    }
+    parsed.data.ok_or(AnilistError::MissingData)
+}
+
+/// A 2xx body read whole: its `data` (kept even beside an `errors[]`, which a
+/// mutation that ran but failed in a nested field answers with) and its
+/// classified `errors[]`, if any.
+#[derive(Debug, PartialEq)]
+pub(crate) struct RawAnswer {
+    pub data:  Option<serde_json::Value>,
+    pub error: Option<AnilistError>,
+}
+
+/// A 2xx body as a `RawAnswer`; only unreadable JSON is an error.
+fn parse_raw(body: &str) -> Result<RawAnswer, AnilistError> {
+    let parsed: GraphQLResp<serde_json::Value> =
+        serde_json::from_str(body).map_err(|e| AnilistError::Decode(e.to_string()))?;
+    Ok(RawAnswer {
+        data:  parsed.data.filter(|d| !d.is_null()),
+        error: parsed.errors.filter(|e| !e.is_empty()).map(|e| classify_graphql_errors(e, None)),
+    })
+}
+
 /// POST a GraphQL operation with retry on 429/5xx. Backoff: 1s, 2s, 4s.
-async fn graphql_post<V: Serialize, T: for<'de> Deserialize<'de>>(
+pub(crate) async fn graphql_post<V: Serialize, T: for<'de> Deserialize<'de>>(
     token:     &str,
     query:     &str,
     variables: V,
 ) -> Result<T, AnilistError> {
+    graphql_send(token, query, variables, MAX_RETRIES, None, parse_success::<T>).await
+}
+
+/// One POST with NO retry of any kind (not on a timeout, a 429 or a 5xx), the
+/// 2xx body answered whole (`RawAnswer`): for `ToggleFavourite`, where a
+/// retried request whose first copy did land flips the favourite straight
+/// back, and where the caller must tell "refused before any change" (an `Err`
+/// of Unauthorized / RateLimited / a 4xx) from "may have run" (a timeout, a
+/// 5xx, a lost body, or a 200 that carries `errors[]`).
+pub(crate) async fn graphql_post_once<V: Serialize>(
+    token:     &str,
+    query:     &str,
+    variables: V,
+) -> Result<RawAnswer, AnilistError> {
+    graphql_send(token, query, variables, 1, None, parse_raw).await
+}
+
+/// `graphql_post` for a list write: `check` is tested (and the write recorded)
+/// right before every attempt leaves, after any pacer wait, so a check made
+/// under `list_write_lock` cannot go stale while the request queues. A refused
+/// check answers `Superseded` and sends nothing.
+pub(crate) async fn graphql_post_write<V: Serialize, T: for<'de> Deserialize<'de>>(
+    token:     &str,
+    query:     &str,
+    variables: V,
+    media_id:  u64,
+    check:     Option<WriteCheck<'_>>,
+) -> Result<T, AnilistError> {
+    let mine: Mutex<Option<Instant>> = Mutex::new(None);
+    let hook = || claim_list_write(media_id, check.as_ref(), &mine);
+    let res = graphql_send(token, query, variables, MAX_RETRIES, Some(&hook), parse_success::<T>).await;
+    // Recorded again on the answer (a read that started while the request
+    // was in flight may not have seen it), unless the token was refused or
+    // nothing was sent.
+    if !matches!(res, Err(AnilistError::Unauthorized) | Err(AnilistError::Superseded)) {
+        note_list_write(media_id);
+    }
+    res
+}
+
+/// The error for a failed send. `connect`: `reqwest::Error::is_connect`, so
+/// this attempt never opened a connection and wrote nothing. `reached`: some
+/// attempt of this call (this one included) may have reached AniList. Only a
+/// connect failure with nothing reached before it is `NotSent`; the toggle
+/// reads that as refused (nothing ran), every other caller as transient.
+fn transport_error(connect: bool, reached: bool, text: String) -> AnilistError {
+    if connect && !reached {
+        AnilistError::NotSent(text)
+    } else {
+        AnilistError::Network(text)
+    }
+}
+
+/// `parse` reads a 2xx body (`parse_success`, or `parse_raw` for the toggle).
+async fn graphql_send<V: Serialize, T>(
+    token:     &str,
+    query:     &str,
+    variables: V,
+    attempts:  u32,
+    before_send: Option<&(dyn Fn() -> bool + Sync)>,
+    parse:     fn(&str) -> Result<T, AnilistError>,
+) -> Result<T, AnilistError> {
     let body = GraphQLBody { query, variables };
 
     let mut last_err = AnilistError::Network("no attempts".into());
-    for attempt in 0..MAX_RETRIES {
-        let res = client()
+    // Whether any attempt so far may have reached AniList (a transport error
+    // other than a connect failure, or a 5xx). Once true, a later connect
+    // failure still answers `Network`, never `NotSent`.
+    let mut reached = false;
+    for attempt in 0..attempts {
+        let backoff = Duration::from_millis(1000u64 << attempt);
+        let rb = client()
             .post(ANILIST_API)
             .header("Authorization", format!("Bearer {token}"))
             .header("Content-Type", "application/json")
             .header("Accept", "application/json")
-            .json(&body)
-            .send()
-            .await;
-
-        let resp = match res {
+            .json(&body);
+        let resp = match send_paced(rb, backoff, before_send).await {
             Ok(r) => r,
-            Err(e) => {
-                let transient = e.is_timeout() || e.is_connect();
-                last_err = AnilistError::Network(e.to_string());
-                if transient && attempt + 1 < MAX_RETRIES {
-                    tokio::time::sleep(Duration::from_millis(1000u64 << attempt)).await;
+            Err(PacedError::Blocked) => return Err(AnilistError::RateLimited),
+            Err(PacedError::Refused) => return Err(AnilistError::Superseded),
+            Err(PacedError::Http(e)) => {
+                let connect = e.is_connect();
+                let transient = e.is_timeout() || connect;
+                reached |= !connect;
+                last_err = transport_error(connect, reached, e.to_string());
+                if transient && attempt + 1 < attempts {
+                    tokio::time::sleep(backoff).await;
                     continue;
                 }
                 return Err(last_err);
             }
         };
 
-        let status = resp.status();
+        let status = resp.status().as_u16();
 
-        if status.as_u16() == 401 || status.as_u16() == 403 {
+        if status == 401 || status == 403 {
             return Err(AnilistError::Unauthorized);
         }
-        if status.as_u16() == 429 || status.is_server_error() {
-            last_err = if status.as_u16() == 429 {
+        if status == 429 || (500..=599).contains(&status) {
+            // A 429 is refused before the operation runs; a 5xx may follow one
+            // that ran.
+            reached |= status != 429;
+            last_err = if status == 429 {
                 AnilistError::RateLimited
             } else {
-                AnilistError::HttpStatus(status.as_u16())
+                AnilistError::HttpStatus(status)
             };
-            if attempt + 1 < MAX_RETRIES {
-                let backoff = Duration::from_millis(1000u64 << attempt);
-                // A 429 says how long the timeout lasts; the 1 s / 2 s backoff
-                // alone spent every retry inside it.
-                let wait = if status.as_u16() == 429 {
-                    resp.headers()
-                        .get(reqwest::header::RETRY_AFTER)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|v| v.trim().parse::<u64>().ok())
-                        .map_or(backoff, |secs| Duration::from_secs(secs).clamp(backoff, RETRY_AFTER_CAP))
-                } else {
-                    backoff
-                };
-                tokio::time::sleep(wait).await;
+            if attempt + 1 < attempts {
+                // A 429 already parked the pacer (or, for an urgent request
+                // sent without it, the block mirror, which ends that retry at
+                // once) for its Retry-After; a 5xx waits out the plain backoff.
+                if status != 429 {
+                    tokio::time::sleep(backoff).await;
+                }
                 continue;
             }
             return Err(last_err);
         }
-        if !status.is_success() {
-            return Err(AnilistError::HttpStatus(status.as_u16()));
+        let text = match resp.text().await {
+            Ok(t) => t,
+            Err(_) => return Err(AnilistError::Network("body read failed".into())),
+        };
+        if !(200..300).contains(&status) {
+            return Err(classify_error_body(status, &text));
         }
-
-        let parsed: GraphQLResp<T> = resp
-            .json()
-            .await
-            .map_err(|e| AnilistError::Decode(e.to_string()))?;
-
-        if let Some(errors) = parsed.errors {
-            let unauthorized = errors.iter().any(|e| {
-                matches!(e.status, Some(401) | Some(403))
-                    || e.message.to_lowercase().contains("unauthorized")
-                    || e.message.to_lowercase().contains("invalid token")
-            });
-            if unauthorized {
-                return Err(AnilistError::Unauthorized);
-            }
-            let not_found = errors.iter().any(|e| matches!(e.status, Some(404)));
-            if not_found {
-                return Err(AnilistError::NotFound);
-            }
-            return Err(AnilistError::GraphQL(
-                errors.into_iter().map(|e| e.message).collect::<Vec<_>>().join("; "),
-            ));
-        }
-        return parsed.data.ok_or(AnilistError::MissingData);
+        return parse(&text);
     }
 
     Err(last_err)
@@ -385,7 +799,7 @@ query ($search: String) {
       episodes
       status
       title { romaji english native }
-      mediaListEntry { id status progress }
+      mediaListEntry { id status progress startedAt { year month day } }
     }
   }
 }
@@ -395,7 +809,7 @@ const MEDIA_QUERY: &str = "
 query ($mediaId: Int) {
   Media(id: $mediaId, type: ANIME) {
     id idMal episodes status
-    mediaListEntry { id status progress }
+    mediaListEntry { id status progress startedAt { year month day } }
   }
 }
 ";
@@ -419,35 +833,268 @@ query ($mediaId: Int) {
 }
 ";
 
-const SAVE_MUTATION: &str = "
-mutation ($mediaId: Int, $progress: Int, $status: MediaListStatus) {
-  SaveMediaListEntry(mediaId: $mediaId, progress: $progress, status: $status) {
-    id progress status
-  }
+/// What one `SaveMediaListEntry` sends. Only the `Some` fields are declared in
+/// the document AND put in `variables`: AniList reads a variable sent as JSON
+/// `null` as "clear this field" (an explicit `completedAt: null` wipes the
+/// date, a `private: null` or `scoreRaw: null` likewise), while a variable
+/// that is absent leaves the field untouched. So a `None` is never serialized.
+#[derive(Default, Clone, Debug)]
+pub(crate) struct SaveArgs {
+    pub status:       Option<&'static str>,
+    pub progress:     Option<u32>,
+    /// 0..=100 whatever the user's score format; 0 clears the score.
+    pub score_raw:    Option<u32>,
+    pub private:      Option<bool>,
+    pub started_at:   Option<FuzzyDate>,
+    pub completed_at: Option<FuzzyDate>,
 }
-";
 
-/// Same as `SAVE_MUTATION` but carries a `completedAt` FuzzyDate. Used
-/// only by the manual "scrobble a History item" path, which backdates
-/// the completion to the original watch date. A SEPARATE mutation
-/// string (rather than always passing `completedAt`) is deliberate:
-/// AniList treats an explicit `completedAt: null` as "clear the date",
-/// so sending null on the automatic path would wipe any date the user
-/// already had. Day precision only: SaveMediaListEntry has no time-of-
-/// day field, so the wall-clock time from `played_at` is not preserved.
-const SAVE_MUTATION_WITH_DATE: &str = "
-mutation ($mediaId: Int, $progress: Int, $status: MediaListStatus, $completedAt: FuzzyDateInput) {
-  SaveMediaListEntry(mediaId: $mediaId, progress: $progress, status: $status, completedAt: $completedAt) {
-    id progress status
-  }
+/// The entry a save returned (`score` read back in POINT_100).
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+pub(crate) struct SavedEntry {
+    pub id:       u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub status:   String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub progress: u32,
+    #[serde(rename(deserialize = "score"), default, deserialize_with = "de_score100")]
+    pub score100: u32,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub private:  bool,
 }
-";
+
+/// A nullable GraphQL scalar read as its type's default when null.
+pub(crate) fn de_null_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+/// `score(format: POINT_100)` is a Float on the wire; whole points 0..=100.
+pub(crate) fn de_score100<'de, D>(d: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Option::<f64>::deserialize(d)?.unwrap_or(0.0);
+    Ok(if v.is_finite() { v.round().clamp(0.0, 100.0) as u32 } else { 0 })
+}
+
+fn fuzzy_json(d: FuzzyDate) -> serde_json::Value {
+    serde_json::json!({ "year": d.year, "month": d.month, "day": d.day })
+}
+
+/// Build the `SaveMediaListEntry` document and its variables for `args`. The
+/// document declares exactly the variables the map carries, and none is null.
+pub(crate) fn build_save(media_id: u64, args: &SaveArgs) -> (String, serde_json::Map<String, serde_json::Value>) {
+    let mut decls: Vec<String> = Vec::new();
+    let mut uses: Vec<String> = Vec::new();
+    let mut vars = serde_json::Map::new();
+    let mut put = |name: &str, ty: &str, value: serde_json::Value| {
+        decls.push(format!("${name}: {ty}"));
+        uses.push(format!("{name}: ${name}"));
+        vars.insert(name.to_string(), value);
+    };
+    put("mediaId", "Int", serde_json::json!(media_id));
+    if let Some(s) = args.status {
+        put("status", "MediaListStatus", serde_json::json!(s));
+    }
+    if let Some(p) = args.progress {
+        put("progress", "Int", serde_json::json!(p));
+    }
+    if let Some(sc) = args.score_raw {
+        put("scoreRaw", "Int", serde_json::json!(sc.min(100)));
+    }
+    if let Some(pr) = args.private {
+        put("private", "Boolean", serde_json::json!(pr));
+    }
+    if let Some(d) = args.started_at {
+        put("startedAt", "FuzzyDateInput", fuzzy_json(d));
+    }
+    if let Some(d) = args.completed_at {
+        put("completedAt", "FuzzyDateInput", fuzzy_json(d));
+    }
+    let doc = format!(
+        "mutation ({}) {{ SaveMediaListEntry({}) {{ id status progress private score(format: POINT_100) }} }}",
+        decls.join(", "),
+        uses.join(", "),
+    );
+    (doc, vars)
+}
+
+/// One lock for every AniList list write in the process. A read-then-write
+/// sequence that must not interleave with another writer (the Planning sync's
+/// "no entry, so create PLANNING") holds it across its check and its save;
+/// `save_entry` takes it for its own save. Taken BEFORE the pacer, never after.
+pub(crate) fn list_write_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// Entries this process saved, and when (bounded): lets a writer that read
+/// the list a while ago see that someone in Aura wrote an id since. A full
+/// record evicts only its OLDEST entry, and the cap holds about 5.7 min of
+/// writes even at the pacer's fastest (90/min), far beyond planSync's 30 s
+/// read window, so a live record is never the one dropped.
+const LIST_WRITES_CAP: usize = 512;
+const LIST_WRITES_TTL: Duration = Duration::from_secs(15 * 60);
+
+/// The write records plus `evicted_through`: the newest stamp ever dropped.
+/// An id whose record is gone reads as "written" for any read that started at
+/// or before that stamp, so a lost record makes the caller re-read (fail
+/// safe), never skip its re-read.
+#[derive(Default, Debug)]
+struct ListWrites {
+    at: HashMap<u64, Instant>,
+    evicted_through: Option<Instant>,
+}
+
+impl ListWrites {
+    fn drop_stamp(&mut self, at: Instant) {
+        if self.evicted_through.map_or(true, |e| e < at) {
+            self.evicted_through = Some(at);
+        }
+    }
+
+    fn note(&mut self, media_id: u64, now: Instant) {
+        if !self.at.contains_key(&media_id) && self.at.len() >= LIST_WRITES_CAP {
+            let mut expired: Vec<(u64, Instant)> = Vec::new();
+            for (id, at) in &self.at {
+                if now.saturating_duration_since(*at) >= LIST_WRITES_TTL {
+                    expired.push((*id, *at));
+                }
+            }
+            for (id, at) in expired {
+                self.at.remove(&id);
+                self.drop_stamp(at);
+            }
+            if self.at.len() >= LIST_WRITES_CAP {
+                if let Some((id, at)) = self.at.iter().min_by_key(|(_, at)| **at).map(|(i, a)| (*i, *a)) {
+                    self.at.remove(&id);
+                    self.drop_stamp(at);
+                }
+            }
+        }
+        self.at.insert(media_id, now);
+    }
+
+    fn written_since(&self, media_id: u64, since: Instant) -> bool {
+        match self.at.get(&media_id) {
+            Some(at) => *at >= since,
+            None => self.evicted_through.is_some_and(|e| e >= since),
+        }
+    }
+
+    /// Test `check` (ignoring this write's own earlier stamp `mine`), then
+    /// record the write at `now`. `false`: another writer saved one of the
+    /// checked ids since the caller's read, and nothing is recorded.
+    fn claim(&mut self, media_id: u64, check: Option<&WriteCheck<'_>>, mine: &mut Option<Instant>, now: Instant) -> bool {
+        if let Some(c) = check {
+            // The read is too old to speak for edits made OUTSIDE Aura (the
+            // website, another device), which no record here can catch.
+            if c.max_age.is_some_and(|m| now.saturating_duration_since(c.since) >= m) {
+                return false;
+            }
+            let other = c.ids.iter().any(|id| {
+                let own = *id == media_id && mine.is_some_and(|m| self.at.get(id) == Some(&m));
+                !own && self.written_since(*id, c.since)
+            });
+            if other {
+                return false;
+            }
+        }
+        self.note(media_id, now);
+        *mine = Some(now);
+        true
+    }
+}
+
+fn list_writes() -> &'static Mutex<ListWrites> {
+    static WRITES: OnceLock<Mutex<ListWrites>> = OnceLock::new();
+    WRITES.get_or_init(|| Mutex::new(ListWrites::default()))
+}
+
+fn note_list_write(media_id: u64) {
+    if let Ok(mut g) = list_writes().lock() {
+        g.note(media_id, Instant::now());
+    }
+}
+
+/// Did Aura save `media_id` at or after `since`? A record that was dropped
+/// reads as yes when it may have been, so a caller re-reads rather than trust
+/// a read that could be stale. A poisoned record reads as yes too.
+pub(crate) fn list_written_since(media_id: u64, since: Instant) -> bool {
+    list_writes().lock().map_or(true, |g| g.written_since(media_id, since))
+}
+
+/// The last check of a guarded list write: no id in `ids` may have been saved
+/// by another Aura writer at or after `since` (the caller's read), and, with
+/// `max_age`, the read must still be younger than that when the request
+/// leaves. The age is tested at SEND time, after any pacer wait (a 429 can
+/// park the pacer for up to `RETRY_AFTER_CAP`), so a caller's freshness window
+/// holds however long the write queued.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WriteCheck<'a> {
+    pub ids:     &'a [u64],
+    pub since:   Instant,
+    pub max_age: Option<Duration>,
+}
+
+/// Right before a list write leaves: test `check`, then record the write,
+/// both under the record lock, so another writer's record lands either before
+/// the check (which then refuses) or after this write was already on its way.
+/// `mine` is this write's own last stamp, so its own retry is not mistaken for
+/// another writer.
+fn claim_list_write(media_id: u64, check: Option<&WriteCheck<'_>>, mine: &Mutex<Option<Instant>>) -> bool {
+    let Ok(mut g) = list_writes().lock() else { return check.is_none() };
+    let Ok(mut mine) = mine.lock() else { return false };
+    g.claim(media_id, check, &mut mine, Instant::now())
+}
+
+/// One `SaveMediaListEntry` carrying only what `args` sets. `mediaId` alone
+/// upserts the user's entry for that media. Holds `list_write_lock`; the
+/// shutdown flush takes it only when free (it must not queue), and a guarded
+/// writer that holds it (planSync) re-checks right before its own send, so
+/// the flush is never overwritten by a write decided before it.
+pub(crate) async fn save_entry(token: &str, media_id: u64, args: &SaveArgs) -> Result<SavedEntry, AnilistError> {
+    let _guard = if is_urgent() {
+        list_write_lock().try_lock().ok()
+    } else {
+        Some(list_write_lock().lock().await)
+    };
+    save_entry_unlocked(token, media_id, args, None).await
+}
+
+/// `save_entry` for a caller that already holds `list_write_lock`. `check`, when
+/// set, is re-tested right before the request leaves (`graphql_post_write`).
+pub(crate) async fn save_entry_unlocked(
+    token: &str,
+    media_id: u64,
+    args: &SaveArgs,
+    check: Option<WriteCheck<'_>>,
+) -> Result<SavedEntry, AnilistError> {
+    #[derive(Deserialize)]
+    struct SaveResp {
+        #[serde(rename = "SaveMediaListEntry", default)]
+        save: Option<SavedEntry>,
+    }
+    let (doc, vars) = build_save(media_id, args);
+    let res: SaveResp = graphql_post_write(token, &doc, serde_json::Value::Object(vars), media_id, check).await?;
+    res.save.ok_or(AnilistError::MissingData)
+}
+
+/// Today's UTC calendar date, for `startedAt` (day precision, no chrono).
+pub(crate) fn today_utc() -> FuzzyDate {
+    let (year, month, day) = crate::scrobble_simkl::civil_from_days((now_secs() / 86_400) as i64);
+    FuzzyDate { year: year as i32, month, day }
+}
 
 /// Day-precision completion date threaded from a History item's
 /// `played_at`. AniList's `FuzzyDateInput` is `{ year, month, day }`
 /// with no time component, so this is the finest granularity the API
 /// accepts for backdating a completion.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FuzzyDate {
     pub year:  i32,
     pub month: u32,
@@ -522,6 +1169,17 @@ pub struct MediaListEntry {
     pub id:       u64,
     pub status:   String,
     pub progress: u32,
+    /// The entry's start date. A `year` that is Some means it is set.
+    #[serde(rename = "startedAt", default)]
+    pub started_at: Option<FuzzyDateOut>,
+}
+
+/// A FuzzyDate as AniList returns it (every part nullable). Only the year is
+/// read: a year that is Some is what "the date is set" means.
+#[derive(Deserialize, Debug, Clone, Copy, Default)]
+pub struct FuzzyDateOut {
+    #[serde(default)]
+    pub year: Option<i32>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -539,12 +1197,6 @@ struct SearchPage {
 struct MediaResponse {
     #[serde(rename = "Media")]
     media: Option<MediaInfo>,
-}
-
-#[derive(Deserialize, Debug)]
-struct SaveResponse {
-    #[serde(rename = "SaveMediaListEntry")]
-    _save: serde_json::Value,
 }
 
 /// Minimal Media shape returned by the relations query — only the
@@ -676,37 +1328,6 @@ async fn walk_sequel_chain(
     }
 }
 
-async fn save_media_list_entry(
-    token:    &str,
-    media_id: u64,
-    progress: u32,
-    status:   &str,
-    completed_at: Option<FuzzyDate>,
-) -> Result<(), AnilistError> {
-    let mut variables = serde_json::json!({
-        "mediaId":  media_id as i64,
-        "progress": progress as i64,
-        "status":   status,
-    });
-    // Only reach for the completedAt-carrying mutation when we actually
-    // have a date AND we're completing the entry. Sending completedAt
-    // on a CURRENT save (or as null) would either be semantically wrong
-    // or clobber an existing date.
-    let mutation = match completed_at {
-        Some(d) if status == "COMPLETED" => {
-            variables["completedAt"] = serde_json::json!({
-                "year":  d.year,
-                "month": d.month,
-                "day":   d.day,
-            });
-            SAVE_MUTATION_WITH_DATE
-        }
-        _ => SAVE_MUTATION,
-    };
-    let _: SaveResponse = graphql_post(token, mutation, variables).await?;
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
 // Session id parsing
 // ---------------------------------------------------------------------------
@@ -731,7 +1352,7 @@ const ANIME_PREFIXES: &[&str] = &["kitsu", "mal", "anilist", "anidb"];
 /// yuna.moe's exact-mapping API (no fuzzy season heuristic needed
 /// because AIOMetadata has already encoded the cour-specific provider
 /// id).
-fn parse_show_id(id: &str) -> Option<&str> {
+pub(crate) fn parse_show_id(id: &str) -> Option<&str> {
     let parts: Vec<&str> = id.split(':').collect();
     match parts.as_slice() {
         [first] if first.starts_with("tt") => Some(*first),
@@ -746,6 +1367,38 @@ fn parse_show_id(id: &str) -> Option<&str> {
         }
         _ => None,
     }
+}
+
+/// The id-map hit for one episode: the AniList id of the row the Fribb map
+/// picked (`anime_id_map::lookup_episode`), plus the episode LOCAL to that
+/// cour when the pick moved it (a split season: S2E13 of Slime is Part 2
+/// episode 1), else None. Pure, so the cour choice is tested.
+fn id_map_hit(
+    pick: Option<(crate::anime_id_map::AnimeIdRow, u32)>,
+    parsed_episode: u32,
+) -> Option<(u64, Option<u32>)> {
+    let (row, local) = pick?;
+    let anilist_id = row.anilist_id?;
+    Some((anilist_id, (local != parsed_episode).then_some(local)))
+}
+
+/// The episode an id-map hit is checked and committed with: the cour-local
+/// one when the pick moved it, else the session's episode.
+fn id_map_commit_episode(cour_local: Option<u32>, episode_num: u32) -> u32 {
+    cour_local.unwrap_or(episode_num)
+}
+
+/// A season Fribb splits into cours resolves ONLY through its exact cour
+/// rows (as `SkipCour::Unresolved` and the list views do): the title search
+/// and SEQUEL walk name the first cour or the base season, so a save they
+/// pick would write progress onto an entry the episode does not belong to.
+fn log_split_season_unresolved(show_id: &str, season: Option<u32>, episode_num: u32, why: &str) {
+    crate::devlog!(
+        info, "scrobble",
+        "AniList: split season {show_id} S{} ep {episode_num} left unresolved ({why}); \
+         a split season never falls back to the title search",
+        season.unwrap_or(0),
+    );
 }
 
 /// Did `parse_show_id` return an anime-provider root (vs an IMDb root)?
@@ -763,17 +1416,25 @@ fn is_anime_prefix_root(show_id: &str) -> bool {
 /// Errors / no-match cases (network failure, unrecognised provider,
 /// no AniList counterpart) return Ok(None). Callers fall back to the
 /// title-search path.
-async fn resolve_anilist_id_for_anime_prefix(show_id: &str) -> Result<Option<u64>, String> {
+pub(crate) async fn resolve_anilist_id_for_anime_prefix(show_id: &str) -> Result<Option<u64>, String> {
     let Some((source_raw, id_str)) = show_id.split_once(':') else {
         return Ok(None);
     };
     let source = source_raw.to_lowercase();
-    let id: u32 = id_str.parse().map_err(|e| format!("bad anime prefix id: {e}"))?;
+    let id: u64 = id_str.parse().map_err(|e| format!("bad anime prefix id: {e}"))?;
     if source == "anilist" {
-        return Ok(Some(id as u64));
+        return Ok(Some(id));
     }
-    let api_source = match source.as_str() {
-        "kitsu" | "mal" | "anidb" => source.as_str(),
+    Ok(yuna_anilist_id(&source, id).await.unwrap_or(None))
+}
+
+/// yuna.moe's AniList id for a `kitsu` / `mal` / `anidb` id. `Ok(None)` is an
+/// answer (no AniList counterpart, or a provider yuna.moe does not map);
+/// `Err(())` is a failed lookup (network, server error, unreadable body) that
+/// says nothing about the mapping, so a caller must not cache it as a miss.
+pub(crate) async fn yuna_anilist_id(source: &str, id: u64) -> Result<Option<u64>, ()> {
+    let api_source = match source {
+        "kitsu" | "mal" | "anidb" => source,
         _ => return Ok(None),
     };
     #[derive(serde::Deserialize)]
@@ -787,34 +1448,33 @@ async fn resolve_anilist_id_for_anime_prefix(show_id: &str) -> Result<Option<u64
     let resp = match client().get(&url).send().await {
         Ok(r) => r,
         Err(e) => {
-            crate::devlog!(warn, "scrobble", "yuna.moe lookup failed for {source}={id}: {e}");
-            return Ok(None);
+            let kind = if e.is_timeout() { "timeout" } else if e.is_connect() { "connect" } else { "send" };
+            crate::devlog!(warn, "scrobble", "yuna.moe lookup failed for {api_source}={id}: {kind}");
+            return Err(());
         }
     };
-    if !resp.status().is_success() {
-        crate::devlog!(
-            warn, "scrobble",
-            "yuna.moe HTTP {} for {source}={id}", resp.status().as_u16(),
-        );
+    let status = resp.status().as_u16();
+    if status == 404 {
         return Ok(None);
+    }
+    if !resp.status().is_success() {
+        crate::devlog!(warn, "scrobble", "yuna.moe HTTP {status} for {api_source}={id}");
+        return Err(());
     }
     let parsed: YunaResponse = match resp.json().await {
         Ok(v) => v,
-        Err(e) => {
-            crate::devlog!(warn, "scrobble", "yuna.moe JSON parse error: {e}");
-            return Ok(None);
+        Err(_) => {
+            crate::devlog!(warn, "scrobble", "yuna.moe JSON parse error for {api_source}={id}");
+            return Err(());
         }
     };
-    let anilist_id = parsed.anilist
-        .and_then(|v| v.as_u64())
-        .or_else(|| parsed_anilist_string());
-    Ok(anilist_id)
+    // A number today; a numeric string is accepted too.
+    Ok(parsed.anilist.and_then(|v| match v {
+        serde_json::Value::Number(n) => n.as_u64(),
+        serde_json::Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }).filter(|n| *n > 0))
 }
-
-/// Stub for the rare `anilist` field-as-string case. Kept separate so
-/// the parsing path stays explicit; yuna.moe currently always returns
-/// the field as a number when present.
-fn parsed_anilist_string() -> Option<u64> { None }
 
 /// Parse the episode number from the session id. Movies always return 1
 /// (AniList treats movies as 1-episode anime). Series ids
@@ -1000,18 +1660,59 @@ async fn commit_progress(
     // 5. Status: COMPLETED if we know the total and we're at or past it.
     let completed = matches!(media.episodes, Some(total) if to_save >= total);
     let status = if completed { "COMPLETED" } else { "CURRENT" };
-    // 6. Save. completed_at is only honored by save_media_list_entry
-    //    when we're marking COMPLETED (backdating a completion date to
-    //    the original watch date for the manual History path).
-    save_media_list_entry(access, media.id, to_save, status, completed_at).await?;
+    let entry = media.media_list_entry.as_ref();
+    let has_start = entry.and_then(|e| e.started_at).and_then(|d| d.year).is_some();
+    let first_episode = entry.map_or(true, |e| e.progress == 0);
+    let started_at = start_date_for(has_start, first_episode, to_save, completed_at, today_utc);
+    // Privacy applies only to an entry Aura is about to CREATE; an existing
+    // entry's `private` is the user's and is never touched.
+    let private = (entry.is_none() && crate::settings::snapshot().anilist_private_entries).then_some(true);
+    // 6. Save. completedAt only when marking COMPLETED (backdating a
+    //    completion to the original watch date for the manual History path).
+    let args = SaveArgs {
+        status: Some(status),
+        progress: Some(to_save),
+        started_at,
+        private,
+        completed_at: completed_at.filter(|_| completed),
+        ..Default::default()
+    };
+    save_entry(access, media.id, &args).await?;
     let total_str = media.episodes.map(|e| e.to_string()).unwrap_or_else(|| "?".into());
+    let fmt_date = |d: Option<FuzzyDate>| {
+        d.map(|d| format!("{:04}-{:02}-{:02}", d.year, d.month, d.day)).unwrap_or_else(|| "none".into())
+    };
     crate::devlog!(
         info, "scrobble",
-        "AniList: saved {}/{} ({}) for {label} (anilist_id={}, raw episode={episode_num}, completedAt={})",
+        "AniList: saved {}/{} ({}) for {label} (anilist_id={}, raw episode={episode_num}, completedAt={}, startedAt={}, private={})",
         to_save, total_str, status, media.id,
-        completed_at.filter(|_| completed).map(|d| format!("{:04}-{:02}-{:02}", d.year, d.month, d.day)).unwrap_or_else(|| "none".into()),
+        fmt_date(args.completed_at), fmt_date(args.started_at), args.private.is_some(),
     );
     Ok(SaveOutcome::Saved { progress: to_save, total: media.episodes, completed })
+}
+
+/// The `startedAt` a progress save sends: only when the entry has no start
+/// date and nothing tracked yet (no entry, or progress 0), so a date the user
+/// set is never touched. A live save (`watched_at` None) sends today (UTC).
+/// The History path sends its row's watch date only when that row IS the
+/// entry's first episode (`to_save == 1`): History pushes an entry's HIGHEST
+/// episode (and pushes newest first), so the row's date is usually the last
+/// watch, and a start date once set is never corrected. Otherwise nothing is
+/// sent: no start date beats a wrong one.
+fn start_date_for(
+    has_start: bool,
+    first_episode: bool,
+    to_save: u32,
+    watched_at: Option<FuzzyDate>,
+    today: impl FnOnce() -> FuzzyDate,
+) -> Option<FuzzyDate> {
+    if has_start || !first_episode {
+        return None;
+    }
+    match watched_at {
+        Some(d) => (to_save == 1).then_some(d),
+        None => Some(today()),
+    }
 }
 
 /// Save scrobble progress to AniList for the given session. No-op when:
@@ -1143,6 +1844,10 @@ pub async fn save_progress<R: Runtime>(
     //    b) IMDb (`ttN`) — Fribb/anime-lists id-map with the
     //       `season - 1` heuristic for multi-cour anime. Falls back to
     //       title search down-stream when the heuristic misses.
+    // Set when the id map picked one cour of a split season: the episode
+    // number local to that entry, used ONLY for the id-map hit (a fallback to
+    // the cache / search keeps the old absolute-episode behaviour).
+    let mut cour_local_episode: Option<u32> = None;
     let id_map_anilist_id = if is_anime_prefix_root(show_id) {
         match resolve_anilist_id_for_anime_prefix(show_id).await {
             Ok(Some(id)) => {
@@ -1166,15 +1871,23 @@ pub async fn save_progress<R: Runtime>(
             }
         }
     } else {
-        let id = crate::anime_id_map::lookup(show_id, lookup_season);
-        if let Some(anilist_id) = id {
+        // A season Fribb splits into several entries (Slime Season 2 Part 1 /
+        // Part 2, both TVDB season 2) answers with the cour holding the id's
+        // own episode, and the episode LOCAL to that cour (S2E15 is Part 2
+        // episode 3). Unsplit seasons answer as `lookup` does.
+        let hit = id_map_hit(
+            crate::anime_id_map::lookup_episode(show_id, lookup_season, parsed_episode),
+            parsed_episode,
+        );
+        if let Some((anilist_id, local)) = hit {
+            cour_local_episode = local;
             crate::devlog!(
                 info, "scrobble",
-                "AniList id-map hit: show={} → anilist_id={} (skipping title search)",
-                show_id, anilist_id,
+                "AniList id-map hit: show={} → anilist_id={} (cour-local episode {:?}; skipping title search)",
+                show_id, anilist_id, cour_local_episode,
             );
         }
-        id
+        hit.map(|(a, _)| a)
     };
 
     // 1. Cache lookup. Keyed by show + season so multi-cour anime
@@ -1183,10 +1896,36 @@ pub async fn save_progress<R: Runtime>(
     // saves. Movies and single-cour shows fall back to season=0, which
     // gives them a stable single key just like before.
     let cache_key = format!("{}:{}", show_id, lookup_season.unwrap_or(0));
-    let cached_raw = cache_lock()
-        .lock()
-        .ok()
-        .and_then(|g| g.by_show.get(&cache_key).cloned());
+    // A season Fribb splits into cours (Slime S2 Part 1 / Part 2) names no
+    // ONE AniList entry, so the per-season row can never be trusted for it:
+    // whichever cour was written last would be reused for the other part's
+    // episodes whenever the id map gives no hit (map not installed yet, no
+    // cour holds the episode, a rejected or NotFound id-map entry). Such a
+    // season neither reads nor writes the row, and a row left from an
+    // earlier write is dropped so a later scrobble made before the map is
+    // installed cannot reuse it either. Nor does it fall back to the title
+    // search when the id map gives no usable cour: that save is Unresolvable
+    // (see `log_split_season_unresolved`).
+    let split_season = !is_anime_prefix_root(show_id)
+        && crate::anime_id_map::is_split_season(show_id, lookup_season);
+    let cached_raw = if split_season {
+        if let Ok(mut g) = cache_lock().lock() {
+            if g.by_show.remove(&cache_key).is_some() {
+                crate::devlog!(
+                    info, "scrobble",
+                    "AniList cache: dropped the per-season row {cache_key} (split season: \
+                     its cours are resolved per episode by the id map)",
+                );
+                save_cache(app, &g);
+            }
+        }
+        None
+    } else {
+        cache_lock()
+            .lock()
+            .ok()
+            .and_then(|g| g.by_show.get(&cache_key).cloned())
+    };
     // Multi-cour cache rows written by a pre-v1 Aura mapped many
     // season > 1 keys to the franchise root's anilist_id (the
     // popularity-search winner before the SEQUEL walk landed). Treat
@@ -1219,15 +1958,27 @@ pub async fn save_progress<R: Runtime>(
     //   • Cached + inconsistent → re-search (the cached entry doesn't
     //     have enough episodes for our ep number).
     //   • Uncached → search.
+    // The episode the committed entry counts in: cour-local only while the
+    // id-map's cour pick is the entry being written.
+    let mut commit_episode = episode_num;
     let media = if let Some(id_anilist) = id_map_anilist_id {
+        let map_episode = id_map_commit_episode(cour_local_episode, episode_num);
         match fetch_media(&access, id_anilist).await {
-            Ok(m) if is_plausible_target(&m, episode_num) => m,
+            Ok(m) if is_plausible_target(&m, map_episode) => {
+                commit_episode = map_episode;
+                m
+            }
             Ok(m) => {
                 let reason = if m.status.as_deref() == Some("NOT_YET_RELEASED") {
                     "status=NOT_YET_RELEASED while episode_num>0 (Fribb row mis-mapped to unaired cour)"
                 } else {
                     "episodes insufficient for the requested episode"
                 };
+                if split_season {
+                    log_split_season_unresolved(show_id, lookup_season, episode_num, "the id-map cour entry was rejected");
+                    crate::devlog!(info, "scrobble", "AniList id-map entry {id_anilist} rejected ({reason})");
+                    return Ok(SaveOutcome::Unresolvable);
+                }
                 crate::devlog!(
                     info, "scrobble",
                     "AniList id-map entry {id_anilist} rejected ({reason}) for ep {episode_num} \
@@ -1236,6 +1987,10 @@ pub async fn save_progress<R: Runtime>(
                 resolve_via_cache_or_search(&access, &cached, &sess.title, show_id, episode_num, lookup_season).await?
             }
             Err(AnilistError::NotFound) => {
+                if split_season {
+                    log_split_season_unresolved(show_id, lookup_season, episode_num, "the id-map cour entry returned NotFound");
+                    return Ok(SaveOutcome::Unresolvable);
+                }
                 crate::devlog!(
                     warn, "scrobble",
                     "AniList id-map entry {id_anilist} returned NotFound — falling through to cache/search",
@@ -1245,6 +2000,10 @@ pub async fn save_progress<R: Runtime>(
             Err(e) => return Err(e),
         }
     } else {
+        if split_season {
+            log_split_season_unresolved(show_id, lookup_season, episode_num, "the id map names no cour for this episode");
+            return Ok(SaveOutcome::Unresolvable);
+        }
         resolve_via_cache_or_search(&access, &cached, &sess.title, show_id, episode_num, lookup_season).await?
     };
 
@@ -1266,10 +2025,12 @@ pub async fn save_progress<R: Runtime>(
     // already had, decides nothing changed, writes nothing, and the very next
     // episode of the same show re-runs the identical search. That is exactly the
     // loop that burned AniList's rate limit on Dr. STONE.
-    let short_of_request = media.episodes.map(|e| e < episode_num).unwrap_or(false);
+    let short_of_request = media.episodes.map(|e| e < commit_episode).unwrap_or(false);
     let id_changed = cached.as_ref().map(|c| c.anilist_id) != Some(media.id);
     let verdict_changed = short_of_request != cached.as_ref().map(no_better_target_fresh).unwrap_or(false);
-    if id_changed || verdict_changed {
+    // A split season never writes the per-season row (see `split_season`):
+    // it would hold one cour's id for both parts.
+    if !split_season && (id_changed || verdict_changed) {
         if let Ok(mut g) = cache_lock().lock() {
             g.by_show.insert(
                 cache_key.clone(),
@@ -1297,7 +2058,7 @@ pub async fn save_progress<R: Runtime>(
 
     // Steps 3-6 (clamp / skip-if-ahead / status / save) are shared with the
     // addon-embedded fast path near the top of this function.
-    commit_progress(&access, &media, episode_num, &format!("\"{}\"", sess.title), completed_at).await
+    commit_progress(&access, &media, commit_episode, &format!("\"{}\"", sess.title), completed_at).await
 }
 
 /// Run the search query and pick the best candidate. Prefers entries
@@ -1458,4 +2219,360 @@ fn now_secs() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_split_season_scrobbles_the_cour_local_episode() {
+        use crate::anime_id_map::{pick_row_for_episode, AnimeIdRow};
+        // Slime (tt9054364) Season 2: Part 1 (AniList 108511) and Part 2
+        // (116742, Fribb `episode_offset.tvdb` 12), plus Season 1.
+        let cour = |anilist: u64, season: u32, offset: Option<u32>| AnimeIdRow {
+            anilist_id: Some(anilist),
+            season_tvdb: Some(season),
+            offset_tvdb: offset,
+            is_main: true,
+            ..Default::default()
+        };
+        let rows = [cour(101280, 1, None), cour(108511, 2, None), cour(116742, 2, Some(12))];
+        let commit = |s: u32, e: u32| {
+            id_map_hit(pick_row_for_episode(&rows, Some(s), e), e)
+                .map(|(id, local)| (id, id_map_commit_episode(local, e)))
+        };
+        assert_eq!(commit(2, 13), Some((116742, 1)), "S2E13 is Part 2 progress 1");
+        assert_eq!(commit(2, 24), Some((116742, 12)));
+        assert_eq!(commit(2, 12), Some((108511, 12)), "Part 1 keeps the episode");
+        assert_eq!(commit(1, 5), Some((101280, 5)), "an unsplit season is unchanged");
+        // A moved pick reports its cour-local episode; an unmoved one none.
+        assert_eq!(id_map_hit(pick_row_for_episode(&rows, Some(2), 15), 15), Some((116742, Some(3))));
+        assert_eq!(id_map_hit(pick_row_for_episode(&rows, Some(2), 3), 3), Some((108511, None)));
+        // The session's own episode number is used when nothing moved it.
+        assert_eq!(id_map_commit_episode(None, 7), 7);
+    }
+
+    /// The `$name` variables a document declares, in order.
+    fn declared(doc: &str) -> Vec<String> {
+        let head = &doc[doc.find('(').unwrap() + 1..doc.find(')').unwrap()];
+        head.split(',').map(|d| d.trim().trim_start_matches('$').split(':').next().unwrap().trim().to_string()).collect()
+    }
+
+    #[test]
+    fn save_document_declares_exactly_the_sent_variables() {
+        let date = FuzzyDate { year: 2026, month: 12, day: 2 };
+        // Every combination of the six optional fields.
+        for mask in 0u32..64 {
+            let args = SaveArgs {
+                status:       (mask & 1 != 0).then_some("CURRENT"),
+                progress:     (mask & 2 != 0).then_some(5),
+                score_raw:    (mask & 4 != 0).then_some(85),
+                private:      (mask & 8 != 0).then_some(true),
+                started_at:   (mask & 16 != 0).then_some(date),
+                completed_at: (mask & 32 != 0).then_some(date),
+            };
+            let (doc, vars) = build_save(21, &args);
+            let mut decl = declared(&doc);
+            let mut sent: Vec<String> = vars.keys().cloned().collect();
+            decl.sort();
+            sent.sort();
+            assert_eq!(decl, sent, "mask {mask}: {doc}");
+            assert!(vars.values().all(|v| !v.is_null()), "mask {mask}: a null variable");
+            assert_eq!(vars.len(), 1 + mask.count_ones() as usize);
+            // Each declared variable is also passed to the field.
+            for name in &decl {
+                assert!(doc.contains(&format!("{name}: ${name}")), "mask {mask}: {name} unused");
+            }
+            assert_eq!(vars["mediaId"], serde_json::json!(21));
+        }
+        let (doc, vars) = build_save(7, &SaveArgs { score_raw: Some(250), ..Default::default() });
+        assert_eq!(vars["scoreRaw"], serde_json::json!(100), "scoreRaw clamps to 100");
+        assert!(!doc.contains("status:") && !doc.contains("$private"));
+        let (_, vars) = build_save(7, &SaveArgs { started_at: Some(date), ..Default::default() });
+        assert_eq!(vars["startedAt"], serde_json::json!({ "year": 2026, "month": 12, "day": 2 }));
+    }
+
+    #[test]
+    fn saved_entry_reads_a_float_score_and_nulls() {
+        let e: SavedEntry = serde_json::from_str(
+            r#"{"id":9,"status":"PLANNING","progress":null,"private":null,"score":84.6}"#,
+        )
+        .unwrap();
+        assert_eq!(e, SavedEntry { id: 9, status: "PLANNING".into(), progress: 0, score100: 85, private: false });
+        let out = serde_json::to_value(&e).unwrap();
+        assert_eq!(out["score100"], serde_json::json!(85));
+        assert!(out.get("score").is_none());
+    }
+
+    #[test]
+    fn error_bodies_classify_like_graphql_errors() {
+        let not_found = r#"{"data":{"Media":null},"errors":[{"message":"Not Found.","status":404}]}"#;
+        assert_eq!(classify_error_body(404, not_found), AnilistError::NotFound);
+        let bad_token = r#"{"data":null,"errors":[{"message":"Invalid token","status":400}]}"#;
+        assert_eq!(classify_error_body(400, bad_token), AnilistError::Unauthorized);
+        let unauth = r#"{"errors":[{"message":"Unauthenticated.","status":401}]}"#;
+        assert_eq!(classify_error_body(400, unauth), AnilistError::Unauthorized);
+        let validation = r#"{"data":null,"errors":[{"message":"validation","status":400,"validation":{"score":["too big"]}}]}"#;
+        assert_eq!(classify_error_body(400, validation), AnilistError::GraphQL("validation".into()));
+        assert_eq!(classify_error_body(404, "<html>gateway</html>"), AnilistError::HttpStatus(404));
+        assert_eq!(classify_error_body(400, ""), AnilistError::HttpStatus(400));
+        assert_eq!(classify_error_body(418, r#"{"errors":[]}"#), AnilistError::HttpStatus(418));
+        // An errors[] with no message and no status keeps the HTTP status.
+        assert_eq!(classify_error_body(422, r#"{"errors":[{}]}"#), AnilistError::HttpStatus(422));
+        // A 404 status in the body wins even under another HTTP status.
+        assert_eq!(classify_error_body(400, not_found), AnilistError::NotFound);
+    }
+
+    #[test]
+    fn only_a_connect_failure_with_nothing_reached_is_not_sent() {
+        assert_eq!(transport_error(true, false, "x".into()), AnilistError::NotSent("x".into()));
+        // A connect failure after an earlier attempt that may have landed.
+        assert_eq!(transport_error(true, true, "x".into()), AnilistError::Network("x".into()));
+        // A timeout or reset after the connection opened.
+        assert_eq!(transport_error(false, true, "x".into()), AnilistError::Network("x".into()));
+    }
+
+    #[test]
+    fn success_bodies_return_data_or_the_classified_errors() {
+        #[derive(Deserialize, Debug, PartialEq)]
+        struct D { n: u32 }
+        assert_eq!(parse_success::<D>(r#"{"data":{"n":3}}"#), Ok(D { n: 3 }));
+        assert_eq!(
+            parse_success::<D>(r#"{"data":null,"errors":[{"message":"Not Found.","status":404}]}"#),
+            Err(AnilistError::NotFound),
+        );
+        assert_eq!(parse_success::<D>(r#"{"data":null}"#), Err(AnilistError::MissingData));
+        assert!(matches!(parse_success::<D>("garbage"), Err(AnilistError::Decode(_))));
+        assert_eq!(
+            parse_success::<D>(r#"{"errors":[{"message":"Too Many Requests.","status":429}]}"#),
+            Err(AnilistError::RateLimited),
+        );
+    }
+
+    #[test]
+    fn raw_bodies_keep_data_beside_errors() {
+        // A mutation that ran but failed in a nested field: the data stays.
+        let partial = parse_raw(r#"{"data":{"T":{"p1":null}},"errors":[{"message":"boom","status":500}]}"#)
+            .expect("readable");
+        assert_eq!(partial.data, Some(serde_json::json!({ "T": { "p1": null } })));
+        assert_eq!(partial.error, Some(AnilistError::GraphQL("boom".into())));
+        let clean = parse_raw(r#"{"data":{"T":{}}}"#).expect("readable");
+        assert_eq!(clean.error, None);
+        assert!(clean.data.is_some());
+        let refused = parse_raw(r#"{"data":null,"errors":[{"message":"Not Found.","status":404}]}"#)
+            .expect("readable");
+        assert_eq!(refused, RawAnswer { data: None, error: Some(AnilistError::NotFound) });
+        assert_eq!(parse_raw(r#"{}"#), Ok(RawAnswer { data: None, error: None }));
+        assert!(matches!(parse_raw("garbage"), Err(AnilistError::Decode(_))));
+    }
+
+    #[test]
+    fn civil_dates_from_days() {
+        use crate::scrobble_simkl::civil_from_days;
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(-1), (1969, 12, 31));
+        assert_eq!(civil_from_days(10_956), (1999, 12, 31));
+        assert_eq!(civil_from_days(11_016), (2000, 2, 29));
+        assert_eq!(civil_from_days(19_782), (2024, 2, 29));
+        assert_eq!(civil_from_days(20_789), (2026, 12, 2));
+        let today = today_utc();
+        assert!(today.year >= 2026 && (1..=12).contains(&today.month) && (1..=31).contains(&today.day));
+    }
+
+    #[test]
+    fn pacer_gap_follows_the_reported_budget() {
+        // Unknown limit: the degraded 30/min, 2 s apart.
+        assert_eq!(pace_gap(None, None), Duration::from_secs(2));
+        assert_eq!(pace_gap(Some(30), Some(29)), Duration::from_secs(2));
+        // 90/min spreads to 667 ms, floored at PACE.
+        assert_eq!(pace_gap(Some(90), Some(80)), PACE);
+        assert_eq!(pace_gap(Some(0), None), Duration::from_secs(2), "a zero limit reads as unknown");
+        // A low remaining budget floors at PACE_LOW whatever the limit.
+        assert_eq!(pace_gap(Some(90), Some(LOW_REMAINING)), PACE);
+        assert_eq!(pace_gap(Some(90), Some(LOW_REMAINING - 1)), PACE_LOW);
+        assert_eq!(pace_gap(Some(30), Some(0)), PACE_LOW);
+        // 30 requests at the 30/min gap span at least 58 s.
+        assert!(pace_gap(Some(30), Some(20)) * 29 >= Duration::from_secs(58));
+    }
+
+    #[test]
+    fn pacer_never_snaps_back_after_a_reset_while_degraded() {
+        let t0 = Instant::now();
+        let mut p = PacerState::default();
+        let h = |remaining, status| RateHeaders { status, remaining: Some(remaining), limit: Some(30), ..Default::default() };
+        observe(&mut p, t0, &h(3, 200), Duration::from_secs(1));
+        assert_eq!(ready_at(&p, t0, false), Some(t0 + PACE_LOW));
+        // The window rolled over: remaining jumps back up, the limit is still 30.
+        let t1 = t0 + Duration::from_secs(61);
+        observe(&mut p, t1, &h(29, 200), Duration::from_secs(1));
+        assert_eq!(ready_at(&p, t1, false), Some(t1 + Duration::from_secs(2)));
+        assert_eq!(p.window_start, Some(t1));
+    }
+
+    #[test]
+    fn pacer_waits_out_a_spent_window_and_a_429() {
+        let t0 = Instant::now();
+        let backoff = Duration::from_secs(1);
+        let mut p = PacerState::default();
+        let h = |remaining, reset_in| RateHeaders {
+            status: 200, remaining: Some(remaining), limit: Some(30), reset_in, ..Default::default()
+        };
+        observe(&mut p, t0, &h(29, None), backoff);
+        // Spent down to the reserve with no reset header: wait for a minute
+        // after the window opened.
+        let t1 = t0 + Duration::from_secs(50);
+        observe(&mut p, t1, &h(RESERVE, None), backoff);
+        assert_eq!(p.spent_until, Some(t0 + RATE_WINDOW));
+        assert_eq!(ready_at(&p, t1, false), Some(t0 + RATE_WINDOW));
+        // With a reset header, that time (capped at one window).
+        observe(&mut p, t1, &h(0, Some(Duration::from_secs(5))), backoff);
+        assert_eq!(ready_at(&p, t1, false), Some(t1 + Duration::from_secs(5)));
+        observe(&mut p, t1, &h(0, Some(Duration::from_secs(600))), backoff);
+        assert_eq!(p.spent_until, Some(t1 + RATE_WINDOW));
+        // The urgent flush skips the spacing and a spent window...
+        assert_eq!(ready_at(&p, t1, true), Some(t1));
+        // ...but gives up on a live 429 timeout, which parks everyone else.
+        let t2 = t1 + Duration::from_secs(1);
+        let r429 = RateHeaders {
+            status: 429, remaining: Some(0), limit: Some(30), retry_after: Some(Duration::from_secs(30)), ..Default::default()
+        };
+        observe(&mut p, t2, &r429, backoff);
+        assert_eq!(p.blocked_until, Some(t2 + Duration::from_secs(30)));
+        assert_eq!(ready_at(&p, t2, true), None);
+        assert!(ready_at(&p, t2, false).unwrap() >= t2 + Duration::from_secs(30));
+        // After the timeout the urgent path may send again.
+        assert_eq!(ready_at(&p, t2 + Duration::from_secs(31), true), Some(t2 + Duration::from_secs(31)));
+        // A refilled budget clears the spent window.
+        let t3 = t2 + Duration::from_secs(70);
+        observe(&mut p, t3, &h(29, None), backoff);
+        assert_eq!(p.spent_until, None);
+    }
+
+    #[test]
+    fn list_write_records_are_read_by_time() {
+        let before = Instant::now();
+        note_list_write(987_654_321);
+        assert!(list_written_since(987_654_321, before));
+        assert!(!list_written_since(987_654_321, Instant::now() + Duration::from_secs(1)));
+        assert!(!list_written_since(987_654_320, before));
+    }
+
+    #[test]
+    fn list_write_record_evicts_oldest_only() {
+        let t0 = Instant::now();
+        let mut w = ListWrites::default();
+        // A full record of young writes, one second apart.
+        for i in 0..LIST_WRITES_CAP as u64 {
+            w.note(i, t0 + Duration::from_secs(i));
+        }
+        let read_at = t0 + Duration::from_secs(100);
+        let live = 300u64; // written after the read
+        assert!(w.written_since(live, read_at));
+        // One more write drops only the oldest record, never the live one.
+        let next = t0 + Duration::from_secs(LIST_WRITES_CAP as u64);
+        w.note(9_999, next);
+        assert_eq!(w.at.len(), LIST_WRITES_CAP);
+        assert!(!w.at.contains_key(&0));
+        assert!(w.written_since(live, read_at));
+        assert!(w.written_since(9_999, read_at));
+        // The dropped id reads as written for a read at or before its stamp
+        // (fail safe: the caller re-reads)...
+        assert!(w.written_since(0, t0));
+        // ...but not for a read after it, and an id never written stays no.
+        assert!(!w.written_since(0, read_at));
+        assert!(!w.written_since(77_777, read_at));
+    }
+
+    #[test]
+    fn list_write_record_sweeps_expired_first() {
+        let t0 = Instant::now();
+        let mut w = ListWrites::default();
+        w.note(1, t0);
+        for i in 2..=LIST_WRITES_CAP as u64 {
+            w.note(i, t0 + LIST_WRITES_TTL);
+        }
+        // Full: the next write sweeps the expired record and keeps the rest.
+        let now = t0 + LIST_WRITES_TTL + Duration::from_secs(1);
+        w.note(10_000, now);
+        assert!(!w.at.contains_key(&1));
+        assert_eq!(w.at.len(), LIST_WRITES_CAP);
+        assert_eq!(w.evicted_through, Some(t0));
+        // Re-noting an id already present evicts nothing.
+        w.note(2, now);
+        assert_eq!(w.at.len(), LIST_WRITES_CAP);
+    }
+
+    #[test]
+    fn guarded_write_refuses_after_another_writer() {
+        let t0 = Instant::now();
+        let mut w = ListWrites::default();
+        let ids = [10u64, 11];
+        let check = WriteCheck { ids: &ids, since: t0, max_age: None };
+        let mut mine = None;
+        // Nobody wrote since the read: claimed and recorded.
+        assert!(w.claim(10, Some(&check), &mut mine, t0 + Duration::from_secs(1)));
+        assert_eq!(mine, Some(t0 + Duration::from_secs(1)));
+        // Its own retry is not mistaken for another writer.
+        assert!(w.claim(10, Some(&check), &mut mine, t0 + Duration::from_secs(2)));
+        // Another writer (the shutdown flush) saves a candidate: refused.
+        let mut flush = None;
+        assert!(w.claim(11, None, &mut flush, t0 + Duration::from_secs(3)));
+        assert!(!w.claim(10, Some(&check), &mut mine, t0 + Duration::from_secs(4)));
+        // ...and the same id written by another writer after ours: refused.
+        let mut other = None;
+        assert!(w.claim(10, None, &mut other, t0 + Duration::from_secs(5)));
+        let only = [10u64];
+        let check10 = WriteCheck { ids: &only, since: t0, max_age: None };
+        assert!(!w.claim(10, Some(&check10), &mut mine, t0 + Duration::from_secs(6)));
+    }
+
+    #[test]
+    fn guarded_write_refuses_a_read_older_than_its_max_age() {
+        let t0 = Instant::now();
+        let mut w = ListWrites::default();
+        let ids = [20u64];
+        let check = WriteCheck { ids: &ids, since: t0, max_age: Some(Duration::from_secs(30)) };
+        // Sent inside the window: claimed.
+        let mut mine = None;
+        assert!(w.claim(20, Some(&check), &mut mine, t0 + Duration::from_secs(29)));
+        // A pacer wait pushed the send past it: refused, nothing recorded.
+        let mut late = None;
+        let ids21 = [21u64];
+        let check21 = WriteCheck { ids: &ids21, since: t0, max_age: Some(Duration::from_secs(30)) };
+        assert!(!w.claim(21, Some(&check21), &mut late, t0 + Duration::from_secs(30)));
+        assert_eq!(late, None);
+        assert!(!w.written_since(21, t0));
+    }
+
+    #[test]
+    fn start_date_is_a_history_date_only_for_the_first_episode() {
+        let day = |d| FuzzyDate { year: 2026, month: 11, day: d };
+        let today = || day(30);
+        // Live save on a fresh entry: today, whatever the episode.
+        assert_eq!(start_date_for(false, true, 5, None, today), Some(day(30)));
+        // History push of episode 1: its watch date.
+        assert_eq!(start_date_for(false, true, 1, Some(day(1)), today), Some(day(1)));
+        // History push of the entry's highest episode (12): that is the LAST
+        // watch, not the start; nothing is sent.
+        assert_eq!(start_date_for(false, true, 12, Some(day(20)), today), None);
+        // A start date already set, or progress already tracked: never sent.
+        assert_eq!(start_date_for(true, true, 1, Some(day(1)), today), None);
+        assert_eq!(start_date_for(false, false, 1, None, today), None);
+    }
+
+    #[test]
+    fn list_entry_reads_started_at() {
+        let m: MediaInfo = serde_json::from_str(
+            r#"{"id":1,"episodes":12,"mediaListEntry":{"id":5,"status":"CURRENT","progress":0,"startedAt":{"year":null,"month":null,"day":null}}}"#,
+        )
+        .unwrap();
+        let e = m.media_list_entry.unwrap();
+        assert!(e.started_at.and_then(|d| d.year).is_none());
+        let m: MediaInfo = serde_json::from_str(
+            r#"{"id":1,"mediaListEntry":{"id":5,"status":"CURRENT","progress":3,"startedAt":{"year":2025,"month":4,"day":1}}}"#,
+        )
+        .unwrap();
+        assert_eq!(m.media_list_entry.unwrap().started_at.and_then(|d| d.year), Some(2025));
+    }
 }

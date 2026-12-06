@@ -5,9 +5,9 @@
 //
 // `skipdetect_e2e_server`: an ignored test that serves the REAL Rust side of
 // the skip chain to an out-of-process end-to-end harness (a node port of the
-// App.tsx skip chain that imports src/skipWindows.ts and src/nextUpGate.ts).
+// skip chain in src/app/playStream.ts that imports src/skipWindows.ts and src/nextUpGate.ts).
 // One JSON request per stdin line, one reply per stdout line prefixed
-// `@@E2E `. Commands are the exact Tauri commands App.tsx invokes, called as
+// `@@E2E `. Commands are the exact Tauri commands the skip chain invokes, called as
 // plain functions, plus `detect`, which runs `job::run` either on a replay of
 // cached corpus PCM (`replay.rs`) or on a real stream.
 //
@@ -211,6 +211,15 @@ async fn handle(cmd: &str, a: &Value, data_dir: &PathBuf) -> Result<Value, Strin
             )
             .await
         )),
+        // Only the `cour` verb (the skip cascade's split-season step): the
+        // harness runs detects through `detect` below.
+        "skip_detect" => {
+            let action = a.get("action").cloned().unwrap_or(Value::Null);
+            match serde_json::from_value::<super::SkipDetectAction>(action).map_err(|e| e.to_string())? {
+                super::SkipDetectAction::Cour(req) => to(serde_json::to_value(super::cour(req).await)),
+                _ => Err("skip_detect: only the cour verb is served here".into()),
+            }
+        }
         "resolve_mal_id_by_title" => {
             let r = crate::aniskip::resolve_mal_id_by_title(s(a, "title").unwrap_or_default(), u(a, "year").map(|x| x as u32)).await?;
             Ok(json!(r))

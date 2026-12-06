@@ -1,0 +1,541 @@
+// Aura - © 2026 rm-sage. AGPL-3.0-or-later. See LICENSE for full notice.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// ---------------------------------------------------------------------------
+// simklStore - one title's Simkl list row (status, rating, episode counts) for
+// the Detail hero's Simkl tier (AnilistDetailBlock.tsx SimklHeroRow). Data
+// only, no UI; anilistStore.ts is the model.
+//
+// API
+//   useSimklTitle(ref | null)  -> SimklTitleState
+//       { state: "off"|"loading"|"unmatched"|"ready"|"error", row }
+//       ref = { kind, ids } from anilistStore `simklItemFor`. Read once when a
+//       surface asks (the Detail page opening), never polled. Rust answers from
+//       its activities-gated library snapshot (`simkl_list` status with
+//       `detail: true`), so a read is local unless the snapshot is due its
+//       `/sync/activities` check.
+//   rateSimklTitle(ref, row, rating 0..10, title, season?) -> Promise<boolean>
+//       Optimistic, rolled back on failure (anilistStore `setSimklRating`
+//       raises the toast). Rates by the matched row's OWN Simkl id and kind,
+//       so the write lands on exactly the row shown: a listed title only
+//       (rating a title on no list would make Simkl file it somewhere).
+//   noteSimklRated()  the AniList dock mirrored a score to Simkl: cached rows
+//       go stale and a mounted row re-reads (Rust patched its snapshot).
+//   useSimklSeasons(simklId | null) -> SimklSeasonsState
+//       One show's per-season counts (`simkl_list` `seasons`: Simkl's
+//       `/sync/watched?extended=counters` for that one item, cached in Rust
+//       until `/sync/activities` moves). Only a non-anime show in progress asks.
+//
+// Season scope (2026-12-04): an anime ref may carry `season` and `episode`
+// (`SimklSeasonScope`). Simkl keeps one anime row per cour, so Rust narrows
+// the match to the selected season's (and a split season's part's) exact
+// AniList / MAL ids by the same Fribb rules as the AniList row; it answers
+// `parts` for a split season and `unresolved` when several cours exist and
+// none is exactly this season's (shown "Not matched", never the IMDb id's
+// row, which is another season's).
+//
+// Cache: per item (scope + kind + ids + season scope), LRU 40, TTL 3 min,
+// in-flight reads joined; season counts per Simkl id, LRU 20, TTL 3 min. A
+// failed read of either expires after 30 s, and a row still showing it
+// re-reads then (one timer per mounted row). Both
+// dropped on a scope or connection change and on any
+// `aura:scrobble-auth-changed` that may concern Simkl.
+// ---------------------------------------------------------------------------
+
+import { useEffect, useMemo, useReducer, useRef, useSyncExternalStore } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { getScrobbleConnections, subscribeScrobbleConnections, useScrobbleConnections } from "./scrobbleConn";
+import {
+  parseCourParts,
+  setSimklRating,
+  type CourPart,
+  type SimklItemRef,
+  type SimklKind,
+} from "./anilistStore";
+
+/** Simkl's list statuses (`/sync/all-items` `status`). */
+export type SimklStatus = "watching" | "plantowatch" | "completed" | "hold" | "dropped";
+
+export interface SimklRow {
+  status: SimklStatus | null;
+  /** 1..10, 0 = not rated. */
+  rating: number;
+  /** The row's own Simkl id (what a rating names). */
+  simkl: string | null;
+  /** The row's own kind ("anime" rows rate under the anime bucket). */
+  itemKind: SimklKind | null;
+  watched: number | null;
+  total: number | null;
+}
+
+export interface SimklTitleState {
+  state: "off" | "loading" | "unmatched" | "ready" | "error";
+  row: SimklRow | null;
+  /** The parts of a split anime season (Rust `parts`), else null. */
+  parts: CourPart[] | null;
+  /** Several cours and none is exactly the selected season's: not matched. */
+  unresolved: boolean;
+  /** The answer shown is the last one for the same item while a new season
+   *  scope (a part switch) is read: show it, but write nothing against it. */
+  pending?: boolean;
+}
+
+/** The selected season of an anime (and the episode that picks a split
+ *  season's cour: the current one, or a picked part's offset + 1). */
+export interface SimklSeasonScope {
+  season: number;
+  /** Sent to Rust (it reads it only for a split season). */
+  episode: number | null;
+  /** The cache keys by this, never by `episode`: the shown part's offset once
+   *  the season is known to be split, else null (one key per season, so
+   *  watching an episode, or learning the season is not split, never re-keys
+   *  the read). */
+  cour?: number | null;
+}
+
+const STATUS_LABELS: Record<SimklStatus, string> = {
+  watching: "Watching",
+  plantowatch: "Plan to Watch",
+  completed: "Completed",
+  hold: "On Hold",
+  dropped: "Dropped",
+};
+
+/** The shared status chip's `data-status` (glass-anilist-labels.css) for a
+ *  Simkl status, so both rows use one colour per meaning. */
+const CHIP_STATUS: Record<SimklStatus, string> = {
+  watching: "CURRENT",
+  plantowatch: "PLANNING",
+  completed: "COMPLETED",
+  hold: "PAUSED",
+  dropped: "DROPPED",
+};
+
+export function simklStatusLabel(s: SimklStatus | null): string {
+  return s ? STATUS_LABELS[s] : "Not on list";
+}
+export function simklChipStatus(s: SimklStatus | null): string {
+  return s ? CHIP_STATUS[s] : "NONE";
+}
+function isSimklStatus(v: unknown): v is SimklStatus {
+  return typeof v === "string" && v in STATUS_LABELS;
+}
+
+const CACHE_CAP = 40;
+const TTL_MS = 3 * 60 * 1000;
+/** A failed read is asked again after this, not held for the answer TTL
+ *  (anilistStore's RESOLVE_FAIL_TTL_MS rule). */
+const ERROR_TTL_MS = 30 * 1000;
+
+/** Fresh by the entry's own TTL: an error expires sooner than an answer. */
+function isFresh(e: { state: string; ts: number } | undefined): boolean {
+  if (!e) return false;
+  return Date.now() - e.ts < (e.state === "error" ? ERROR_TTL_MS : TTL_MS);
+}
+
+/** A mounted row showing a fresh error re-renders once when it expires, so its
+ *  effect re-reads (nothing else re-renders it then). One timer per mounted
+ *  row, cleared on unmount or when the entry changes. */
+function useErrorExpiry(e: { state: string; ts: number } | undefined, fresh: boolean): void {
+  const due = e && e.state === "error" && fresh ? e.ts + ERROR_TTL_MS : 0;
+  const [, bump] = useReducer((n: number) => n + 1, 0);
+  useEffect(() => {
+    if (!due) return;
+    // A little past the edge, so the render it causes reads the entry stale.
+    const t = window.setTimeout(bump, Math.max(0, due - Date.now()) + 50);
+    return () => window.clearTimeout(t);
+  }, [due]);
+}
+
+interface Cached {
+  state: "unmatched" | "ready" | "error";
+  row: SimklRow | null;
+  parts: CourPart[] | null;
+  unresolved: boolean;
+  /** Rust could not tell the season's cour yet (the id map is not loaded):
+   *  shown as loading, never cached as an answer, asked again on a timer. */
+  notReady?: boolean;
+  ts: number;
+}
+
+const cache = new Map<string, Cached>();
+
+/** A `notReady` answer is asked again after this (slower once the map has
+ *  been missing a while), only by a row still mounted on it. */
+const NOT_READY_RETRY_MS = 15 * 1000;
+const NOT_READY_SLOW_AFTER_MS = 2 * 60 * 1000;
+const NOT_READY_SLOW_RETRY_MS = 60 * 1000;
+/** Once the map has been missing this long, a row still waiting on it shows
+ *  nothing instead of a skeleton (anilistStore's
+ *  RESOLVE_NOT_READY_QUIET_AFTER_MS, so the two tiers settle together).
+ *  Display only: nothing is cached, the retry keeps running while the row is
+ *  mounted, and the first real answer brings the row back. */
+const NOT_READY_QUIET_AFTER_MS = 5 * 60 * 1000;
+/** Bumped by the retry timer: a mounted row whose hit is `notReady` re-reads. */
+let notReadyTick = 0;
+let notReadyTimer: number | null = null;
+/** When the current run of `notReady` answers began (0 = none). */
+let notReadySince = 0;
+
+function armNotReadyRetry(): void {
+  if (notReadyTimer !== null) return;
+  if (notReadySince === 0) notReadySince = Date.now();
+  const delay = Date.now() - notReadySince >= NOT_READY_SLOW_AFTER_MS
+    ? NOT_READY_SLOW_RETRY_MS
+    : NOT_READY_RETRY_MS;
+  notReadyTimer = window.setTimeout(() => {
+    notReadyTimer = null;
+    notReadyTick += 1;
+    emit();
+  }, delay);
+}
+
+/** The map has been missing long enough that a row still waiting on it goes
+ *  quiet (also while its retry is out, so it does not flicker). */
+function notReadyQuiet(): boolean {
+  return notReadySince > 0 && Date.now() - notReadySince >= NOT_READY_QUIET_AFTER_MS;
+}
+
+/** One season's counts from `useSimklSeasons`. */
+export interface SimklSeasonCount {
+  watched: number;
+  total: number | null;
+  aired: number | null;
+}
+
+export interface SimklSeasonsState {
+  state: "off" | "loading" | "ready" | "error";
+  /** By season number. */
+  seasons: Map<number, SimklSeasonCount> | null;
+}
+
+const SEASONS_CAP = 20;
+const seasonsCache = new Map<string, { state: "ready" | "error"; seasons: Map<number, SimklSeasonCount> | null; ts: number }>();
+const seasonsInFlight = new Set<string>();
+const inFlight = new Map<string, Promise<void>>();
+let gen = 0;
+let version = 0;
+const listeners = new Set<() => void>();
+
+function emit(): void {
+  version += 1;
+  for (const l of listeners) l();
+}
+
+function drop(): void {
+  gen += 1;
+  cache.clear();
+  inFlight.clear();
+  seasonsCache.clear();
+  seasonsInFlight.clear();
+  notReadySince = 0;
+  emit();
+}
+
+let installed = false;
+let lastScope: string | null = null;
+let lastConnected = false;
+function ensureInstalled(): void {
+  if (installed) return;
+  installed = true;
+  const onConn = () => {
+    const c = getScrobbleConnections();
+    if (c.scope !== lastScope || c.simkl !== lastConnected) {
+      lastScope = c.scope;
+      lastConnected = c.simkl;
+      drop();
+    }
+  };
+  subscribeScrobbleConnections(onConn);
+  onConn();
+  window.addEventListener("aura:scrobble-auth-changed", (ev: Event) => {
+    const detail = (ev as CustomEvent<unknown>).detail;
+    const service = detail && typeof detail === "object"
+      ? (detail as Record<string, unknown>).service
+      : undefined;
+    if (typeof service === "string" && service !== "simkl") return;
+    drop();
+  });
+}
+
+function subscribe(cb: () => void): () => void {
+  ensureInstalled();
+  listeners.add(cb);
+  return () => { listeners.delete(cb); };
+}
+const getVersion = () => version;
+
+function keyFor(scope: string, ref: SimklItemRef, season?: SimklSeasonScope | null): string {
+  const ids = Object.keys(ref.ids).sort().map((k) => `${k}=${ref.ids[k]}`).join(",");
+  const s = season ? `|s${season.season}c${season.cour ?? "-"}` : "";
+  return `${scope}|${ref.kind}|${ids}${s}`;
+}
+
+/** The offset of the part holding `episode` (the last below it), else null. */
+function courOffsetFor(parts: CourPart[], episode: number): number | null {
+  let pick: number | null = null;
+  for (const p of parts) if (p.offset < episode) pick = p.offset;
+  return pick;
+}
+
+function put(key: string, v: Cached): void {
+  cache.delete(key);
+  cache.set(key, v);
+  while (cache.size > CACHE_CAP) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+}
+
+function countOrNull(v: unknown): number | null {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.round(v) : null;
+}
+
+function parseRow(r: Record<string, unknown>): SimklRow | null {
+  if (!isSimklStatus(r.status)) return null;
+  const rating = typeof r.rating === "number" && r.rating >= 1 && r.rating <= 10 ? Math.round(r.rating) : 0;
+  const simkl = typeof r.simkl === "string" && r.simkl ? r.simkl
+    : typeof r.simkl === "number" && r.simkl > 0 ? String(r.simkl) : null;
+  const k = r.itemKind;
+  const itemKind: SimklKind | null = k === "movie" || k === "show" || k === "anime" ? k : null;
+  return { status: r.status, rating, simkl, itemKind, watched: countOrNull(r.watched), total: countOrNull(r.total) };
+}
+
+function load(scope: string, ref: SimklItemRef, key: string, season: SimklSeasonScope | null): void {
+  if (inFlight.has(key)) return;
+  const myGen = gen;
+  const p = (async () => {
+    let next: Cached;
+    try {
+      const item = {
+        key: "t",
+        kind: ref.kind,
+        ids: ref.ids,
+        ...(season ? { season: season.season } : {}),
+        ...(season && season.episode != null && season.episode > 0 ? { episode: season.episode } : {}),
+      };
+      const res = await invoke<{ results?: unknown }>("simkl_list", {
+        scope,
+        action: { kind: "status", detail: true, items: [item] },
+      });
+      const first = Array.isArray(res?.results) ? res.results[0] : null;
+      const rec = first && typeof first === "object" ? first as Record<string, unknown> : null;
+      const row = rec ? parseRow(rec) : null;
+      const notReady = !row && rec?.notReady === true;
+      next = {
+        state: row ? "ready" : "unmatched",
+        row,
+        parts: rec ? parseCourParts(rec.parts) : null,
+        unresolved: !row && rec?.unresolved === true,
+        ...(notReady ? { notReady: true } : {}),
+        // Never fresh: the retry tick re-reads it while a row shows it.
+        ts: notReady ? 0 : Date.now(),
+      };
+    } catch (e) {
+      const code = typeof e === "string" ? e : e instanceof Error ? e.message : String(e);
+      console.debug("[simkl] title read failed:", code.trim());
+      next = { state: "error", row: null, parts: null, unresolved: false, ts: Date.now() };
+    }
+    if (myGen !== gen) return;
+    inFlight.delete(key);
+    // A key that was waiting on the map and now has its answer: the map has
+    // loaded, so the next wait (if any) starts on the fast retry again.
+    if (!next.notReady && cache.get(key)?.notReady) notReadySince = 0;
+    put(key, next);
+    // The first read of a season (its parts not known yet) is answered for the
+    // cour its episode falls in: file the answer under that cour's key too, so
+    // learning the split does not cost a second read of the same row.
+    if (season && season.cour == null && next.parts && next.state !== "error" && !next.notReady
+      && season.episode != null && season.episode > 0) {
+      const offset = courOffsetFor(next.parts, season.episode);
+      if (offset != null) {
+        const courKey = keyFor(scope, ref, { ...season, cour: offset });
+        if (!inFlight.has(courKey)) put(courKey, next);
+      }
+    }
+    emit();
+    if (next.notReady) armNotReadyRetry();
+  })();
+  inFlight.set(key, p);
+}
+
+const OFF: SimklTitleState = { state: "off", row: null, parts: null, unresolved: false };
+const LOADING: SimklTitleState = { ...OFF, state: "loading" };
+const UNMATCHED: SimklTitleState = { ...OFF, state: "unmatched" };
+/** A `notReady` answer: shown as loading (its own object, so the held-row
+ *  rule below can tell it from an ordinary load). */
+const NOT_READY: SimklTitleState = { ...OFF, state: "loading" };
+/** A `notReady` answer once the map has been missing for minutes: no tier
+ *  (the AniList tier hides at the same point). Its own object, so the
+ *  held-row rule never holds it. */
+const NOT_READY_QUIET: SimklTitleState = { ...OFF };
+
+/** One title's Simkl row. `ref` null (no id Simkl can match, or the kind is not
+ *  known yet) reads "off" when Simkl is not connected, else "unmatched".
+ *  `season` narrows an anime to the selected season's cour (see the header). */
+export function useSimklTitle(
+  ref: SimklItemRef | null,
+  wait = false,
+  season: SimklSeasonScope | null = null,
+): SimklTitleState {
+  // Reads the module-level cache and `gen` during render, re-rendering only
+  // through the store version: opted out of the React Compiler trial
+  // (AURA_REACT_COMPILER=1), which would cache those reads on the arguments.
+  "use no memo";
+  const conn = useScrobbleConnections();
+  useSyncExternalStore(subscribe, getVersion);
+  const connected = conn.simkl && conn.scope !== "guest";
+  const key = connected && ref ? keyFor(conn.scope, ref, season) : null;
+  const hit = key ? cache.get(key) : undefined;
+  const fresh = isFresh(hit);
+  useErrorExpiry(hit, fresh);
+  const seasonRef = useRef(season);
+  seasonRef.current = season;
+  // Only a row waiting on a `notReady` answer follows the retry tick.
+  const retryTick = hit?.notReady ? notReadyTick : 0;
+  useEffect(() => {
+    if (!key || !ref || wait || fresh) return;
+    load(conn.scope, ref, key, seasonRef.current);
+    // `ref` and `season` are keyed by `key`; `gen` re-runs it after a drop.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key, wait, fresh, gen, retryTick]);
+  // A part switch (or a cour change) re-keys the read: keep showing the last
+  // answer for the same item while the new one loads, so the row never drops
+  // to a skeleton between parts (the AniList row's rule). The hold key carries
+  // the season: a tt-rooted anime has the same ids in every season, and another
+  // season's row must never show under this season's tag (a skeleton instead,
+  // as the AniList row does). It also carries the store generation: a drop (a
+  // Simkl account change that keeps the connection and scope) clears what the
+  // last answer was read under, so the old account's row is never held.
+  const itemKey = connected && ref
+    ? keyFor(conn.scope, ref) + (season ? `|s${season.season}` : "")
+    : null;
+  const held = useRef<{ itemKey: string; gen: number; state: SimklTitleState } | null>(null);
+  const computed = useMemo<SimklTitleState>(() => {
+    if (!connected) return OFF;
+    if (wait) return LOADING;
+    if (!ref) return UNMATCHED;
+    // Not answerable until the id map loads: a skeleton, never the held row
+    // (that is another season's, and the wait can be long). Once the map has
+    // been missing for minutes, no tier at all (the retry tick re-renders
+    // this, and the first real answer brings the row back).
+    if (hit?.notReady) return notReadyQuiet() ? NOT_READY_QUIET : NOT_READY;
+    // A stale hit is still shown while it is re-read (no skeleton flash).
+    if (hit) return { state: hit.state, row: hit.row, parts: hit.parts, unresolved: hit.unresolved };
+    return LOADING;
+    // `retryTick` re-reads the quiet clock on every retry, not only on a new hit.
+  }, [connected, wait, ref, hit, retryTick]);
+  if (computed.state === "loading" && computed !== NOT_READY && !wait
+    && held.current && held.current.itemKey === itemKey && held.current.gen === gen) {
+    return { ...held.current.state, pending: true };
+  }
+  // The quiet state is a display fallback, never an answer to hold.
+  if (computed === NOT_READY_QUIET) return computed;
+  if (computed.state !== "loading" && itemKey) held.current = { itemKey, gen, state: computed };
+  else if (computed.state !== "loading") held.current = null;
+  return computed;
+}
+
+/** One show's per-season counts by its Simkl id (null asks nothing). */
+export function useSimklSeasons(simklId: string | null): SimklSeasonsState {
+  // Store reads during render: see useSimklTitle.
+  "use no memo";
+  const conn = useScrobbleConnections();
+  useSyncExternalStore(subscribe, getVersion);
+  const connected = conn.simkl && conn.scope !== "guest";
+  const key = connected && simklId ? `${conn.scope}|${simklId}` : null;
+  const hit = key ? seasonsCache.get(key) : undefined;
+  const fresh = isFresh(hit);
+  useErrorExpiry(hit, fresh);
+  useEffect(() => {
+    if (!key || !simklId || fresh || seasonsInFlight.has(key)) return;
+    seasonsInFlight.add(key);
+    const myGen = gen;
+    const scope = conn.scope;
+    void (async () => {
+      let next: { state: "ready" | "error"; seasons: Map<number, SimklSeasonCount> | null; ts: number };
+      try {
+        const res = await invoke<{ seasons?: unknown }>("simkl_list", {
+          scope,
+          action: { kind: "seasons", simkl: /^\d+$/.test(simklId) ? Number(simklId) : simklId },
+        });
+        const map = new Map<number, SimklSeasonCount>();
+        if (Array.isArray(res?.seasons)) {
+          for (const raw of res.seasons) {
+            if (!raw || typeof raw !== "object") continue;
+            const r = raw as Record<string, unknown>;
+            const n = countOrNull(r.number);
+            if (n == null) continue;
+            map.set(n, { watched: countOrNull(r.watched) ?? 0, total: countOrNull(r.total), aired: countOrNull(r.aired) });
+          }
+        }
+        next = { state: "ready", seasons: map, ts: Date.now() };
+      } catch (e) {
+        const code = typeof e === "string" ? e : e instanceof Error ? e.message : String(e);
+        console.debug("[simkl] season counts failed:", code.trim());
+        next = { state: "error", seasons: null, ts: Date.now() };
+      }
+      if (myGen !== gen) return;
+      seasonsInFlight.delete(key);
+      seasonsCache.delete(key);
+      seasonsCache.set(key, next);
+      while (seasonsCache.size > SEASONS_CAP) {
+        const oldest = seasonsCache.keys().next().value;
+        if (oldest === undefined) break;
+        seasonsCache.delete(oldest);
+      }
+      emit();
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key, fresh, gen]);
+  return useMemo<SimklSeasonsState>(() => {
+    if (!connected) return { state: "off", seasons: null };
+    if (!simklId) return { state: "off", seasons: null };
+    if (hit) return { state: hit.state, seasons: hit.seasons };
+    return { state: "loading", seasons: null };
+  }, [connected, simklId, hit]);
+}
+
+/** Rate the row shown (1..10, 0 clears) on Simkl. Resolves true when saved. */
+export async function rateSimklTitle(
+  ref: SimklItemRef,
+  row: SimklRow,
+  rating: number,
+  title: string,
+  season: SimklSeasonScope | null = null,
+): Promise<boolean> {
+  const conn = getScrobbleConnections();
+  if (!conn.simkl || conn.scope === "guest" || !row.simkl || !row.status) return false;
+  const key = keyFor(conn.scope, ref, season);
+  const before = cache.get(key);
+  const target: SimklItemRef = {
+    kind: row.itemKind ?? ref.kind,
+    ids: { simkl: /^\d+$/.test(row.simkl) ? Number(row.simkl) : row.simkl },
+  };
+  if (before && before.row) {
+    put(key, { ...before, row: { ...before.row, rating } });
+    emit();
+  }
+  // `force`: the row already compared against its freshly read rating, so the
+  // 10 min sent-dedupe (keyed per item ref, blind to the AniList mirror's
+  // imdb / anilist key and to simkl.com edits) must not swallow this write.
+  const ok = await setSimklRating(target, rating, { title, force: true });
+  if (!ok && before) {
+    const now = cache.get(key);
+    // Roll back only what this write changed (a drop in between wins).
+    if (now && now.row && now.row.rating === rating) {
+      put(key, before);
+      emit();
+    }
+  }
+  return ok;
+}
+
+/** The AniList dock mirrored a score to Simkl: every cached row goes stale, so
+ *  a mounted row re-reads (keeping what it shows until the answer lands). */
+export function noteSimklRated(): void {
+  if (cache.size === 0) return;
+  for (const [k, v] of cache) cache.set(k, { ...v, ts: 0 });
+  emit();
+}

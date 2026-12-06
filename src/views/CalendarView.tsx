@@ -933,9 +933,13 @@ function DayOverlay({ date, entries, onClose, onSelectMeta }: DayOverlayProps) {
           transition: "background-color 200ms ease, backdrop-filter 200ms ease",
         }}
       />
-      {/* Modal card: click-through stops propagation to backdrop */}
+      {/* Modal card: click-through stops propagation to backdrop. A modal
+          dialog (aria-modal), so a notification bubble waits for it. */}
       <div
         ref={cardRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label={date.toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" })}
         className="aura-float-glass relative rounded-2xl flex flex-col overflow-hidden"
         style={{
           width: "min(1100px, 92vw)",

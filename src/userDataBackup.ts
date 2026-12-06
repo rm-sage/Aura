@@ -48,6 +48,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { reloadManualWatchedFromStorage } from "./manualWatched";
+import { resetListSyncRecords } from "./listSync";
 import { reloadSkipMarksFromStorage } from "./skipMarks";
 import { reloadAutoBumpedFromStorage, autoBumpedStorageKey } from "./autoBumped";
 import {
@@ -249,6 +250,10 @@ export function applyBackupPayload(payload: BackupPayload): void {
   // change." was trying and failing to describe. Each reload dispatches its own
   // change event, so the explicit ones below are only for the settings blob,
   // which has no mirror of its own.
+  // A restored Queue is a bulk replace, not the user removing the titles it
+  // lacks: forget the AniList / Simkl list-sync records first, so nothing is
+  // deleted remotely (titles it holds read as "exists" on the next pass).
+  resetListSyncRecords();
   reloadManualWatchedFromStorage();
   reloadSkipMarksFromStorage();
   reloadAutoBumpedFromStorage();

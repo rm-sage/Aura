@@ -28,7 +28,7 @@
 // drop-shadow (CSS). High Contrast and the player hide the slots.
 
 import { getGlassState } from "./glassStyle";
-import { heroPalette, isReadableArt, peekHeroPalette, underglowImage, UNDERGLOW_PAD, type RGB } from "./heroAmbient";
+import { heroPalette, innerBox, isReadableArt, peekHeroPalette, underglowImage, UNDERGLOW_PAD, type RGB } from "./heroAmbient";
 import { releaseSvgImage } from "./glassGlint";
 
 const CARD = "[data-card-glow]";
@@ -122,9 +122,15 @@ export function installCardGlow(): () => void {
     if (!(w > 4 && h > 4)) return;
     // Room to the clip box on the sides (the halo fades there instead of
     // being cut); top and bottom are cut by the viewport like the content.
-    const clip = clipBox(host)?.getBoundingClientRect();
-    const left = Math.max(0, Math.min(PAD, clip ? x0 - clip.left : PAD));
-    const right = Math.max(0, Math.min(PAD, clip ? clip.right - (x0 + w) : PAD));
+    // The padding box, not the border box: the right edge past the scrollbar
+    // overflowed the page sideways and showed a horizontal scrollbar while the
+    // last column's card was hovered (2026-12-01). Floored with the rounding
+    // below, so the slot never ends past the edge.
+    const cb = clipBox(host);
+    const clip = cb ? innerBox(cb) : null;
+    const left = Math.max(0, Math.min(PAD, clip ? Math.floor(x0 - clip.left) : PAD));
+    // One px less on the right: the slot's left and width are rounded apart.
+    const right = Math.max(0, Math.min(PAD, clip ? Math.floor(clip.right - (x0 + w)) - 1 : PAD));
     const shadow: RGB = pal ? pal.raw.map((v) => Math.round(v * 0.22)) as RGB : [0, 0, 0];
     const halo: RGB = pal ? pal.center : [0, 0, 0];
     const aH = pal ? HALO_A : 0;

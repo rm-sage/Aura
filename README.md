@@ -38,10 +38,13 @@ giving Aura full control over the video pipeline.
 
 - **GPU video pipeline** built on `vo=gpu-next` (libplacebo) over a Direct3D 11 context, with
   automatic hardware decoding (NVDEC, D3D11VA, DXVA) for smooth 4K HEVC and VP9.
-- **HDR passthrough** with off, SDR, and passthrough modes. Passthrough routes HDR labelled streams
-  to a PQ output and honors a configurable target peak (useful for OLED True Black panels).
+- **HDR output** with two modes: Convert HDR to fit this screen (tone mapping) and Send HDR to my
+  HDR display (passthrough), which routes HDR labelled streams to a PQ output and honors a
+  configurable target peak (useful for OLED True Black panels). Aura tags the mode that suits your
+  display as Recommended, and the choice is kept per computer.
 - **Anime4K and custom GLSL shaders** through a cinema shader pipeline, with per title persistence
-  and quick profile switching.
+  and quick profile switching. The Upscaler menu recommends a profile for what is playing, based on
+  the video's resolution, your screen, and whether it is anime or live action.
 - **Loudness normalization** that levels volume between sources without crushing dynamics,
   toggleable live. It uses a realtime dynamic normalizer rather than EBU R128, so an opening skip
   or any other seek does not replay a few seconds at the wrong level.
@@ -51,6 +54,9 @@ giving Aura full control over the video pipeline.
 - **Per track control**: audio, video, and subtitle selection, plus audio and subtitle delay nudges.
 - **Subtitle styling** in player: size, position, outline, glyph color, background, and font, applied
   instantly and remembered.
+- **Volume boost** up to 150 percent, a **video equalizer** (brightness, contrast, saturation,
+  gamma, and hue) with a reset, and **screenshots** (C by default) that save the frame as you see
+  it, subtitles included and HDR tone mapped, to Pictures\Aura or a folder you choose.
 - Playback speed from 0.5x to 4x, frame stepping, pan and scan (zoom to fill), and native Win32
   fullscreen that fills the whole monitor rather than the work area.
 - A **performance overlay** (backtick key) showing codec, bitrate, cache fill, dropped frames, HDR
@@ -77,7 +83,9 @@ optional but nice.
   gating so addons are only asked for the types and id ranges they support.
 - **Rich quality chips** parsed from stream metadata: resolution, rip type, codec, HDR and Dolby
   Vision, audio (Atmos, DDP) and channel layout, size, seeders, language, release group, and debrid
-  cache hints (cached vs uncached) with service badges.
+  cache hints (cached vs uncached) with service badges. Every chip explains its value on hover, and
+  with AIOStreams' stream details a row also shows the file's running time and an exact release
+  group, indexer, and seeder count.
 - **Source switcher** that swaps to a different source in place from inside the player, resuming at
   your current position without leaving playback.
 - **Debrid support** through addons (RealDebrid, TorBox, Premiumize, and similar), with debrid tokens
@@ -85,13 +93,28 @@ optional but nice.
 - An **in process streaming bridge** on a loopback port proxies plain HTTP byte ranges, while HTTPS
   and HLS streams go straight to the player to preserve TLS and relative segment resolution.
 
+- **Stream recovery**: a stream link more than two hours old is refreshed from its addon before it
+  plays (the row shows "Refreshing link"), a stream whose video never decodes is spotted after a few
+  seconds and retried with a fresh link, and a source that cuts out mid episode reconnects from where
+  you were instead of being taken for the end of the episode.
+- **AIOStreams aware**: AIOMetadata running inside AIOStreams is supported as well as installed on its
+  own, catalogs you hid from Home stay off Home (they are still in Discover), a wrapped addon's
+  failure shows as an error rather than a fake title, and requests pace themselves to AIOStreams'
+  rate limit so search and the Calendar do not come back empty.
+- A **download manager**: right click any source on a title's page and pick Download (Copy stream
+  link sits beside it). Downloads run two at a time from a title bar panel where you can pause,
+  resume, cancel, retry, and reorder them; a paused transfer picks up exactly where it stopped, even
+  after a restart, and an expired debrid link is refreshed instead of failing the download.
 ## Discovery and library
 
 - **Catalog home rows** ("Cinema Flow") plus a **Discover** view that reaches catalogs hidden from
   home, and **per addon search** that fans out in parallel and fills in results as they arrive.
 - **Mini meta hover panel** (Kai style) that surfaces synopsis, ratings, cast, runtime, genres, and
-  release countdowns when you hover a poster, with hover, button, and press and hold activation modes.
-- **Continue Watching** with per season segmented progress bars, plus a **Calendar** of upcoming and
+  release countdowns when you hover a poster, plus, for anime on your AniList, your status, episode
+  progress while watching, score, and favourite, with hover, button, and press and hold activation
+  modes.
+- **Continue Watching** with per season segmented progress bars and a View all button that opens
+  every title in progress when they do not fit on one row, plus a **Calendar** of upcoming and
   recent releases, a drag to reorder **Queue**, a day grouped **History** view, and an **Airing** page
   that gathers the shows you follow that are currently putting out episodes, with an episodes behind
   badge and grouping by air window.
@@ -102,6 +125,8 @@ optional but nice.
 - **Spoiler controls** that blur unwatched episode thumbnails, episode synopses, anime theme-song
   episode ranges and character portraits, plus options to hide per-actor episode counts and to opt
   into story-arc artwork on Continue Watching tiles.
+- **Watch Trailer** on the Detail page plays a title's trailer in Aura's own player. yt-dlp, which
+  resolves it, is fetched the first time you use it.
 - Lazy loaded, virtualized poster grids that stay light on memory even on very wide layouts.
 
 ## Ratings
@@ -111,8 +136,16 @@ optional but nice.
   addon supplied scores.
 - Rendered as branded tiles with **per source logos** and critic vs audience tooltips, ordered by
   source authority. The IMDb, RT, and Metacritic tier needs no user supplied key.
-- **Accurate movie release dates** (theatrical and digital) from MDBList, an "In Theaters" tag, and
-  next episode and digital release countdowns.
+- **Accurate movie release dates** (theatrical and digital) from TMDB for the country set in Windows,
+  falling back to the United States date, then the earliest country with one, then MDBList, with an
+  "In Theaters" tag and next episode and digital release countdowns. Each movie countdown is tagged
+  Confirmed (a TMDB date for a country), Reported (an MDBList or addon date that names no country),
+  or Estimate (about 45 days after the theatrical release), and its hover shows the full day and
+  where the date came from.
+- An **early release check**: while a film's digital release is still ahead, Aura looks through the
+  streams its Detail page already loads for copies that are out early and shows Out early (Verified
+  when AIOStreams confirms it), Out early?, Theater copies, or Unlabeled copies beside the Digital
+  countdown, with nothing extra fetched.
 
 <!--
 SCREENSHOT 3 (discovery + ratings): docs/screenshots/detail.png
@@ -128,19 +161,35 @@ whichever reads as the richest single image of Aura's discovery layer.
 ## Anime and skip tooling
 
 - **AuraSkip**, the in player skip system, with per window modes (off, prompt, auto) for openings,
-  endings, and recaps, amber skip bands on the scrubber, and in app submission and voting back to
-  the AniSkip community database that supplies its anime timestamps.
+  endings, and recaps, a Skip Preview prompt for next episode previews, and amber skip bands on the
+  scrubber. A skip notice in the top left names the segment (and its song, when known) and carries
+  the Skip button, or press the Skip Segment key (X by default). Every window is rated Verified,
+  Likely, or Risky, and anything Risky always asks first instead of skipping by itself. In app
+  submission and voting go back to the AniSkip community database that supplies its anime
+  timestamps.
 - **OP and ED skip for any series**, not just anime: titled chapters are honored directly, and a
   heuristic detects likely opening and ending chapters when they are untitled.
-- **Hybrid Mode** that scans the tail of a stream with black detection and silence detection to find
-  ending boundaries for live action or unchaptered content, plus a silence detect pass over the
-  first ten minutes that infers a missing opening. Both run automatically whenever AniSkip and
-  chapters leave a gap, so there is no manual probe, and an Automatic skip detection toggle in
-  Settings turns them off. These use ffmpeg, which is fetched on demand and degrades cleanly when
-  absent.
-- **PublicMetaDB** skip windows for live action series, and **filler and recap** skipping in Next Up
-  driven by AIOMetadata flags.
+- **Automatic skip detection** that finds openings and endings in the episode's own audio. For anime
+  on MyAnimeList it matches the show's theme songs from AnimeThemes, and a matched ending stops where
+  the song does, so after credits scenes still play; a song heard at the other end of an episode (an
+  opening played over the end credits) is offered as a prompt too. Elsewhere a loudness continuity
+  pass can only guess, so a guess only prompts and is used only for a segment no other source
+  supplied. It reads the first 10 and last 8 minutes of the stream, and an Automatic skip detection
+  toggle in the advanced settings turns it off. It uses ffmpeg, which is fetched on demand and
+  degrades cleanly when absent.
+- **Next episode pre-scan** that runs the same detection on the next anime episode's stream in the
+  background once the current episode's detection is done and its stream is steady, so its skips are
+  ready the moment it starts. On by default, with a toggle under the advanced settings for slow or
+  metered links.
+- Skip windows from **IntroDB**, a crowd sourced database keyed by IMDb id (segments you mark in
+  AuraSkip are submitted to it too once you add your own IntroDB key under Settings > API Keys), and
+  **PublicMetaDB** for live action series, plus **filler and recap** skipping in Next Up driven by
+  AIOMetadata flags.
 - Cour aware MyAnimeList resolution so multi season anime map to the correct entry.
+- **Manga chapters** for anime adapted from a manga: how far the anime reaches and the chapter to
+  continue from on the Detail page, a chapter range on each story arc tile, and the chapters each
+  episode covers in the episode list and the player. Episodes are joined to chapters by air date,
+  never by number, and a show with no match simply shows none.
 - **Story Arcs** for long running anime: a Seasons and Arcs toggle on the Detail page that regroups
   the episode list into narrative arcs, with a switcher for broader sagas or combined cuts where a
   show defines them. Each arc is a tile with Fandom key art, its episode and year range, and your
@@ -174,8 +223,10 @@ whichever reads as the richest single image of Aura's discovery layer.
 ## Notifications and end of season
 
 - **Cloud driven release notifications** that stack multiple aired episodes between sessions (not just
-  the latest one), with a persistent bell panel that survives reboots and cross checks your library so
-  watched shows do not re notify.
+  the latest one) and cross check your library so watched shows do not re notify. They open as a side
+  sheet beside the navigation rail, grouped into Today, Yesterday, This week, and Earlier, that
+  survives reboots, and a new one grows out of the Notifications row as a small bubble, with later
+  arrivals merged into it with a count.
 - An **End of Season Spotlight** overlay at playback end: a Next Up card with optional auto advance
   countdown and spoiler gating, an end card for finales, or a caught up card with a live countdown
   to the next episode's air date.
@@ -189,7 +240,7 @@ episode's art, the SxxEyy tag and title, the synopsis, and the Play Next button 
 ring if you can trigger auto-advance). The dark scrim over a paused frame looks cinematic.
 -->
 <p align="center">
-  <img src="docs/screenshots/eos-spotlight.png" alt="End of Season Spotlight with next-up card and countdown" width="820">
+  <img src="docs/screenshots/eos-spotlight.png" alt="End of Season Spotlight with the Up Next card" width="820">
 </p>
 
 ## Scrobbling
@@ -199,8 +250,9 @@ ring if you can trigger auto-advance). The dark scrim over a paused frame looks 
   callback on Aura's local bridge. Signing in through an in app popup stays available as a fallback.
 - Cour aware anime mapping, completion gates (80 percent plus real
   elapsed time) to avoid false marks, proactive token refresh, and expiry alerts.
-- **Automatic scrobbling on by default**, with a separate toggle to turn it off if you would rather
-  decide what gets recorded yourself, plus a master switch that silences all scrobble traffic.
+- **Automatic scrobbling on by default**: what you finish, and episodes you mark Skipped, go to your
+  connected services as you go. One toggle turns it off if you would rather decide what gets recorded
+  yourself; your accounts stay connected and the History page's scrobble buttons keep working.
 - **Manual scrobble from History**: every row has a Scrobble to Simkl button (and a Scrobble to
   AniList button for anime) that pushes the play backdated to when you actually watched it, so a
   session where automatic scrobbling was off, or a title one service missed, can still be recorded
@@ -211,6 +263,19 @@ ring if you can trigger auto-advance). The dark scrim over a paused frame looks 
   ask before you close Aura mid run. Items a service has already refused are retired rather than
   retried, and anything already recorded is skipped.
 
+- **Your AniList on the Detail page** for anime: the AniList entry Aura writes to, named by its own
+  title so the season is clear, with its status, progress, and your score. A Rate button scores it in
+  your own AniList score format (the same score goes to Simkl when it is connected), a heart adds it
+  to or removes it from your AniList favourites, and the first episode you watch stamps the entry's
+  start date when it has none. Titles are matched only through exact ids, never a title search, so
+  an unmatched season says so instead of guessing. The catalog hover panel shows the same status,
+  score, and favourite at a glance.
+- **Queue to planning lists**: titles in your Queue go to AniList Planning (anime) and Simkl Plan to
+  Watch, including everything already queued. Entries already on those lists are left as they are,
+  and removing a title from the Queue removes only an entry Aura added that you have not started.
+  **Import from AniList** in Settings adds your Watching list to your Library and your Planning list
+  to your Queue, listing any title it cannot match, and a privacy toggle keeps the entries Aura
+  creates on AniList private, with no activity posted.
 <p align="center">
   <img src="docs/screenshots/history-scrobble.png" alt="History page with multi-select and the Scrobble All action" width="920">
 </p>
@@ -219,8 +284,11 @@ ring if you can trigger auto-advance). The dark scrim over a paused frame looks 
 
 - Discover and cast to **Chromecast** (Cast protocol) and **DLNA** TVs (Samsung, LG, Sony, Panasonic,
   Hisense) over the LAN, with a device picker and a floating cast control bar.
-- **On the fly HLS transmux** for containers a Chromecast cannot play natively (MKV, AVI, and similar),
-  using ffmpeg and ffprobe with codec aware planning and resume aware seeking.
+- **On the fly HLS conversion** for files a Chromecast cannot play natively (MKV, AVI, and similar),
+  using ffmpeg and ffprobe with codec aware planning: the container is remuxed and only the video or
+  audio the device cannot decode (such as 10 bit anime) is re encoded. Links with no file extension,
+  common with debrid, are checked first, the device picker says what a slow start is waiting on, and
+  the cast resumes where you left off.
 - Clean handoff: local playback pauses while casting and resumes at the device position when you stop.
 
 ## Live TV
@@ -271,9 +339,10 @@ can stage two clients, showing the "Make host" control on hover is a bonus.
   Credential Manager.
 - **Library normalization** collapses legacy per episode entries into clean series rooted records, so
   Library, Continue Watching, and Calendar all read consistent state.
-- **Aura Cloud Sync** mirrors per account settings, manual marks, queue order, search history, and
-  per title preferences across installs, with conditional fetches and conflict aware merging. Each
-  signed in account is fully isolated on a shared machine.
+- **Aura Cloud Sync** mirrors per account settings, manual marks (skipped episodes included), queue
+  order, watch history, notifications, search history, and per title preferences across installs,
+  with conditional fetches and conflict aware merging. Each signed in account is fully isolated on a
+  shared machine.
 
 ## OS integration
 
@@ -281,26 +350,44 @@ can stage two clients, showing the "Make host" control on hover is a bonus.
   titles, suppress browse states, and a per title blocklist).
 - **Windows SMTC** media controls: play, pause, and next or previous episode from the volume flyout,
   lock screen, and media keys, with title, artwork, and position shown in the Windows overlay.
+- A **service status chip** in the title bar that shows the health of Aura's server, Cloud Sync, the
+  Watch Party relay, every installed addon and the debrid providers you choose to monitor, with
+  response times and a Check again button.
 - A **signed auto updater** (minisign verified) that fetches a signed manifest from GitHub Releases and
-  installs updates in place.
+  installs updates in place. When you skipped versions, the update popup also shows the notes for each
+  of them.
 - **On demand runtime binaries**: the mpv core, ffmpeg, ffprobe, and yt-dlp (trailer playback) are
   downloaded the first time they are needed (SHA-256 verified, stored in a per user directory that
   survives updates) instead of being bundled, which keeps the installer and every update small. A
   first run gate fetches the playback engine before playback starts.
-- A **first run onboarding wizard** (import settings, choose preferences, install recommended addons),
-  a **minimize to tray on close** option, and automatic pause when the window is minimized (skipped
-  while casting or while in a synced watch party, so those keep running).
+- A **five step first run setup** (Welcome, Look, Playback, Addons and Tracking): sign in or import
+  settings from another install, try the themes and Material style, pick audio and subtitle languages,
+  HDR and skip behaviour, install recommended addons in one click, and connect AniList or Simkl. Every
+  choice saves as you make it, and Settings > Backup & Restore can run setup again. Also a **minimize
+  to tray on close** option, and automatic pause when the window is minimized (skipped while casting
+  or while in a synced watch party, so those keep running).
 
 ## Design and ultrawide support
 
 - **Native frameless chrome** with a custom glass title bar, a GPU accelerated spectral gradient sweep,
   and a transparent WebView2 that lets the Windows 11 Mica or Acrylic backdrop show through.
-- A **glass morphism design system** with twelve built in themes (Mica, Glass, Midnight for OLED,
+- A **glass morphism design system** with twelve built in themes (Mica, Haze, Midnight for OLED,
   Ember, Forest, Rose, Amethyst, Ocean, Solar, Crimson, and two high contrast themes in gold and
   azure), each with its own palette and glass layers.
-- **Built for ultrawide**: a dedicated breakpoint at 2400px and above expands the hero carousel to a
-  21:9 cinematic banner and widens catalog rows to ten columns with larger gaps, while Continue
-  Watching and the full catalog grids scale their column counts up on very wide displays and back down
+- **Material style**: choose how menus, panels and controls look under Settings > Theme. Matte blurs
+  what is behind it under a dark tint, while Clear stays see through and bends the light at its edges
+  (it needs hardware acceleration and draws as Matte without it). A **Cursor glow** option lights the
+  glass edge nearest the pointer and brightens page titles, with sliders for edge highlights, surface
+  glow and glow size.
+- **One floating glass rail** for navigation: Notifications at the top, then your profile and Watch
+  Party, then the pages. In the Clear material a highlight slides between the rows as you move over
+  them.
+- **Your own accent colour** for any theme, from a colour picker, a hex code or suggested colours.
+  Each theme remembers its own, it syncs to your other devices, and Aura warns you when a colour is
+  hard to read on that theme.
+- **Built for ultrawide**: above 2400px wide the 21:9 hero carousel grows taller (up to 760px rather
+  than 600px) and catalog rows widen from eight columns to ten with larger gaps, while Continue
+  Watching and the View all popups scale their column counts up on very wide displays and back down
   on standard 1080p and 1440p panels so nothing ever feels stretched or cramped.
 
 ## Power user and developer tools
@@ -310,6 +397,13 @@ can stage two clients, showing the "Make host" control on hover is a bonus.
 - A **performance overlay** for live playback diagnostics, fully **rebindable keyboard shortcuts**
   (including chords), **settings export and import**, manual **user data snapshots**, and a **storage
   report** with clearable caches.
+- A **Performance Monitor** (Alt+~, anywhere in the app, including during playback) with live graphs
+  of CPU, memory, GPU, video memory, decoding, network, buffer and I/O plus frame timing, with CPU and
+  memory split into player and app, interface and helpers. It can be dragged and resized, and costs
+  nothing while closed.
+- **Watch history with no limit**, kept in a small compressed file on your computer rather than browser
+  storage, with a Watch history row under Settings > Storage. An unreadable file is reported and
+  retried, never shown as an empty history.
 - **Opt in crash reporting** (Sentry) for uncaught errors and native crashes, disabled by default and
   asked for once on first launch.
 
@@ -329,11 +423,11 @@ into `src-tauri/lib/`:
 - `libmpv-2.dll` from <https://github.com/zhongfly/mpv-winbuild>
 
 End user installs download `libmpv-2.dll` automatically on first run, so it is not shipped in the
-installer. The optional `ffmpeg.exe` (silence and black detection), `ffprobe.exe` (cast transmux),
-and `yt-dlp.exe` (trailers) are likewise fetched on demand at runtime; for development you can drop
-them into `src-tauri/lib/` as
-well, and the app will use those copies if present. Without them, the features that need them degrade
-cleanly rather than failing.
+installer. The optional `ffmpeg.exe` (skip detection, Live Subtitle Sync, cast transmux, and HLS
+downloads), `ffprobe.exe` (Live Subtitle Sync and cast transmux), and `yt-dlp.exe` (trailers) are
+likewise fetched on demand at runtime; for development you can drop them into `src-tauri/lib/` as
+well, and the app will use those copies if present. Without them, the features that need them
+degrade cleanly rather than failing.
 
 Then:
 
@@ -342,11 +436,17 @@ pnpm install
 pnpm tauri dev
 ```
 
+Optional build time keys go in a `.env.local` file at the repo root (or in real environment
+variables): `AURA_MDBLIST_KEY` (ratings), `AURA_PUBLICMETADB_KEY` (PublicMetaDB skip times) and
+`AURA_TMDB_KEY` (Story Arcs). They are baked in at build time; a missing key simply leaves that
+feature empty rather than failing the build.
+
 Useful checks (the only correctness gates in this project):
 
 ```
-pnpm exec tsc --noEmit          # type-check the frontend
-cd src-tauri && cargo check     # check the Rust host
+pnpm exec tsc --noEmit             # type-check the frontend
+cd src-tauri && cargo check        # check the Rust host
+cd src-tauri && cargo test --lib   # Rust unit tests
 ```
 
 ### Streaming bridge (built in)

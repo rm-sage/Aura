@@ -19,7 +19,7 @@
   session), `addon_rate.rs` (per-host pacing to an addon's published rate limit), `sync.rs` (cloud library sync + release-signal polling), `addons.rs`,
   `oauth_callback.rs` (RFC 8252 §7.3 loopback landing pad for system-browser OAuth, served as
   `GET /oauth/callback` on the same bridge listener; nonce-guarded, re-emits the existing
-  `deep-link` event so `App.tsx` persists tokens through one code path. Proxy-side contract in
+  `deep-link` event so the frontend (`src/app/useDeepLinkRouting.ts`) persists tokens through one code path. Proxy-side contract in
   `docs/oauth-loopback-contract.md`. Also serves `GET /oauth/callback/simkl`, Simkl's own PKCE
   redirect target with no proxy involved: the `state` is a nonce carrying the PKCE verifier, the
   code is exchanged there, and the result leaves through the same `deep-link` re-emit).
@@ -68,6 +68,44 @@
   `src/scrobbleSimkl.ts` the batch call plus the id-eligibility mirror of Rust's `targets`, and
   `src/scrobbleRun.ts` sends a bulk run's Simkl rows as ONE call after the per-row loop, mapping
   the per-row results back by index.
+  AniList and Simkl LISTS (spec `docs/superpowers/specs/2026-12-02-anilist-lists-ratings-favourites.md`):
+  `anilist_list.rs` is the one tagged command `anilist_list(scope, action)` (resolve, snapshot, media,
+  setScore, setFavourite, planSync, importLists). A title is matched to AniList ONLY through exact ids
+  (a per-video `anilistId`, `anilist:` / `kitsu:` / `mal:` / `anidb:` via yuna.moe, the Fribb map's
+  strict season lookup), never a title search. Writes go through `scrobble_anilist::save_entry`
+  (declares only the variables it sends: a JSON null clears a field), never demote a status, and
+  delete only an entry Aura created that is still PLANNING. ToggleFavourite is a toggle: never retried,
+  its outcome taken from its own payload (AniList's favourite reads lag a toggle), and an
+  unconfirmed outcome blocks the next toggle of that title for 2 min (spec "Favourite read lag"). Every AniList call goes through one pacer that follows the server's
+  `X-RateLimit-*` headers. `scrobble_simkl.rs` adds `simkl_list(scope, action)` (status, rate,
+  planSync) over `/sync/ratings`, `/sync/add-to-list` and a list snapshot gated by
+  `/sync/activities`; `status` with `detail: true` also reports the matched row's own Simkl id, kind
+  and `watched` / `total` episode counts (parsed from the default `/sync/all-items` rows), for the
+  Detail hero's Simkl row, which rates by that Simkl id alone. A status item may carry `season` /
+  `episode`: for an anime series Rust scopes the match to that season's cour by its exact AniList /
+  MAL ids (`season_scope`, through `anilist_list.rs` `season_cour_ids` and the Fribb map; Simkl keeps
+  one row per cour), and reports `unresolved` (no exact cour) and the season's `parts`. The `seasons`
+  verb returns one show's per-season watched / total / aired counts (POST
+  `/sync/watched?extended=counters`, cached per account + Simkl id while the activities stamp holds,
+  24 entries) for a non-anime show's per-season EP. `anilist_list` `resolve` also returns `parts`
+  (`CourPart { offset, anilistId, malId }`, from `anime_id_map.rs` `split_season_parts`) for a season
+  Fribb splits into parts, and candidates carry `part`. Frontend: `src/anilistStore.ts` (the AniList list snapshot, per-title resolve
+  and media reads, score / favourite writes, Simkl rating), `src/anilistScore.ts` (import-free: the
+  user's score format to and from AniList's 0-100 `scoreRaw`), `src/listSync.ts` (Queue -> AniList
+  Planning / Simkl Plan to Watch, with a per-scope record of what Aura created so a Queue removal
+  can delete only that; Simkl records carry the created Simkl id and are bound to the Simkl account
+  the planSync reply names, a title started while queued is graduated (never deleted), and an
+  entry this device deleted is tombstoned for 30 days against a cloud-pull resurrection),
+  `src/anilistImport.ts` (the manual import), `src/ScorePicker.tsx` (the
+  rating popover, every score format, plus the AniList Favourite switch and the split-season Part
+  switch), `src/AnilistDetailBlock.tsx` (the AniList hero dock, the second
+  tier of an anime's Detail hero meta plate under the title facts, `AnilistHeroDock`, and the Simkl
+  row under it for any title, `SimklHeroRow`, both on one `.aura-al-tier` subgrid; `useSeasonPart`
+  holds a manual part pick in memory, 50 entries, per title + season), `src/simklStore.ts` (one title's
+  Simkl list row for that row, keyed by season + episode: read once per Detail open, LRU 40 / TTL 3
+  min, optimistic rating by the row's Simkl id, only for a title already on a Simkl list;
+  `useSimklSeasons` for per-season counts, 20 entries / 3 min) and `src/styles/glass-anilist.css`. The hover card shows a one-line AniList
+  summary (`AnilistHoverLine` in `CatalogHoverCard.tsx`).
 - **Subtitles + media**: `subtitles.rs` (OpenSubtitles v1: search incl. moviehash, download,
   add-to-mpv), `subsync.rs` (Live Sync cue lists: SRT / WebVTT / ASS parsing for external tracks,
   WINDOWED ffmpeg extraction for embedded ones), `media_controls.rs` (SMTC via souvlaki),
@@ -143,12 +181,34 @@
 
 ### Frontend (`src/`)
 
-- **Shell + router**: `App.tsx` (~7k LOC orchestrator: router, `usePlayback`, library load/normalize,
-  auth, fullscreen, notifications, watch-together room state, scrobble + auto-advance, chapter-skip
-  merge, session-route restore), `main.tsx` (entry; installs the capture-phase contextmenu
+- **Shell + router**: `App.tsx` (~7.4k LOC orchestrator: router, library load/normalize, auth,
+  fullscreen, watch-together room state, scrobble + auto-advance, Next-Up / EOS Spotlight, addon
+  sync, session-route restore), split since 2026-12 into `src/app/` (moved verbatim; App keeps
+  every hook call in place and passes each piece a `ctx` of that render's values). The split
+  lowers EDIT risk only, not re-renders: a custom hook's `useState` is still App's state, so
+  `liveReconnecting` / `vodReconnecting` / `breakWasTruncation` (useStreamRecovery),
+  `homeSearchActive` (useDiscordPresence) and `prescanTick` / `prescanCasting`
+  (useNextEpisodePrescan) re-render all of App on every change, exactly as before. They flip a few
+  times per stream drop, Home search or episode, so they were left there. To narrow one, publish it
+  through a small external store (`useSyncExternalStore`, like `playbackClock.tsx`) read by the leaf
+  that draws it, and keep the effects where they are (an effect moved into a child component runs
+  before App's own, which changes their order). The pieces:
+  `usePlayback.ts` (the mpv playback-update hook and stream health / EOS detectors; the playhead
+  stays in `playbackClock.tsx`), `playStream.ts` (handlePlayStream's body: resolve, resume prompt,
+  load_video and the whole OP/ED skip chain; App keeps the useCallback and its deps), `skipChain.ts`
+  (skip_detect wire types, the AniSkip cache, the chapter poll, PublicMetaDB fetch, theme-song
+  join), `useNextEpisodePrescan.ts`, `useStreamRecovery.ts` (Live / VOD auto-retry, truncation
+  edge), `useCardContextMenu.tsx` (the card right-click menu, incl. Reset Progress),
+  `useDiscordPresence.ts`, `useDeepLinkRouting.ts` (incl. the OAuth landing), `NotificationsBridge.tsx`,
+  `PageColumn.tsx` (the page router column, memoized through playback), `appHelpers.ts`,
+  `appVersion.ts`. `main.tsx` (entry; installs the capture-phase contextmenu
   suppressor BEFORE React mounts), `TitleBar.tsx`, `NavSidebar.tsx` (the left rail: one glass surface
   holding, top to bottom, `NotificationsBell.tsx` (its side sheet and arrival bubble sit flush with
-  the rail's top and grow downward: `NotificationsPanel.tsx` `railPopupTop` / `railOrigin`),
+  the rail's top and grow downward: `NotificationsPanel.tsx` `railPopupTop` / `railOrigin`; the
+  bubble is centred on the row and shows on any page while the rail is visible and the window is
+  shown (not under a Detail page or in playback), held otherwise by
+  `NotificationsContext` `setPopupHold`, fed by `src/app/NotificationsBridge.tsx`, and on the bell
+  side by the Home search dim and any open `aria-modal` dialog; a waiting bubble is `inert`),
   `AccountButton.tsx` (User Panel + ProfilePopover), `PartyButton.tsx` and the nav, under ONE hover
   droplet for the whole rail (`useRailDroplet`); rows `RailRow.tsx`, geometry and popup anchors
   `railLayout.ts`, styles `styles/glass-rail.css`), `ThemeEngine.tsx`,
@@ -185,7 +245,7 @@
   `CinemaRows.tsx` (CatalogCard, ContinueWatchingCard: CW bar tinted like the detail page's progress
   bar, no latest-aired marker, faux frost and only the bezel lit on CW cards, poster track above the
   rating-chip band), `WatchedBadge.tsx` (one 26 px frost watch mark / one 22 px solid badge for every
-  state), `cardGlow.ts`; the card menu's "Reset Progress" lives in App.tsx (`aura:cw-clear`).
+  state), `cardGlow.ts`; the card menu's "Reset Progress" lives in `src/app/useCardContextMenu.tsx` (it dispatches `aura:cw-clear`, handled in App.tsx).
 - **Settings shared pieces** (used by Settings and the wizard): `settingsControls.tsx` (ToggleSwitch,
   SettingDropdown, SettingToggle, SettingText, AttachedSettings, SegmentedControl (the one glass
   segmented control: rim-lit track, thumb sprung on `--lg-springy`, a radiogroup), ChoiceList (radio
@@ -195,7 +255,7 @@
   `PlayerMenuChip` look), `hdrMode.ts` (`setHdrMode` / `setHdrPeakNits`: the one HDR write path,
   backend patch plus `apply_hdr_settings` plus `aura:hdr-mode-changed`; the device-local first-run
   default, the Off-to-Convert migration and the offer flags), `useHdrPassthroughOffer.ts` (the
-  one-time "Send HDR?" bell offer, mounted in App's NotificationsBridge; its id never syncs),
+  one-time "Send HDR?" bell offer, mounted in `src/app/NotificationsBridge.tsx`; its id never syncs),
   `GlassStyleSetting.tsx` (the Material style / Cursor glow rows; the options are shown as Matte, stored "frosted", and Clear, stored "liquid"), `useMaterialNotice.ts` (the
   one-time "New look options" bell notice for installs from before the material choice, owed by
   `auraSettings.ts` `decideGlassDefaults`, mounted beside the HDR offer; device-local, as are its
@@ -228,3 +288,17 @@
   first-declared provider for ids nobody declares, then prefix-less catch-alls, then stale
   entries). Also the fail-closed search election, the Settings overrides (`applyOverride`,
   which `streamQueryAddons` wraps) and the provider-picker predicates.
+- **React Compiler trial (build flag, OFF by default)**: `vite.config.ts` adds
+  `babel-plugin-react-compiler` (1.x, `target: "19"`) to plugin-react's Babel pass only when
+  `AURA_REACT_COMPILER=1`; normal `pnpm dev` / `pnpm build` / `tauri build` are unchanged.
+  `panicThreshold: "none"`, so a function the compiler cannot handle is left as written (a
+  bail-out), never a broken build. A build prints `[react-compiler] compiled N, bailed M` plus the
+  bail-outs grouped by category; `AURA_REACT_COMPILER_LOG=1` lists each one as `file:fnLine (at
+  errorLine)`. Opt a component out with `"use no memo";`. First run (2026-12-04, 2.5.0 tree):
+  495 functions compiled, 129 bailed (347 errors), main chunk 2,657 kB -> 2,875 kB (+8%, gzip
+  837 -> 926 kB), build time about 2.3x. Most of the big components bail: `App` and the
+  DetailView / Episodes / SkipController bodies on `eslint-disable react-hooks/exhaustive-deps`
+  (75 in `src/`, any one skips its whole component), `HoverPanel` / `AnilistHeroDock` /
+  `HeroCarousel` on render-time ref reads or writes (`Refs`, 32 functions), and `PlayerOverlay` / several SettingsView rows on
+  compiler `Todo`s (try/finally, `as` keys in object literals). Not runtime-tested; do not turn it
+  on by default without a profiled A/B in the real app.

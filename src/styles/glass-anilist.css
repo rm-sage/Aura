@@ -1,0 +1,320 @@
+/* Aura - (c) 2026 rm-sage. AGPL-3.0-or-later. See LICENSE for full notice. */
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+
+/* "Your AniList" hero dock (AnilistDetailBlock.tsx, AnilistHeroDock) and the
+   score picker (ScorePicker.tsx). Loaded once, after App.css (main.tsx). Uses
+   the GLASS SYSTEM classes and custom properties defined in App.css; never
+   redefines them. Nothing here depends on the material: the dock has no
+   surface of its own (it is a tier of the hero meta plate, `.aura-frost`),
+   the picker is `.aura-float-glass` and its buttons and chips
+   `.aura-glass-flat`, which draw both. The labels inside the dock (status chip, EP, SCORE, Not rated) are
+   the shared vocabulary in glass-anilist-labels.css. The AniList and Simkl
+   rows share ONE grid (`.aura-al-tier`, below) so their columns line up. */
+
+/* ------------------------------------------------------------------ */
+/* Buttons: keyboard focus is an outline (the Liquid flat face's        */
+/* box-shadow beats a focus-visible:ring utility).                      */
+/* ------------------------------------------------------------------ */
+.aura-al-btn { outline: none; }
+.aura-al-btn:focus-visible {
+  outline: 1px solid rgb(255 255 255 / 0.45);
+  outline-offset: 1px;
+}
+
+/* ------------------------------------------------------------------ */
+/* The hero dock: the SECOND TIER of the hero meta plate (glass-detail  */
+/* .aura-hero-head, DetailView HeroMetaPlate's `tier`), under the title */
+/* facts and above the ratings. No glass of its own: it sits on the     */
+/* plate's frost (one backdrop pass for both; it was a control-tier     */
+/* capsule in the action row with a pass of its own), transparent       */
+/* segments inside (the HUD tab bar's pattern: washes inside, never     */
+/* glass on glass, never .aura-detail-toggle whose rose remove-hover    */
+/* reads as destructive). Its top border is the hairline between the   */
+/* tiers, full bleed (the plate has no padding; it stretches across).   */
+/* When AniList is not connected the dock renders nothing, so neither   */
+/* the tier nor its hairline exists. One 36 px height in every state.   */
+/* The plate's 0.70 tint carries the text over a white frame: values at */
+/* white 0.96 about 6.3:1, the keys here at 0.76 about 5.1:1.           */
+/* ------------------------------------------------------------------ */
+.aura-al-dock {
+  display: flex;
+  align-self: stretch;
+  align-items: center;
+  justify-content: center;
+  height: 36px;
+  padding: 3px 4px;
+  gap: 0;
+  min-width: 0;
+  max-width: 100%;
+  border-top: 1px solid rgb(255 255 255 / 0.10);
+  border-radius: 0 0 11px 11px;
+  text-shadow: none;
+}
+html:is([data-theme="contrast"], [data-theme="contrast-azure"]) .aura-al-dock {
+  border-top-color: rgb(255 255 255 / 0.30);
+}
+.aura-al-dock .aura-al-key { color: rgb(255 255 255 / 0.76); }
+.aura-al-dock .aura-al-unset { color: rgb(255 255 255 / 0.8); }
+/* Segment hover (2026-12-04; the user: "something about the round hovers
+   being so close to the straight vertical lines looks off"). The rail's rule:
+   ONE droplet and NO hairline beside it. A hovered, focused or open segment
+   is a soft capsule (white 0.07 wash plus a 1 px white 0.06 inner ring, so it
+   reads as a shape and not a smudge), and the hairline on EITHER side of it
+   fades out (`:has()` for the one before it, `+` for the one after), so a
+   rounded end never sits a few pixels from a straight line. Each hairline
+   also keeps 3 px of air on both sides at rest. The same treatment on every
+   interactive segment (the link with its status chip, the part tag, SCORE) and
+   in every row (AniList and Simkl); it draws nothing material-specific, so
+   Matte and Clear match. Keyboard focus keeps its outline over the capsule. */
+.aura-al-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 999px;
+  color: rgb(255 255 255 / 0.9);
+  background: transparent;
+  outline: none;
+  white-space: nowrap;
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0);
+  transition: background-color 150ms ease, box-shadow 150ms ease;
+}
+.aura-al-seg.is-link { position: relative; padding-right: 10px; }
+.aura-al-seg.is-icon { width: 30px; padding: 0; justify-content: center; }
+.aura-al-seg:disabled { cursor: default; }
+button.aura-al-seg:is(:hover, :focus-visible):not(:disabled):not([aria-disabled="true"]) {
+  background-color: rgb(255 255 255 / 0.07);
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.06);
+}
+.aura-al-seg[aria-expanded="true"] {
+  background-color: rgb(255 255 255 / 0.10);
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.08);
+}
+.aura-al-seg:focus-visible {
+  outline: 1.5px solid rgb(255 255 255 / 0.55);
+  outline-offset: -2px;
+}
+/* "Not rated" is an invitation: it takes the accent text on hover / focus. */
+.aura-al-seg.is-score:is(:hover, :focus-visible) .aura-al-unset {
+  color: var(--ln-accent-mark-text);
+  text-decoration-color: color-mix(in srgb, var(--ln-accent-mark) 60%, transparent);
+}
+.aura-al-dock-sep {
+  width: 1px;
+  height: 16px;
+  margin: 0 3px;
+  background: rgb(255 255 255 / 0.12);
+  flex: none;
+  transition: opacity 150ms ease;
+}
+.aura-al-dock-sep:has(+ :is(
+  button.aura-al-seg:is(:hover, :focus-visible):not(:disabled):not([aria-disabled="true"]),
+  .aura-al-seg[aria-expanded="true"]
+)),
+:is(
+  button.aura-al-seg:is(:hover, :focus-visible):not(:disabled):not([aria-disabled="true"]),
+  .aura-al-seg[aria-expanded="true"]
+) + .aura-al-dock-sep {
+  opacity: 0;
+}
+/* The link segment's "opens in the browser" mark, shown on hover / focus.
+   Absolutely placed in the segment's top-right corner (in its right
+   padding), so it reserves NO width: as a hidden flex item it held about
+   16 px (10 px glyph, -2 px margin, the 8 px gap) after the status chip,
+   which with the 12 px segment paddings made the wide gap before SCORE.
+   Vertically centred, where the 30 px pill's edge is straight (inset under
+   0.5 px over the glyph's 7 px), so it sits inside the hover wash; it spans
+   9 to 2 px from the right: 1 px clear of the last content item (10 px
+   padding) and clear of the focus outline (offset -2 px, drawn outward). */
+.aura-al-ext {
+  position: absolute;
+  top: 50%;
+  right: 2px;
+  width: 7px;
+  height: 7px;
+  margin-top: -3.5px;
+  color: rgb(255 255 255 / 0.7);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 150ms ease;
+}
+.aura-al-seg.is-link:is(:hover, :focus-visible) .aura-al-ext { opacity: 1; }
+/* The POINT_5 stars line up with the key's baseline row. */
+.aura-al-seg .aura-al-stars { align-self: center; }
+
+/* ------------------------------------------------------------------ */
+/* The shared tier grid (2026-12-04; the user: move the favourite into  */
+/* the score menu "so that the anilist & simkl rows can be aligned by   */
+/* default"). DetailView wraps both rows in `.aura-al-tier`; every row   */
+/* is a SUBGRID spanning all eight columns:                             */
+/*   gutter | logo | status | EP | tag | hairline | SCORE | gutter       */
+/* The gutters take the free width (so the group is centred and each    */
+/* row's top border still runs full bleed); the content columns size to */
+/* the widest row, so the logos, status chips, EP and SCORE line up.    */
+/* The link segment (logo, status, EP) is itself a subgrid over its     */
+/* three columns, so it keeps ONE hover wash and one button while its   */
+/* parts sit in the shared columns. A cell a row lacks stays empty      */
+/* (one row alone collapses to its own widths). Spacing is margins, not */
+/* gaps, so a subgrid never brings a gutter of its own.                 */
+/* ------------------------------------------------------------------ */
+.aura-al-tier {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) repeat(6, auto) minmax(0, 1fr);
+  align-self: stretch;
+  min-width: 0;
+}
+.aura-al-tier:empty { display: none; }
+.aura-al-tier > .aura-al-dock {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: subgrid;
+  justify-content: normal;
+  max-width: none;
+}
+.aura-al-tier > .aura-al-dock > * { grid-row: 1; }
+.aura-al-tier > .aura-al-dock > .aura-al-seg.is-link {
+  grid-column: 2 / 5;
+  display: grid;
+  grid-template-columns: subgrid;
+  align-items: center;
+  justify-items: start;
+  column-gap: 0;
+}
+.aura-al-tier .aura-al-seg.is-link > .aura-al-c-mark { grid-column: 1; }
+.aura-al-tier .aura-al-seg.is-link > .aura-al-c-status { grid-column: 2; margin-left: 8px; }
+.aura-al-tier .aura-al-seg.is-link > .aura-al-c-ep { grid-column: 3; margin-left: 8px; }
+.aura-al-tier > .aura-al-dock > .aura-al-c-tag { grid-column: 5; justify-self: start; }
+.aura-al-tier > .aura-al-dock > .aura-al-dock-sep { grid-column: 6; }
+.aura-al-tier > .aura-al-dock > .aura-al-c-score { grid-column: 7; justify-self: start; }
+.aura-al-c-mark { display: inline-flex; align-items: center; flex: none; }
+.aura-al-c-ep { display: inline-flex; align-items: center; gap: 8px; flex: none; }
+
+/* The season / part tag segment: a static qualifier ("S2"), or for a split
+   season the part quick switch ("S2 · Part 2" plus a swap mark: toggles two
+   parts, opens the score menu's part list for more). A part the user PICKED
+   (not the one their progress is in) lights its label in the accent mark, so
+   a row that stopped following progress says so at a glance. Matte adds the
+   accent mark ring; Clear never draws one (selection in Liquid lights the
+   label only). */
+.aura-al-seg.is-tag { gap: 5px; padding: 0 6px; }
+.aura-al-seg.is-tag .aura-al-swap { color: rgb(255 255 255 / 0.62); flex: none; }
+button.aura-al-seg.is-tag:is(:hover, :focus-visible) .aura-al-swap { color: rgb(255 255 255 / 0.9); }
+.aura-al-seg.is-tag[data-manual] .aura-al-tag {
+  color: var(--ln-accent-mark-text);
+}
+html:not([data-glass="liquid"]) .aura-al-seg.is-tag[data-manual] .aura-al-tag {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ln-accent-mark) 55%, transparent);
+}
+
+/* The favourite mark beside the score (purely visual; the names say it). */
+.aura-al-fav-badge { align-self: center; margin-left: -2px; }
+
+/* ------------------------------------------------------------------ */
+/* Score picker: the favourite row and the part switch.                */
+/* ------------------------------------------------------------------ */
+/* The heart takes the accent MARK when on (a dark custom accent still
+   reads on the glass), never a ring or a glow; the label stays white, so
+   Clear lights the glyph rather than drawing an accent ring. */
+.aura-al-favrow .aura-al-favrow-heart { color: rgb(255 255 255 / 0.72); }
+.aura-al-favrow:hover:not(.is-blocked) .aura-al-favrow-heart { color: #fff; }
+.aura-al-favrow.is-on .aura-al-favrow-heart,
+.aura-al-favrow.is-on:hover .aura-al-favrow-heart { color: var(--ln-accent-mark); }
+.aura-al-favrow.is-blocked { opacity: 0.5; cursor: default; }
+.aura-al-heart-glyph { transform-origin: 50% 55%; }
+/* The score while a part switch resolves: shown, inert, dimmed. */
+.aura-score-busy { opacity: 0.55; transition: opacity 150ms ease; }
+/* More than two parts: the list opens inside the panel as a sunken well
+   (the field tier's look, both materials), rows `.aura-glass-row`. */
+.aura-al-partlist {
+  background: rgb(0 0 0 / 0.18);
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.08);
+}
+.aura-al-partlist:focus-visible {
+  outline: 1px solid rgb(255 255 255 / 0.45);
+  outline-offset: 1px;
+}
+
+/* POINT_5 stars on the panel. */
+.aura-al-stars { color: var(--ln-accent-mark); }
+
+/* ------------------------------------------------------------------ */
+/* Score picker: the big value and the slider.                         */
+/* ------------------------------------------------------------------ */
+.aura-score-value {
+  font-size: 26px;
+  line-height: 1;
+  font-weight: 600;
+  color: rgb(255 255 255 / 0.95);
+}
+.aura-score-value.is-unset {
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 500;
+  color: rgb(255 255 255 / 0.65);
+}
+
+/* The slider: a sunken well (the field tier's look, in both materials), an
+   accent-MARK fill and a light bead. `--val` (0..1) is written inline by
+   ScorePicker while dragging, so a move costs a style write, not a render.
+   8 px side padding keeps the bead inside the panel at both ends. */
+.aura-score-slider {
+  --val: 0.5;
+  position: relative;
+  height: 28px;
+  margin: 0 8px;
+  cursor: pointer;
+  touch-action: none;
+  outline: none;
+  border-radius: 999px;
+}
+.aura-score-slider:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--ln-accent-mark) 75%, transparent);
+  outline-offset: 2px;
+}
+.aura-score-track {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  height: 6px;
+  margin-top: -3px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: rgb(0 0 0 / 0.24);
+  box-shadow:
+    inset 0 1px 3px rgb(0 0 0 / 0.45),
+    inset 0 0 0 1px rgb(255 255 255 / 0.08);
+}
+.aura-score-fill {
+  position: absolute;
+  inset: 0;
+  background: var(--ln-accent-mark);
+  transform-origin: left center;
+  scale: var(--val) 1;
+}
+.aura-score-thumb {
+  position: absolute;
+  top: 50%;
+  left: calc(var(--val) * 100%);
+  width: 16px;
+  height: 16px;
+  translate: -50% -50%;
+  border-radius: 50%;
+  pointer-events: none;
+  background: radial-gradient(60% 48% at 36% 24%, rgb(255 255 255 / 1), rgb(226 232 242) 70%);
+  box-shadow:
+    0 0 0 1px rgb(0 0 0 / 0.30),
+    0 2px 6px rgb(0 0 0 / 0.45);
+}
+/* Not rated yet: no fill, a dimmed bead resting mid-track. */
+.aura-score-slider.is-unset .aura-score-fill { visibility: hidden; }
+.aura-score-slider.is-unset .aura-score-thumb {
+  background: rgb(255 255 255 / 0.55);
+}
+
+/* A star chip lit by the hover preview (or the score) reads in the accent
+   TEXT token; the pressed chip keeps the filter chip's own selected colour. */
+.aura-filter-chip.aura-score-star-lit:not([aria-pressed="true"]) {
+  color: var(--ln-accent-mark-text);
+}

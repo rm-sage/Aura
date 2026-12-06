@@ -1,0 +1,149 @@
+/* Aura - (c) 2026 rm-sage. AGPL-3.0-or-later. See LICENSE for full notice. */
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+
+/* Hover label swap (the Detail page's "In Library" / "Remove from Library"
+   and "In Queue" / "Remove from Queue" buttons). Both labels stay in the DOM:
+   the resting one (.aura-swap-a) and the hover one (.aura-swap-b, aria-hidden).
+   At rest the button is as wide as the resting label (compact). Hover or
+   keyboard focus collapses A and opens B, with the width animated
+   (interpolate-size lets `width` run between 0 and auto) and the text
+   cross-faded, so the button GROWS into "Remove from ..." and shrinks back
+   instead of jumping. The host also carries `.aura-glass-morph-w` so a
+   Liquid lens stays bound (a sliced filter) through the width change.
+   Both labels sit in ONE flex item (`.aura-swap-labels`): the collapsed one
+   is still in flow at width 0, so as two items the button's gap-2 would
+   count twice (a phantom 8 px).
+   NEVER reserve the wide label's width at rest (the user rejected it: two
+   wide pills with the short label lost in the middle), and never let the
+   grow re-wrap the row: see the action row note below.
+   Icons in `.aura-swap-icon` cross-fade with a small turn.
+   Reduced motion: no transition, an instant swap. */
+
+.aura-swap-host { interpolate-size: allow-keywords; }
+
+.aura-swap-labels {
+  display: inline-flex;
+  align-items: center;
+}
+.aura-swap-a,
+.aura-swap-b {
+  flex: none;
+  overflow: hidden;
+  white-space: nowrap;
+  transition:
+    width 260ms cubic-bezier(0.32, 0.72, 0, 1),
+    opacity 200ms ease;
+}
+.aura-swap-a { width: auto; opacity: 1; }
+.aura-swap-b { width: 0; opacity: 0; }
+/* HELD AFTER A PRESS: a press leaves the button hovered (and, from the
+   keyboard, :focus-visible), so an add flipped it straight into the rose
+   "Remove from ..." state; "In Library" / "In Queue" never showed and a
+   second press removed the title. DetailView sets `data-swap-hold` (cleared
+   when a mouse or pen leaves, or on blur unless a mouse or pen still rests
+   on it; `="row"` on the row's other toggles, cleared on their first real
+   pointermove or leave) and `data-swap-focus-hold`
+   (cleared on blur or a fresh focus) on every press, and each half of the
+   swap waits for its own hold to clear, so removal is offered only on a
+   fresh hover or focus. The gates sit in :where(), so every selector keeps
+   its old specificity (the rose wash below must still beat glass-misc.css).
+   Every "hovered or focused" selector in this file and glass-misc.css's
+   selected :hover rules carry the same gates: keep them in step. */
+.aura-swap-host:is(:hover:where(:not([data-swap-hold])), :focus-visible:where(:not([data-swap-focus-hold]))) .aura-swap-a { width: 0; opacity: 0; }
+.aura-swap-host:is(:hover:where(:not([data-swap-hold])), :focus-visible:where(:not([data-swap-focus-hold]))) .aura-swap-b { width: auto; opacity: 1; }
+/* The fade-in waits a beat for the width to open, so the text never shows
+   clipped mid-word; the fade-out starts at once. */
+.aura-swap-host:is(:hover:where(:not([data-swap-hold])), :focus-visible:where(:not([data-swap-focus-hold]))) .aura-swap-b { transition-delay: 0ms, 70ms; }
+.aura-swap-host:not(:hover:where(:not([data-swap-hold]))):not(:focus-visible:where(:not([data-swap-focus-hold]))) .aura-swap-a { transition-delay: 0ms, 70ms; }
+
+/* The Detail page's action row (Library / Queue + Watch Trailer) is ONE
+   centred flex line with NO flex-wrap (DetailView.tsx, as in v2.4.1). That
+   is what keeps a hover grow stable: in a centred line that never wraps, a
+   grow moves the hovered button's two edges OUTWARD by half the grow each,
+   so it stays under the pointer while its neighbours slide aside. A
+   flex-wrap row (an audit change after v2.4.1, never released) looped:
+   a grow past the wrap point pushed Watch Trailer to a new line, the first
+   line re-centred, the button moved out from under a still pointer,
+   Chromium's layout-driven hover re-test un-hovered it, it shrank back under
+   the pointer and the cycle repeated (measured in a harness at a 426 px
+   column). Never add flex-wrap there, and never stack the row at rest to
+   dodge it. Every button in the row is `shrink-0 whitespace-nowrap`: as
+   default flex items (shrink 1, wrappable labels) a grow that over-filled
+   the line SHRANK the neighbours instead, their labels broke onto a second
+   line, the row grew about 17 px taller mid-grow, the section's justify-end
+   lifted the hovered button out from under a resting pointer and the same
+   hover loop came back. Measured at the 900 px minimum window (column 426
+   px, layout harness, transitions off): the row stays one 35 px line in
+   every state; one grow beside "In Queue" + "Watch Trailer" is 447 px (10 px
+   past each side), one grow beside "Add to Queue" or "Setting up... 100%"
+   476 px (25 px a side), the unselected trio at rest 437 px (5 px a side),
+   all inside the section's 48 px side padding (overflow-hidden clips at the
+   padding box). Worst case: both Remove labels open (one hovered, the other
+   keyboard-focused, 180 + 178) plus "Setting up... 100%" (162) and 24 px of
+   gaps is 544 px, 59 px past each side, so about 11 px of the outer buttons
+   is clipped for as long as that rare state lasts. */
+
+.aura-swap-icon {
+  display: inline-grid;
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+.aura-swap-icon > * {
+  grid-area: 1 / 1;
+  transition: opacity 200ms ease, transform 260ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+.aura-swap-icon > :last-child { opacity: 0; transform: rotate(-90deg) scale(0.6); }
+.aura-swap-host:is(:hover:where(:not([data-swap-hold])), :focus-visible:where(:not([data-swap-focus-hold]))) .aura-swap-icon > :first-child { opacity: 0; transform: rotate(90deg) scale(0.6); }
+.aura-swap-host:is(:hover:where(:not([data-swap-hold])), :focus-visible:where(:not([data-swap-focus-hold]))) .aura-swap-icon > :last-child { opacity: 1; transform: none; }
+
+/* The selected toggle's rose "remove" wash fades in rather than popping:
+   the gradient is always set on the selected toggle and reads a registered
+   number that transitions 0 to 1 on hover or keyboard focus, so it fades
+   both ways (glass-misc.css holds the full-strength values this mirrors).
+   Same specificity as glass-misc.css's :hover rule and loaded after it
+   (main.tsx), so this one wins. */
+@property --aura-remove-a {
+  syntax: "<number>";
+  inherits: false;
+  initial-value: 0;
+}
+/* The whole shorthand, not just property + duration: the selected toggle
+   also carries .aura-glass-morph-w, whose Clear rule (App.css, 0,2,1) would
+   otherwise lend its overshooting --lg-springy curve to these colour, shadow
+   and wash fades. The host's own width is `auto` and never transitions
+   (its grow comes from the inner labels' animated widths), so dropping the
+   morph-w width transition here costs nothing. */
+.aura-detail-toggle.aura-swap-host.is-selected {
+  transition: color 200ms ease, border-color 200ms ease, box-shadow 200ms ease, --lg-lift 200ms ease, --aura-remove-a 200ms ease;
+}
+.aura-detail-toggle.aura-swap-host.is-selected:is(:hover:where(:not([data-swap-hold])), :focus-visible:where(:not([data-swap-focus-hold]))) { --aura-remove-a: 1; }
+html:not([data-glass="liquid"]) .aura-detail-toggle.aura-swap-host.is-selected {
+  --lg-deco: linear-gradient(rgb(244 63 94 / calc(0.15 * var(--aura-remove-a))), rgb(244 63 94 / calc(0.15 * var(--aura-remove-a))));
+}
+html[data-glass="liquid"] .aura-detail-toggle.aura-swap-host.is-selected {
+  --lg-deco: linear-gradient(rgb(244 63 94 / calc(0.08 * var(--aura-remove-a))), rgb(244 63 94 / calc(0.16 * var(--aura-remove-a))));
+}
+/* Keyboard focus shows the same "Remove from ..." label as hover, so it takes
+   the same rose cues: glass-misc.css's hover-only rose label (both materials)
+   and Matte's rose hairline, mirrored here for :focus-visible (a mouse click
+   on a button does not match it, so a click never turns it rose), held off
+   after a press like the label (see the top of this file). */
+html:not([data-glass="liquid"]) .aura-detail-toggle.aura-swap-host.is-selected:focus-visible:where(:not([data-swap-focus-hold])) {
+  --lg-border-c: rgb(253 164 175 / 0.4);
+  --lg-ring: 0 0 #0000;
+  color: rgb(254 205 211);
+}
+html[data-glass="liquid"] .aura-detail-toggle.aura-swap-host.is-selected:focus-visible:where(:not([data-swap-focus-hold])) {
+  color: rgb(254 205 211);
+}
+
+html[data-reduced-motion="true"] .aura-swap-a,
+html[data-reduced-motion="true"] .aura-swap-b,
+html[data-reduced-motion="true"] .aura-swap-icon > *,
+html[data-reduced-motion="true"] .aura-detail-toggle.aura-swap-host.is-selected { transition: none; }
+@media (prefers-reduced-motion: reduce) {
+  html:not([data-reduced-motion="false"]) .aura-swap-a,
+  html:not([data-reduced-motion="false"]) .aura-swap-b,
+  html:not([data-reduced-motion="false"]) .aura-swap-icon > * { transition: none; }
+}

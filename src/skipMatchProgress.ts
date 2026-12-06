@@ -3,7 +3,8 @@
 
 // ---------------------------------------------------------------------------
 // The AuraSkip theme match, live: how far the detector has read the region it
-// is matching for each kind, and what it concluded. App.tsx feeds it from the
+// is matching for each kind, and what it concluded. The skip chain
+// (src/app/playStream.ts) feeds it from the
 // detect it runs (`skipdetect-progress` for the decode, the snapshots for the
 // verdicts); the skip prompt in PlayerOverlay shows it, inside the prompt when
 // one is up and in the prompt's slot otherwise, so the top-left stack never

@@ -67,7 +67,13 @@ export async function patchBackendSettings<T = AppSettingsLike>(
   // snapshot that resolves once per session, and without this the cached
   // answer never changed: turning scrobbling off and then skipping a
   // filler run still pushed plays to AniList / Simkl.
-  if ("scrobble_enabled" in patch || "auto_scrobble_enabled" in patch) {
+  if (
+    "scrobble_enabled" in patch
+    || "auto_scrobble_enabled" in patch
+    || "anilist_queue_sync" in patch
+    || "simkl_queue_sync" in patch
+    || "anilist_private_entries" in patch
+  ) {
     window.dispatchEvent(new Event("aura:scrobble-settings-changed"));
   }
   // The player's chord labels read the map themselves.

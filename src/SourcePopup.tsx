@@ -599,6 +599,11 @@ function SourcePopupHost() {
           user actually clicks outside the card. */}
       <div
         ref={cardRef}
+        // A modal dialog while it shows (a notification bubble waits for it);
+        // minimized it is invisible and click-through, so it holds nothing.
+        role="dialog"
+        aria-modal={minimized ? undefined : true}
+        aria-label={active.title}
         className="aura-float-glass rounded-2xl flex flex-col overflow-hidden"
         style={{
           width: "min(1280px, 92vw)",

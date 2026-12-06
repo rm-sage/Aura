@@ -1134,6 +1134,12 @@ type Axis = "x" | "y";
 
 const spans = new WeakMap<HTMLElement, Span>();
 const flights = new WeakMap<HTMLElement, number>();
+/** A Frosted slide that reaches a wall: its WAAPI pair (translate, size). */
+const wallSlides = new WeakMap<HTMLElement, { anims: Animation[]; axis: Axis }>();
+/** Keyframe spacing of a wall slide's sampled path (ms of its curve). The
+ *  animations interpolate linearly between samples, so this is about one
+ *  frame at 200 Hz: the path is the curve within a fraction of a pixel. */
+const WALL_SAMPLE_MS = 5;
 // Default pair (nav pill, segmented thumbs): zeta 0.75 lead, 0.89 trail.
 const LEAD = { k: 520, c: 34 };
 const TRAIL = { k: 250, c: 28 };
@@ -1151,6 +1157,174 @@ function writeSpan(target: HTMLElement, axis: Axis, a: number, b: number): void 
   target.style[axis === "y" ? "height" : "width"] = `${Math.max(0, b - a).toFixed(2)}px`;
 }
 
+/** Walls a span may not cross while it moves (`animateSpan`'s `bounds`), in
+ *  the same coordinates as the span. */
+export interface SpanBounds { min: number; max: number }
+
+/** How much of its target size a span gives up, at most, when its overshoot
+ *  presses it into a wall, and how softly it gets there (the give reaches 63%
+ *  of the most at SQUASH_SOFT x the most). Soft enough that the squash follows
+ *  the overshoot's own rise and fall: with a hard knee (1) Matte's 48 px
+ *  Settings to Home overshoot held the pill at its flattest for 150 ms. */
+const SQUASH_K = 0.25;
+const SQUASH_SOFT = 3;
+
+/** The drawn span for a free one (`a`, `b`: where the curve or the springs
+ *  put it) that may press past a wall: the edge past the wall stops ON it and
+ *  the overshoot squashes the span instead (the span shrinks by the give, so
+ *  its far edge carries on by that much and comes back), with a soft limit:
+ *  the give tends to SQUASH_K x `size`, the target size. Continuous at
+ *  contact (no give at zero overshoot), so a move that never reaches a wall is
+ *  drawn exactly as before. Exported for a node check of the arithmetic. */
+export function squashSpan(a: number, b: number, size: number, w: SpanBounds): Span {
+  const s = Math.max(0, SQUASH_K * size);
+  const give = (over: number) => (s > 0 ? s * (1 - Math.exp(-over / (SQUASH_SOFT * s))) : 0);
+  if (a < w.min) {
+    const h = Math.max(0, b - a - give(w.min - a));
+    return { a: w.min, b: Math.min(w.max, w.min + h) };
+  }
+  if (b > w.max) {
+    const h = Math.max(0, b - a - give(b - w.max));
+    return { a: Math.max(w.min, w.max - h), b: w.max };
+  }
+  return { a, b };
+}
+
+/** Splits a computed list value at its top-level commas (a timing function
+ *  holds commas of its own). */
+function splitCssList(v: string): string[] {
+  const out: string[] = [];
+  let depth = 0, from = 0;
+  for (let i = 0; i < v.length; i++) {
+    const ch = v[i];
+    if (ch === "(") depth++;
+    else if (ch === ")") depth--;
+    else if (ch === "," && depth === 0) { out.push(v.slice(from, i).trim()); from = i + 1; }
+  }
+  out.push(v.slice(from).trim());
+  return out;
+}
+
+const BEZIER_KEYWORDS: Record<string, [number, number, number, number]> = {
+  linear: [0, 0, 1, 1],
+  ease: [0.25, 0.1, 0.25, 1],
+  "ease-in": [0.42, 0, 1, 1],
+  "ease-out": [0, 0, 0.58, 1],
+  "ease-in-out": [0.42, 0, 0.58, 1],
+};
+
+/** The easing y(x) of a CSS cubic-bezier (Newton on x, bisection fallback). */
+function bezierEase(x1: number, y1: number, x2: number, y2: number): (x: number) => number {
+  const cx = 3 * x1, bx = 3 * (x2 - x1) - cx, ax = 1 - cx - bx;
+  const cy = 3 * y1, by = 3 * (y2 - y1) - cy, ay = 1 - cy - by;
+  const sx = (s: number) => ((ax * s + bx) * s + cx) * s;
+  const sy = (s: number) => ((ay * s + by) * s + cy) * s;
+  const dx = (s: number) => (3 * ax * s + 2 * bx) * s + cx;
+  return (x: number) => {
+    if (x <= 0) return 0;
+    if (x >= 1) return 1;
+    let s = x;
+    for (let i = 0; i < 8; i++) {
+      const e = sx(s) - x, d = dx(s);
+      if (Math.abs(e) < 1e-6) return sy(s);
+      if (Math.abs(d) < 1e-6) break;
+      s -= e / d;
+    }
+    let lo = 0, hi = 1;
+    s = x;
+    for (let i = 0; i < 30; i++) {
+      const v = sx(s);
+      if (Math.abs(v - x) < 1e-6) break;
+      if (v < x) lo = s; else hi = s;
+      s = (lo + hi) / 2;
+    }
+    return sy(s);
+  };
+}
+
+/** The lowest and highest value a CSS cubic-bezier's y reaches over the
+ *  whole curve (y'(s) = 0 inside (0, 1), plus both ends): 0 and 1.0978 for
+ *  Matte's `cubic-bezier(0.34, 1.56, 0.64, 1)`. */
+function bezierRange(y1: number, y2: number): { lo: number; hi: number } {
+  const cy = 3 * y1, by = 3 * (y2 - y1) - cy, ay = 1 - cy - by;
+  const sy = (s: number) => ((ay * s + by) * s + cy) * s;
+  let lo = 0, hi = 1;
+  const take = (s: number) => {
+    if (!(s > 0 && s < 1)) return;
+    const v = sy(s);
+    if (v < lo) lo = v;
+    if (v > hi) hi = v;
+  };
+  // y'(s) = 3 ay s^2 + 2 by s + cy
+  const qa = 3 * ay, qb = 2 * by, qc = cy;
+  if (Math.abs(qa) < 1e-9) {
+    if (Math.abs(qb) > 1e-9) take(-qc / qb);
+  } else {
+    const disc = qb * qb - 4 * qa * qc;
+    if (disc >= 0) {
+      const r = Math.sqrt(disc);
+      take((-qb + r) / (2 * qa));
+      take((-qb - r) / (2 * qa));
+    }
+  }
+  return { lo, hi };
+}
+
+/** The element's own CSS transition for `translate` (its easing and length)
+ *  and the rest of its transition list without `translate` and the span's
+ *  size, so a scripted tween can drive those two while every other transition
+ *  (a fade) keeps its own timing. `lo` / `hi`: the easing's lowest and
+ *  highest value (its undershoot and overshoot). `sameSize`: the span's size
+ *  either has no transition or the very same one as `translate`, so both
+ *  edges of the span follow one curve. Null when there is nothing to follow
+ *  (no translate entry, `all`, or a timing function other than a
+ *  cubic-bezier). */
+function cssSpanCurve(target: HTMLElement, axis: Axis):
+  { ms: number; ease: (x: number) => number; lo: number; hi: number; sameSize: boolean; rest: string } | null {
+  const cs = getComputedStyle(target);
+  const props = splitCssList(cs.transitionProperty);
+  const durs = splitCssList(cs.transitionDuration);
+  const fns = splitCssList(cs.transitionTimingFunction);
+  const dels = splitCssList(cs.transitionDelay);
+  if (props.includes("all")) return null;
+  const i = props.indexOf("translate");
+  if (i < 0) return null;
+  const at = (list: string[], k: number) => list[k % list.length] ?? "";
+  const time = (v: string) => (v.endsWith("ms") ? parseFloat(v) : parseFloat(v) * 1000);
+  const ms = time(at(durs, i));
+  const fn = at(fns, i);
+  let pts = BEZIER_KEYWORDS[fn];
+  if (!pts) {
+    const m = /^cubic-bezier\(([^)]*)\)$/.exec(fn);
+    const n = m ? m[1].split(",").map((s) => parseFloat(s)) : [];
+    if (n.length !== 4 || n.some((v) => !Number.isFinite(v))) return null;
+    pts = [n[0], n[1], n[2], n[3]];
+  }
+  if (!(ms > 0)) return null;
+  const size = axis === "y" ? "height" : "width";
+  const j = props.indexOf(size);
+  const sameSize = j < 0
+    || (at(durs, j) === at(durs, i) && at(fns, j) === fn && at(dels, j) === at(dels, i));
+  const rest = props
+    .map((p, k) => (p === "translate" || p === size ? null
+      : `${p} ${at(durs, k)} ${at(fns, k)} ${at(dels, k)}`))
+    .filter((s): s is string => s !== null)
+    .join(", ");
+  const { lo, hi } = bezierRange(pts[1], pts[3]);
+  return { ms, ease: bezierEase(pts[0], pts[1], pts[2], pts[3]), lo, hi, sameSize, rest: rest || "none" };
+}
+
+/** Where the span is DRAWN right now (mid-transition included), or null. */
+function drawnSpan(target: HTMLElement, axis: Axis): Span | null {
+  const cs = getComputedStyle(target);
+  const t = cs.translate.trim();
+  const parts = t === "none" ? [] : t.split(/\s+/).map((v) => parseFloat(v));
+  const off = axis === "y" ? (parts[1] ?? 0) : (parts[0] ?? 0);
+  const len = parseFloat(axis === "y" ? cs.height : cs.width);
+  if (!Number.isFinite(off) || !Number.isFinite(len)) return null;
+  return { a: off, b: off + len };
+}
+
 function endFlight(target: HTMLElement): void {
   if (!target.hasAttribute("data-moving")) return;
   target.removeAttribute("data-moving");
@@ -1160,6 +1334,19 @@ function endFlight(target: HTMLElement): void {
 
 /** Stops a running span animation where it is (unmount cleanup). */
 export function cancelSpan(target: HTMLElement): void {
+  const ws = wallSlides.get(target);
+  if (ws) {
+    wallSlides.delete(target);
+    // Its inline values are already the target: keep where it is DRAWN (the
+    // computed style holds the animated values), then drop the animations.
+    // Transitions off over the swap, so nothing slides from the old values.
+    const d = drawnSpan(target, ws.axis);
+    target.style.transition = "none";
+    if (d) writeSpan(target, ws.axis, d.a, d.b);
+    for (const an of ws.anims) an.cancel();
+    void target.offsetWidth;
+    target.style.transition = "";
+  }
   const id = flights.get(target);
   if (id === undefined) return;
   cancelAnimationFrame(id);
@@ -1172,14 +1359,29 @@ export function cancelSpan(target: HTMLElement): void {
  *  on `axis`, writing `translate` plus width or height inline (so any CSS
  *  transition on it must name `translate`, not `transform`).
  *  - snap, first call, or reduced motion: jumps there.
- *  - Frosted: one write; the element's CSS transition animates it.
+ *  - Frosted: one write; the element's CSS transition animates it (but see
+ *    `bounds`).
  *  - Liquid: two springs, the leading edge fast and the trailing edge slow, so
  *    the shape stretches toward the target and settles. A bound lens is
  *    dropped to its CSS face for the flight and rebound at rest (holdUnbound
  *    explains why it is never held on a larger map).
- *  - `spring: "hover"`: the snappier, bouncier pair for hover droplets. */
+ *  - `spring: "hover"`: the snappier, bouncier pair for hover droplets.
+ *  - `bounds`: walls the span never crosses while it moves (the rail's first
+ *    and last rows). An overshoot that would carry an edge past one stops that
+ *    edge on it and squashes the span instead (`squashSpan`), so the target
+ *    adds no scrollable overflow to a scroller and is never cut by a clip
+ *    beyond the wall. Liquid: the springs run free, only the drawn span is
+ *    squashed. Frosted: a move whose curve keeps both edges inside the walls
+ *    is the plain CSS transition (compositor-driven); one that can reach a
+ *    wall runs the squashed path as sampled Web Animations instead (the
+ *    element's own `translate` easing and length, read from its computed
+ *    style; `translate` still on the compositor, the size on the main
+ *    thread; its other transitions, a fade, keep running), because a CSS
+ *    transition cannot be clamped mid-flight. A move that never reaches a
+ *    wall is drawn as before in both. */
 export function animateSpan(
-  target: HTMLElement, axis: Axis, to: Span, opts: { snap?: boolean; spring?: "hover" } = {},
+  target: HTMLElement, axis: Axis, to: Span,
+  opts: { snap?: boolean; spring?: "hover"; bounds?: SpanBounds } = {},
 ): void {
   cancelSpan(target);
   const cur = spans.get(target);
@@ -1192,8 +1394,69 @@ export function animateSpan(
     return;
   }
   if (!liquidActive()) {
-    target.style.transition = "";
+    const w = opts.bounds;
+    const curve = w ? cssSpanCurve(target, axis) : null;
+    if (!w || !curve) {
+      target.style.transition = "";
+      writeSpan(target, axis, to.a, to.b);
+      return;
+    }
+    // From where it is drawn (a CSS transition or a tween may be mid-flight).
+    const from = drawnSpan(target, axis) ?? cur;
+    // A move whose curve never carries an edge past a wall (its overshoot
+    // and undershoot, `hi` / `lo`, stay inside) keeps the plain CSS
+    // transition: `translate` runs on the compositor and keeps sliding
+    // through the main-thread work of a route change. Only a move that can
+    // reach a wall takes the squashed path below.
+    const reaches = (e: number) =>
+      from.a + (to.a - from.a) * e < w.min - 0.01 || from.b + (to.b - from.b) * e > w.max + 0.01;
+    if (curve.sameSize && !reaches(curve.lo) && !reaches(curve.hi)) {
+      target.style.transition = "";
+      writeSpan(target, axis, to.a, to.b);
+      return;
+    }
+    // The squashed path, sampled from the curve into keyframes and run as TWO
+    // Web Animations: `translate` alone (compositor-driven, like the plain
+    // transition, so the slide keeps moving through the new view's mount
+    // work) and the size (main thread). A blocked main thread then only
+    // delays the squash, never the position: at a top wall a stale size is
+    // the full row or less, inside the list; at a bottom wall it can draw up
+    // to the give (at most about a quarter of the row) past the last row for
+    // the blocked frames only, and since layout runs only on main-thread
+    // frames, where both agree, it never grows the scroller's overflow. The
+    // inline values are the target (the base under the animations, so the
+    // end needs no write), with this element's translate and size
+    // transitions off (a transition outranks an animation in the cascade)
+    // and every other one (the fade) on its own timing. The animations'
+    // start time is the frame they actually start on, so a slow first frame
+    // (this runs in a layout effect) never skips the start of the curve.
+    target.style.transition = curve.rest;
     writeSpan(target, axis, to.a, to.b);
+    const size = to.b - to.a;
+    const sizeProp = axis === "y" ? "height" : "width";
+    const n = Math.max(2, Math.ceil(curve.ms / WALL_SAMPLE_MS));
+    const moveKf: Keyframe[] = [];
+    const sizeKf: Keyframe[] = [];
+    for (let i = 0; i <= n; i++) {
+      const x = i / n;
+      const e = curve.ease(x);
+      const d = i === n ? to
+        : squashSpan(from.a + (to.a - from.a) * e, from.b + (to.b - from.b) * e, size, w);
+      const a = d.a.toFixed(2);
+      moveKf.push({ offset: x, translate: axis === "y" ? `0 ${a}px` : `${a}px 0` });
+      sizeKf.push({ offset: x, [sizeProp]: `${Math.max(0, d.b - d.a).toFixed(2)}px` });
+    }
+    const timing: KeyframeAnimationOptions = { duration: curve.ms, easing: "linear", fill: "none" };
+    const slide = { anims: [target.animate(moveKf, timing), target.animate(sizeKf, timing)], axis };
+    wallSlides.set(target, slide);
+    slide.anims[0].onfinish = () => {
+      if (wallSlides.get(target) !== slide) return;
+      wallSlides.delete(target);
+      for (const an of slide.anims) an.cancel();
+      // The animated values ended on the inline ones, so restoring the CSS
+      // transitions starts none.
+      target.style.transition = "";
+    };
     return;
   }
   const c0 = (cur.a + cur.b) / 2, c1 = (to.a + to.b) / 2;
@@ -1232,7 +1495,12 @@ export function animateSpan(
       A.x = m - minSize / 2;
       B.x = m + minSize / 2;
     }
-    writeSpan(target, axis, A.x, B.x);
+    if (opts.bounds) {
+      const d = squashSpan(A.x, B.x, to.b - to.a, opts.bounds);
+      writeSpan(target, axis, d.a, d.b);
+    } else {
+      writeSpan(target, axis, A.x, B.x);
+    }
     if (Math.abs(A.x - A.t) < 0.25 && Math.abs(B.x - B.t) < 0.25 && Math.abs(A.v) < 4 && Math.abs(B.v) < 4) {
       writeSpan(target, axis, A.t, B.t);
       flights.delete(target);

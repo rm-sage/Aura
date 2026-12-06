@@ -1,0 +1,256 @@
+/* AniList label vocabulary: the user's own list state (status, EP, SCORE,
+   Not rated) as one set of tokens shared by the Detail hero dock
+   (AnilistHeroDock, glass-anilist.css) and the catalog hover card line
+   (CatalogHoverCard.tsx). Plain CSS on purpose (no Tailwind opacity
+   utilities). Colours: accent statuses go through the mark tokens so a dark
+   custom accent stays readable; fixed hues reuse Aura's watch-mark meanings.
+   Every value here sits on a dark well or menu / control glass; re-measure on
+   a white frame before lightening anything. */
+
+/* ---- Status chip -------------------------------------------------------- */
+.aura-al-status {
+  --al-c: rgb(255 255 255 / 0.85);   /* hue: wash, ring, dot */
+  --al-t: var(--al-c);               /* word colour */
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  height: 20px;
+  padding: 0 8px 0 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 650;
+  line-height: 1;
+  letter-spacing: 0.11em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: var(--al-t);
+  background:
+    linear-gradient(color-mix(in srgb, var(--al-c) 14%, transparent), color-mix(in srgb, var(--al-c) 14%, transparent)),
+    rgb(10 12 18 / 0.5);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--al-c) 34%, transparent);
+  text-shadow: none;
+}
+.aura-al-status::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--al-c);
+}
+.aura-al-status.is-sm {
+  height: 18px;
+  font-size: 10px;
+  gap: 5px;
+  padding: 0 7px 0 6px;
+}
+.aura-al-status.is-sm::before { width: 5px; height: 5px; }
+
+/* Watching / Rewatching: the theme accent (Aura's "active"). */
+.aura-al-status[data-status="CURRENT"],
+.aura-al-status[data-status="REPEATING"] {
+  --al-c: var(--ln-accent-mark);
+  --al-t: var(--ln-accent-mark-text);
+}
+/* Rewatching and Planning: a ring instead of a filled dot. */
+.aura-al-status[data-status="REPEATING"]::before,
+.aura-al-status[data-status="PLANNING"]::before {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px var(--al-c);
+}
+/* Completed: emerald-300, the watched mark. */
+.aura-al-status[data-status="COMPLETED"] { --al-c: rgb(110 231 183); }
+/* Planning: cool neutral, never the accent (would collide with Watching). */
+.aura-al-status[data-status="PLANNING"]  { --al-c: rgb(191 205 228); }
+/* Paused: amber-300, Aura's in-progress / held colour. */
+.aura-al-status[data-status="PAUSED"]    { --al-c: rgb(252 211 77); }
+/* Dropped: rose-300. */
+.aura-al-status[data-status="DROPPED"]   { --al-c: rgb(253 164 175); }
+/* Not on list: neutral, sentence case. */
+.aura-al-status[data-status="NONE"] {
+  --al-c: rgb(255 255 255 / 0.5);
+  --al-t: rgb(255 255 255 / 0.76);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+}
+.aura-al-status.is-sm[data-status="NONE"] { font-size: 11px; }
+.aura-al-status[data-status="NONE"]::before {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px rgb(255 255 255 / 0.45);
+}
+
+/* ---- Key / value -------------------------------------------------------- */
+.aura-al-key {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: rgb(255 255 255 / 0.64);
+  flex: none;
+}
+.aura-al-stat {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  flex: none;
+  white-space: nowrap;
+}
+.aura-al-num {
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  color: rgb(255 255 255 / 0.96);
+  white-space: nowrap;
+}
+.aura-al-of {
+  font-weight: 500;
+  color: rgb(255 255 255 / 0.58);
+  margin-left: 1px;
+}
+
+/* ---- Absent values ------------------------------------------------------ */
+.aura-al-unset {
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  color: rgb(255 255 255 / 0.72);
+  white-space: nowrap;
+  text-decoration: underline dashed rgb(255 255 255 / 0.35);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+  transition: color 150ms ease, text-decoration-color 150ms ease;
+}
+.aura-al-unset.is-static { text-decoration: none; }
+
+/* ---- Qualifiers ---------------------------------------------------------- */
+.aura-al-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 5px;
+  flex: none;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: rgb(255 255 255 / 0.82);
+  background: rgb(255 255 255 / 0.08);
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.16);
+}
+.aura-al-lock {
+  display: inline-flex;
+  flex: none;
+  color: rgb(255 255 255 / 0.62);
+}
+.aura-al-fav {
+  display: inline-flex;
+  flex: none;
+  color: var(--ln-accent-mark);
+}
+
+/* Static loading bar (never animated: it can sit inside a refracted control). */
+.aura-al-ph {
+  display: inline-block;
+  height: 8px;
+  border-radius: 4px;
+  flex: none;
+  background: rgb(255 255 255 / 0.10);
+}
+
+/* ---- Hover card line ----------------------------------------------------- */
+.aura-al-line {
+  display: flex;
+  align-items: center;
+  column-gap: 9px;
+  margin-top: 10px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  line-height: 1.2;
+}
+.aura-al-line > * { flex: none; }
+/* The line's own sizes, a step over the shared vocabulary (user feedback:
+   the status chip read "a little too small" beside the rating chips). The
+   first pass went about 15% up (chip 21 px / 11.5 px, tag 11.5 px, keys 11 px,
+   figures 14 px); on 2026-12-04 the user asked for the chip, the season tag
+   and the EP / SCORE figures to come back down a little, about halfway, and
+   for the 14 px AniList logo to stay as it is. Scoped to the hover line, so
+   the Detail hero's dock keeps the shared sizes. */
+.aura-al-line .aura-al-status {
+  height: 20px;
+  font-size: 11px;
+  gap: 6px;
+  padding: 0 8px 0 7px;
+}
+.aura-al-line .aura-al-status::before { width: 6px; height: 6px; }
+.aura-al-line .aura-al-tag {
+  height: 17px;
+  padding: 0 5px;
+  font-size: 10.75px;
+}
+.aura-al-line .aura-al-key { font-size: 10.25px; }
+.aura-al-line .aura-al-num { font-size: 13.5px; }
+.aura-al-line .aura-al-fav { margin-left: auto; }
+/* The fit ladder (CatalogHoverCard `useFitLevel` MEASURES the line and steps
+   down only while it overflows; all hover-scoped). `.is-compact`: the gaps
+   close up and the SCORE key gives way to a star so score and EP stay
+   distinct. A star score (POINT_5, `.is-stars`) needs no extra star, and a
+   smiley's word (POINT_3, `.is-word`) takes none (it is not a star rating).
+   `.is-tight`: the status chip, tag and figures go down to the shared sizes
+   (a hair under them for the keys and figures). `.is-tighter`: the EP key is
+   hidden too (the score keeps its star). Measured in Edge at the first pass's
+   larger sizes over every status, S2 / S12, EP and score shape and the heart:
+   the worst case (S12, Rewatching, EP 100/1000, SCORE 100/100, heart) needed
+   410 px plain (stars), 355 compact, 325 tight, 307 tighter, under the 317 px
+   left beside the hover panel's classic scrollbar. Every level is now the same
+   or narrower (the 2026-12-04 step down), so the worst case still fits at
+   `is-tighter` and more lines stay at a lower level; the ladder measures, so
+   nothing here is a width guess. Keys are hidden VISUALLY only, so a screen
+   reader still hears "Score" and "EP". */
+.aura-al-line.is-compact { column-gap: 5px; }
+.aura-al-line.is-compact .aura-al-stat.is-score > .aura-al-key,
+.aura-al-line.is-tighter .aura-al-stat.is-ep > .aura-al-key {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+.aura-al-line.is-compact .aura-al-stat.is-score:not(.is-stars):not(.is-word)::before {
+  content: "";
+  align-self: center;
+  width: 11.5px;
+  height: 11.5px;
+  flex: none;
+  background: rgb(255 255 255 / 0.64);
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12 2l3.09 6.26L22 9.27l-5 4.87L18.18 21 12 17.77 5.82 21 7 14.14l-5-4.87 6.91-1.01z'/%3E%3C/svg%3E") center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12 2l3.09 6.26L22 9.27l-5 4.87L18.18 21 12 17.77 5.82 21 7 14.14l-5-4.87 6.91-1.01z'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+
+.aura-al-line.is-tight .aura-al-status {
+  height: 19px;
+  font-size: 10.5px;
+  gap: 5px;
+  padding: 0 7px 0 6px;
+  letter-spacing: 0.08em;
+}
+.aura-al-line.is-tight .aura-al-tag { height: 16px; padding: 0 4px; font-size: 10px; }
+.aura-al-line.is-tight .aura-al-key { font-size: 9.5px; letter-spacing: 0.1em; }
+.aura-al-line.is-tight .aura-al-num { font-size: 12.5px; }
+
+/* ---- High Contrast: the same 0.35 floor as the card bezel. ----------------- */
+html:is([data-theme="contrast"], [data-theme="contrast-azure"]) .aura-al-status,
+html:is([data-theme="contrast"], [data-theme="contrast-azure"]) .aura-al-tag {
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.35);
+}

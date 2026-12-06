@@ -4,7 +4,8 @@
 // ---------------------------------------------------------------------------
 // IntroDB - IMDb-keyed crowd-sourced skip segments (src-tauri/src/introdb.rs).
 //
-// Two jobs live here so App.tsx and AniSkipMenu share one definition of each:
+// Two jobs live here so the skip chain (src/app/playStream.ts) and AniSkipMenu
+// share one definition of each:
 //
 //   1. WHICH NUMBERINGS TO ASK. IntroDB rows are keyed by whatever numbering
 //      the submitter used (Bleach has rows under both S1E250 and S12E5, neither
@@ -16,7 +17,7 @@
 //
 //   2. THE TRUST SPLIT is made in Rust ("introdb" for >= 2 submissions at
 //      >= 0.9 confidence, "introdb-single" otherwise); this file only carries
-//      the names. App.tsx's dedupeSkipWindows ranks them, and applySkipModes
+//      the names. skipWindows.ts's dedupeSkipWindows ranks them, and applySkipModes
 //      keeps "introdb-single" prompt-only.
 //
 // Log label `[introdb]`.

@@ -1901,7 +1901,8 @@ fn run_engine(rx: Receiver<EngineCommand>, parent_hwnd: isize, emit: EngineEmit)
             // killed the stream permanently ~270 ms in. 4xx is deliberately
             // NOT listed: a 404 on a signed proxy token means that URL is
             // genuinely gone and retrying it is pointless, so it belongs on
-            // the app-level re-resolve path instead (App.tsx VOD auto-retry).
+            // the app-level re-resolve path instead (the VOD auto-retry in
+            // src/app/useStreamRecovery.ts).
             // (If a second group is ever wanted, mpv's KEYVALUELIST parser
             // accepts a quoted value, so the comma is not the obstacle here;
             // the semantics are.)

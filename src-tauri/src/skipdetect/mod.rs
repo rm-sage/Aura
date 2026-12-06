@@ -23,7 +23,7 @@
 //   job          one detect end to end (probe -> HEAD -> TAIL).
 //
 // One Tauri command, `skip_detect`, takes a tagged action (detect / cancel /
-// status / prefetch / prescan / prescan_cancel) so the three registration
+// status / prefetch / prescan / prescan_cancel / cour) so the three registration
 // sites cover the whole feature. Detect
 // awaits the final result; every intermediate change (an OP accepted while
 // HEAD is still decoding, the media end at TAIL EOF) is also emitted as a
@@ -167,6 +167,28 @@ pub enum SkipDetectAction {
     /// Abort the running pre-scan, if any. Idempotent. Cancel does NOT stop a
     /// pre-scan (exit playback lets it finish), this does.
     PrescanCancel,
+    /// The MAL cour and cour-LOCAL episode of one episode of an IMDb-keyed
+    /// season Fribb splits into several entries (Slime S2E13 is MAL 41487
+    /// episode 1): `{op: "cour", imdb_id, season, episode}`, `episode` being
+    /// the addon's number within the season. Read by the skip cascade
+    /// (`src/skipCour.ts`), the AniSkip menu and the Next-Up theme prefetch, so
+    /// AniSkip, its submit, the theme match and the pre-scan all name the
+    /// episode's own cour. Exact Fribb ids only, never a search.
+    Cour(CourRequest),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CourRequest {
+    pub imdb_id: String,
+    #[serde(default)]
+    pub season: Option<u32>,
+    #[serde(default)]
+    pub episode: Option<u32>,
+}
+
+/// An IMDb title id (`tt` and 1 to 12 digits): nothing else keys Fribb's map.
+fn imdb_title_id(s: &str) -> bool {
+    s.len() <= 14 && s.strip_prefix("tt").is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -186,6 +208,15 @@ pub enum SkipDetectReply {
     Prescan { outcome: job::PrescanOutcome, note: Option<String> },
     /// `{result: "prescan_cancelled", was_running}`.
     PrescanCancelled { was_running: bool },
+    /// `{result: "cour", split, mal_id, episode}` (`aniskip::SkipCourAnswer`):
+    /// `split` false = Fribb does not split the season (the caller's own
+    /// cascade applies); `split` true with a null `mal_id` = no answer, and no
+    /// season-level id may stand in.
+    Cour {
+        split: bool,
+        mal_id: Option<u64>,
+        episode: Option<u32>,
+    },
 }
 
 /// `app_data_dir()`, created on demand.
@@ -214,7 +245,17 @@ pub async fn skip_detect(app: AppHandle, action: SkipDetectAction) -> Result<Ski
             crate::devlog!(debug, "skipdetect", "prescan cancel (was running: {was_running})");
             Ok(SkipDetectReply::PrescanCancelled { was_running })
         }
+        SkipDetectAction::Cour(req) => Ok(cour(req).await),
     }
+}
+
+async fn cour(req: CourRequest) -> SkipDetectReply {
+    let answer = if imdb_title_id(&req.imdb_id) {
+        crate::aniskip::resolve_skip_cour(&req.imdb_id, req.season, req.episode.filter(|e| *e > 0 && *e < 100_000)).await
+    } else {
+        crate::aniskip::SkipCourAnswer::default()
+    };
+    SkipDetectReply::Cour { split: answer.split, mal_id: answer.mal_id, episode: answer.episode }
 }
 
 // -- next-episode pre-scan slot ----------------------------------------------
@@ -703,6 +744,32 @@ mod tests {
 
     fn slot_id() -> Option<u64> {
         PRESCAN.lock().unwrap().as_ref().map(|p| p.id)
+    }
+
+    #[test]
+    fn the_cour_verb_parses_and_answers_on_the_wire_shape() {
+        let a: SkipDetectAction = serde_json::from_value(serde_json::json!({
+            "op": "cour", "imdb_id": "tt9054364", "season": 2, "episode": 13
+        }))
+        .unwrap();
+        let SkipDetectAction::Cour(r) = a else { panic!("not the cour verb") };
+        assert_eq!((r.imdb_id.as_str(), r.season, r.episode), ("tt9054364", Some(2), Some(13)));
+        // Season and episode are optional on the wire.
+        assert!(matches!(
+            serde_json::from_value::<SkipDetectAction>(serde_json::json!({"op": "cour", "imdb_id": "tt1"})).unwrap(),
+            SkipDetectAction::Cour(CourRequest { season: None, episode: None, .. })
+        ));
+        // Only an IMDb title id keys the map.
+        assert!(imdb_title_id("tt9054364"));
+        for bad in ["", "tt", "kitsu:1", "tt12a", "9054364", "tt1234567890123"] {
+            assert!(!imdb_title_id(bad), "{bad}");
+        }
+        // A non-IMDb id is never split (the caller's own cascade applies).
+        let reply = rt().block_on(cour(CourRequest { imdb_id: "kitsu:41487".into(), season: Some(2), episode: Some(13) }));
+        assert_eq!(
+            serde_json::to_value(&reply).unwrap(),
+            serde_json::json!({"result": "cour", "split": false, "mal_id": null, "episode": null})
+        );
     }
 
     /// The cancel epoch as a pre-scan reads it on entry.

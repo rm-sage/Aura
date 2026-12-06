@@ -12,6 +12,7 @@ import { isWindowHidden, subscribeWindowVisibility } from "./windowVisibility";
 import { safeSetItem } from "./storageQuota";
 import { AUDIO_ORDER_NOTICE_ID } from "./legacyAudioPriority";
 import { HDR_OFFER_NOTICE_ID } from "./hdrMode";
+import { isDevTestNotificationId } from "./devNotifications";
 import { mergeAutoBumpedWire } from "./autoBumpedWire";
 
 // ---------------------------------------------------------------------------
@@ -420,10 +421,12 @@ function stripUpdateKinds(blob: NotificationEntry[] | null | undefined): Notific
  *  which belongs to this install's glass-defaults migration (a newer device
  *  already chose its material in the setup wizard), and the "Audio order
  *  updated" notice, whose data names this device's settings scope (its Undo
- *  writes the synced list, so other devices follow anyway). */
+ *  writes the synced list, so other devices follow anyway), and the
+ *  DevConsole's test notifications (`notifysend`, ids under DEV_NOTIF_PREFIX),
+ *  which test THIS window and must never reach another device. */
 function isDeviceLocalNotification(n: NotificationEntry): boolean {
   return n.kind === "update" || n.id === HDR_OFFER_NOTICE_ID || n.id === MATERIAL_NOTICE_ID
-    || n.id === AUDIO_ORDER_NOTICE_ID;
+    || n.id === AUDIO_ORDER_NOTICE_ID || isDevTestNotificationId(n.id);
 }
 
 const mergeNotifications: MergeFn<NotificationEntry[]> = (local, server) => {
@@ -699,8 +702,14 @@ async function applyBackendSettings(s: BackendSettingsLite): Promise<void> {
     const { scrobble_enabled: _retired, ...patch } = s;
     if (Object.keys(patch).length === 0) return;
     await invoke("update_settings", { patch });
-    // scrobbleConn caches the automatic-scrobbling switch.
-    if ("auto_scrobble_enabled" in patch) {
+    // scrobbleConn caches the automatic-scrobbling switch and the two list
+    // preferences (per-service Queue sync, private entries).
+    if (
+      "auto_scrobble_enabled" in patch
+      || "anilist_queue_sync" in patch
+      || "simkl_queue_sync" in patch
+      || "anilist_private_entries" in patch
+    ) {
       window.dispatchEvent(new Event("aura:scrobble-settings-changed"));
     }
   } catch (e) {

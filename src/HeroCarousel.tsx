@@ -8,7 +8,7 @@ import { shrinkPoster, screenWidthHint, sizedLogo } from "./posterSize";
 import { useWindowHidden } from "./windowVisibility";
 import HeroBleed, { BLEED_STRENGTH } from "./HeroBleed";
 import {
-  heroPalette, peekHeroPalette, underglowImage, UNDERGLOW_PAD,
+  heroPalette, peekHeroPalette, underglowImage, UNDERGLOW_PAD, innerBox,
   type HeroPalette, type RGB,
 } from "./heroAmbient";
 import { releaseSvgImage } from "./glassGlint";
@@ -718,11 +718,15 @@ function useUnderglow(heroRef: React.RefObject<HTMLDivElement | null>, palette: 
       if (r.width < 8 || r.height < 8) return;
       const sc = hero.closest<HTMLElement>(".aura-page-scroller");
       const st = sc?.scrollTop ?? 0;
-      const c = sc?.getBoundingClientRect();
+      // The scroller's PADDING box: its border box includes the vertical
+      // scrollbar, and a layer reaching under that overflows sideways and
+      // shows a horizontal scrollbar (2026-12-01; a fixed 8 px guess was 2 px
+      // short of the thin scrollbar).
+      const c = sc ? innerBox(sc) : undefined;
       const pad = UNDERGLOW_PAD;
       const room: Room = {
-        left: Math.round(Math.max(0, Math.min(pad, c ? r.left - c.left : pad))),
-        right: Math.round(Math.max(0, Math.min(pad, c ? c.right - r.right - 8 : pad))),
+        left: Math.floor(Math.max(0, Math.min(pad, c ? r.left - c.left : pad))),
+        right: Math.floor(Math.max(0, Math.min(pad, c ? c.right - r.right : pad))),
         top: Math.round(Math.max(0, Math.min(pad, c ? r.top + st - c.top : pad))),
         bottom: pad,
       };

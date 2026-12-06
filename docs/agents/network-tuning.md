@@ -17,7 +17,7 @@ high-BDP link (>=100 Mbps x >=30 ms RTT) that rebuffers mid-playback despite the
   to 16 MiB; `sudo sysctl -p`.
 - **Router**: Smart Queue Management (cake / fq_codel) kills buffer bloat; a fast resolver
   (1.1.1.1 / NextDNS) speeds the cold-start DNS lookup. Aura's preheat fetch (`Range: bytes=0-65535`
-  in `App.handlePlayStream`) warms the TLS session but cannot help DNS.
+  in `handlePlayStream`, `src/app/playStream.ts`) warms the TLS session but cannot help DNS.
 - **What NOT to do**: do not disable `https_only`; do not lower `network-timeout` below 60 s (debrid
   hosts can take 30+ s to mux a fresh chunk); do not watch on a Windows "metered connection" (it
   disables TCP autotuning).

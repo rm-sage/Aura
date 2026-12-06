@@ -10,22 +10,27 @@ paths:
   - "src/skipMatchProgress.ts"
   - "src/skipActions.ts"
   - "src/skipCour.ts"
+  - "src/skipCourSplit.ts"
   - "src/skipMarks.ts"
   - "src/nextPrescan.ts"
   - "src/NextUpCta.tsx"
   - "src/AniSkipMenu.tsx"
   - "src/SkipConfidenceBadge.tsx"
   - "src/introdb.ts"
+  - "src/app/playStream.ts"
+  - "src/app/skipChain.ts"
+  - "src/app/useNextEpisodePrescan.ts"
 ---
 
 # Skip detection
 
-> Moved verbatim out of the root CLAUDE.md (2026-11-17). Path-scoped: Claude Code loads it when a file matching `paths` is read or edited; for anything else, read it before changing: src-tauri/src/skipdetect/*, src/skipWindows.ts, src/nextUpGate.ts, src/skipSource.ts, src/skipMatchProgress.ts, src/nextPrescan.ts, src/NextUpCta.tsx, the skip chain in src/App.tsx (mergeChapterSkipWindows, composeSkipWindows callers), src/introdb.ts, src-tauri/src/aniskip.rs, introdb.rs, publicmetadb.rs.
+> Moved verbatim out of the root CLAUDE.md (2026-11-17). Path-scoped: Claude Code loads it when a file matching `paths` is read or edited; for anything else, read it before changing: src-tauri/src/skipdetect/*, src/skipWindows.ts, src/nextUpGate.ts, src/skipSource.ts, src/skipMatchProgress.ts, src/nextPrescan.ts, src/NextUpCta.tsx, the skip notice and SkipController in src/PlayerOverlay.tsx, the skip chain (handlePlayStream's body, src/app/playStream.ts, the composeSkipWindows caller; its module-level helpers such as mergeChapterSkipWindows in src/app/skipChain.ts), the skip-mode re-stamp and the Next-Up card and pin in src/App.tsx, the next-episode pre-scan in src/app/useNextEpisodePrescan.ts, src/introdb.ts, src-tauri/src/aniskip.rs, introdb.rs, publicmetadb.rs.
 
 ### Skip detection: layered, and an ED end is never EOF
 
 `src-tauri/src/skipdetect/` (Rust, one tagged command `skip_detect` with `detect` / `cancel` /
-`status` / `prefetch` / `prescan` / `prescan_cancel`, events `skipdetect-update`) plus the pure frontend half in `src/skipWindows.ts` (chapter
+`status` / `prefetch` / `prescan` / `prescan_cancel` / `cour` (the split-season cour of one episode,
+see "Split seasons" below), events `skipdetect-update`) plus the pure frontend half in `src/skipWindows.ts` (chapter
 titles, ranking, modes, media-end clamp) and `src/nextUpGate.ts` (when the Next-Up card may appear,
 and the detected media end the end-of-stream detectors use). Both TS modules are import-free so a
 node check can load them. Devlog label `[skipdetect]`. It was designed against a 31-episode corpus
@@ -70,6 +75,39 @@ after-credits scene on 10 of the 11 episodes that have one.
   minutes inside the story (Cowboy Bebop 13's 402 s "Space Lion" passed every gate and would have
   auto-skipped 280 s of story). Its END is trusted. Theme lists cached before `over_partial` existed
   read the old entry-wide flag, which only errs toward excluding.
+- **Split seasons: the cour is the EPISODE's, by exact Fribb ids (2026-12-04).** One IMDb / TVDB
+  season can be several MAL / AniList entries (Fribb rows sharing a season, with `episode_offset`):
+  That Time I Got Reincarnated as a Slime (tt9054364) S2 is MAL 39551 for episodes 1-12 and MAL 41487
+  from S2E13, which is ITS episode 1. Before, every skip path asked by season alone and got no answer
+  (S2: no AniSkip, no theme match, no pre-scan) or, for a split SEASON 1 (Spy x Family), the first
+  row or the series MAL (Part 1's timings and themes on Part 2). Now `skip_detect` `cour`
+  (`{op: "cour", imdb_id, season, episode}` -> `{split, mal_id, episode}`; `anime_id_map::skip_cour`,
+  `aniskip::resolve_skip_cour`) answers from Fribb's rows ONLY (`split_season_offsets` /
+  `season_cour`; a cour row with no MAL id maps its AniList id through AniList `idMal`), and
+  `resolveSkipCour`'s Step 1.25 (`src/skipCour.ts`, pure half `src/skipCourSplit.ts`) runs it for
+  every tt-keyed episode after the addon's own pair (Step 0) and before every season-level step. The
+  cour's MAL id and the episode LOCAL to it then feed exactly what Step 0's pair feeds: the AniSkip
+  fetch, its cache key and `skip_ref` (so votes and the AuraSkip submit name that entry and episode),
+  the neighbour profile (it probes that cour's own episodes), theme songs, the detector's `mal_id` /
+  `mal_episode` (Layer 1 loads THAT cour's AnimeThemes list) and the next-episode pre-scan (it
+  resolves the NEXT episode through the same function, so S2E12 -> S2E13 crosses into Part 2). The
+  AniSkip menu asks the same verb before its own chain. The Next-Up theme prefetch never counts on
+  from the playing cour in a split season (`skipCourRef.split`): it asks for the next episode's cour.
+  A split season with no cour for the episode (no episode number, two cours at one offset) has NO
+  answer: the series MAL, the title search and the strict first-row pick are all skipped (they name
+  the first cour: `laterSeasonTt` is set, and `resolve_mal_for_aniskip` returns null for a split
+  season), so that episode runs like any unresolved later season. Never a title search or a fuzzy join
+  to fill the gap. Unsplit seasons answer `split: false` and the cascade is unchanged; AniSkip's
+  `episode_length` check (other-cut) needs nothing new, since the rows fetched are now the cour
+  episode's own. Result cache: `cached_serves` already requires the stored `requested_mal` to equal
+  the request's, so an entry written for the other cour, or before the episode had a cour (no MAL id),
+  is never reused (test in `job.rs`); tests on the real Slime rows in `anime_id_map.rs`.
+  Id map NOT LOADED is not "not split": `skip_cour` answers NotReady, `resolve_skip_cour` waits up to
+  10 s for the map and then answers `{split: true, mal_id: null}` (no answer), and
+  `resolve_mal_for_aniskip` waits the same before its split guard and returns None without a map, so
+  a tt-keyed episode never falls to the title search before the map is in. Fail closed on purpose:
+  a wrong-cour AniSkip submit cannot be undone. Cost: with no map for the whole session, tt-keyed
+  anime get no AniSkip / theme match / pre-scan until the next load after it arrives.
 - **Layer 3 (low trust): loudness continuity** between silences. Only when the cour's OWN AnimeThemes
   list has no theme of the kind ("Over" themes count; a sibling cour's themes that did not match do
   not), or there is no MAL id. Prompt-only, never auto, never a Next-Up trigger, and dropped at stamp
@@ -106,7 +144,7 @@ after-credits scene on 10 of the 11 episodes that have one.
   fingerprint per kind for the episode Next-Up pre-resolved (its own MAL pair, else the playing cour
   when it is the next episode of the same season); never episode audio, never with detection off or
   without ffmpeg, one at a time.
-- **Next-episode pre-scan (`prescan`, `src/nextPrescan.ts` decisions, the App.tsx effect drives
+- **Next-episode pre-scan (`prescan`, `src/nextPrescan.ts` decisions, `src/app/useNextEpisodePrescan.ts` drives
   them; setting `prescanNextEpisode`, advanced).** The SAME detect job runs on the stream Next-Up
   pre-resolved (the canon episode when the end screen will skip filler / recap), so that episode's
   load is a result-cache hit. It never publishes a snapshot or progress event and shows NOTHING on
@@ -167,7 +205,7 @@ after-credits scene on 10 of the 11 episodes that have one.
   never parse a note string). The frontend starts a kind "pending" when the detector will decide it
   (MAL id, detection on, a stream, kind gathered: an ending on Off still is while the Next-Up card
   is on) and `composeSkipWindows` (`src/skipWindows.ts`, the
-  ONE stamp function App.tsx and the e2e harness share) applies holds that ride the window as
+  ONE stamp function the skip chain (`src/app/playStream.ts`) and the e2e harness share) applies holds that ride the window as
   `hold`, so the re-stamp cannot re-arm them: pending = crowd rows (AniSkip, IntroDB, PublicMetaDB)
   of that kind only PROMPT ("l1-pending"), unless the provisional opening already starts within 3 s
   of the row; matched = the conflict drop decides as before; informative = auto-capable crowd rows
@@ -288,8 +326,10 @@ after-credits scene on 10 of the 11 episodes that have one.
   Transition-only ending runs to the end of the file. Under a Risky ending the prompt, the card
   and the tail pill show ONLY with the player controls, never popping up on their own (user's
   call, 2026-10-20; `edRisky` on the timing, `nextUpFollowsControls`, the prompt's
-  `withControls`, which keeps its stack slot while hidden so the card does not slide); the Skip
-  Segment and Play Next Episode keys work while they are hidden. v2.2.2 waited for
+  `withControls` and `reserveSlot`: a Risky ending's own prompt keeps its stack slot while hidden
+  so the card does not slide); the Skip Segment and Play Next Episode keys work while they are
+  hidden. A hand skip of a Risky ending does NOT pin the card (below): it keeps showing with the
+  controls, so Play stays reachable without the card sitting over what may be story. v2.2.2 waited for
   the ED END instead, which put the card up a fraction of a second before the end screen on every
   episode whose ending runs to the end of the file; the countdown, not the start, was what lost
   after-credits scenes. Without a credible start: `max(trusted ED end, end - lead)` (at the ED end
@@ -308,8 +348,41 @@ after-credits scene on 10 of the 11 episodes that have one.
   note shows alone in the card's place (`NextUpTailPill`), under the card's own gate (lead time
   above 0, not dismissed, not truncated); it takes no clicks and never fades, since it only ever
   shows during the ending. Card and pill sit TOP LEFT, under the skip prompt: the prompt
-  publishes its bottom edge as a CSS variable on `<html>` while it is visible and the card's `top`
-  reads it (`src/playerStack.ts`), sliding up into the prompt's place when it fades or goes. All
+  publishes its bottom edge as a CSS variable on `<html>` while it is visible (and, hidden, only
+  for a Risky ending's own prompt) and the card's `top` reads it (`src/playerStack.ts`), sliding
+  up into the prompt's place when it fades or goes. A window already skipped never holds the slot
+  while hidden, and a closed one does not until it is offered again with the controls (once they
+  have hidden since the close): the card under it can be up on its own, and a reserved slot left
+  an empty gap above it.
+  THE SKIP PROMPT IS AN INTERACTIVE NOTICE (2026-12-02, the user's call: the Skip OP / ED / Recap /
+  Preview pill left the control bar). `SkipPromptToast` (PlayerOverlay.tsx) is laid out like the
+  card: kind, confidence badge and a close X on the header line, the song as its title, the
+  confidence note and the "Auto-skip is on, but ..." line, then ONE full-width "Skip <kind>"
+  button in the card's primary action style (`ACTION_BUTTON`, exported by `NextUpCta.tsx`) with
+  the Skip Segment key cap at its right end; theme-check rows stay under a divider. It takes the
+  pointer only while visible (inert while faded), greys the button out for a Watch Party
+  follower, offers no button on live TV or a trailer or when nothing is left to seek to, and a
+  resting pointer keeps it up (the latch is per window). Its clicks never reach the video's
+  play / pause layer (it is a sibling of that layer; only `click` / `dblclick` are stopped, never
+  `mousedown`, so an open player menu still closes on an outside press). A Skip or Hide press
+  takes the notice away in that commit, so the click layer ignores clicks and dblclicks for
+  500 ms after any click the notice took (`stampSkipNoticeClick`): a double-click on Skip
+  otherwise also paused the video or toggled fullscreen. Escape with focus inside
+  it closes it (window capture listener, stopped); otherwise Escape keeps its player meaning.
+  The button and the key share ONE path (`skipNow`): mark the window handled, seek, toast, and
+  dispatch `aura:skip-segment-used`. For a Watch Party follower in sync `skipNow` does nothing
+  at all (the key too, not only the greyed button): App's seek is a no-op for them, and without
+  the gate the window was marked handled, held, toasted as skipped and pinned the Next Up card. When it shows (`SkipController`): a prompt window not yet
+  skipped pops up as before (10 s fade unless the controls show or the pointer rests on it; a
+  Risky ending's only with the controls); a window already skipped this load (auto or by hand)
+  that the playhead is back inside shows only with the controls (what the bar's pill offered); a
+  window closed with the X or Escape shows only with the controls, once they have hidden since
+  the close, until the playhead leaves it; an auto window the auto-skip has not reached shows
+  nothing. NEVER while a skip's seek is still landing: the hold lasts until the playhead leaves
+  the window or the load changes (`SKIP_SEEK_HOLD_MAX_MS`, 20 s, is only a safety bound for a
+  seek that never lands), and a second press of that skip meanwhile is ignored, so a slow debrid
+  seek cannot fire two. The notice's handlers are stable (`useCallback`, reading the shown window
+  through a ref), so the memoized notice does not re-render on playhead ticks. All
   three share the prompt's surface (`.aura-stack-surface`, App.css) and entry; card and pill fade
   OUT through `StackPresence` (`NextUpCta.tsx`), which keeps the last element mounted, marked
   `exiting` (key unbound, no clicks), for 200 ms. The
@@ -321,7 +394,17 @@ after-credits scene on 10 of the 11 episodes that have one.
   Only a card that went up while the PLAYHEAD was before the ED end (`nextUpRaisedTimeRef`, an
   auto-skipped ending included) fades with the player controls past it (`nextUpFadeFrom`, stays
   while hovered): one first raised by the fallback, a resume or a seek into the tail would be born
-  invisible. While the trigger is a fallback, the hide rule measures a seek-back from the EARLIEST
+  invisible. THE PIN (`nextUpPinnedRef`, App.tsx; 2026-12-02, the user's call: a notice offering
+  two actions must not take the second away when the first is used): a HAND skip (the notice's
+  button or the Skip Segment key, never an auto-skip) of the very ending whose credible START
+  raised the card (`nextUpTriggerAt` equals `edStart`, and the skipped window matches
+  `edStart` / `edEnd` by kind group with both edges within 3 s, `handledIn`), when that ending is
+  NOT Risky, pins the card: it no longer fades with the controls past the ending and stays up
+  until Play (or Skip to canon) is used, its X closes it, the end screen takes over, a seek back
+  before its trigger takes it down, or a new file loads (the pin clears with the card's other
+  latches). The accepted cost: after such a skip the card covers the top left during an
+  after-credits scene until it is used or closed. Any other ending skipped by hand (one that did
+  not raise the card, a fallback-raised card, a Risky ending) changes nothing. While the trigger is a fallback, the hide rule measures a seek-back from the EARLIEST
   trigger the card was raised at (`nextUpShownAtRef`), so a stamp that withdraws the ending cannot
   take the card down mid-credits; a credible start is measured from itself, so a stamp that
   replaced a wrong early ending takes down a card that went up over story. "end" is the detector's

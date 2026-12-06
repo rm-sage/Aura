@@ -125,6 +125,7 @@ export default function PlaylistForm({ onClose, onAdded, editSource }: Props) {
       <div aria-hidden className="aura-modal-backdrop-in absolute inset-0 bg-black/60 backdrop-blur-sm" />
       <div
         role="dialog"
+        aria-modal="true"
         aria-label={editing ? "Edit playlist" : "Add playlist"}
         // A dialog: the shared floating glass (menu tier), growing from the centre.
         className="aura-float-glass aura-glass-pop-in relative w-[460px] max-w-[92vw] rounded-2xl p-5"

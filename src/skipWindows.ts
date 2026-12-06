@@ -8,7 +8,8 @@
 // how windows from several sources are ranked and collapsed, how the user's
 // per-kind modes apply, and how a window is clamped to the media end. The
 // async half (AniSkip / IntroDB / PublicMetaDB fetches, the chapter poll, the
-// skip_detect job, the one stamp per load) stays in App.tsx.
+// skip_detect job, the one stamp per load) lives in src/app/playStream.ts and
+// src/app/skipChain.ts.
 //
 // This module has NO runtime imports on purpose, so a node check can load it
 // directly (`node scratch-check.ts`) without a bundler or the Tauri runtime.
@@ -104,7 +105,7 @@ export interface PreparedWindow {
   source: string;
   auto:   boolean;
   /** The song playing in this window, stamped from the MAL theme list.
-   *  Absent whenever the join was not certain: see stampThemeSongs (App.tsx).
+   *  Absent whenever the join was not certain: see stampThemeSongs (src/app/skipChain.ts).
    *  Mirrors Rust's PreparedWindow; PlayerOverlay and AniSkipMenu carry their
    *  own copies of this shape and must change with it. */
   song_title?:  string | null;
@@ -855,7 +856,7 @@ export function fitCrowdToDuration(
 }
 
 // ---------------------------------------------------------------------------
-// Chapters (the pure half of App.tsx's mergeChapterSkipWindows)
+// Chapters (the pure half of src/app/skipChain.ts's mergeChapterSkipWindows)
 // ---------------------------------------------------------------------------
 
 export interface ChapterMark { time?: number | null; title?: string | null }
@@ -1297,7 +1298,7 @@ export function handledIn(handled: readonly HandledWindow[], w: HandledWindow): 
 
 /** THE stamp's window list: holds, then the dedupe (Layer 1 conflict drop,
  *  one opening, region overlap, no ending over the opening), then the media
- *  end clamp. Both writers of a load (App.tsx's stamp and the e2e harness)
+ *  end clamp. Both writers of a load (playStream.ts's stamp and the e2e harness)
  *  call this one function. Modes are applied after it (`applySkipModes`). */
 export function composeSkipWindows(inp: SkipComposeInput): SkipDedupe {
   // Layer 3 is a last resort: a continuity window never joins a kind another

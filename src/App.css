@@ -820,6 +820,29 @@ select,
     contain: layout paint style;
   }
 
+  /* Row-window spacer (Library, Catalog page, Discover; frontend-ui.md
+     "Containment"). The `position: relative; height: totalHeight` box that
+     holds the absolutely placed windowed grid. CONTAINS layout + size + style
+     so it is a relayout boundary in Chromium (that needs layout AND size
+     containment on a positioned, non flex / grid item box): a row crossing
+     mounts and unmounts a row of cards, and that layout now stops at the
+     spacer instead of walking up through the page scroller, the header and
+     the app shell. Size containment is exact here: the height is the inline
+     `totalHeight`, and the width comes from the block parent (never from
+     content), so neither collapses. NO paint containment: edge cards scale
+     on hover, carry focus rings and a lit bezel rim, and none of that may be
+     clipped at the spacer. Fixed descendants: none can exist (the grid holds
+     only cards, and Library / Catalog cards are already `card-contain`;
+     the hover card and context menu are portalled or live in the shell).
+     The stacking context it makes keeps the same tree-order paint relative
+     to the page, since every card is its own stacking context already.
+     NEVER on Home's row window: a catalog's View-all popup (`fixed inset-0`)
+     renders inside that spacer, and layout containment would make the
+     spacer its containing block. */
+  .aura-window-spacer {
+    contain: size layout style;
+  }
+
   /* ---------------------------------------------------------------- */
   /* ImageLoader shimmer skeleton                                      */
   /* Subtle moving sheen so loading boxes feel alive without competing */
@@ -1993,7 +2016,8 @@ select option:hover {
      --hero-max-h / --hero-max-w → drive HeroCarousel's pixel ceilings.
      --cw-cols                   → drives ContinueWatchingRow's grid
                                    column count (8 → 6 makes each card
-                                   33 % wider at 1080p).
+                                   33 % wider at 1080p); CinemaRows.tsx
+                                   CONTINUE_VISIBLE(_NARROW) must match.
    --------------------------------------------------------------------------- */
 :root {
   --hero-max-h: min(60vh, 760px);
@@ -2008,6 +2032,7 @@ select option:hover {
   --catalog-popup-w: min(1600px, 88vw);
   --catalog-popup-h: 88vh;
   --catalog-popup-cols: 6;          /* poster columns inside the popup grid */
+  --cw-popup-cols: 4;               /* 16:9 Continue Watching cards in its View all popup */
 }
 
 @media (max-width: 2400px) {
@@ -2025,10 +2050,55 @@ select option:hover {
     --catalog-popup-w: min(1100px, 92vw);
     --catalog-popup-h: 86vh;
     --catalog-popup-cols: 4;
+    --cw-popup-cols: 3;
   }
   .aura-catalog-row > :nth-child(n+9) {
     display: none;
   }
+  /* Continue Watching: one row of --cw-cols (6) cards. The row mounts only
+     that many (CinemaRows.tsx useCwColumns reads this same query; the rest
+     open from its "View all"), so this is a guard against a 7th card
+     wrapping onto a second row. Keep in step with --cw-cols. */
+  .aura-cw-row > :nth-child(n+7) {
+    display: none;
+  }
+}
+
+/* Continue Watching: the art box of a title with NO art (no landscape,
+   background or poster, or an image that failed; CinemaRows.tsx
+   CwNoArtTile). Every in-progress title is shown and counted, so this
+   stands in for the art instead of the title being dropped. Content like
+   the cards, so one look in both materials: a soft theme-accent light from
+   the top left over a dark wash on the themed skeleton base, the name
+   centred above the scrim and progress bar band. The card's bezel, badges
+   and bar draw over it as over art. */
+.aura-cw-noart {
+  position: absolute;
+  inset: 0;
+  container-type: inline-size;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12% 9% 19%;
+  background:
+    radial-gradient(120% 130% at 10% 0%, rgb(var(--ln-accent-rgb) / 0.34), transparent 70%),
+    radial-gradient(90% 110% at 100% 100%, rgb(var(--ln-accent-rgb) / 0.12), transparent 70%),
+    linear-gradient(155deg, rgb(255 255 255 / 0.05), rgb(0 0 0 / 0.32)),
+    var(--ln-skeleton-base, rgb(255 255 255 / 0.05));
+}
+.aura-cw-noart > span {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  text-align: center;
+  font-size: clamp(14px, 7cqi, 24px);
+  font-weight: 600;
+  line-height: 1.18;
+  letter-spacing: -0.01em;
+  color: rgb(255 255 255 / 0.88);
+  text-shadow: 0 1px 2px rgb(0 0 0 / 0.55);
+  overflow-wrap: anywhere;
 }
 
 /* ---------------------------------------------------------------- */

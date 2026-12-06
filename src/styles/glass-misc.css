@@ -252,13 +252,16 @@ html[data-glass="liquid"]:not([data-theme="contrast"]):not([data-theme="contrast
 html:not([data-glass="liquid"]) .aura-detail-toggle:not(.is-selected):not(:disabled):hover {
   --lg-border-c: rgb(255 255 255 / 0.24);
 }
-html:not([data-glass="liquid"]) .aura-detail-toggle.is-selected:hover {
+/* Not while held after a press (`data-swap-hold`, styles/swap-label.css):
+   the button then reads "In Library" / "In Queue", not the remove action.
+   The gate is in :where() so swap-label.css's faded wash still wins. */
+html:not([data-glass="liquid"]) .aura-detail-toggle.is-selected:hover:where(:not([data-swap-hold])) {
   --lg-deco: linear-gradient(rgb(244 63 94 / 0.15), rgb(244 63 94 / 0.15));
   --lg-border-c: rgb(253 164 175 / 0.4);
   --lg-ring: 0 0 #0000;
   color: rgb(254 205 211);
 }
-html[data-glass="liquid"] .aura-detail-toggle.is-selected:hover {
+html[data-glass="liquid"] .aura-detail-toggle.is-selected:hover:where(:not([data-swap-hold])) {
   --lg-deco: linear-gradient(rgb(244 63 94 / 0.08), rgb(244 63 94 / 0.16));
   color: rgb(254 205 211);
 }

@@ -140,16 +140,37 @@ paths:
   videos (an error, a 404, an empty or thin answer) marks the check failed, with no error-string matching.
 - F12 opens the in-app DevConsole (ring buffer, level filters, search). Rust logs arrive via the
   `crate::devlog!` macro, which mirrors to stderr AND emits a `dev-log` Tauri event.
+  Test notifications are ONE command, `notifysend` (2026-12-05, the user: merge them so there is only
+  one): `<count> [ms] [kind]` (1 to 50; no interval sends them at once, so they merge into one pop-up),
+  `<tt id>` (one shaped like the release scanner's, for a library title), `stop` (ends a spaced run) and
+  `clear` (removes only test notifications). The old `notifytest` is `releasescan <imdb_id>` (it tests
+  the release SCANNER, not the bell). The prompt shows the arguments still to come, dimmed after the
+  text (`src/devConsoleHints.ts`, node-checked; a command whose later arguments depend on the first
+  declares `remaining`, e.g. `notifysend 4 error` still offers `[ms]`). Their ids start `devtest:` (`src/devNotifications.ts`, node-checked), which sync.ts treats as device-local: a test
+  run never reaches the cloud or another device. They go through the real `addNotification`, so every gate
+  applies (pop-ups only while the rail is visible and the window shown: not in playback, under a Detail page or a modal dialog).
 - Rust log labels to grep in the DevConsole or `aura-mpv.log`: `[bridge]`, `[player]`, `[streams]`,
   `[meta]`, `[catalog]`, `[search]`, `[subtitles]`, `[ratings]`, `[rpc]`, `[win32]`, `[smtc]`,
   `[scrobble]`, `[publicmetadb]`, `[mpv]` (the playback engine), `[cast]`, `[iptv]`, `[sync]`,
   `[aniskip]`, `[introdb]`, `[skipdetect]` (the layered OP/ED detector), `[arcs]`, `[release-dates]` (movie digital / theatrical dates), `[subsync]`, `[downloads]`, `[history]` (the watch-history store), `[status]` (the service status probes),
-  `[backup]` (the user-data snapshot ledger), `[perf]` (the Performance Monitor's GPU counters), `[tenrai]` (the MyAnimeList client), `[manga]` (manga chapters: MangaUpdates + Fandom), `[airing-check]` (frontend, the stream check for an
+  `[anilist]` (AniList lists, scores, favourites and import: `anilist_list.rs`, counts and ids only; the frontend logs `[anilist]`, `[simkl]` and `[list-sync]` to the console), `[backup]` (the user-data snapshot ledger), `[perf]` (the Performance Monitor's GPU counters), `[tenrai]` (the MyAnimeList client), `[manga]` (manga chapters: MangaUpdates + Fandom), `[airing-check]` (frontend, the stream check for an
   airing show's next episode), `[extras]` (frontend,
   the anime metadata tabs on the detail page), `[next-up]` (frontend, the Next-Up card's timing
   inputs: the elected ending with its source and level, trusted end, preview, media end).
 - libmpv writes its own verbose log to `%USERPROFILE%\aura-mpv.log` (truncated each MPV init, rotated
   to `.old` past 50 MB). The last few lines usually pinpoint a STATUS_ACCESS_VIOLATION.
+- Settings > Scrobbling nests each service's list rows UNDER its sign-in row (`AttachedSettings`, as
+  under Discord). Under AniList: "Send Queue to AniList Planning" (`anilist_queue_sync`, default on:
+  the Queue's anime go to AniList Planning, `src/listSync.ts`), "Keep new AniList entries private"
+  (`anilist_private_entries`, default off: applies only to entries Aura CREATES, never flips an
+  existing one) and "Import from AniList" (`src/ListImportRow.tsx`). Under Simkl: "Send Queue to Simkl
+  Plan to Watch" (`simkl_queue_sync`, default on) and "Import from Simkl". The two Queue sync keys are
+  independent: a service whose switch is off is neither added to nor removed from, the other keeps
+  syncing. "Scrobble automatically" covers both services and stays at section level. All three keys
+  are portable and synced. A dependent row is DISABLED (dimmed)
+  while its service is not connected, never unmounted, so Settings search still finds it. Queue sync
+  and Import are also disabled for a guest (no Stremio sign-in: they need the account's Library and
+  Queue), with a sentence saying so; a guest can still connect and scrobble.
 - Discord RPC uses application ID `1499651271357890610` (`window_logic.rs`). Browse states are gated
   on the `discord_rpc_browse_states` setting; playback states honor `discord_rpc_show_titles` + the
   per-title blocklist.
@@ -183,3 +204,14 @@ paths:
   options through `subtitleLanguageOptions(stored)` (`languages.ts`), which keeps a stored code the list lacks.
 - A pasted addon manifest url goes through `normalizeManifestInput` (`src/manifestUrl.ts`: trims, `stremio://` to
   `https://`) before `add_addon` / `cloud_add_addon` (AddonsView and the onboarding wizard). Never log it.
+- Screenshots: `scripts/screenshots/README.md` (a debug build started with `AURA_CDP_PORT`, `capture.mjs` over CDP,
+  `grab-window.ps1` for the native window, and the playback safety rules). Release notes show the release's visible
+  features as images (`docs/release-notes/img/<tag>/`); README screenshots (`docs/screenshots/`) are refreshed when a
+  pictured surface changes.
+- Release notes OPEN with one short sentence naming the headline changes (not a paragraph), then a contents list:
+  one `- [Section](#section)` bullet per `##` heading, in order (2026-12-05, the user). The anchor is GitHub's
+  (`headingSlug` in `src/releaseNotesRender.tsx`: lower case, punctuation dropped, spaces to hyphens), so the same
+  list jumps on GitHub and in Aura: a list made only of such links renders as a row of section chips, each scrolling
+  the notes' own scroller (never the page behind) and focusing the heading. Heading ids are scoped per notes body;
+  a link to a heading that is not there (another release, cut by truncation) and every non-anchor link render as
+  plain text, so a release body can never make the app open a URL.

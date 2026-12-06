@@ -155,6 +155,21 @@ pub struct AppSettings {
     /// switch it off for everyone who already had it working.
     #[serde(default = "default_true")]
     pub auto_scrobble_enabled: bool,
+    /// Entries Aura CREATES on AniList (first watched episode, a rating on an
+    /// unlisted title, the Queue to Planning sync) are sent `private: true`.
+    /// An existing entry's privacy is never changed. Off by default. Portable
+    /// and cloud-synced (an account-behaviour preference, not machine-local).
+    #[serde(default)]
+    pub anilist_private_entries: bool,
+    /// The Queue to AniList Planning sync (listSync.ts). `default_true` for the
+    /// same reason as `auto_scrobble_enabled`: a plain bool default would read
+    /// every existing settings file as off. Portable and synced.
+    #[serde(default = "default_true")]
+    pub anilist_queue_sync: bool,
+    /// The Queue to Simkl Plan to Watch sync, independent of AniList's.
+    /// `default_true`, portable and synced, like `anilist_queue_sync`.
+    #[serde(default = "default_true")]
+    pub simkl_queue_sync: bool,
 
     // ── OpenSubtitles ──────────────────────────────────────────────────────
     /// Required for api.opensubtitles.com searches & downloads. Free tier
@@ -517,6 +532,9 @@ impl Default for AppSettings {
             minimize_to_tray_on_close:   false,
             scrobble_addon_url:          String::new(),
             auto_scrobble_enabled:       true,
+            anilist_private_entries:     false,
+            anilist_queue_sync:          true,
+            simkl_queue_sync:            true,
             opensubtitles_api_key:       String::new(),
             hdr_enabled:                 true,
             hdr_mode:                    default_hdr_mode(),

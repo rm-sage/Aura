@@ -25,7 +25,7 @@
 //!     to AniList's authorize page, receives the callback at
 //!     `/oauth/anilist`, exchanges the code (with `client_secret`
 //!     held in env), and 302s to `aura://oauth/anilist?token=&expires=&user=`.
-//!     The deep-link handler in App.tsx persists via
+//!     The deep-link handler (src/app/useDeepLinkRouting.ts) persists via
 //!     `set_scrobble_auth_token`.
 //!
 //!   • Simkl does NOT go through the proxy. It is a public OAuth 2.0
@@ -699,7 +699,8 @@ pub(crate) async fn revoke_access_token(service: &str, scope: &str) {
 // proxy's OAuth start URL. Optionally registers an `on_navigation` handler
 // that intercepts navigations to a configured prefix (e.g.
 // `aura://oauth/anilist`) and re-emits them through the existing
-// `deep-link` event channel — so App.tsx's existing handler persists the
+// `deep-link` event channel, so the existing handler
+// (src/app/useDeepLinkRouting.ts) persists the
 // token via the same code path the OS scheme handler would have taken.
 //
 // Why this exists: redirecting from the proxy to `aura://...` inside the
@@ -827,8 +828,9 @@ pub async fn open_oauth_popup_webview(
                     redact_oauth_url(s),
                 );
                 // Re-emit through the same channel the OS scheme handler
-                // would have used. App.tsx's existing `deep-link`
-                // listener handles parsing + keyring write + UI toast.
+                // would have used. The existing `deep-link`
+                // listener (src/app/useDeepLinkRouting.ts) handles
+                // parsing + keyring write + UI toast.
                 let _ = handle.emit("deep-link", s.to_string());
                 // Cancel the navigation — without this WebView2 still
                 // tries to launch the OS scheme handler, which on a

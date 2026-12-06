@@ -2956,6 +2956,14 @@ mod tests {
         assert!(cached_serves(&stored(true, true, Some(56784)), &no_mal));
         assert!(cached_serves(&stored(true, true, None), &no_mal));
         assert!(!cached_serves(&stored(true, true, Some(56784)), &other_mal));
+        // A split season's cours (Slime S2: Part 1 MAL 39551, Part 2 41487):
+        // a result computed for one cour, or before the episode had a cour at
+        // all (no MAL id), never answers a request for the other.
+        let mut part2 = full.clone();
+        part2.mal_id = Some(41487);
+        assert!(!cached_serves(&stored(true, true, Some(39551)), &part2));
+        assert!(!cached_serves(&stored(true, true, None), &part2));
+        assert!(cached_serves(&stored(true, true, Some(41487)), &part2));
         // An entry written before the fields existed covers nothing.
         let legacy: Snapshot = serde_json::from_value(serde_json::json!({
             "generation": 0, "state": "done", "from_cache": false, "op": null, "ed": null,
