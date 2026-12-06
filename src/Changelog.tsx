@@ -52,7 +52,7 @@ export default function Changelog({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       // A screenshot viewer opened from the notes owns this Escape.
-      if (e.key === "Escape" && !isImageLightboxOpen()) { e.stopPropagation(); onClose(); }
+      if (e.key === "Escape" && !e.defaultPrevented && !isImageLightboxOpen()) { e.stopPropagation(); onClose(); }
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);

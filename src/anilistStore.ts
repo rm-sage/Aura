@@ -34,17 +34,20 @@
 //                                      (the true state after the write, null
 //                                      when it failed)
 //     addAnilistEntry(anilistId, status: AnilistStatus, opts?)
-//                                   -> Promise<"added" | "exists" | null>
+//                                   -> Promise<"added" | "exists" | { error }>
 //         The Detail hero's "Add to AniList" for a title with no entry (the
 //         id is `useAnilistTitle(...).anilistId`, already season / split-part
 //         resolved). Any of the six statuses (ANILIST_STATUSES). Never touches
-//         an existing entry ("exists", caches re-read). Private when "Keep new
-//         AniList entries private" is on. Not Queue-owned: a Queue removal
-//         never deletes it (LIST_ENTRY_ADDED_EVENT, listSync). null = failed
-//         (toast raised, except signed_out / not_connected).
-//         Rating a title with no entry ALSO creates one: setAnilistScore's
-//         `statusIfNew` (COMPLETED / CURRENT / PLANNING) is the new entry's
-//         status, so an add is not needed just to rate.
+//         an existing entry ("exists", an info toast names its status, caches
+//         re-read). Private when "Keep new AniList entries private" is on. Not
+//         Queue-owned: a Queue removal never deletes it (LIST_ENTRY_ADDED_EVENT,
+//         listSync). `{ error: "signed_out" }` = not connected (no toast),
+//         `{ error: "failed" }` = failed (toast raised).
+//         setAnilistScore can still create an entry at the store level (its
+//         `statusIfNew`, COMPLETED / CURRENT / PLANNING, is the new entry's
+//         status), but the Detail dock offers SCORE only once the title is on
+//         a list (list first, as on Simkl), so a first add goes through
+//         addAnilistEntry.
 //   Simkl (the score picker's mirror, and listSync's item builder)
 //     simklItemFor(id, mediaType?, detail?) -> SimklItemRef | null
 //     setSimklRating(item, rating 0..10, opts?) -> Promise<boolean>
@@ -77,6 +80,7 @@ import {
 import {
   isAnilistStatus,
   normalizeScoreFormat,
+  statusLabel as anilistStatusLabel,
   type AnilistStatus,
   type ScoreFormat,
 } from "./anilistScore";
@@ -1680,10 +1684,15 @@ export async function setAnilistScore(
   }
 }
 
+/** Why an `addAnilistEntry` failed: "signed_out" (AniList is not connected
+ *  or the grant is gone; no toast, the Reconnect notice covers it) or
+ *  "failed" (anything else; a danger toast already named the title). */
+export type AnilistAddFailure = "signed_out" | "failed";
+
 /** What `addAnilistEntry` resolves: "added" (the entry was created),
- *  "exists" (the title already had one; nothing was written, the caches are
- *  re-read), or null (failed: a danger toast already named the title). */
-export type AnilistAddOutcome = "added" | "exists" | null;
+ *  "exists" (the title already had one; nothing was written, an info toast
+ *  says so and the caches are re-read), or `{ error }` (failed). */
+export type AnilistAddOutcome = "added" | "exists" | { error: AnilistAddFailure };
 
 /** Fired on `window` after the user added a title to a list explicitly
  *  (`addAnilistEntry` / simklStore `addSimklTitle`). listSync listens: an
@@ -1696,6 +1705,11 @@ export interface ListEntryAddedDetail {
   anilistId?: number;
   /** Simkl: the Simkl id of the row (when the reply named it). */
   simkl?: string;
+  /** The Stremio meta id the add was made from (the listSync record key).
+   *  listSync reads it for Simkl only, and only disowns that record when it
+   *  names no Simkl id or the one this add named; AniList disowns by media
+   *  id alone (a series record owns the Queue's entry for another season). */
+  metaId?: string;
 }
 
 /** The Detail hero's explicit "Add to AniList": create the title's entry with
@@ -1711,11 +1725,12 @@ export interface ListEntryAddedDetail {
 export async function addAnilistEntry(
   anilistId: number,
   status: AnilistStatus,
-  opts?: WriteOpts,
+  opts?: WriteOpts & { metaId?: string },
 ): Promise<AnilistAddOutcome> {
   ensureInstalled();
   const conn = getScrobbleConnections();
-  if (!conn.anilist || conn.scope === "guest" || !(anilistId > 0) || !isAnilistStatus(status)) return null;
+  if (!conn.anilist || conn.scope === "guest") return { error: "signed_out" };
+  if (!(anilistId > 0) || !isAnilistStatus(status)) return { error: "failed" };
   const gen = accountGen;
   try {
     const res = await invoke<{ outcome?: unknown; entry?: unknown }>("anilist_list", {
@@ -1723,10 +1738,19 @@ export async function addAnilistEntry(
       action: { kind: "addEntry", anilistId, status },
     });
     noteWriteLanded(anilistId, "entry");
-    const outcome: AnilistAddOutcome = res?.outcome === "exists" ? "exists" : "added";
+    const outcome = res?.outcome === "exists" ? "exists" : "added";
+    if (outcome === "exists" && gen === accountGen) {
+      // Never overwritten, but never silent either: the pick was not applied.
+      const had = res?.entry && typeof res.entry === "object"
+        ? anilistStatusLabel((res.entry as { status?: unknown }).status as string | null | undefined)
+        : "";
+      showAppToast(
+        `"${titleFor(anilistId, opts)}" is already on your AniList${had ? ` as ${had}` : ""}: nothing was changed`,
+      );
+    }
     if (outcome === "added") {
       window.dispatchEvent(new CustomEvent<ListEntryAddedDetail>(LIST_ENTRY_ADDED_EVENT, {
-        detail: { service: "anilist", scope: conn.scope, anilistId },
+        detail: { service: "anilist", scope: conn.scope, anilistId, ...(opts?.metaId ? { metaId: opts.metaId } : {}) },
       }));
     }
     const saved = outcome === "added" ? parseSaved(res?.entry) : null;
@@ -1772,13 +1796,12 @@ export async function addAnilistEntry(
     emit();
     return outcome;
   } catch (e) {
-    if (gen !== accountGen) return null;
+    if (gen !== accountGen) return { error: "failed" };
     const code = errCode(e);
     console.debug("[anilist] addEntry failed:", code);
-    if (code !== "signed_out" && code !== "not_connected") {
-      showAppToast(`Could not add "${titleFor(anilistId, opts)}" to your AniList`, { tone: "danger" });
-    }
-    return null;
+    if (code === "signed_out" || code === "not_connected") return { error: "signed_out" };
+    showAppToast(`Could not add "${titleFor(anilistId, opts)}" to your AniList`, { tone: "danger" });
+    return { error: "failed" };
   }
 }
 

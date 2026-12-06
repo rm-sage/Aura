@@ -156,7 +156,7 @@ export function useMangaSeries(
     // Aura's seasons and their episode counts, for Rust's per-season join
     // (season 0, specials, never joins).
     // `recent`: the season's first episode aired in the last ~200 days (or
-    // has no date yet), so Rust can tell a new airing season from an addon
+    // has no date yet while other seasons do), so Rust can tell a new airing season from an addon
     // that splits an old one.
     const counts = new Map<number, number>();
     const firstAired = new Map<number, number>();
@@ -166,10 +166,14 @@ export function useMangaSeries(
       const t = v.released ? Date.parse(v.released) : NaN;
       if (Number.isFinite(t)) firstAired.set(v.season, Math.min(firstAired.get(v.season) ?? t, t));
     }
+    // An undated season counts as recent only when other seasons carry dates
+    // (an announced season ahead of its dates): a list with no dates at all
+    // reads as not recent, so Rust refuses an addon that splits an old season.
     const recentSince = Date.now() - 200 * 86_400_000;
+    const anyDated = firstAired.size > 0;
     const seasons = [...counts].sort((a, b) => a[0] - b[0]).map(([season, episodes]) => {
       const first = firstAired.get(season);
-      return { season, episodes, recent: first === undefined || first >= recentSince };
+      return { season, episodes, recent: first === undefined ? anyDated : first >= recentSince };
     });
     once(`series:${seriesId}`, async () => {
       const reply = await invoke<{ result: "series"; series: MangaSeries | null; novel: MangaSeries | null }>(
@@ -486,8 +490,12 @@ export function sourceFacts(state: SeriesState, videos: VideoEntry[], season: nu
   const multiSeason = new Set(videos.map((v) => v.season).filter((x) => typeof x === "number" && x > 0)).size > 1;
 
   // Manga row: omitted only when the anime is novel-sourced and the novel
-  // was found (manga null, novel present).
-  if (!(state.series === null && novel)) {
+  // was found (manga null, novel present). Rust sets a novel's
+  // `source_label` only for a novel-sourced anime: a manga-sourced anime
+  // whose manga search came back empty can still match a novel alongside,
+  // and it keeps its Manga row (fan wiki, Checking or Not available).
+  const novelSourced = state.series === null && novel != null && (novel.source_label ?? "").trim() !== "";
+  if (!novelSourced) {
     const base = mangaFact(state, videos);
     const mu = seasonLineFor(manga, season);
     const wiki = !mu && multiSeason && season != null && season > 0 ? wikiSeasonLine(state, videos, season) : null;

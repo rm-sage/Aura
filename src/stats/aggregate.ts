@@ -201,7 +201,11 @@ export function periodRange(period: PeriodId, today: number, firstDay: number | 
     const m = monthOfDay(today);
     const start = dayOfMonthStart(m - 11);
     const prevStart = dayOfMonthStart(m - 23);
-    return { start, end: today, granularity: "month", prev: { start: prevStart, end: start - 1 } };
+    // The current window ends part way through this month, so the previous
+    // one ends on the same day of the month a year earlier (clamped to that
+    // month's last day): equal spans, still month-aligned.
+    const prevEnd = Math.min(dayOfMonthStart(m - 12) + (today - dayOfMonthStart(m)), start - 1);
+    return { start, end: today, granularity: "month", prev: { start: prevStart, end: prevEnd } };
   }
   if (period === "all") {
     const start = Math.min(firstDay ?? today, today);

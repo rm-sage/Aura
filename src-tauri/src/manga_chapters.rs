@@ -330,6 +330,11 @@ pub struct MangaSeries {
     /// Only when it is past `last_reach`. (MangaUpdates' figure can be wrong:
     /// Bleach's reads 250 for a 686-chapter manga, Jigokuraku's 3.)
     pub latest: Option<u32>,
+    /// `latest` is MAL's count (a finished manga's chapters, a finished
+    /// novel's volumes), not MangaUpdates' figure. A pair cached before this
+    /// field reads false.
+    #[serde(default)]
+    pub latest_from_mal: bool,
     pub completed: bool,
     #[serde(default)]
     pub kind: SourceKind,
@@ -386,7 +391,8 @@ pub struct SeasonCount {
     pub season: i64,
     pub episodes: u32,
     /// The season's first episode aired within the last ~200 days (or has
-    /// not aired yet). Only read for the newest season.
+    /// no date yet while other seasons do; a list with no dates at all sends
+    /// false). Only read for the newest season.
     #[serde(default)]
     pub recent: bool,
 }
@@ -1078,6 +1084,33 @@ pub(crate) struct CourRow {
     pub offset: u32,
 }
 
+/// MAL's airing status of Fribb's NEWEST season (its last cour's entry),
+/// read only to tell a legitimate one-season difference from a split or
+/// merged older season (see [`join_aura_seasons`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MalAiring {
+    Airing,
+    Finished,
+    NotYetAired,
+}
+
+impl MalAiring {
+    /// MAL's `status` text: "Finished Airing", "Currently Airing",
+    /// "Not yet aired". Anything else is unknown.
+    fn from_mal(status: &str) -> Option<Self> {
+        let s = status.trim().to_ascii_lowercase();
+        if s.starts_with("finished") {
+            Some(Self::Finished)
+        } else if s.starts_with("currently") {
+            Some(Self::Airing)
+        } else if s.starts_with("not yet") {
+            Some(Self::NotYetAired)
+        } else {
+            None
+        }
+    }
+}
+
 /// Tie Aura's seasons to MangaUpdates' seasons, or to nothing.
 ///
 /// THE NUMBERING LANDMINE: Aura's seasons are the metadata addon's
@@ -1094,12 +1127,18 @@ pub(crate) struct CourRow {
 ///   each season. This is the MAL entries of the franchise in broadcast
 ///   order, which is what MangaUpdates' cours count.
 /// * Aura: seasons with episodes run 1..M, and |M - F| <= 1 (either side may
-///   list one season the other has not caught up with yet).
+///   list one season the other has not caught up with yet). A one-season
+///   difference also needs MAL's status of Fribb's newest season
+///   (`fribb_last_status`): Finished when Aura lists one more (Aura's extra
+///   season is a new one Fribb has not mapped), Not yet aired when Fribb
+///   lists one more (an announced season). Unknown refuses both.
 ///
 /// Then, in order n = 1..K, season n joins only if Aura and Fribb both have
 /// season n, MangaUpdates' part count for n equals Fribb's cour count for n
-/// (fewer is accepted for MangaUpdates' LATEST season only, which is then
-/// `open`: it has not recorded the later part yet), and when Fribb splits
+/// (fewer is accepted for MangaUpdates' LATEST season only, and only when
+/// that season is still open or its parts are tagged Pn, so a later part can
+/// still be recorded; it is then `open`. An untagged season is one part by
+/// construction and never gains a P2), and when Fribb splits
 /// season n, Aura's season n has more episodes than the last cour's offset
 /// (so Aura's season really holds every cour). The first season that fails
 /// stops the join: a mismatch shifts every later season, so nothing after it
@@ -1111,6 +1150,7 @@ pub(crate) fn join_aura_seasons(
     cours: &[CourRow],
     aura: &[(u32, u32)],
     last_recent: bool,
+    fribb_last_status: Option<MalAiring>,
 ) -> Vec<AuraSeasonSource> {
     use std::collections::BTreeMap;
     if mu.is_empty() || mu.iter().enumerate().any(|(i, s)| s.season != i as u32 + 1) {
@@ -1148,10 +1188,18 @@ pub(crate) fn join_aura_seasons(
     // Fribb lists an announced season no addon or MangaUpdates has yet (so
     // MangaUpdates cannot record more seasons than Aura has). Anything else
     // is an addon that splits or merges seasons mid-run: no per-season line.
-    if m == f + 1 && !last_recent {
+    // The season COUNTS cannot tell those apart (an old season split in two
+    // while the real next season airs looks exactly like a new season), so
+    // MAL's status of Fribb's newest season decides: Aura's extra season is
+    // new only if Fribb's newest one has finished (if it is still airing,
+    // Aura's extra season IS that one, numbered one later by a split), and
+    // Fribb's extra season is announced only if it has not aired (if it has,
+    // the addon merged two seasons). Unknown refuses: a missing line beats a
+    // wrong one.
+    if m == f + 1 && !(last_recent && fribb_last_status == Some(MalAiring::Finished)) {
         return Vec::new();
     }
-    if f == m + 1 && mu.len() as i64 > m {
+    if f == m + 1 && (mu.len() as i64 > m || fribb_last_status != Some(MalAiring::NotYetAired)) {
         return Vec::new();
     }
 
@@ -1163,7 +1211,10 @@ pub(crate) fn join_aura_seasons(
         let cours_n = offsets.len() as u32;
         let parts_n = s.parts.len() as u32;
         let is_latest = i + 1 == k;
-        if !(parts_n == cours_n || (is_latest && parts_n < cours_n)) {
+        let short_ok = is_latest
+            && parts_n < cours_n
+            && (s.open || s.parts.iter().all(|p| p.part.is_some()));
+        if !(parts_n == cours_n || short_ok) {
             break;
         }
         if cours_n > 1 && episodes <= *offsets.last().expect("non-empty") {
@@ -1174,7 +1225,7 @@ pub(crate) fn join_aura_seasons(
             source_season: n,
             start: s.start,
             end: s.end,
-            open: s.open || parts_n < cours_n,
+            open: s.open || short_ok,
             parts_recorded: parts_n,
             parts_total: cours_n,
             abridged: s.abridged,
@@ -1194,11 +1245,13 @@ async fn attach_aura_seasons(pair: &mut SeriesPair, imdb_id: Option<&str>, seaso
     if !crate::anime_id_map::wait_until_loaded(Duration::from_secs(4)).await {
         return;
     }
-    let cours: Vec<CourRow> = crate::anime_id_map::rows_for_imdb(imdb)
+    let rows = crate::anime_id_map::rows_for_imdb(imdb);
+    let main: Vec<(CourRow, Option<u64>)> = rows
         .iter()
         .filter(|r| r.is_main)
-        .filter_map(|r| r.season().map(|season| CourRow { season, offset: r.season_offset() }))
+        .filter_map(|r| r.season().map(|season| (CourRow { season, offset: r.season_offset() }, r.mal_id)))
         .collect();
+    let cours: Vec<CourRow> = main.iter().map(|(c, _)| *c).collect();
     let aura: Vec<(u32, u32)> = seasons
         .iter()
         .filter(|s| s.season >= 1 && s.season <= 500)
@@ -1209,13 +1262,32 @@ async fn attach_aura_seasons(pair: &mut SeriesPair, imdb_id: Option<&str>, seaso
         .filter(|s| s.season >= 1 && s.season <= 500)
         .max_by_key(|s| s.season)
         .is_some_and(|s| s.recent);
+    // A one-season difference needs MAL's status of Fribb's newest season
+    // (its last cour's entry); asked only then, through the cached lookup.
+    let f = cours.iter().filter(|c| c.season >= 1).map(|c| c.season).collect::<std::collections::BTreeSet<_>>().len();
+    let m = aura.iter().filter(|(s, e)| *s >= 1 && *e > 0).map(|(s, _)| *s).collect::<std::collections::BTreeSet<_>>().len();
+    let fribb_last_status = if f.abs_diff(m) == 1 {
+        let last_mal = main
+            .iter()
+            .filter(|(c, _)| c.season >= 1)
+            .max_by_key(|(c, _)| (c.season, c.offset))
+            .and_then(|(_, mal)| mal.and_then(|id| u32::try_from(id).ok()));
+        match last_mal {
+            Some(id) => crate::tenrai::anime_full(id)
+                .await
+                .and_then(|full| full.status.as_deref().and_then(MalAiring::from_mal)),
+            None => None,
+        }
+    } else {
+        None
+    };
     for s in [&mut pair.manga, &mut pair.novel].into_iter().flatten() {
-        s.aura_seasons = join_aura_seasons(&s.seasons, &cours, &aura, last_recent);
+        s.aura_seasons = join_aura_seasons(&s.seasons, &cours, &aura, last_recent, fribb_last_status);
         crate::devlog!(
             info, "manga",
-            "{} {}: {} source seasons, {} joined to Aura's {} seasons ({} Fribb cours)",
+            "{} {}: {} source seasons, {} joined to Aura's {} seasons ({} Fribb cours, newest {:?})",
             if s.kind == SourceKind::Novel { "novel" } else { "manga" },
-            s.series_id, s.seasons.len(), s.aura_seasons.len(), aura.len(), cours.len()
+            s.series_id, s.seasons.len(), s.aura_seasons.len(), aura.len(), cours.len(), fribb_last_status
         );
     }
 }
@@ -1384,6 +1456,9 @@ struct SourceHints {
     authors: Vec<String>,
     year: Option<u32>,
     brief: Option<crate::tenrai::MangaBrief>,
+    /// A MAL source lookup failed (not a 404): the hints are degraded, so the
+    /// answer built on them is cached briefly and asked again.
+    brief_failed: bool,
 }
 
 /// Look one source up: search the queries in order until one yields exact
@@ -1492,11 +1567,18 @@ async fn adaptation_hints(full: Option<&crate::tenrai::AnimeFull>, want: SourceK
         }
     }
     for id in ids.into_iter().take(2) {
-        if let Some(b) = crate::tenrai::manga_brief(id).await {
-            hints.authors.extend(b.authors.iter().cloned());
-            if hints.brief.is_none() {
-                hints.year = b.year;
-                hints.brief = Some(b);
+        match crate::tenrai::manga_brief(id).await {
+            Ok(Some(b)) => {
+                hints.authors.extend(b.authors.iter().cloned());
+                if hints.brief.is_none() {
+                    hints.year = b.year;
+                    hints.brief = Some(b);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                crate::devlog!(info, "manga", "MAL source {id} lookup failed: {e}");
+                hints.brief_failed = true;
             }
         }
     }
@@ -1545,8 +1627,12 @@ pub(crate) async fn series(titles: &[String], year: Option<u32>, mal_id: Option<
 
     // The manga, for a manga-sourced anime (or when MAL gave no answer).
     let mut manga_raw: Option<MuSeries> = None;
+    // A MAL source lookup (or the novel lookup beside a manga) failed: the
+    // answer is built on degraded hints.
+    let mut degraded = false;
     if matches!(class, SourceClass::Manga | SourceClass::Unknown) {
         let mut hints = adaptation_hints(full.as_ref(), SourceKind::Manga).await;
+        degraded |= hints.brief_failed;
         push_titles(&mut hints.queries, titles);
         if let Some(mu) = find_source(&hints, year, SourceKind::Manga, false).await? {
             pair.manga = build_series(&mu, SourceKind::Manga, hints.brief.as_ref(), None);
@@ -1562,6 +1648,7 @@ pub(crate) async fn series(titles: &[String], year: Option<u32>, mal_id: Option<
     // or, failing that, with the matched manga's credited author.
     if matches!(class, SourceClass::Novel | SourceClass::Manga) {
         let mut hints = adaptation_hints(full.as_ref(), SourceKind::Novel).await;
+        degraded |= hints.brief_failed;
         let alongside = class == SourceClass::Manga;
         if let Some(m) = &manga_raw {
             hints.queries.push(m.title.clone());
@@ -1583,8 +1670,12 @@ pub(crate) async fn series(titles: &[String], year: Option<u32>, mal_id: Option<
                 Ok(Some(mu)) => pair.novel = build_series(&mu, SourceKind::Novel, hints.brief.as_ref(), label),
                 Ok(None) => crate::devlog!(info, "manga", "no MangaUpdates novel matched {:?}", hints.queries),
                 // The manga answer stands on its own; only a novel-sourced
-                // anime fails the whole request.
-                Err(e) if alongside => crate::devlog!(info, "manga", "novel lookup failed: {e}"),
+                // anime fails the whole request. A failed lookup is not a
+                // "no novel" answer: the pair is cached briefly (degraded).
+                Err(e) if alongside => {
+                    crate::devlog!(info, "manga", "novel lookup failed: {e}");
+                    degraded = true;
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -1600,7 +1691,10 @@ pub(crate) async fn series(titles: &[String], year: Option<u32>, mal_id: Option<
     }
     let found = pair.manga.is_some() || pair.novel.is_some();
     let mal_missing = mal_id.is_some_and(|id| id > 0) && full.is_none();
-    cache_put(key, &pair, if mal_missing { NO_MAL_TTL } else if found { MU_TTL } else { MISS_TTL });
+    // A failed MAL lookup (the anime or a source entry) or a failed
+    // MangaUpdates novel lookup beside the manga is asked again soon, never
+    // pinned for a week.
+    cache_put(key, &pair, if mal_missing || degraded { NO_MAL_TTL } else if found { MU_TTL } else { MISS_TTL });
     Ok(pair)
 }
 
@@ -1614,20 +1708,25 @@ fn build_series(
     let a = parse_mu_anime(anime.start.as_deref().unwrap_or(""), anime.end.as_deref().unwrap_or(""), kind)?;
     let finished = brief.is_some_and(|b| b.finished());
     let completed = mu.completed.unwrap_or(false) || finished;
-    let latest = match kind {
+    let (latest, latest_from_mal) = match kind {
         // MangaUpdates' latest chapter is unreliable (Jigokuraku: 3, of a
         // finished 127-chapter manga), so a finished manga takes MAL's count.
         SourceKind::Manga => {
             let mal = brief.filter(|b| b.finished()).and_then(|b| b.chapters);
-            let latest = if completed { mal.or(mu.latest_chapter) } else { mu.latest_chapter };
-            latest.filter(|l| a.last_reach.and_then(|r| r.chap).is_some_and(|r| *l > r))
+            let from_mal = completed && mal.is_some();
+            let latest = if from_mal { mal } else { mu.latest_chapter };
+            let latest = latest.filter(|l| a.last_reach.and_then(|r| r.chap).is_some_and(|r| *l > r));
+            (latest, from_mal && latest.is_some())
         }
         // A novel's MangaUpdates "latest chapter" counts web chapters, not
         // volumes: only MAL's volume count for a finished series is used.
-        SourceKind::Novel => brief
-            .filter(|b| b.finished())
-            .and_then(|b| b.volumes)
-            .filter(|v| a.last_reach.and_then(|r| r.vol).is_some_and(|r| f64::from(*v) > r.floor())),
+        SourceKind::Novel => {
+            let latest = brief
+                .filter(|b| b.finished())
+                .and_then(|b| b.volumes)
+                .filter(|v| a.last_reach.and_then(|r| r.vol).is_some_and(|r| f64::from(*v) > r.floor()));
+            (latest, latest.is_some())
+        }
     };
     let (adapts_from, reach, reach_partial) = match kind {
         SourceKind::Manga => a.chapter_fields(),
@@ -1641,6 +1740,7 @@ fn build_series(
         reach,
         reach_partial,
         latest,
+        latest_from_mal,
         completed,
         kind,
         first: a.first,
@@ -2847,6 +2947,8 @@ mod tests {
 
     // ------------------------------------------------------- season join
 
+    use super::MalAiring::{Airing, Finished, NotYetAired};
+
     /// Fribb main-run cours (season, offset), recorded from the live
     /// anime-list-full.json on 2026-11-29.
     fn cours(rows: &[(u32, u32)]) -> Vec<CourRow> {
@@ -2873,17 +2975,21 @@ mod tests {
         // 59970 S4 (season 0 OVA / ONA rows are not main-run seasons).
         let fribb = cours(&[(1, 0), (2, 0), (2, 12), (3, 0), (4, 0), (0, 1), (0, 9)]);
         let aura = [(1, 24), (2, 24), (3, 24), (4, 6)];
-        let j = join_aura_seasons(&slime_manga(), &fribb, &aura, true);
+        let j = join_aura_seasons(&slime_manga(), &fribb, &aura, true, None);
         assert_eq!(joined(&j), vec![(1, false, 1, 1), (2, false, 2, 2), (3, false, 1, 1), (4, true, 1, 1)]);
         assert_eq!((j[1].start.and_then(|p| p.chap), j[1].end.and_then(|p| p.chap)), (Some(53), Some(86)));
         assert_eq!((j[3].start.and_then(|p| p.chap), j[3].end), (Some(119), None));
 
         // An addon that files Season 2 Part 2 as its own season 3 has a
         // 12-episode season 2: Fribb's second cour (from episode 13) is not
-        // in it, so season 2 and everything after it is refused.
+        // in it, so season 2 and everything after it is refused. That is
+        // five seasons to Fribb's four: with Fribb's newest season still
+        // airing (or its status unknown) nothing joins at all.
         let aura = [(1, 24), (2, 12), (3, 12), (4, 24), (5, 6)];
-        let j = join_aura_seasons(&slime_manga(), &fribb, &aura, true);
+        let j = join_aura_seasons(&slime_manga(), &fribb, &aura, true, Some(Finished));
         assert_eq!(joined(&j), vec![(1, false, 1, 1)]);
+        assert!(join_aura_seasons(&slime_manga(), &fribb, &aura, true, Some(Airing)).is_empty());
+        assert!(join_aura_seasons(&slime_manga(), &fribb, &aura, true, None).is_empty());
     }
 
     #[test]
@@ -2891,7 +2997,7 @@ mod tests {
         // tt26743760: 54492 S1, 58514 S2, 61987 S3, 62841 S4 (announced).
         let mu = parse_mu_anime("Vol 1 (S1) / Vol 3 (S2)", "Vol 2 (S1) / Vol 4 (S2)", Novel).unwrap().seasons;
         let fribb = cours(&[(1, 0), (2, 0), (3, 0), (4, 0)]);
-        let j = join_aura_seasons(&mu, &fribb, &[(1, 24), (2, 24), (3, 12)], true);
+        let j = join_aura_seasons(&mu, &fribb, &[(1, 24), (2, 24), (3, 12)], true, Some(NotYetAired));
         assert_eq!(joined(&j), vec![(1, false, 1, 1), (2, false, 1, 1)]);
         assert_eq!(j[1].end.and_then(|p| p.vol), Some(4.0));
         // Season 3 has no MangaUpdates season: no line, never season 2's.
@@ -2910,18 +3016,43 @@ mod tests {
         .unwrap()
         .seasons;
         let fribb = cours(&[(1, 0), (1, 11), (2, 0), (2, 12), (3, 0)]);
-        let j = join_aura_seasons(&mu, &fribb, &[(1, 23), (2, 25), (3, 12)], true);
+        let j = join_aura_seasons(&mu, &fribb, &[(1, 23), (2, 25), (3, 12)], true, None);
         assert_eq!(joined(&j), vec![(1, false, 2, 2), (2, false, 2, 2), (3, false, 1, 1)]);
         assert_eq!((j[0].start.and_then(|p| p.vol), j[0].end.and_then(|p| p.vol)), (Some(1.0), Some(6.0)));
         // Season 3 part 2 airing: Fribb gains a second cour MangaUpdates has
         // not recorded. The latest season joins, marked open.
         let fribb = cours(&[(1, 0), (1, 11), (2, 0), (2, 12), (3, 0), (3, 12)]);
-        let j = join_aura_seasons(&mu, &fribb, &[(1, 23), (2, 25), (3, 16)], true);
+        let j = join_aura_seasons(&mu, &fribb, &[(1, 23), (2, 25), (3, 16)], true, None);
         assert_eq!(joined(&j)[2], (3, true, 1, 2));
         // An addon that splits season 1's cours into seasons 1 and 2 has an
         // 11-episode season 1, and four seasons to Fribb's three.
         let fribb = cours(&[(1, 0), (1, 11), (2, 0), (2, 12), (3, 0)]);
-        assert!(join_aura_seasons(&mu, &fribb, &[(1, 11), (2, 12), (3, 13), (4, 12), (5, 12)], true).is_empty());
+        assert!(join_aura_seasons(&mu, &fribb, &[(1, 11), (2, 12), (3, 13), (4, 12), (5, 12)], true, None).is_empty());
+    }
+
+    #[test]
+    fn join_untagged_finished_season_never_short() {
+        // MangaUpdates records season 2 as one untagged part with an end;
+        // MAL / Fribb splits it into two cours. An untagged season never
+        // gains a P2, so it is not "still recording": season 2 is refused.
+        let mu = parse_mu_anime(
+            "Vol 1, Chap 1 (S1) / Vol 12, Chap 53 (S2)",
+            "Vol 11, Chap 52 (S1) / Vol 19, Chap 86 (S2)",
+            Manga,
+        )
+        .unwrap()
+        .seasons;
+        let fribb = cours(&[(1, 0), (2, 0), (2, 12)]);
+        let aura = [(1, 24), (2, 24)];
+        let j = join_aura_seasons(&mu, &fribb, &aura, true, None);
+        assert_eq!(joined(&j), vec![(1, false, 1, 1)]);
+
+        // The same season with no end yet is still open: it joins short.
+        let mu = parse_mu_anime("Vol 1, Chap 1 (S1) / Vol 12, Chap 53 (S2)", "Vol 11, Chap 52 (S1)", Manga)
+            .unwrap()
+            .seasons;
+        let j = join_aura_seasons(&mu, &fribb, &aura, true, None);
+        assert_eq!(joined(&j), vec![(1, false, 1, 1), (2, true, 1, 2)]);
     }
 
     #[test]
@@ -2935,18 +3066,18 @@ mod tests {
         .unwrap()
         .seasons;
         let fribb = cours(&[(1, 0), (2, 0)]);
-        let j = join_aura_seasons(&mu, &fribb, &[(1, 13), (2, 13)], true);
+        let j = join_aura_seasons(&mu, &fribb, &[(1, 13), (2, 13)], true, None);
         assert_eq!(joined(&j), vec![(1, false, 1, 1), (2, false, 1, 1)]);
         assert_eq!((j[1].start.and_then(|p| p.chap), j[1].end.and_then(|p| p.chap)), (Some(45), Some(89)));
 
         // Absolute numbering (One Piece style: one Fribb row, many addon
         // seasons): nothing.
-        assert!(join_aura_seasons(&mu, &cours(&[(1, 0)]), &[(1, 8), (2, 22), (3, 17), (4, 13)], true).is_empty());
+        assert!(join_aura_seasons(&mu, &cours(&[(1, 0)]), &[(1, 8), (2, 22), (3, 17), (4, 13)], true, None).is_empty());
         // A gap in Aura's seasons, or in Fribb's: nothing.
-        assert!(join_aura_seasons(&mu, &fribb, &[(1, 13), (3, 13)], true).is_empty());
-        assert!(join_aura_seasons(&mu, &cours(&[(1, 0), (3, 0)]), &[(1, 13), (2, 13)], true).is_empty());
+        assert!(join_aura_seasons(&mu, &fribb, &[(1, 13), (3, 13)], true, None).is_empty());
+        assert!(join_aura_seasons(&mu, &cours(&[(1, 0), (3, 0)]), &[(1, 13), (2, 13)], true, None).is_empty());
         // No Fribb rows (map not loaded, or the show is not in it): nothing.
-        assert!(join_aura_seasons(&mu, &[], &[(1, 13), (2, 13)], true).is_empty());
+        assert!(join_aura_seasons(&mu, &[], &[(1, 13), (2, 13)], true, None).is_empty());
         // Re:Zero: MangaUpdates splits season 3 into two parts MAL lists as
         // one entry. Seasons 1 and 2 join; 3 and 4 are refused (the known
         // conservative miss).
@@ -2957,7 +3088,7 @@ mod tests {
         )
         .unwrap()
         .seasons;
-        let j = join_aura_seasons(&rz, &cours(&[(1, 0), (2, 0), (2, 13), (3, 0), (4, 0)]), &[(1, 25), (2, 25), (3, 16), (4, 12)], true);
+        let j = join_aura_seasons(&rz, &cours(&[(1, 0), (2, 0), (2, 13), (3, 0), (4, 0)]), &[(1, 25), (2, 25), (3, 16), (4, 12)], true, None);
         assert_eq!(joined(&j), vec![(1, false, 1, 1), (2, false, 2, 2)]);
     }
 
@@ -2973,14 +3104,55 @@ mod tests {
         let fribb = cours(&[(1, 0), (2, 0)]);
         // The addon splits season 1 into two seasons: three to Fribb's two,
         // and the third is old. Nothing joins.
-        assert!(join_aura_seasons(&mu, &fribb, &[(1, 6), (2, 7), (3, 13)], false).is_empty());
+        assert!(join_aura_seasons(&mu, &fribb, &[(1, 6), (2, 7), (3, 13)], false, Some(Finished)).is_empty());
         // A new season airing now that Fribb does not list yet: the two
         // mapped seasons still join.
-        let j = join_aura_seasons(&mu, &fribb, &[(1, 13), (2, 13), (3, 4)], true);
+        let j = join_aura_seasons(&mu, &fribb, &[(1, 13), (2, 13), (3, 4)], true, Some(Finished));
         assert_eq!(joined(&j), vec![(1, false, 1, 1), (2, false, 1, 1)]);
         // The addon merges both seasons into one while MangaUpdates records
         // two: nothing.
-        assert!(join_aura_seasons(&mu, &fribb, &[(1, 26)], true).is_empty());
+        assert!(join_aura_seasons(&mu, &fribb, &[(1, 26)], true, Some(NotYetAired)).is_empty());
+    }
+
+    #[test]
+    fn join_one_season_difference_follows_fribb_newest_status() {
+        let mu = parse_mu_anime(
+            "Vol 1,Chap 1 (S1) / Vol 5, Chap 45 (S2)",
+            "Vol 5, Chap 45 (S1) / Vol 10, Chap 89 (S2)",
+            Manga,
+        )
+        .unwrap()
+        .seasons;
+        // Aura one season ahead with a recent newest season. If Fribb's newest
+        // season is still airing, Aura's extra season is that one numbered
+        // later by a split of an older season: nothing joins.
+        let fribb = cours(&[(1, 0), (2, 0)]);
+        let aura = [(1, 6), (2, 7), (3, 13)];
+        assert!(join_aura_seasons(&mu, &fribb, &aura, true, Some(Airing)).is_empty());
+        assert!(join_aura_seasons(&mu, &fribb, &aura, true, None).is_empty());
+        // Fribb's newest season has finished: Aura's extra season is new.
+        let j = join_aura_seasons(&mu, &fribb, &aura, true, Some(Finished));
+        assert_eq!(joined(&j), vec![(1, false, 1, 1), (2, false, 1, 1)]);
+
+        // Fribb one season ahead and MangaUpdates no further than Aura. If
+        // Fribb's newest season has aired, the addon merged two seasons:
+        // nothing joins.
+        let fribb = cours(&[(1, 0), (2, 0), (3, 0)]);
+        let aura = [(1, 26), (2, 12)];
+        assert!(join_aura_seasons(&mu, &fribb, &aura, true, Some(Airing)).is_empty());
+        assert!(join_aura_seasons(&mu, &fribb, &aura, true, Some(Finished)).is_empty());
+        assert!(join_aura_seasons(&mu, &fribb, &aura, true, None).is_empty());
+        // An announced season (Apothecary-style): the mapped seasons join.
+        let j = join_aura_seasons(&mu, &fribb, &aura, true, Some(NotYetAired));
+        assert_eq!(joined(&j), vec![(1, false, 1, 1), (2, false, 1, 1)]);
+    }
+
+    #[test]
+    fn mal_airing_status_text() {
+        assert_eq!(MalAiring::from_mal("Finished Airing"), Some(Finished));
+        assert_eq!(MalAiring::from_mal("Currently Airing"), Some(Airing));
+        assert_eq!(MalAiring::from_mal("Not yet aired"), Some(NotYetAired));
+        assert_eq!(MalAiring::from_mal(""), None);
     }
 
     // ------------------------------------------------------- rendered infobox

@@ -2235,6 +2235,20 @@ fn snapshots() -> &'static tokio::sync::Mutex<Vec<ListSnapshot>> {
     SNAPSHOTS.get_or_init(|| tokio::sync::Mutex::new(Vec::new()))
 }
 
+/// Serialises Simkl list writes that decide on the snapshot (the Detail
+/// "Add to Simkl" and planSync's write chunks), like AniList's
+/// `list_write_lock`. A writer holds it from its snapshot re-check through
+/// the send and the snapshot patch (or `mark_stale`) after the reply, so the
+/// other writer's re-check always sees the row: add-to-list MOVES between
+/// statuses, and two "absent" checks racing would let planSync's
+/// `to: plantowatch` move an entry the user just added elsewhere. planSync
+/// lets go across its Busy / server-retry waits and a token refresh. One lock
+/// for every scope (bounded; only one Simkl account is active at a time).
+fn list_write_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 /// Who a token belongs to, as far as the snapshot is concerned: a short hash
 /// of the grant's refresh token (Simkl's refresh is non-rotating, so it stays
 /// put across refreshes), else of the access token. A new sign-in is a new
@@ -3133,7 +3147,8 @@ fn added_row(sent: &Map<String, Value>, bucket: &str, status: &str, reply: &Valu
 /// Never moves a title already on a list: a snapshot checked within
 /// `WRITE_FRESH` finding it answers `exists` with its status and sends
 /// nothing (add-to-list MOVES between statuses). The reply patches the
-/// snapshot, so the next status read shows the row.
+/// snapshot, so the next status read shows the row. Check, send and patch run
+/// under `list_write_lock`, so planSync cannot write in between.
 ///
 /// This is NOT the Queue sync: the reply carries no `account` and listSync
 /// records nothing, so a later Queue removal can never delete this entry
@@ -3168,22 +3183,78 @@ async fn simkl_add(
     let ids = scope_ids.as_ref().map_or(&item.ids, |s| &s.ids);
     let (bucket, sent) = add_request(&kind, ids, status).map_err(String::from)?;
 
-    let items = list_snapshot(client_id, scope, account, token, WRITE_FRESH).await.map_err(|f| f.code())?;
-    let held = find_list_item(&items, ids, Some(&kind))
-        .or_else(|| sent.get("simkl").and_then(id_text).and_then(|s| find_by_simkl(&items, &s)));
-    if let Some(hit) = held {
-        crate::devlog!(info, "scrobble", "Simkl add: a {kind} item is already on '{}'; nothing sent", hit.status);
-        return Ok(json!({
-            "outcome": "exists",
-            "status": hit.status,
-            "simkl": hit.simkl(),
-            "itemKind": hit.kind,
-            "url": hit.simkl().and_then(|s| simkl_page_url(hit.kind, s, hit.slug.as_deref())),
-        }));
-    }
+    // `list_write_lock`, held from the check through the send and the snapshot
+    // patch (or mark_stale) below: planSync's re-check then sees this row, and
+    // this check sees its rows. Let go across a Busy wait and a token refresh
+    // and taken again before the next check. Every attempt re-reads and
+    // re-checks before it sends (a guarded write, see `Guard`): add-to-list
+    // MOVES a title, so it is never re-sent on the decision of an older read.
+    let mut lock: Option<tokio::sync::MutexGuard<'static, ()>> = None;
+    let mut tries = Tries::default();
+    // A server error (5xx) may have applied the add before it answered.
+    let mut maybe_applied = false;
+    let answer = loop {
+        if lock.is_none() {
+            lock = Some(list_write_lock().lock().await);
+        }
+        let items = list_snapshot(client_id, scope, account, token, WRITE_FRESH).await.map_err(|f| f.code())?;
+        let held = find_list_item(&items, ids, Some(&kind))
+            .or_else(|| sent.get("simkl").and_then(id_text).and_then(|s| find_by_simkl(&items, &s)));
+        if let Some(hit) = held {
+            // After a server error, a row now on the status asked for is
+            // most likely Aura's own write landing.
+            let outcome = if maybe_applied && hit.status == status { "added" } else { "exists" };
+            crate::devlog!(info, "scrobble", "Simkl add: a {kind} item is on '{}' ({outcome}); nothing sent", hit.status);
+            return Ok(json!({
+                "outcome": outcome,
+                "status": hit.status,
+                "simkl": hit.simkl(),
+                "itemKind": hit.kind,
+                "url": hit.simkl().and_then(|s| simkl_page_url(hit.kind, s, hit.slug.as_deref())),
+            }));
+        }
 
-    let body = add_body(bucket, &sent, status);
-    match write_authed(client_id, scope, token, ADD_TO_LIST_PATH, &body).await {
+        let body = add_body(bucket, &sent, status);
+        let write = send_call(client_id, &token.access_token, Call::Post(ADD_TO_LIST_PATH, &body), WRITE_TIMEOUT).await;
+        match guard_step(&write, &mut tries) {
+            Guard::Final => break finish_call(ADD_TO_LIST_PATH, write),
+            Guard::Recheck(delay) => {
+                crate::devlog!(
+                    info, "scrobble",
+                    "Simkl add busy (write lock, rate limit or server error); re-checking in {}s before sending again",
+                    delay.as_secs(),
+                );
+                if delay == SERVER_RETRY_DELAY {
+                    maybe_applied = true;
+                }
+                // Stale BEFORE the lock goes: a writer that takes it during
+                // the wait must ask activities, not trust the cached rows.
+                mark_stale(scope, account).await;
+                lock = None;
+                tokio::time::sleep(delay).await;
+                mark_stale(scope, account).await;
+            }
+            Guard::Refresh => {
+                lock = None;
+                if let Err(stopped) = refresh_after_401(scope, token, ADD_TO_LIST_PATH).await {
+                    break stopped;
+                }
+            }
+            Guard::GiveUp => {
+                if maybe_applied || matches!(write, Write::Busy(d) if d == SERVER_RETRY_DELAY) {
+                    // A server error may have applied it: the next read asks
+                    // activities.
+                    mark_stale(scope, account).await;
+                }
+                crate::devlog!(warn, "scrobble", "Simkl add: Simkl stayed busy after a retry");
+                return Err("failed".to_string());
+            }
+            Guard::SignOut => break signed_out_after_refresh(scope, ADD_TO_LIST_PATH),
+        }
+    };
+    // Still held (after a send) through the reply's snapshot patch below.
+    let _write = lock;
+    match answer {
         Authed::Reply(reply) => {
             let v: Value = serde_json::from_str(&reply.raw).unwrap_or(Value::Null);
             if !v.is_object() {
@@ -3664,10 +3735,19 @@ async fn simkl_plan_sync(
         // error on its last try): the next turn re-reads and re-checks once
         // more, then stops with this reason instead of sending again.
         let mut last_check: Option<String> = None;
+        // `list_write_lock`, held from the re-check through the send and the
+        // reply's snapshot patch, so the Detail "Add to Simkl" never writes in
+        // between. Let go across every wait and a token refresh (the explicit
+        // add lets go across its waits the same way) and taken again before
+        // the next re-check; dropped with the chunk.
+        let mut held: Option<tokio::sync::MutexGuard<'static, ()>> = None;
         // Every attempt (the first, and each one after a Busy wait or a token
         // refresh) re-reads the snapshot and re-checks before it sends: a
         // write is never re-sent on the decision of an older read.
         let answer = loop {
+            if held.is_none() {
+                held = Some(list_write_lock().lock().await);
+            }
             // Lookups and waits take time: the decisions are re-made on a
             // snapshot checked within WRITE_FRESH (no call inside the gap;
             // Aura's own earlier writes are patched in).
@@ -3758,6 +3838,9 @@ async fn simkl_plan_sync(
                 );
                 maybe_applied = true;
                 last_check = Some(reason);
+                // Stale BEFORE the lock goes (see simkl_add's Recheck).
+                mark_stale(scope, account).await;
+                held = None;
                 tokio::time::sleep(SERVER_RETRY_DELAY).await;
                 mark_stale(scope, account).await;
                 continue;
@@ -3773,10 +3856,14 @@ async fn simkl_plan_sync(
                     if adding && delay == SERVER_RETRY_DELAY {
                         maybe_applied = true;
                     }
+                    // Stale BEFORE the lock goes (see simkl_add's Recheck).
+                    mark_stale(scope, account).await;
+                    held = None;
                     tokio::time::sleep(delay).await;
                     mark_stale(scope, account).await;
                 }
                 Guard::Refresh => {
+                    held = None;
                     if let Err(stopped) = refresh_after_401(scope, token, path).await {
                         break stopped;
                     }
@@ -3842,6 +3929,8 @@ async fn simkl_plan_sync(
             Authed::Quota => stop = Some(Stop::Quota),
             Authed::ClientRejected | Authed::Failed(_) => stop = Some(Stop::Failed),
         }
+        // The reply's snapshot patch is in: the next writer may re-check.
+        drop(held);
     }
     for (dup, kept) in dups {
         results[dup].outcome = dup_outcome(results[kept].outcome);

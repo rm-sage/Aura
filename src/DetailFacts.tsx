@@ -42,7 +42,8 @@ import { fetchExtras, type AnimeFacts, type CourRef } from "./animeExtras";
 import { openExternalUrl } from "./externalUrl";
 import type { SourceFact } from "./mangaChapters";
 
-/** Producers shown before "+N"; the full list is the row's hover. */
+/** Producers shown before "+N"; the full list is the row's hover (and a
+ *  screen-reader-only copy). */
 const PRODUCERS_SHOWN = 3;
 
 interface Fact {
@@ -105,6 +106,9 @@ export default function DetailFacts({ cours, genres, country, studios, sources }
     return () => { cancelled = true; };
   }, [malId]);
   const f = facts && facts.malId === malId ? facts.value : null;
+  // MAL has answered for this id (with facts, with none, or the lookup
+  // failed): only then may the addon's studios stand in.
+  const malAnswered = malId == null || (facts != null && facts.malId === malId);
 
   const groups = useMemo<Group[]>(() => {
     const about: Fact[] = [];
@@ -122,9 +126,13 @@ export default function DetailFacts({ cours, genres, country, studios, sources }
     if (f?.aired) airing.push(fact("Aired", f.aired));
     if (f?.broadcast) airing.push(fact("Broadcast", f.broadcast));
 
-    // Studios: MAL's for an anime (richer), the addon's otherwise. While MAL's
-    // answer is out for an anime, nothing (the old list did the same).
-    const studioList = cours.length > 0 ? (f?.studios ?? []) : (studios ?? []);
+    // Studios: MAL's for an anime (richer), the addon's otherwise, and the
+    // addon's for an anime too once MAL answers with no studios or the lookup
+    // fails. While MAL's answer is out for an anime, nothing.
+    const malStudios = f?.studios ?? [];
+    const studioList = cours.length > 0
+      ? (malStudios.length > 0 || !malAnswered ? malStudios : (studios ?? []))
+      : (studios ?? []);
     if (studioList.length) {
       production.push(fact(studioList.length > 1 ? "Studios" : "Studio", studioList.join(", ")));
     }
@@ -134,7 +142,13 @@ export default function DetailFacts({ cours, genres, country, studios, sources }
       const more = all.length - PRODUCERS_SHOWN;
       production.push({
         k: "Producers",
-        v: more > 0 ? <>{shown} <span className="text-white/55">+{more}</span></> : shown,
+        // The full list for assistive technology (the title is mouse-only).
+        v: more > 0
+          ? <>
+              <span aria-hidden>{shown} <span className="text-white/55">+{more}</span></span>
+              <span className="sr-only">{all.join(", ")}</span>
+            </>
+          : shown,
         title: more > 0 ? all.join(", ") : undefined,
       });
     }
@@ -164,7 +178,7 @@ export default function DetailFacts({ cours, genres, country, studios, sources }
       { id: "source", label: "Source material", items: source },
     ];
     return out.filter((g) => g.items.length > 0);
-  }, [f, genres, country, studios, cours.length, sources]);
+  }, [f, malAnswered, genres, country, studios, cours.length, sources]);
 
   if (!groups.length) return null;
   const labelled = groups.length > 1;
@@ -192,10 +206,10 @@ function FactGroup({ group, labelled, split }: { group: Group; labelled: boolean
       style={split ? ({ "--facts-col": slot.col, "--facts-row": slot.row } as CSSProperties) : undefined}
     >
       {labelled && (
-        <h4 id={headId} className="aura-facts-head">
+        <h2 id={headId} className="aura-facts-head">
           <span>{group.label}</span>
           <i aria-hidden />
-        </h4>
+        </h2>
       )}
       <dl className="aura-facts-list">
         {group.items.map((it) => (

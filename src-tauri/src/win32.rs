@@ -313,7 +313,15 @@ unsafe extern "system" fn cb(child: *mut c_void, _lparam: isize) -> i32 {
             SWP_NOZORDER | SWP_NOACTIVATE,
         );
         if r == 0 {
-            crate::devlog!(warn, "win32", "SetWindowPos failed for '{}'", class);
+            // ERROR_INVALID_WINDOW_HANDLE (1400): the child was destroyed
+            // between the enumeration and this call (mpv's host window right
+            // after a stop). Expected, so debug; anything else stays a warn.
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(1400) {
+                crate::devlog!(debug, "win32", "SetWindowPos: '{}' already gone", class);
+            } else {
+                crate::devlog!(warn, "win32", "SetWindowPos failed for '{}': {}", class, err);
+            }
         } else {
             RESIZED.with(|c| c.set(c.get() + 1));
             MPV_CHILD.with(|c| c.set(child));

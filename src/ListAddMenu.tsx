@@ -14,7 +14,8 @@
 // mounted through its exit by usePopPresence. Closes on Escape (window
 // capture, stopped, or App closes the whole Detail page), an outside
 // pointerdown (except a context menu or the Performance Monitor), a wheel
-// elsewhere and `closing`; focus goes back to the trigger. Rows are
+// elsewhere and `closing`; focus goes back to the trigger (or, once an add
+// has removed it, the caller's `fallbackFocusRef`). Rows are
 // `.aura-glass-row` buttons (role="menuitem"), arrow keys move between them,
 // Tab wraps. Both materials draw from the shared classes.
 //
@@ -25,7 +26,7 @@
 // "Adding".
 // ---------------------------------------------------------------------------
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { usePopPresence } from "./popPresence";
 
@@ -56,6 +57,10 @@ export interface ListAddMenuProps {
   onClose: () => void;
   /** The Detail page is closing: drop the menu with it. */
   closing?: boolean;
+  /** Where focus lands when the menu closes and the trigger is gone (the row
+   *  re-rendered as listed after an add): the row's link segment, so focus
+   *  never falls to `<body>` before the row moves it on to SCORE. */
+  fallbackFocusRef?: RefObject<HTMLElement | null> | null;
 }
 
 export default function ListAddMenu(props: ListAddMenuProps) {
@@ -66,17 +71,23 @@ export default function ListAddMenu(props: ListAddMenuProps) {
 }
 
 function Panel({
-  anchorRef, service, subject, options, onPick, onClose, shown, panelRef,
+  anchorRef, service, subject, options, onPick, onClose, shown, panelRef, fallbackFocusRef = null,
 }: ListAddMenuProps & { shown: boolean; panelRef: React.MutableRefObject<HTMLDivElement | null> }) {
   const [pos, setPos] = useState<{ left: number; top: number; origin: string }>({
     left: -9999, top: -9999, origin: "50% 0%",
   });
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const headerId = useId();
   // A pick still in flight when the menu closes must not set state on an
   // unmounted panel (its result is the store's to show).
   const alive = useRef(true);
-  useEffect(() => () => { alive.current = false; }, []);
+  // Re-armed on every mount: StrictMode's dev mount, cleanup, mount would
+  // otherwise leave it false and every pick stuck on "Adding".
+  useEffect(() => {
+    alive.current = true;
+    return () => { alive.current = false; };
+  }, []);
 
   const place = useCallback(() => {
     const a = anchorRef.current?.getBoundingClientRect();
@@ -140,12 +151,15 @@ function Panel({
     return () => {
       const active = document.activeElement;
       if (active && (panel.contains(active) || active === document.body)) {
-        const anchor = anchorRef.current;
-        if (anchor?.isConnected) anchor.focus({ preventScroll: true });
+        // The trigger, else the caller's fallback: the first one still in the
+        // page that can take focus.
+        const anchor = [anchorRef.current, fallbackFocusRef?.current]
+          .find((el) => el?.isConnected && !el.matches(":disabled"));
+        if (anchor) anchor.focus({ preventScroll: true });
         else (active as HTMLElement).blur();
       }
     };
-  }, [shown, anchorRef, panelRef]);
+  }, [shown, anchorRef, panelRef, fallbackFocusRef]);
 
   const pick = useCallback(async (value: string) => {
     if (busy) return;
@@ -170,9 +184,11 @@ function Panel({
   return (
     <div
       ref={panelRef}
-      role="menu"
+      // A dialog holding the menu: the header and the error are not menu
+      // items, so they sit outside the inner role="menu".
+      role="dialog"
+      data-list-add-menu=""
       aria-label={`Add ${subject} to your ${service} list`}
-      aria-busy={busy != null || undefined}
       tabIndex={-1}
       className={`aura-float-glass ${shown ? "aura-glass-pop-in" : "aura-glass-pop-out"}
                   fixed z-[10045] rounded-2xl p-1.5 flex flex-col select-none outline-none`}
@@ -194,9 +210,10 @@ function Panel({
         else if (e.key === "Tab") { e.preventDefault(); moveFocus(e.shiftKey ? -1 : 1); }
       }}
     >
-      <p className="px-2.5 pt-1.5 pb-1 text-[10.5px] font-mono uppercase tracking-[0.16em] text-white/60">
+      <p id={headerId} className="px-2.5 pt-1.5 pb-1 text-[10.5px] font-mono uppercase tracking-[0.16em] text-white/60">
         Add to {service} as
       </p>
+      <div role="menu" aria-labelledby={headerId} aria-busy={busy != null || undefined} className="flex flex-col">
       {options.map((o) => (
         <button
           key={o.value}
@@ -211,6 +228,7 @@ function Panel({
           {busy === o.value && <span className="text-white/60 text-[11px]">Adding…</span>}
         </button>
       ))}
+      </div>
       {error && (
         <p role="alert" className="px-2.5 pt-1.5 pb-1 text-[11.5px] leading-snug text-rose-200">
           {error}

@@ -20,7 +20,10 @@
 //                                      add): every record naming that AniList
 //                                      media id / Simkl id loses `created`, so
 //                                      no Queue removal ever deletes the
-//                                      user's own entry
+//                                      user's own entry; a Simkl add whose
+//                                      reply named no id disowns the record of
+//                                      its meta id only when that record names
+//                                      no Simkl id (never another season's)
 //
 // Runs per service: AniList when it is connected and `anilist_queue_sync` is
 // on, Simkl when it is connected and `simkl_queue_sync` is on (a service whose
@@ -310,9 +313,18 @@ const pendingMarks = new Map<string, Map<string, "started" | "queued">>();
  *  the sync back on never deletes a title that left the Queue while it was
  *  off. Merged like the seeds. */
 const pendingPauses = new Map<string, Set<Service>>();
-/** scope -> entries the user added explicitly (AniList media ids, Simkl ids):
- *  every record naming one loses `created`. Merged like the seeds, capped. */
-const pendingDisowns = new Map<string, { anilist: Set<number>; simkl: Set<string> }>();
+/** scope -> entries the user added explicitly (AniList media ids, Simkl ids,
+ *  and the Stremio meta ids Simkl adds were made from, each with the Simkl
+ *  ids added under it): every record naming one of the ids loses `created`,
+ *  and so does the Simkl record keyed by one of the meta ids when it names no
+ *  Simkl id or one added under that meta id (never a record naming another
+ *  Simkl id: it owns a different entry). Merged like the seeds, capped. */
+interface Disowns {
+  anilist: Set<number>;
+  simkl: Set<string>;
+  simklMeta: Map<string, Set<string>>;
+}
+const pendingDisowns = new Map<string, Disowns>();
 const DISOWN_CAP = 200;
 let lastConnKey = "";
 /** Simkl was connected again while running (possibly another account, and a
@@ -383,6 +395,15 @@ function mergeSeeds(scope: string, rec: SyncRecord): boolean {
     }
     for (const r of Object.values(rec.simkl)) {
       if (r.created && r.s !== undefined && disown.simkl.has(r.s)) { delete r.created; changed = true; }
+    }
+    // Simkl by record key too: covers an add whose reply named no Simkl id.
+    // Only a record with no Simkl id or the one the add named: a record
+    // keyed by the series id owns the Queue's entry (often another season),
+    // which an add of a different season must never disown. AniList always
+    // knows the media id, so the loop above covers it.
+    for (const [id, sids] of disown.simklMeta) {
+      const s = rec.simkl[id];
+      if (s?.created && (s.s === undefined || sids.has(s.s))) { delete s.created; changed = true; }
     }
   }
   const paused = pendingPauses.get(scope);
@@ -1102,14 +1123,36 @@ function onConnChange(): void {
 function onListEntryAdded(ev: Event): void {
   const d = (ev as CustomEvent<ListEntryAddedDetail>).detail;
   if (!d || !d.scope || d.scope === "guest") return;
+  if (d.service !== "anilist" && d.service !== "simkl") return;
+  const aid = d.service === "anilist" && typeof d.anilistId === "number" && d.anilistId > 0 ? d.anilistId : null;
+  const sid = d.service === "simkl" && typeof d.simkl === "string" && d.simkl ? d.simkl : null;
+  // AniList disowns by media id only (always known): a meta id would reach
+  // the series record, which owns the Queue's entry for another season.
+  const meta = d.service === "simkl" && typeof d.metaId === "string" && d.metaId ? d.metaId : null;
+  if (aid === null && sid === null && meta === null) return;
   let set = pendingDisowns.get(d.scope);
-  if (!set) { set = { anilist: new Set(), simkl: new Set() }; pendingDisowns.set(d.scope, set); }
-  if (d.service === "anilist" && typeof d.anilistId === "number" && d.anilistId > 0) set.anilist.add(d.anilistId);
-  else if (d.service === "simkl" && typeof d.simkl === "string" && d.simkl) set.simkl.add(d.simkl);
-  else return;
-  for (const s of [set.anilist, set.simkl] as Set<unknown>[]) {
+  if (!set) {
+    set = { anilist: new Set(), simkl: new Set(), simklMeta: new Map() };
+    pendingDisowns.set(d.scope, set);
+  }
+  if (aid !== null) set.anilist.add(aid);
+  if (sid !== null) set.simkl.add(sid);
+  if (meta !== null) {
+    const sids = set.simklMeta.get(meta) ?? new Set<string>();
+    set.simklMeta.delete(meta);
+    set.simklMeta.set(meta, sids);
+    if (sid !== null) {
+      sids.add(sid);
+      while (sids.size > DISOWN_CAP) {
+        const oldest = sids.values().next().value;
+        if (oldest === undefined) break;
+        sids.delete(oldest);
+      }
+    }
+  }
+  for (const s of [set.anilist, set.simkl, set.simklMeta] as (Set<unknown> | Map<unknown, unknown>)[]) {
     while (s.size > DISOWN_CAP) {
-      const oldest = s.values().next().value;
+      const oldest = s.keys().next().value;
       s.delete(oldest);
     }
   }

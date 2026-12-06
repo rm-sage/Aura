@@ -14,9 +14,13 @@
 //
 // CHARTS: hand-rolled SVG, no library. Per-type colours are fixed hues
 // (src/stats/format.ts) so four types stay apart on every theme; single-series
-// marks (heat map, weekday and hour bars) use the theme accent through
-// `--ln-accent-rgb`. Each chart has an accessible name, every mark a <title>,
-// and the time chart is keyboard-walkable (arrow keys) with a live readout.
+// marks (heat map, weekday and hour bars, the completion bar) use the theme
+// accent MARK, `--ln-accent-mark` (lightness floored, so a dark custom accent
+// still shows on the panel); the headline tile wash keeps the raw accent. Each chart's accessible name
+// (or, for the calendar, an sr-only text readout beside it) carries its values;
+// the marks' <title>s are hover tooltips only (inside a role="img" SVG,
+// assistive tech never reaches them). The time chart is keyboard-walkable
+// (arrow keys) with a live readout.
 //
 // SURFACE: a modal dialog on the menu-tier `.aura-float-glass` (too large for a
 // Liquid lens: CSS face), portalled to document.body (ContextMenuHost renders
@@ -70,10 +74,13 @@ const FILTER_OPTIONS: SegmentOption<TypeFilter>[] = (["all", "anime", "series", 
 const NUM = new Intl.NumberFormat();
 const HEAT_ALPHA = [0, 0.22, 0.4, 0.62, 0.88] as const;
 const EMPTY_FILL = "rgb(255 255 255 / 0.06)";
+/** The accent MARK (lightness floored) at a share: a dark custom accent
+ *  vanished on the panel as the raw accent. */
+const accentMark = (pct: number) => `color-mix(in srgb, var(--ln-accent-mark) ${pct}%, transparent)`;
 const heatFill = (level: number) =>
-  level <= 0 ? EMPTY_FILL : `rgb(var(--ln-accent-rgb) / ${HEAT_ALPHA[Math.min(level, HEAT_STEPS)]})`;
-const ACCENT_BAR = "rgb(var(--ln-accent-rgb) / 0.72)";
-const ACCENT_BAR_PEAK = "rgb(var(--ln-accent-rgb) / 0.95)";
+  level <= 0 ? EMPTY_FILL : accentMark(Math.round(HEAT_ALPHA[Math.min(level, HEAT_STEPS)] * 100));
+const ACCENT_BAR = accentMark(72);
+const ACCENT_BAR_PEAK = accentMark(95);
 
 /** First day of the week for the user's locale, 0 = Sunday (the History
  *  calendar's probe). */
@@ -93,6 +100,8 @@ const WEEKDAY_LONG = new Intl.DateTimeFormat(undefined, { weekday: "long", timeZ
 /** 1970-01-04 was a Sunday: day number 3. */
 const weekdayName = (dow: number, long = false) =>
   (long ? WEEKDAY_LONG : WEEKDAY_SHORT).format(dateOfDay(3 + dow));
+
+const MONTH_YEAR_LONG = new Intl.DateTimeFormat(undefined, { month: "long", year: "numeric", timeZone: "UTC" });
 
 const HOUR_FMT = new Intl.DateTimeFormat(undefined, { hour: "numeric" });
 const hourLabel = (h: number) => HOUR_FMT.format(new Date(2000, 0, 1, h));
@@ -145,7 +154,7 @@ const RULES = (
     belongs to the day it ended, like the History list. Anime movies count under both
     Anime and Movies, as on the page, and are coloured Anime in the charts. Watched to
     the end means the play stopped within the last 4 minutes or 10% of the runtime,
-    whichever is longer, so leaving as the ending starts counts. A session is plays less than 30 minutes apart.
+    whichever is longer, and past half of it, so leaving as the ending starts counts. A session is plays less than 30 minutes apart.
     Daily average is per active day (a day with at least one play).
     The Lifetime counters are kept by Aura since install, separately from History.
   </span>
@@ -154,18 +163,25 @@ const RULES = (
 // ---------------------------------------------------------------------------
 
 export default function StatsPanel({
-  items, loaded, initialType, onClose, opener,
+  items, loaded, loadError, initialType, onClose, opener,
 }: {
   items: readonly IndexedEntry[];
   loaded: boolean;
+  /** Set while the history file cannot be read (the store keeps retrying). */
+  loadError?: string | null;
   initialType: TypeFilter;
   onClose: () => void;
   /** Focus goes back here on close. */
   opener: HTMLElement | null;
 }) {
   const titleId = useId();
+  const rulesId = useId();
   const cardRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
+  /** The current press started on the dim (outside the card). */
+  const pressOnDim = useRef(false);
+  /** The current press was released on the dim (outside the card). */
+  const releaseOnDim = useRef(false);
   const [period, setPeriod] = useState<PeriodId>("30d");
   const [type, setType] = useState<TypeFilter>(initialType);
   // Fixed for the visit: a panel left open over midnight keeps its window.
@@ -200,8 +216,12 @@ export default function StatsPanel({
     if (opener && opener.isConnected) opener.focus({ preventScroll: true });
   }, [onClose, opener]);
 
+  // Focus goes to the scrolling BODY on open, not the card: Chromium scrolls
+  // from the focused element up through its ancestors, and the body is the
+  // card's child, so with the card focused PageDown / Space / End / the
+  // arrows moved nothing (RowOverlayShell does the same).
   useEffect(() => {
-    cardRef.current?.focus({ preventScroll: true });
+    (bodyRef.current ?? cardRef.current)?.focus({ preventScroll: true });
   }, []);
 
   useEffect(() => {
@@ -218,25 +238,80 @@ export default function StatsPanel({
   }, [close]);
 
   const onCardKeyDown = useCallback((e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (e.key !== "Tab") return;
     const card = cardRef.current;
     if (!card) return;
+    if (e.key !== "Tab") {
+      // A scroll key on the card itself (focus lands there after a click on
+      // the header's plain text) scrolls the body: the card is not a
+      // scroller and nothing above it is. Keys on the body scroll it
+      // natively; controls (the radios, buttons, the time chart) keep theirs.
+      const body = bodyRef.current;
+      if (!body || e.target !== card || e.altKey || e.ctrlKey || e.metaKey) return;
+      const page = Math.max(40, body.clientHeight - 48);
+      let top: number | null = null;
+      switch (e.key) {
+        case "PageDown": top = body.scrollTop + page; break;
+        case "PageUp": top = body.scrollTop - page; break;
+        case "End": top = body.scrollHeight; break;
+        case "Home": top = 0; break;
+        case "ArrowDown": top = body.scrollTop + 40; break;
+        case "ArrowUp": top = body.scrollTop - 40; break;
+        case " ": top = body.scrollTop + (e.shiftKey ? -page : page); break;
+      }
+      if (top == null) return;
+      e.preventDefault();
+      body.scrollTo({ top });
+      return;
+    }
     const list = [...card.querySelectorAll<HTMLElement>(
       'button:not([disabled]), [href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
-    )].filter((el) => el.offsetParent !== null || el === document.activeElement);
+    )].filter((el) =>
+      // tabIndex >= 0 drops a roving radiogroup's unselected radios (-1), which
+      // are buttons but not tab stops.
+      el.tabIndex >= 0 && (el.offsetParent !== null || el === document.activeElement));
     if (list.length === 0) { e.preventDefault(); return; }
     const first = list[0], last = list[list.length - 1];
-    const a = document.activeElement;
-    if (e.shiftKey && (a === first || a === card)) { e.preventDefault(); last.focus(); }
-    else if (!e.shiftKey && a === last) { e.preventDefault(); first.focus(); }
+    const a = document.activeElement instanceof HTMLElement ? document.activeElement : card;
+    // By document position, so focus on the card or the body (both
+    // tabIndex -1, not in the list) wraps too: Tab from the body with no
+    // stop after it (history still loading) must not leave the dialog.
+    const follows = (el: HTMLElement) => !!(a.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
+    if (e.shiftKey) {
+      if (a === first || !list.some((el) => el !== a && !follows(el))) { e.preventDefault(); last.focus(); }
+    } else if (a === last || !list.some(follows)) {
+      e.preventDefault();
+      first.focus();
+    }
   }, []);
 
   // ---- Share ---------------------------------------------------------------
   const [shareBusy, setShareBusy] = useState<"copy" | "save" | null>(null);
   const [shareMsg, setShareMsg] = useState<{ text: string; tone: "ok" | "err"; path?: string } | null>(null);
+  const statusRef = useRef<HTMLSpanElement>(null);
+  const saveBtnRef = useRef<HTMLButtonElement>(null);
+  /** The message's time ran out while focus was on its "Show in folder":
+   *  it goes once focus leaves the status. */
+  const msgExpired = useRef(false);
+  const dropShareMsg = useCallback(() => {
+    msgExpired.current = false;
+    // Never leave focus on a removed control (it would fall to <body>,
+    // outside the dialog's Tab trap): back to Save image, else the card.
+    const a = document.activeElement;
+    if (a && statusRef.current?.contains(a)) {
+      const save = saveBtnRef.current;
+      (save && !save.disabled ? save : cardRef.current)?.focus({ preventScroll: true });
+    }
+    setShareMsg(null);
+  }, []);
   useEffect(() => {
     if (!shareMsg) return;
-    const t = window.setTimeout(() => setShareMsg(null), shareMsg.path ? 8000 : 3500);
+    msgExpired.current = false;
+    const t = window.setTimeout(() => {
+      // Never pull the button out from under keyboard focus: hold the
+      // message until focus leaves it (the span's onBlur).
+      if (statusRef.current?.contains(document.activeElement)) { msgExpired.current = true; return; }
+      setShareMsg(null);
+    }, shareMsg.path ? 8000 : 3500);
     return () => window.clearTimeout(t);
   }, [shareMsg]);
 
@@ -254,7 +329,9 @@ export default function StatsPanel({
   }, [stats, period, type]);
 
   const copyImage = useCallback(async () => {
-    if (shareBusy) return;
+    // Never share an image built from a partial history (still loading, or
+    // the file unreadable and only this session's plays listed).
+    if (shareBusy || !loaded) return;
     setShareBusy("copy");
     try {
       const blob = await render();
@@ -265,10 +342,10 @@ export default function StatsPanel({
     } finally {
       setShareBusy(null);
     }
-  }, [render, shareBusy]);
+  }, [render, shareBusy, loaded]);
 
   const saveImage = useCallback(async () => {
-    if (shareBusy) return;
+    if (shareBusy || !loaded) return;
     setShareBusy("save");
     try {
       const blob = await render();
@@ -280,7 +357,7 @@ export default function StatsPanel({
     } finally {
       setShareBusy(null);
     }
-  }, [render, shareBusy]);
+  }, [render, shareBusy, loaded]);
 
   const empty = loaded && plays.length === 0;
   const s = stats.summary;
@@ -289,7 +366,20 @@ export default function StatsPanel({
   return createPortal(
     <div
       className="fixed inset-0 z-[300] flex items-center justify-center px-6 pb-6 pt-[52px]"
-      onClick={close}
+      // Close only on a press that both started and ended outside the card: a
+      // drag from inside it (a text selection) released over the dim clicks
+      // this common ancestor and must not close the panel.
+      // A press from the dim released over the card clicks this ancestor
+      // too, so where the press ENDED is recorded on pointerup (its target
+      // is the element under the pointer: no pointer capture here).
+      onPointerDown={(e) => { pressOnDim.current = !cardRef.current?.contains(e.target as Node); }}
+      onPointerUp={(e) => { releaseOnDim.current = !cardRef.current?.contains(e.target as Node); }}
+      onClick={(e) => {
+        const ok = pressOnDim.current && releaseOnDim.current && !cardRef.current?.contains(e.target as Node);
+        pressOnDim.current = false;
+        releaseOnDim.current = false;
+        if (ok) close();
+      }}
     >
       {/* The dim + blur is a SIBLING layer, never the wrapper: a filter on an
           ancestor would blind the card's own glass. */}
@@ -315,11 +405,15 @@ export default function StatsPanel({
                   tabIndex={0}
                   role="note"
                   aria-label="How these numbers are counted"
+                  aria-describedby={rulesId}
                   className="inline-flex text-white/55 hover:text-white/85 focus-visible:text-white/85 outline-none cursor-help"
                 >
                   <InfoIcon />
                 </span>
               </Tooltip>
+              {/* The rules for assistive tech: the tooltip mounts only while
+                  shown and nothing references it. */}
+              <span id={rulesId} className="sr-only">{RULES}</span>
             </div>
             <p className="text-white/60 text-[13px] mt-0.5 tabular-nums">
               {PERIOD_LABELS[period]}{type !== "all" ? ` · ${FILTER_LABELS[type]}` : ""} · {rangeLabel(stats.range.start, stats.range.end)}
@@ -329,16 +423,21 @@ export default function StatsPanel({
             <button
               type="button"
               onClick={copyImage}
-              disabled={!!shareBusy || empty}
-              className="aura-glass-flat aura-glass-press px-3.5 py-1.5 rounded-full text-xs font-medium text-white/80 hover:text-white disabled:opacity-40"
+              // Busy is aria-disabled, never disabled: disabling the focused
+              // button drops focus to <body>, outside the dialog's Tab trap.
+              disabled={!loaded || empty}
+              aria-disabled={!!shareBusy || undefined}
+              className="aura-glass-flat aura-glass-press px-3.5 py-1.5 rounded-full text-xs font-medium text-white/80 hover:text-white disabled:opacity-40 aria-disabled:opacity-40"
             >
               {shareBusy === "copy" ? "Copying..." : "Copy image"}
             </button>
             <button
+              ref={saveBtnRef}
               type="button"
               onClick={saveImage}
-              disabled={!!shareBusy || empty}
-              className="aura-glass-flat aura-glass-press px-3.5 py-1.5 rounded-full text-xs font-medium text-white/80 hover:text-white disabled:opacity-40"
+              disabled={!loaded || empty}
+              aria-disabled={!!shareBusy || undefined}
+              className="aura-glass-flat aura-glass-press px-3.5 py-1.5 rounded-full text-xs font-medium text-white/80 hover:text-white disabled:opacity-40 aria-disabled:opacity-40"
             >
               {shareBusy === "save" ? "Saving..." : "Save image"}
             </button>
@@ -357,7 +456,19 @@ export default function StatsPanel({
           <div className="basis-full flex flex-wrap items-center gap-3">
             <SegmentedControl size="sm" ariaLabel="Period" value={period} options={PERIOD_OPTIONS} onChange={setPeriod} />
             <SegmentedControl size="sm" ariaLabel="Type" value={type} options={FILTER_OPTIONS} onChange={setType} />
-            <span role="status" aria-live="polite" className="ml-auto text-[12px] min-h-[1em]">
+            <span
+              ref={statusRef}
+              role="status"
+              aria-live="polite"
+              className="ml-auto text-[12px] min-h-[1em]"
+              onBlur={(e) => {
+                // A window switch keeps focus on the button: hold until the
+                // user really moves on inside the app.
+                if (!msgExpired.current || !document.hasFocus()) return;
+                if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+                dropShareMsg();
+              }}
+            >
               {shareMsg && (
                 <span className={shareMsg.tone === "err" ? "text-rose-300" : "text-white/70"}>
                   {shareMsg.text}
@@ -379,10 +490,15 @@ export default function StatsPanel({
         {/* Body */}
         <div
           ref={bodyRef}
-          className="aura-stats-body flex-1 min-h-0 overflow-y-auto px-6 py-5"
+          tabIndex={-1}
+          className="aura-stats-body flex-1 min-h-0 overflow-y-auto px-6 py-5 focus:outline-none"
         >
           {!loaded ? (
-            <p className="text-white/60 text-sm py-10 text-center">Loading your history...</p>
+            <p className="text-white/60 text-sm py-10 text-center">
+              {loadError
+                ? "Aura can't read your history file right now (another program may have it open). Retrying..."
+                : "Loading your history..."}
+            </p>
           ) : empty ? (
             <p className="text-white/60 text-sm py-10 text-center">
               Nothing to count yet. Plays you finish, or episodes you skip, show up here.
@@ -404,7 +520,9 @@ export default function StatsPanel({
                       prevText={stats.prevSummary ? NUM.format(stats.prevSummary.activeDays) : null} period={period} />
                 <Tile label="Best streak" value={`${s.longestStreak}`} sub={s.longestStreak === 1 ? "day" : "days"}
                       cur={s.longestStreak} prev={stats.prevSummary?.longestStreak}
-                      prevText={stats.prevSummary ? `${stats.prevSummary.longestStreak} days` : null} period={period} />
+                      prevText={stats.prevSummary
+                        ? `${stats.prevSummary.longestStreak} day${stats.prevSummary.longestStreak === 1 ? "" : "s"}`
+                        : null} period={period} />
                 <Tile label="Daily average" value={formatHours(s.avgPerActiveDay)} cur={s.avgPerActiveDay}
                       prev={stats.prevSummary?.avgPerActiveDay}
                       prevText={stats.prevSummary ? formatHours(stats.prevSummary.avgPerActiveDay) : null} period={period} />
@@ -428,7 +546,7 @@ export default function StatsPanel({
                   title="Calendar"
                   right={<span className="text-white/55 text-[12px]">Last 12 months{type !== "all" ? `, ${FILTER_LABELS[type]}` : ""}</span>}
                 />
-                <HeatmapView heat={heat} periodStart={stats.range.start} dimOutside={period !== "12m" && period !== "all"} />
+                <HeatmapView heat={heat} periodStart={stats.range.start} dimOutside={period !== "all"} />
               </section>
 
               {/* Top titles + rhythm + binges */}
@@ -495,6 +613,8 @@ function LifetimeRow({ label, value, tooltip }: { label: string; value: string; 
     <div className="flex-1 min-w-0 flex items-baseline justify-between gap-2">
       <span className="text-white/60 truncate">{label}</span>
       <span className="text-white/90 font-mono tabular-nums">{value}</span>
+      {/* The hover text, for assistive tech (the tooltip is mouse-only). */}
+      {tooltip && <span className="sr-only">{tooltip}</span>}
     </div>
   );
   return tooltip ? <Tooltip text={tooltip} pos="top" className="w-full">{row}</Tooltip> : row;
@@ -523,10 +643,13 @@ function Tile({
       <Tooltip text={`Previous ${PERIOD_SHORT[period]}: ${prevText}`} pos="top" className="shrink-0">
         <span
           className={`text-[11px] font-medium tabular-nums ${flat ? "text-white/55" : up ? "text-emerald-300" : "text-rose-300"}`}
-          aria-label={`${text} against the previous ${PERIOD_SHORT[period]} (${prevText})`}
         >
-          {!flat && r !== Infinity && <span aria-hidden>{up ? "▲ " : "▼ "}</span>}
-          {text}
+          <span aria-hidden>
+            {!flat && r !== Infinity && (up ? "▲ " : "▼ ")}
+            {text}
+          </span>
+          {/* Read without focus: a generic span's aria-label is not. */}
+          <span className="sr-only">{`${text} against the previous ${PERIOD_SHORT[period]} (${prevText})`}</span>
         </span>
       </Tooltip>
     );
@@ -569,11 +692,15 @@ const CHART_T = 8;
 
 const TimeChart = memo(function TimeChart({ stats }: { stats: PeriodStats }) {
   const [ref, width] = useWidth<HTMLDivElement>();
+  // The pointer's bucket and the keyboard's, kept apart: the slider's value
+  // follows the keyboard only, so a mouse crossing the focused chart never
+  // changes (and announces) it. The picture follows the pointer first.
   const [hover, setHover] = useState<number | null>(null);
+  const [kbIndex, setKbIndex] = useState<number | null>(null);
   const buckets = stats.buckets;
   const g = stats.range.granularity;
   const n = Math.max(1, buckets.length);
-  useEffect(() => setHover(null), [stats]);
+  useEffect(() => { setHover(null); setKbIndex(null); }, [stats]);
 
   const plotW = Math.max(0, width - CHART_L - 4);
   const plotH = CHART_H - CHART_B - CHART_T;
@@ -586,15 +713,26 @@ const TimeChart = memo(function TimeChart({ stats }: { stats: PeriodStats }) {
   const ticks: number[] = [];
   for (let v = 0; v <= top + 1; v += step) ticks.push(v);
 
-  const hb = hover != null ? buckets[hover] : null;
+  const clamp = (i: number) => Math.max(0, Math.min(n - 1, i));
+  const shown = hover ?? (kbIndex != null ? clamp(kbIndex) : null);
+  const hb = shown != null ? buckets[shown] : null;
+  // The chart is a slider over its buckets: an interactive role, so NVDA and
+  // JAWS switch to focus mode and pass the arrow keys through (role="img"
+  // kept them for the virtual cursor, and the walk was its only readout).
+  const now = clamp(kbIndex ?? n - 1);
+  const nowBucket = buckets[now];
   const onKey = (e: React.KeyboardEvent) => {
-    if (e.key === "ArrowRight" || e.key === "ArrowLeft" || e.key === "Home" || e.key === "End") {
+    if (
+      e.key === "ArrowRight" || e.key === "ArrowLeft" || e.key === "ArrowUp" || e.key === "ArrowDown"
+      || e.key === "Home" || e.key === "End"
+    ) {
       e.preventDefault();
-      setHover((h) => {
-        const cur = h ?? n - 1;
+      setKbIndex((k) => {
+        const cur = k ?? n - 1;
         if (e.key === "Home") return 0;
         if (e.key === "End") return n - 1;
-        return Math.max(0, Math.min(n - 1, cur + (e.key === "ArrowRight" ? 1 : -1)));
+        const fwd = e.key === "ArrowRight" || e.key === "ArrowUp";
+        return Math.max(0, Math.min(n - 1, cur + (fwd ? 1 : -1)));
       });
     }
   };
@@ -605,14 +743,20 @@ const TimeChart = memo(function TimeChart({ stats }: { stats: PeriodStats }) {
         <svg
           width={width}
           height={CHART_H}
-          role="img"
+          role="slider"
           tabIndex={0}
           aria-label={`Time watched per ${g}, ${rangeLabel(stats.range.start, stats.range.end)}. Use the arrow keys to read each ${g}.`}
+          aria-valuemin={0}
+          aria-valuemax={n - 1}
+          aria-valuenow={now}
+          aria-valuetext={nowBucket ? `${bucketTitle(nowBucket, g)}: ${formatHours(nowBucket.total)}` : undefined}
           className="block outline-none rounded-md aura-stats-focus"
           onPointerLeave={() => setHover(null)}
           onKeyDown={onKey}
-          onFocus={() => setHover((h) => h ?? n - 1)}
-          onBlur={() => setHover(null)}
+          // Arm the keyboard index on KEYBOARD focus only: a click focuses the
+          // chart too, and the tooltip must still leave with the pointer.
+          onFocus={(e) => { if (e.currentTarget.matches(":focus-visible")) setKbIndex((k) => k ?? n - 1); }}
+          onBlur={() => setKbIndex(null)}
         >
           {ticks.map((v) => {
             const y = Math.round(CHART_T + plotH - (v / top) * plotH) + 0.5;
@@ -627,7 +771,7 @@ const TimeChart = memo(function TimeChart({ stats }: { stats: PeriodStats }) {
             const x = CHART_L + i * slot + (slot - bw) / 2;
             let base = CHART_T + plotH;
             const parts = STAT_TYPES.filter((t) => b.secs[t] > 0);
-            const dim = hover != null && hover !== i;
+            const dim = shown != null && shown !== i;
             return (
               <g key={b.start} opacity={dim ? 0.55 : 1}>
                 {parts.map((t, k) => {
@@ -666,17 +810,14 @@ const TimeChart = memo(function TimeChart({ stats }: { stats: PeriodStats }) {
           })}
         </svg>
       )}
-      {hb && hover != null && (
+      {hb && shown != null && (
         <ChartTip
-          left={CHART_L + hover * slot + slot / 2}
+          left={CHART_L + shown * slot + slot / 2}
           width={width}
           bucket={hb}
           title={bucketTitle(hb, g)}
         />
       )}
-      <span className="sr-only" aria-live="polite">
-        {hb ? `${bucketTitle(hb, g)}: ${formatHours(hb.total)}` : ""}
-      </span>
     </div>
   );
 });
@@ -689,14 +830,16 @@ function barPath(x: number, y: number, w: number, h: number, r: number): string 
 
 function ChartTip({ left, width, bucket, title }: { left: number; width: number; bucket: Bucket; title: string }) {
   // Beside the hovered bar, inside the plot (above it the body scroller would
-  // clip it): to the right when it fits, else to the left.
+  // clip it): to the right when it fits, else to the left. CONTENT, not glass
+  // (`.aura-stats-tip`): a backdrop pass inside the panel's glass would sample
+  // only the panel.
   const TIP_W = 180;
   const right = left + 14;
   const x = right + TIP_W <= width ? right : Math.max(0, left - 14 - TIP_W);
   return (
     <div
       aria-hidden
-      className="aura-float-glass aura-glass-tip absolute pointer-events-none rounded-xl px-3 py-2 text-[12px]"
+      className="aura-stats-tip absolute pointer-events-none rounded-xl px-3 py-2 text-[12px]"
       style={{ left: x, top: CHART_T, width: TIP_W }}
     >
       <div className="text-white/90 font-medium">{title}</div>
@@ -823,11 +966,44 @@ const HeatmapView = memo(function HeatmapView({
     return { cells, months };
   }, [heat, width, step, cell, periodStart, dimOutside]);
 
+  // The cells' <title>s are inside a role="img" SVG, so assistive tech never
+  // reaches them: a text readout per month (active days, total) and the
+  // busiest day's date stands in.
+  const summary = useMemo(() => {
+    const parts: string[] = [];
+    let key = -1, label = "", days = 0, total = 0;
+    let busiest = -1;
+    const flush = () => {
+      if (key >= 0) {
+        parts.push(days > 0
+          ? `${label}: ${days} day${days === 1 ? "" : "s"}, ${formatHours(total)}`
+          : `${label}: nothing`);
+      }
+    };
+    for (let day = heat.first; day <= heat.today; day++) {
+      const d = dateOfDay(day);
+      const k = d.getUTCFullYear() * 12 + d.getUTCMonth();
+      if (k !== key) {
+        flush();
+        key = k; label = MONTH_YEAR_LONG.format(d); days = 0; total = 0;
+      }
+      const secs = heat.secs[day - heat.first];
+      if (secs > 0) {
+        days++;
+        total += secs;
+        if (busiest < 0 || secs > heat.secs[busiest - heat.first]) busiest = day;
+      }
+    }
+    flush();
+    const top = busiest >= 0 ? `Busiest day ${fmtLongDay(busiest)}, ${formatHours(heat.max)}. ` : "";
+    return `${top}${parts.join("; ")}.`;
+  }, [heat]);
+
   return (
     <div ref={ref}>
       {content && (
         <svg width={svgW} height={svgH} role="img"
-             aria-label={`Calendar of daily watch time, ${fmtDay(heat.first)} to ${fmtDay(heat.today)}. Busiest day ${formatHours(heat.max)}.`}
+             aria-label={`Calendar of daily watch time, ${fmtDay(heat.first)} to ${fmtDay(heat.today)}.${heat.max > 0 ? ` Busiest day ${formatHours(heat.max)}.` : " No watch time."}`}
              className="block">
           {content.months}
           {[1, 3, 5].map((r) => (
@@ -838,6 +1014,7 @@ const HeatmapView = memo(function HeatmapView({
           {content.cells}
         </svg>
       )}
+      {heat.max > 0 && <p className="sr-only">{summary}</p>}
       <div className="flex items-center justify-end gap-1.5 mt-2 text-[11.5px] text-white/60">
         {heat.max > 0 && <span className="mr-auto">Busiest day {formatHours(heat.max)}</span>}
         <span>Less</span>
@@ -947,7 +1124,7 @@ function WeekdayBars({ values }: { values: number[] }) {
     <div className="mb-3">
       <div className="flex items-baseline justify-between text-[12px] mb-1.5">
         <span className="text-white/60">By weekday</span>
-        {Math.max(...v) > 0 && <span className="text-white/75">Most on {weekdayName(peak, true)}s</span>}
+        {Math.max(...v) > 0 && <span className="text-white/75">Busiest day: {weekdayName(peak, true)}</span>}
       </div>
       <MiniBars
         values={v}
@@ -972,7 +1149,12 @@ function HourBars({ values }: { values: number[] }) {
         labels={values.map((_, h) => hourLabel(h))}
         titles={values.map((v, h) => `${hourLabel(h)}: ${formatHours(v)}`)}
         labelEvery={6}
-        ariaLabel={`Watch time by hour of day, peak at ${hourLabel(peak)}`}
+        ariaLabel={Math.max(...values) > 0
+          ? `Watch time by hour of day, peak at ${hourLabel(peak)}. ${values
+              .map((v, h) => (v > 0 ? `${hourLabel(h)} ${formatHours(v)}` : null))
+              .filter((s): s is string => s != null)
+              .join(", ")}`
+          : "Watch time by hour of day, no watch time"}
       />
     </div>
   );
@@ -1006,7 +1188,7 @@ function BingeFacts({ stats }: { stats: PeriodStats }) {
       {total > 0 && (
         <div className="flex h-[6px] rounded-full overflow-hidden bg-white/6" aria-hidden>
           <div style={{ width: `${(stats.finished / total) * 100}%`, background: ACCENT_BAR_PEAK }} />
-          <div style={{ width: `${(stats.partial / total) * 100}%`, background: "rgb(var(--ln-accent-rgb) / 0.35)" }} />
+          <div style={{ width: `${(stats.partial / total) * 100}%`, background: accentMark(35) }} />
         </div>
       )}
       <Fact label="Episodes skipped" value={NUM.format(stats.summary.skips)} />

@@ -253,6 +253,74 @@ export const shots = [
     },
   },
   {
+    name: "score-menu",
+    out: "score-menu.png",
+    desc: "AniList score menu with the current score marked",
+    kind: "feature",
+    crop: ["[data-shot-hero]", "[role='dialog'][aria-label^='Your score']"],
+    pad: 18,
+    maxWidth: 1400,
+    async steps(page, h, s) {
+      await h.open(h.opts.anime ?? "series:tt22248376"); // Frieren
+      const btn = await h.first("[role='group'][aria-label^='Your AniList'] button[aria-label^='Your score']", { timeout: 20000 });
+      if (!btn) h.skip("no rated AniList entry on this title (the menu would show no selection)");
+      await page.evaluate(() => {
+        const d = document.querySelector("[role='group'][aria-label^='Your AniList']");
+        d?.closest(".text-center")?.setAttribute("data-shot-hero", "");
+      });
+      await btn.click(); // opens the menu only; nothing is written until a score is picked
+      s.open = true;
+      if (!(await h.first("[role='dialog'][aria-label^='Your score']", { timeout: 5000 }))) h.skip("the score menu did not open");
+      await h.sleep(900);
+      await h.mouseAway();
+    },
+    async cleanup(page, h, s) {
+      if (s.open && (await h.visible("[role='dialog'][aria-label^='Your score']"))) await h.escape();
+      await page.evaluate(() => document.querySelectorAll("[data-shot-hero]").forEach((e) => e.removeAttribute("data-shot-hero"))).catch(() => {});
+      await h.closeDetail();
+    },
+  },
+  {
+    name: "detail-facts",
+    out: "detail-facts.png",
+    desc: "Details list grouped into About, Airing, Production and Source material",
+    kind: "feature",
+    crop: ".aura-facts",
+    pad: 20,
+    maxWidth: 1400,
+    async steps(page, h) {
+      await h.open(h.opts.anime ?? "series:tt22248376"); // Frieren
+      const facts = await h.first(".aura-facts .aura-facts-grid.is-split", { timeout: 20000 });
+      if (!facts) h.skip("no grouped Details list in two columns (window too narrow, or no data)");
+      await page.evaluate(() => document.querySelector(".aura-facts")?.scrollIntoView({ block: "center" }));
+      await h.sleep(2500); // the Source material rows load after the meta
+      await h.mouseAway();
+    },
+    async cleanup(page, h) { await h.closeDetail(); },
+  },
+  {
+    name: "stats-panel",
+    out: "stats-panel.png",
+    desc: "History Stats panel with time watched, calendar and top titles",
+    kind: "feature",
+    crop: "[role='dialog'][aria-labelledby]:has(.aura-stats-card)",
+    pad: 24,
+    maxWidth: 1600,
+    async steps(page, h, s) {
+      await h.rail("History");
+      const btn = await h.first("button[aria-haspopup='dialog']:has-text('watched')", { timeout: 15000 });
+      if (!btn) h.skip("no watched total on History (empty history)");
+      await btn.click(); // opens a read-only panel
+      s.open = true;
+      if (!(await h.first("[role='dialog'] .aura-stats-card", { timeout: 8000 }))) h.skip("the Stats panel did not open");
+      await h.sleep(1800); // charts + posters
+      await h.mouseAway();
+    },
+    async cleanup(page, h, s) {
+      if (s.open && (await h.visible("[role='dialog'] .aura-stats-card"))) await h.escape();
+    },
+  },
+  {
     name: "cw-view-all",
     out: "cw-view-all.png",
     desc: "Continue Watching View all popup with every title in progress",

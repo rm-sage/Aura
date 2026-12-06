@@ -24,8 +24,11 @@
 //     scope: "season" | "series" | "none", available }
 // A "Manga" row is always present for an eligible anime once asked
 // ("Checking…", a figure, or "Not available"), EXCEPT when the anime is
-// novel-sourced and the novel was found (then only the novel row). A novel
-// row is present only when a novel was found.
+// novel-sourced and the novel was found (then only the novel row). What
+// marks "novel-sourced" is a novel with a `source_label`: Rust sets it only
+// when MAL's source for the anime is a novel, so a manga-sourced anime whose
+// manga search came back empty but whose novel matched alongside keeps its
+// Manga row. A novel row is present only when a novel was found.
 //
 // `sourceLines({ manga, novel, season })` below is the same thing without
 // the Checking / Not available states and without the fan-wiki fallback:
@@ -97,6 +100,9 @@ export interface MangaSeries {
   /** Manga: latest chapter; novel: MAL's volume count for a finished series.
    *  Only when past the reach. */
   latest: number | null;
+  /** `latest` is MyAnimeList's count, not MangaUpdates' (absent on a pair
+   *  cached before the field: read as false). */
+  latest_from_mal?: boolean;
   completed: boolean;
   kind: SourceKind;
   first: SourcePoint | null;
@@ -155,6 +161,14 @@ function provenance(s: MangaSeries): string {
 // Series lines
 // ---------------------------------------------------------------------------
 
+/** How a series line names the open part: "Season N" only when MangaUpdates'
+ *  season joined safely to Aura's (`aura_seasons`), since its numbering need
+ *  not match the episode list's; else the neutral "a newer part". */
+function openPartName(s: MangaSeries): string {
+  const joined = s.open_season != null ? s.aura_seasons.find((a) => a.source_season === s.open_season) : undefined;
+  return joined ? `Season ${joined.season}` : "a newer part";
+}
+
 /** The manga's series line, or null. MangaUpdates' numbers as-is; the
  *  episode it was recorded at is never printed, because MangaUpdates counts
  *  episodes the official way and Aura's list may not. */
@@ -169,11 +183,13 @@ export function mangaSeriesLine(s: MangaSeries | null): string | null {
     // the open part's start, both recorded data.
     const last = s.last_reach?.chap ?? null;
     const open = s.open_from?.chap ?? null;
-    if (last != null && open != null && open > last) {
+    // Rust already checked the order; a partial end sits half a chapter
+    // below the whole chapter, so an open part may start in that chapter.
+    if (last != null && open != null && (open > last || (open === last && s.last_reach?.partial === true))) {
       const reached = s.last_reach?.partial
         ? `Reaches partway into chapter ${formatChapter(last)}`
         : `Reaches chapter ${formatChapter(last)}`;
-      const who = s.open_season != null ? `Season ${s.open_season}` : "a newer part";
+      const who = openPartName(s);
       return `${reached} · ${who} adapts from ${formatChapter(open)}`;
     }
     return firstChap != null && firstChap > 1 ? `Adapts from chapter ${formatChapter(firstChap)}` : null;
@@ -210,7 +226,7 @@ export function novelSeriesLine(s: MangaSeries | null): string | null {
   }
   const reached = `Reaches ${novelPoint(last)}`;
   if (open?.vol != null) {
-    const who = s.open_season != null ? `Season ${s.open_season}` : "a newer part";
+    const who = openPartName(s);
     return `${reached} · ${who} adapts from ${novelPoint(open)}`;
   }
   if (last.chap != null && Number.isInteger(last.vol)) {
@@ -219,13 +235,39 @@ export function novelSeriesLine(s: MangaSeries | null): string | null {
   return `${reached}${latest}`;
 }
 
+/** Whether the series line prints the latest figure: only the manga line
+ *  with a closed reach, and the novel line with a reach and no open part.
+ *  The tooltip explains that figure only when it is on screen. */
+function seriesLineShowsLatest(s: MangaSeries): boolean {
+  if (s.latest == null) return false;
+  if (s.kind === "novel") return s.last_reach?.vol != null && s.open_from?.vol == null;
+  return s.reach != null;
+}
+
 export function seriesLineFor(s: MangaSeries | null): string | null {
   if (!s) return null;
   return s.kind === "novel" ? novelSeriesLine(s) : mangaSeriesLine(s);
 }
 
-function abridgedSeasons(s: MangaSeries): number[] {
-  return s.seasons.filter((x) => x.abridged).map((x) => x.season);
+/** The abridged seasons in Aura's numbering, or null when any abridged
+ *  MangaUpdates season did not join safely (`aura_seasons`): its numbering
+ *  need not match the episode list's (see `openPartName`). A split cour can
+ *  give one MangaUpdates season more than one Aura season. */
+function abridgedSeasons(s: MangaSeries): number[] | null {
+  const out = new Set<number>();
+  for (const x of s.seasons) {
+    if (!x.abridged) continue;
+    const joined = s.aura_seasons.filter((a) => a.source_season === x.season);
+    if (joined.length === 0) return null;
+    for (const a of joined) out.add(a.season);
+  }
+  return [...out].sort((a, b) => a - b);
+}
+
+function seasonList(ss: number[]): string {
+  if (ss.length === 1) return `Season ${ss[0]}`;
+  const head = ss.slice(0, -1).join(", ");
+  return `Seasons ${head} and ${ss[ss.length - 1]}`;
 }
 
 export function seriesTooltip(s: MangaSeries): string {
@@ -233,15 +275,18 @@ export function seriesTooltip(s: MangaSeries): string {
   if (s.kind === "novel") {
     out.push("Novels are recorded by volume, so a season can stop partway into the last volume named.");
   }
-  if (s.latest != null && s.completed) {
+  // A novel's latest is always MAL's volume count. A manga's is MAL's only
+  // when Rust says so: a finished manga MAL has no finished count for falls
+  // back to MangaUpdates' figure (a pair cached before the flag reads false).
+  if (seriesLineShowsLatest(s) && (s.kind === "novel" || s.latest_from_mal === true)) {
     out.push(s.kind === "novel"
       ? "The latest figure is MyAnimeList's volume count for the finished series."
       : "The latest figure is MyAnimeList's chapter count for the finished manga, which can include extras.");
   }
   if (s.abridged) {
     const ss = abridgedSeasons(s);
-    out.push(ss.length > 0
-      ? `MangaUpdates notes the anime abridges Season ${ss.join(" and ")}.`
+    out.push(ss != null && ss.length > 0
+      ? `MangaUpdates notes the anime abridges ${seasonList(ss)}.`
       : "MangaUpdates notes the anime abridges part of it.");
   }
   return out.join(" ");

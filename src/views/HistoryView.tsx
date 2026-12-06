@@ -889,6 +889,7 @@ function HistoryViewBody({ onSelectMeta }: Props) {
           <StatsPanel
             items={index.items}
             loaded={loaded}
+            loadError={loadError}
             initialType={kind}
             onClose={closeStats}
             opener={statsOpener}
@@ -1557,8 +1558,9 @@ function HistoryHeader({
                     ? `${shownCount} of ${total} item${total === 1 ? "" : "s"} shown`
                     : `${total} item${total === 1 ? "" : "s"} from playback and skips`}
                 {/* The watched total is the way into the Stats panel (which
-                    took over Settings > About's "Lifetime" block). */}
-                {total > 0 && (
+                    took over Settings > About's "Lifetime" block). Shown on an
+                    empty but loaded history too, so Lifetime stays reachable. */}
+                {(total > 0 || !loading) && (
                   <button
                     type="button"
                     onClick={(e) => onOpenStats(e.currentTarget)}

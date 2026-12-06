@@ -837,11 +837,25 @@ export function useAnilistDetailEntry({
   }, [addFor, addOpen]);
   const toggleAdd = useCallback(() => setAddFor((o) => (o === slot ? null : slot)), [slot]);
   const closeAdd = useCallback(() => setAddFor(null), []);
+  /** The link segment: where the closing add menu parks focus once the Add
+   *  button is gone, before SCORE takes it. */
+  const linkRef = useRef<HTMLButtonElement>(null);
+  // Set BEFORE the add is awaited: the store emits (and the row re-renders
+  // with SCORE) before addAnilistEntry resolves.
+  const focusAfterAdd = useRef<FocusAfterAdd | null>(null);
   const addEntry = useCallback(async (status: string): Promise<string | null> => {
     if (anilistId == null || !isAnilistStatus(status)) return "This entry cannot be added right now.";
-    const out = await addAnilistEntry(anilistId, status, { title: nameForToast });
-    return out == null ? `Could not add it to your AniList list. Try again.` : null;
-  }, [anilistId, nameForToast]);
+    focusAfterAdd.current = { slot, until: performance.now() + FOCUS_AFTER_ADD_MS };
+    const out = await addAnilistEntry(anilistId, status, { title: nameForToast, metaId });
+    if (typeof out === "string") return null;
+    focusAfterAdd.current = null;
+    return out.error === "signed_out"
+      ? "Reconnect AniList in Settings."
+      : "Could not add it to your AniList list. Try again.";
+  }, [anilistId, nameForToast, slot, metaId]);
+  useLayoutEffect(() => {
+    landFocusAfterAdd(focusAfterAdd, slot, rateable, rateRef.current, linkRef.current, tagRef.current);
+  }, [rateable, slot]);
   return {
     canAdd,
     addOpen,
@@ -849,6 +863,7 @@ export function useAnilistDetailEntry({
     toggleAdd,
     closeAdd,
     addEntry,
+    linkRef,
     /** Nothing to show at all: AniList not connected (or a guest scope), or
      *  the store answered "off" for a settled ref. */
     hidden: !conn.anilist || conn.scope === "guest" || (!waiting && title.state === "off"),
@@ -977,6 +992,39 @@ function PlusGlyph() {
   );
 }
 
+/** A pending "focus SCORE once the add lands" mark, for one slot. */
+type FocusAfterAdd = { slot: string; until: number };
+/** How long a successful add may still move focus to SCORE (a Simkl re-read
+ *  draws a skeleton first, then the listed row). */
+const FOCUS_AFTER_ADD_MS = 8000;
+
+/** Run on every `rateable` / slot change: once the row can rate after an add
+ *  picked in its menu, focus SCORE (else the link segment, else the tag), but
+ *  only while focus is still the row's (on `<body>`, a segment of this row or
+ *  the closing add menu): a user who moved on is never pulled back. A mark for
+ *  another slot, or past its time, is dropped. */
+function landFocusAfterAdd(
+  mark: { current: FocusAfterAdd | null },
+  slot: string,
+  rateable: boolean,
+  score: HTMLElement | null,
+  link: HTMLElement | null,
+  tag: HTMLElement | null,
+) {
+  const m = mark.current;
+  if (!m) return;
+  if (m.slot !== slot || performance.now() > m.until) { mark.current = null; return; }
+  if (!rateable) return;
+  mark.current = null;
+  const active = document.activeElement;
+  const ours = !active || active === document.body
+    || !!active.closest("[data-list-add-menu]")
+    || [link, tag].some((el) => !!el && el.contains(active));
+  if (!ours) return;
+  const target = [score, link, tag].find((el) => el?.isConnected && !el.matches(":disabled"));
+  target?.focus({ preventScroll: true });
+}
+
 /** The "Add" segment of an unlisted row, in the tier's add column. */
 function AddSegment({ service, open, onClick, addRef }: {
   service: string;
@@ -989,7 +1037,7 @@ function AddSegment({ service, open, onClick, addRef }: {
       ref={addRef}
       type="button"
       className="aura-al-seg is-add aura-al-c-add"
-      aria-haspopup="menu"
+      aria-haspopup="dialog"
       aria-expanded={open}
       aria-label={`Add to your ${service} list`}
       title={`Add it to your ${service} list (then rate it here)`}
@@ -1069,7 +1117,8 @@ export default function AnilistHeroDock(props: Props) {
     `Your AniList${partText ? ` (${partText})` : plainTag ? ` (${plainTag})` : ""}: ${status}`,
     showEp ? `episode ${entry!.progress}${episodes ? ` of ${episodes}` : ""}` : null,
     spoken ? `score ${spoken}` : "not rated",
-    d.favourite ? "favourite" : null,
+    // Spoken only where a FavBadge is drawn (the SCORE segment).
+    d.favourite && (d.rateable || d.multiSeason) ? "favourite" : null,
     entry?.private ? "private" : null,
   ].filter(Boolean).join(", ");
   const favouriteNote = d.favouriteBlocked
@@ -1081,6 +1130,7 @@ export default function AnilistHeroDock(props: Props) {
          className="aura-al-dock"
          data-state={entry ? "listed" : "unlisted"}>
       <button
+        ref={d.linkRef}
         type="button"
         className="aura-al-seg is-link"
         onClick={() => { if (d.siteUrl) openExternalUrl(d.siteUrl); }}
@@ -1122,20 +1172,21 @@ export default function AnilistHeroDock(props: Props) {
       />
 
       {d.canAdd && (
-        <>
-          <AddSegment service="AniList" open={d.addOpen} onClick={d.toggleAdd} addRef={d.addRef} />
-          <ListAddMenu
-            open={d.addOpen}
-            anchorRef={d.addRef}
-            service="AniList"
-            subject={name}
-            options={ANILIST_ADD_OPTIONS}
-            onPick={d.addEntry}
-            onClose={d.closeAdd}
-            closing={closing}
-          />
-        </>
+        <AddSegment service="AniList" open={d.addOpen} onClick={d.toggleAdd} addRef={d.addRef} />
       )}
+      {/* Mounted outside the `canAdd` gate: a successful add closes it (with
+          its exit) rather than unmounting it with the Add button. */}
+      <ListAddMenu
+        open={d.addOpen}
+        anchorRef={d.addRef}
+        fallbackFocusRef={d.linkRef}
+        service="AniList"
+        subject={name}
+        options={ANILIST_ADD_OPTIONS}
+        onPick={d.addEntry}
+        onClose={d.closeAdd}
+        closing={closing}
+      />
 
       {d.rateable ? (
         <>
@@ -1355,11 +1406,27 @@ export function SimklHeroRow({ metaId, mediaType, detail, season, videos, titleN
     })) : []),
     [addKind],
   );
+  const linkRef = useRef<HTMLButtonElement>(null);
+  // Survives the re-read's skeleton: SCORE takes focus once the listed row
+  // draws (landFocusAfterAdd).
+  const focusAfterAdd = useRef<FocusAfterAdd | null>(null);
   const addTitle = useCallback(async (status: string): Promise<string | null> => {
     if (!ref) return "This title cannot be added right now.";
-    const res = await addSimklTitle(ref, status as SimklStatus, titleName, scope);
-    return res == null ? "Could not add it to your Simkl list. Try again." : null;
-  }, [ref, titleName, scope]);
+    focusAfterAdd.current = { slot, until: performance.now() + FOCUS_AFTER_ADD_MS };
+    const res = await addSimklTitle(ref, status as SimklStatus, titleName, scope, metaId);
+    if (!("error" in res)) return null;
+    focusAfterAdd.current = null;
+    switch (res.error) {
+      case "quota": return "Simkl's daily limit is used up: try again tomorrow.";
+      case "unmatched": return "Simkl could not find this title.";
+      case "signed_out": return "Reconnect Simkl in Settings.";
+      default: return "Could not add it to your Simkl list. Try again.";
+    }
+  }, [ref, titleName, scope, slot, metaId]);
+  const rateable = !!row?.simkl;
+  useLayoutEffect(() => {
+    landFocusAfterAdd(focusAfterAdd, slot, rateable, rateRef.current, linkRef.current, tagRef.current);
+  }, [rateable, slot]);
 
   if (!conn.simkl || conn.scope === "guest" || t.state === "off") return null;
   // No id Simkl can match (a `yt_id:` or other custom-addon id, a `tvdb:`
@@ -1425,6 +1492,7 @@ export function SimklHeroRow({ metaId, mediaType, detail, season, videos, titleN
       <div role="group" aria-label="Your Simkl: not on your lists"
            className="aura-al-dock" data-service="simkl" data-state="unlisted">
         <button
+          ref={linkRef}
           type="button"
           className="aura-al-seg is-link"
           onClick={() => { if (unlistedUrl) openExternalUrl(unlistedUrl); }}
@@ -1440,21 +1508,21 @@ export function SimklHeroRow({ metaId, mediaType, detail, season, videos, titleN
         </button>
         <SeasonTag season={season} sp={sp} plain={plainTag} service="Simkl" onOpenPicker={null} tagRef={tagRef} />
         {canAdd && (
-          <>
-            <AddSegment service="Simkl" open={addOpen}
-                        onClick={() => setAddFor((o) => (o === slot ? null : slot))} addRef={addRef} />
-            <ListAddMenu
-              open={addOpen}
-              anchorRef={addRef}
-              service="Simkl"
-              subject={titleName}
-              options={addOptions}
-              onPick={addTitle}
-              onClose={closeAdd}
-              closing={closing}
-            />
-          </>
+          <AddSegment service="Simkl" open={addOpen}
+                      onClick={() => setAddFor((o) => (o === slot ? null : slot))} addRef={addRef} />
         )}
+        {/* Outside the `canAdd` gate, so a close plays its exit. */}
+        <ListAddMenu
+          open={addOpen}
+          anchorRef={addRef}
+          fallbackFocusRef={linkRef}
+          service="Simkl"
+          subject={titleName}
+          options={addOptions}
+          onPick={addTitle}
+          onClose={closeAdd}
+          closing={closing}
+        />
       </div>
     );
   }
@@ -1490,6 +1558,7 @@ export function SimklHeroRow({ metaId, mediaType, detail, season, videos, titleN
   return (
     <div role="group" aria-label={summary} className="aura-al-dock" data-service="simkl" data-state="listed">
       <button
+        ref={linkRef}
         type="button"
         className="aura-al-seg is-link"
         onClick={() => { if (url) openExternalUrl(url); }}

@@ -166,7 +166,7 @@ export default function UpdatePopup({
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         // A screenshot viewer opened from the notes owns this Escape.
-        if (installing || isImageLightboxOpen()) return;
+        if (installing || e.defaultPrevented || isImageLightboxOpen()) return;
         e.stopPropagation();
         onDismiss();
       }

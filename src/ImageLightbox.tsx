@@ -15,10 +15,11 @@
 // stage and the toolbar, never their wrapper (an ancestor backdrop-filter
 // would blind the toolbar's glass).
 //
-// Escape: a window CAPTURE listener with stopPropagation. Capture listeners on
-// window are siblings that run in registration order, so a host that was open
-// first (the Changelog, the update popup) yields explicitly through
-// `isImageLightboxOpen()` (conventions.md "Esc layering").
+// Escape: a window CAPTURE listener with stopImmediatePropagation. Capture
+// listeners on window are siblings that run in registration order, so a host
+// that was open first (the Changelog, the update popup) yields explicitly
+// through `isImageLightboxOpen()` and `defaultPrevented` (conventions.md
+// "Esc layering"); one registered after the viewer never sees the press.
 //
 // Memory: the full-size image lives only while the viewer is mounted; callers
 // mount <ImageLightbox> only while it is open, so closing drops the bitmap.
@@ -209,8 +210,12 @@ export default function ImageLightbox({ src, alt, remoteUrl, onClose }: ImageLig
       // A context menu opened over the viewer owns its own Escape.
       if (document.querySelector("[data-aura-context-menu]")) return;
       if (e.key === "Escape") {
+        // stopImmediatePropagation too: a host's window capture listener added
+        // AFTER this one (a re-render re-adds it) must never see this press,
+        // because React can unmount the viewer between the two listeners.
         e.preventDefault();
         e.stopPropagation();
+        e.stopImmediatePropagation();
         onCloseRef.current();
         return;
       }
@@ -224,7 +229,9 @@ export default function ImageLightbox({ src, alt, remoteUrl, onClose }: ImageLig
         const first = items[0];
         const last = items[items.length - 1];
         const active = document.activeElement;
-        const inside = !!active && root.contains(active);
+        // The focused root itself (after a press on the stage) is neither
+        // first nor last: count it as outside so Tab and Shift+Tab wrap.
+        const inside = !!active && active !== root && root.contains(active);
         if (e.shiftKey && (active === first || !inside)) { e.preventDefault(); last.focus(); }
         else if (!e.shiftKey && (active === last || !inside)) { e.preventDefault(); first.focus(); }
         e.stopPropagation();
@@ -254,12 +261,19 @@ export default function ImageLightbox({ src, alt, remoteUrl, onClose }: ImageLig
 
   const onPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
-    const onImage = (e.target as HTMLElement).tagName === "IMG";
+    const onImage = phase === "ready" && (e.target as HTMLElement).tagName === "IMG";
     press.current = { id: e.pointerId, x: e.clientX, y: e.clientY, vx: view.x, vy: view.y, moved: false, onImage };
   };
   const onPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
     const p = press.current;
     if (!p || p.id !== e.pointerId) return;
+    // A mouse move with no button held: the release was missed, so the press
+    // is over (never pan under a hovering pointer).
+    if (e.pointerType === "mouse" && e.buttons === 0) {
+      press.current = null;
+      if (dragging) setDragging(false);
+      return;
+    }
     const dx = e.clientX - p.x;
     const dy = e.clientY - p.y;
     if (!p.moved) {
@@ -284,13 +298,46 @@ export default function ImageLightbox({ src, alt, remoteUrl, onClose }: ImageLig
     if (!cancelled && !p.moved && !p.onImage) onCloseRef.current();
   };
 
+  // A press released off the stage (on the toolbar, a sibling) never reaches
+  // endPress: end it here, with no "click on the dim closes". The stage's own
+  // handler runs first and clears the press, so this sees only the misses.
+  useEffect(() => {
+    const onUp = (e: PointerEvent) => {
+      const p = press.current;
+      if (!p || p.id !== e.pointerId) return;
+      press.current = null;
+      setDragging(false);
+      const stage = stageRef.current;
+      if (stage?.hasPointerCapture(e.pointerId)) stage.releasePointerCapture(e.pointerId);
+    };
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+    return () => {
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+    };
+  }, []);
+
+  // A toolbar button that its own press takes to a limit is disabled by the
+  // next render, which drops its focus to <body>, outside the modal: hand
+  // focus to the percent button first.
+  const pctBtnRef = useRef<HTMLButtonElement>(null);
+  const keepFocus = (e: ReactMouseEvent<HTMLButtonElement>, hitsLimit: boolean) => {
+    if (hitsLimit && document.activeElement === e.currentTarget) pctBtnRef.current?.focus({ preventScroll: true });
+  };
+
+  // From fit go to 100% (or 2x when the image already fits at 100%); from
+  // anywhere else, back to fit. Shared by double-click and the percent button.
+  const fitToggleTarget = (f: number) => (f < 0.999 ? 1 : Math.min(MAX_SCALE, f * 2));
+  const toggleFit = (cx?: number, cy?: number) => {
+    const f = fitRef.current;
+    if (Math.abs(viewRef.current.s - f) < 1e-3) zoomTo(fitToggleTarget(f), cx, cy, true);
+    else fit(true);
+  };
+
   const onDoubleClick = (e: ReactMouseEvent<HTMLDivElement>) => {
     if (phase !== "ready" || (e.target as HTMLElement).tagName !== "IMG") return;
-    const f = fitRef.current;
-    const atFit = Math.abs(viewRef.current.s - f) < 1e-3;
-    // From fit go to 100% (or 2x when the image already fits at 100%).
-    const target = atFit ? (f < 0.999 ? 1 : Math.min(MAX_SCALE, f * 2)) : f;
-    zoomTo(target, e.clientX, e.clientY, true);
+    toggleFit(e.clientX, e.clientY);
   };
 
   // ── geometry ────────────────────────────────────────────────────────────
@@ -301,6 +348,7 @@ export default function ImageLightbox({ src, alt, remoteUrl, onClose }: ImageLig
   const left = cx + view.x - w / 2;
   const top = cy + view.y - h / 2;
   const zoomedIn = nat ? view.s > fitScale + 1e-3 : false;
+  const atFit = Math.abs(view.s - fitScale) < 1e-3;
   const pct = Math.round(view.s * 100);
   const reduced = reducedMotionActive();
 
@@ -320,7 +368,7 @@ export default function ImageLightbox({ src, alt, remoteUrl, onClose }: ImageLig
 
       <div
         ref={stageRef}
-        className={`absolute inset-0 overflow-hidden ${
+        className={`absolute inset-0 overflow-hidden touch-none ${
           dragging ? "cursor-grabbing" : zoomedIn ? "cursor-grab" : ""
         }`}
         onPointerDown={onPointerDown}
@@ -345,10 +393,12 @@ export default function ImageLightbox({ src, alt, remoteUrl, onClose }: ImageLig
             onError={() => setPhase("error")}
             className={`aura-lightbox-img absolute max-w-none${
               animate ? " aura-lightbox-anim" : ""
-            }${zoomedIn ? "" : " cursor-zoom-in"}`}
+            }${phase === "ready" && !zoomedIn ? " cursor-zoom-in" : ""}`}
+            // Out of hit-testing until ready: a loading image laid out at its
+            // natural size would otherwise swallow a click on the dim.
             style={nat
-              ? { left, top, width: w, height: h, opacity: phase === "ready" ? 1 : 0 }
-              : { left: 0, top: 0, opacity: 0 }}
+              ? { left, top, width: w, height: h, opacity: phase === "ready" ? 1 : 0, pointerEvents: phase === "ready" ? undefined : "none" }
+              : { left: 0, top: 0, opacity: 0, pointerEvents: "none" }}
           />
         )}
 
@@ -377,8 +427,15 @@ export default function ImageLightbox({ src, alt, remoteUrl, onClose }: ImageLig
               </div>
               <button
                 type="button"
-                className="aura-float-glass aura-glass-control aura-glass-press rounded-full px-4 py-1.5 text-[12.5px] text-white/85 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60"
-                onClick={() => { setPhase("loading"); setNat(null); setRetry((r) => r + 1); }}
+                className="aura-glass-flat aura-glass-press rounded-full px-4 py-1.5 text-[12.5px] font-medium text-white/85"
+                onClick={() => {
+                  // This button unmounts with the error card: move focus first
+                  // so it never falls to <body> outside the modal.
+                  closeBtnRef.current?.focus({ preventScroll: true });
+                  setPhase("loading");
+                  setNat(null);
+                  setRetry((r) => r + 1);
+                }}
               >
                 Try again
               </button>
@@ -398,23 +455,36 @@ export default function ImageLightbox({ src, alt, remoteUrl, onClose }: ImageLig
               {alt}
             </span>
           )}
-          <ToolButton label="Zoom out (-)" onClick={zoomOut} disabled={phase !== "ready" || view.s <= minScale + 1e-3}>
+          <ToolButton
+            label="Zoom out (-)"
+            onClick={(e) => { keepFocus(e, viewRef.current.s / STEP <= minScale + 1e-3); zoomOut(); }}
+            disabled={phase !== "ready" || view.s <= minScale + 1e-3}
+          >
             <path d="M5 12h14" />
           </ToolButton>
           <button
+            ref={pctBtnRef}
             type="button"
-            onClick={() => (Math.abs(view.s - fitScale) < 1e-3 ? zoomTo(1, undefined, undefined, true) : fit(true))}
+            onClick={() => toggleFit()}
             disabled={phase !== "ready"}
-            title={Math.abs(view.s - fitScale) < 1e-3 ? "Actual size (double-click the image)" : "Fit to window (0)"}
-            aria-label={`Zoom ${pct} percent. ${Math.abs(view.s - fitScale) < 1e-3 ? "Show actual size" : "Fit to window"}`}
+            title={atFit
+              ? fitScale < 0.999 ? "Actual size (double-click the image)" : `Zoom to ${Math.round(fitToggleTarget(fitScale) * 100)}% (double-click the image)`
+              : "Fit to window (0)"}
+            aria-label={`Zoom ${pct} percent. ${atFit
+              ? fitScale < 0.999 ? "Show actual size" : `Zoom to ${Math.round(fitToggleTarget(fitScale) * 100)} percent`
+              : "Fit to window"}`}
             className="aura-lightbox-btn min-w-[52px] h-8 px-2 rounded-full text-[12px] tabular-nums text-white/80 hover:text-white disabled:opacity-40"
           >
             {phase === "ready" ? `${pct}%` : "--"}
           </button>
-          <ToolButton label="Zoom in (+)" onClick={zoomIn} disabled={phase !== "ready" || view.s >= MAX_SCALE - 1e-3}>
+          <ToolButton
+            label="Zoom in (+)"
+            onClick={(e) => { keepFocus(e, viewRef.current.s * STEP >= MAX_SCALE - 1e-3); zoomIn(); }}
+            disabled={phase !== "ready" || view.s >= MAX_SCALE - 1e-3}
+          >
             <path d="M5 12h14M12 5v14" />
           </ToolButton>
-          <ToolButton label="Fit to window (0)" onClick={() => fit(true)} disabled={phase !== "ready" || !zoomedIn}>
+          <ToolButton label="Fit to window (0)" onClick={(e) => { keepFocus(e, true); fit(true); }} disabled={phase !== "ready" || atFit}>
             <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" />
           </ToolButton>
           {remoteUrl && (
@@ -438,7 +508,7 @@ function ToolButton({
   label, onClick, disabled, children, buttonRef,
 }: {
   label: string;
-  onClick: () => void;
+  onClick: (e: ReactMouseEvent<HTMLButtonElement>) => void;
   disabled?: boolean;
   children: ReactNode;
   buttonRef?: Ref<HTMLButtonElement>;

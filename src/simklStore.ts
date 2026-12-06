@@ -29,16 +29,17 @@
 //       301 to its page; never fetched by Aura, only opened), else a
 //       simkl.com search for `title`. Open it with the system browser (the
 //       AniList row's siteUrl path). null only with no title either.
-//   addSimklTitle(ref, status, title, season?) -> Promise<SimklAddResult | null>
+//   addSimklTitle(ref, status, title, season?, metaId?) -> Promise<SimklAddResult | SimklAddFailure>
 //       The Detail hero's "Add to Simkl" for a title on no list (state
 //       "unmatched", not `unresolved`): resolved exactly like the row (season
 //       scope, split parts), added with `status` (simklAddStatuses(kind):
 //       movies skip watching / hold). Never moves a title that is on a list
-//       already (outcome "exists", nothing sent). Not Queue-owned: listSync is
-//       told (anilistStore LIST_ENTRY_ADDED_EVENT) so a Queue removal never
-//       deletes it. On success the row re-reads (Rust patched its snapshot).
-//       null = failed (toast raised, except signed_out / not_connected);
-//       "not_ready" / "unmatched" are toasted as "could not find it".
+//       already (outcome "exists", nothing sent, an info toast names its
+//       status). Not Queue-owned: listSync is told (anilistStore
+//       LIST_ENTRY_ADDED_EVENT) so a Queue removal never deletes it. On
+//       success the row re-reads (Rust patched its snapshot). `{ error }` =
+//       failed: "quota", "unmatched" (also "not_ready", toasted as "could not
+//       find it"), "signed_out" (also not_connected, no toast) or "failed".
 //       Rating a title on no Simkl list is NOT offered (rateSimklTitle needs
 //       a listed row: Simkl files a rating of an unlisted title on a list of
 //       its own choosing), so rating an unlisted title means adding it first.
@@ -606,10 +607,19 @@ export function simklAddStatuses(kind: SimklKind): SimklStatus[] {
 }
 
 export interface SimklAddResult {
-  /** "exists": the title was on a list already; nothing was sent. */
+  /** "exists": the title was on a list already; nothing was sent (an info
+   *  toast names the status it is on). */
   outcome: "added" | "exists";
   status: SimklStatus | null;
   simkl: string | null;
+}
+
+/** Why an `addSimklTitle` failed (its toast, if any, is already raised):
+ *  "quota" (the account's daily limit), "unmatched" (Simkl cannot find the
+ *  title, or the id map is not loaded yet), "signed_out" (not connected, no
+ *  toast) or "failed" (anything else, a retry may work). */
+export interface SimklAddFailure {
+  error: "quota" | "unmatched" | "signed_out" | "failed";
 }
 
 /** Add a title on no Simkl list with `status` (see the header). */
@@ -618,11 +628,13 @@ export async function addSimklTitle(
   status: SimklStatus,
   title: string,
   season: SimklSeasonScope | null = null,
-): Promise<SimklAddResult | null> {
+  metaId?: string,
+): Promise<SimklAddResult | SimklAddFailure> {
   ensureInstalled();
   const conn = getScrobbleConnections();
-  if (!conn.simkl || conn.scope === "guest" || !isSimklStatus(status)) return null;
-  if (ref.kind === "movie" && !simklAddStatuses("movie").includes(status)) return null;
+  if (!conn.simkl || conn.scope === "guest") return { error: "signed_out" };
+  if (!isSimklStatus(status)) return { error: "failed" };
+  if (ref.kind === "movie" && !simklAddStatuses("movie").includes(status)) return { error: "failed" };
   const myGen = gen;
   const scope = conn.scope;
   const item = {
@@ -640,9 +652,16 @@ export async function addSimklTitle(
     const simkl = typeof res?.simkl === "string" && res.simkl ? res.simkl
       : typeof res?.simkl === "number" && res.simkl > 0 ? String(res.simkl) : null;
     const out: SimklAddResult = { outcome, status: isSimklStatus(res?.status) ? res.status : null, simkl };
+    if (outcome === "exists" && myGen === gen) {
+      // Never overwritten, but never silent either: the pick was not applied.
+      const who = title.trim() ? `"${title.trim()}"` : "This title";
+      showAppToast(
+        `${who} is already on your Simkl list${out.status ? ` as ${simklStatusLabel(out.status)}` : ""}: nothing was changed`,
+      );
+    }
     if (outcome === "added") {
       window.dispatchEvent(new CustomEvent<ListEntryAddedDetail>(LIST_ENTRY_ADDED_EVENT, {
-        detail: { service: "simkl", scope, ...(simkl ? { simkl } : {}) },
+        detail: { service: "simkl", scope, ...(simkl ? { simkl } : {}), ...(metaId ? { metaId } : {}) },
       }));
     }
     // Rust patched its snapshot (or marked it stale): every cached row
@@ -656,9 +675,19 @@ export async function addSimklTitle(
   } catch (e) {
     const code = typeof e === "string" ? e : e instanceof Error ? e.message : String(e);
     console.debug("[simkl] add failed:", code.trim());
-    if (myGen !== gen) return null;
+    if (myGen !== gen) return { error: "failed" };
     const c = code.trim();
-    if (c === "signed_out" || c === "not_connected") return null;
+    if (c === "signed_out" || c === "not_connected") return { error: "signed_out" };
+    if (c === "failed") {
+      // The add may have landed (Rust marked its snapshot stale): every
+      // cached row re-reads rather than keep a fresh "Not on list". Nothing
+      // is disowned: with no Simkl id a disown by meta id alone could strip
+      // the Queue's ownership of another season's entry, and an entry that
+      // existed already would have answered "exists", not failed.
+      for (const [k, v] of cache) cache.set(k, { ...v, ts: 0 });
+      for (const [k, v] of seasonsCache) seasonsCache.set(k, { ...v, ts: 0 });
+      emit();
+    }
     const name = title.trim() || "this title";
     showAppToast(
       c === "unmatched" || c === "not_ready"
@@ -668,6 +697,8 @@ export async function addSimklTitle(
           : `Could not add "${name}" to your Simkl list`,
       { tone: "danger" },
     );
-    return null;
+    return {
+      error: c === "unmatched" || c === "not_ready" ? "unmatched" : c === "quota" ? "quota" : "failed",
+    };
   }
 }

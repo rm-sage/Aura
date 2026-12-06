@@ -219,20 +219,24 @@ impl MangaBrief {
 }
 
 /// `/manga/{id}`, uncached here: the one caller (`manga_chapters::series`)
-/// caches its whole answer on disk for a week. `None` on any failure or 404.
-pub async fn manga_brief(mal_id: u32) -> Option<MangaBrief> {
+/// caches its whole answer on disk for a week. `Ok(None)` is an answer (a
+/// 404, or id 0); `Err` a failure to ask (timeout, rate limit, 5xx, parse),
+/// which the caller must not cache as long as a real answer.
+pub async fn manga_brief(mal_id: u32) -> Result<Option<MangaBrief>, String> {
     if mal_id == 0 {
-        return None;
+        return Ok(None);
     }
-    let raw = fetch_json::<MangaRaw>(&format!("{TENRAI_API}/manga/{mal_id}")).await.ok().flatten()?;
-    Some(MangaBrief {
+    let Some(raw) = fetch_json::<MangaRaw>(&format!("{TENRAI_API}/manga/{mal_id}")).await? else {
+        return Ok(None);
+    };
+    Ok(Some(MangaBrief {
         kind: raw.kind,
         status: raw.status,
         chapters: raw.chapters.filter(|c| *c > 0),
         volumes: raw.volumes.filter(|v| *v > 0),
         year: raw.published.and_then(|p| p.prop).and_then(|p| p.from).and_then(|f| f.year),
         authors: raw.authors.into_iter().filter_map(|a| a.name).filter(|n| !n.trim().is_empty()).collect(),
-    })
+    }))
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]

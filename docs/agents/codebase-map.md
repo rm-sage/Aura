@@ -138,8 +138,8 @@
   formatting), shown as the "Manga" (and "Light novel" / "Novel") rows of the detail page's Details
   list (`src/DetailFacts.tsx`, its "Source material" group; `sourceFacts`, following the season picked
   in the episode list in Seasons view, series-level in Arcs view; "Checking" / "Not available" with
-  the reason on hover rather than no row, for a manga-type source), on arc tiles and the open arc's breadcrumb, beside
-  the season picker (only where per-episode data covers the season), in episode rows' HOVER text
+  the reason on hover rather than no row, for a manga-type source), on arc tiles and the open arc's breadcrumb
+  (NOT beside the season picker since 2026-12-06: it clipped, and Source material carries it), in episode rows' HOVER text
   only, and next to the episode title in the player (read from the store, never fetched there).
 - **Casting + live TV**: `cast/mod.rs` + `cast/castv2.rs` + `cast/dlna.rs` + `cast/hls.rs` +
   `cast/media_server.rs` (Chromecast via hand-rolled CASTV2 + DLNA + on-the-fly HLS transcode),

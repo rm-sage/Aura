@@ -3145,28 +3145,18 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
               }}
             />
 
-                  {/* Production, moved out of the Cast tab. Cast is people; this is
-                the title. It also gives Overview's second column something to
-                hold besides a genre strip, which is what made the panel read
-                as mostly empty. */}
-            {/* MAL facts: source, status, premiere, rating, demographic,
-                studios, producers, licensors. All of it was already arriving in
-                the cached /full payload and being discarded, so it costs no
-                request, and none of it repeats another tab. */}
-
-            {/* ── Details ──
-                One list, not three. Genres come from the addon and the rest
-                from MAL's cached /full payload, but they are all the same KIND
-                of fact, so they share one label-value grid instead of sitting
-                in separate blocks with different shapes. Rendered as rows
-                rather than chips so they align with everything around them. */}
+            {/* Details: see DetailFacts.tsx. Genres come from the addon and the
+                rest from MAL's cached /full payload, rendered as up to four
+                headed groups (About, Airing, Production, Source material) in
+                fixed slots of a two-by-two grid; a missing group leaves its
+                slot empty. */}
             {/* RIGHT column: the fact-shaped blocks, stacked. Progress sits
                 UNDER Details rather than beside the synopsis, which is what
                 fills the space the tall fact list leaves below itself. */}
             <div className="flex flex-col gap-5 min-w-0">
             {/* Grouped since 2026-12-06 (DetailFacts.tsx): About, Airing,
-                Production and Source material, in two stacks once the
-                section is wide enough, so the groups cost no height. */}
+                Production and Source material, each in its own fixed grid
+                slot once the section is wide enough. */}
             {(detail?.genres?.length || detail?.country || detail?.studios?.length
               || extrasCours.length > 0) ? (
               <section>
@@ -5478,14 +5468,6 @@ function EpisodesPanel({
   // last left One Piece in Arcs mode must not get an empty panel when the TMDB
   // fetch fails or the key is missing.
   const arcMode = grouping === "arcs" && arcAvailable;
-  // `arcs`: the list shows arcs, not this season (the Details list's manga /
-  // light novel line then stays series-level: arc tiles carry their own
-  // chapter ranges).
-  useEffect(() => {
-    window.dispatchEvent(new CustomEvent("aura:detail-season-changed", {
-      detail: { season, arcs: arcMode },
-    }));
-  }, [season, arcMode]);
   // A revisit in SEASONS mode where a prior fetch knew this show has arcs, but
   // the 24 h result cache has since expired. Show the toggle right away in a
   // loading state so a long show like One Piece does not pop it in a few seconds
@@ -5496,6 +5478,16 @@ function EpisodesPanel({
   // join is genuinely slow, so the panel owes the user a skeleton instead of
   // silently showing the season list.
   const arcPending = grouping === "arcs" && !arcAvailable && arcsLoading;
+  // `arcs`: the list shows arcs (or their skeleton while they load), not this
+  // season (the Details list's manga / light novel line then stays
+  // series-level: arc tiles carry their own chapter ranges). Counting the
+  // skeleton keeps a remembered Arcs open from flashing the season's line.
+  const listShowsArcs = arcMode || arcPending;
+  useEffect(() => {
+    window.dispatchEvent(new CustomEvent("aura:detail-season-changed", {
+      detail: { season, arcs: listShowsArcs },
+    }));
+  }, [season, listShowsArcs]);
   const openArc = useMemo(
     () => (arcMode ? arcResult!.arcs.find((a) => a.id === openArcId) ?? null : null),
     [arcMode, arcResult, openArcId],

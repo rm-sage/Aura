@@ -330,6 +330,9 @@ pub async fn ensure_runtime_dep<R: Runtime>(
         // signed upstream release is an equally verified second source.
         Err(e) if is_ytdlp => {
             crate::devlog!(warn, "runtime", "pinned yt-dlp install failed ({e}); trying the upstream release");
+            // Reset the bars: the failed pinned attempt may have left them at
+            // any percentage, and this is a second, separate download.
+            let _ = app.emit("runtime-dep-progress", serde_json::json!({ "name": dep.name, "downloaded": 0, "total": 0 }));
             // The updater stages into the same `yt-dlp.exe.update` file: never
             // download over a pass that is running (it may be mid-write or
             // mid-hash). try_lock, never lock: the updater takes this dep's
@@ -338,7 +341,19 @@ pub async fn ensure_runtime_dep<R: Runtime>(
                 .try_lock()
                 .map_err(|_| format!("{e} (a yt-dlp update is running; try again shortly)"))?;
             let tag = ytdlp_latest_tag(true).await.map_err(|e2| format!("{e} (upstream check also failed: {e2})"))?;
-            let staged = ytdlp_fetch_upstream(&tag, &dir).await.map_err(|e2| format!("{e} (upstream install also failed: {e2})"))?;
+            let mut last_emit: u64 = 0;
+            let staged = ytdlp_fetch_upstream(&tag, &dir, |downloaded, total| {
+                // Same ~2 MB throttle as install_pinned.
+                if downloaded - last_emit >= 2 * 1024 * 1024 {
+                    last_emit = downloaded;
+                    let _ = app.emit(
+                        "runtime-dep-progress",
+                        serde_json::json!({ "name": dep.name, "downloaded": downloaded, "total": total }),
+                    );
+                }
+            })
+            .await
+            .map_err(|e2| format!("{e} (upstream install also failed: {e2})"))?;
             let copy = ytdlp_swap_in(&dir, staged).map_err(|e2| format!("install {}: {e2}", dep.name))?;
             crate::devlog!(info, "runtime", "installed yt-dlp {} from the upstream release", copy.version);
             ytdlp_record_installed(&dir, copy);
@@ -710,7 +725,12 @@ fn sums_lookup(text: &str, name: &str) -> Result<String, String> {
 
 /// Download `tag`'s yt-dlp.exe from the upstream release into the staged
 /// name, verified against the signed SHA2-256SUMS. Returns the staged copy.
-async fn ytdlp_fetch_upstream(tag: &str, dir: &Path) -> Result<YtdlpCopy, String> {
+/// `on_progress` gets `(downloaded, total)` per chunk of the binary.
+async fn ytdlp_fetch_upstream(
+    tag: &str,
+    dir: &Path,
+    on_progress: impl FnMut(u64, u64),
+) -> Result<YtdlpCopy, String> {
     // The tag is spliced into URLs: only the date shape gets through.
     if parse_ytdlp_version(tag).is_none() {
         return Err("unrecognised yt-dlp tag".to_string());
@@ -726,7 +746,7 @@ async fn ytdlp_fetch_upstream(tag: &str, dir: &Path) -> Result<YtdlpCopy, String
 
     let staged = dir.join(YTDLP_STAGED);
     crate::devlog!(info, "runtime", "downloading yt-dlp {tag} from the upstream release");
-    stream_to_file(&client, &format!("{base}/{YTDLP}"), &staged, YTDLP, YTDLP_MAX_BYTES, |_, _| {}).await?;
+    stream_to_file(&client, &format!("{base}/{YTDLP}"), &staged, YTDLP, YTDLP_MAX_BYTES, on_progress).await?;
     let path = staged.clone();
     let got = tauri::async_runtime::spawn_blocking(move || sha256_file(&path))
         .await
@@ -896,7 +916,7 @@ async fn ytdlp_check_and_fetch<R: Runtime>(app: &AppHandle<R>, dir: &Path, force
         "yt-dlp {} is behind the latest release {latest}; updating",
         current.as_deref().unwrap_or("(unverified copy)")
     );
-    let staged = ytdlp_fetch_upstream(&latest, dir).await?;
+    let staged = ytdlp_fetch_upstream(&latest, dir, |_, _| {}).await?;
     Ok(ytdlp_install_staged(app, dir, staged).await)
 }
 

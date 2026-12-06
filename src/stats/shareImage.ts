@@ -77,13 +77,17 @@ function ellipsize(g: CanvasRenderingContext2D, text: string, maxW: number): str
   return text.slice(0, lo).trimEnd() + "...";
 }
 
-function deltaText(cur: number, prev: number | null | undefined): { text: string; up: boolean } | null {
+/** The tile delta and its tone; "same" is neutral, as in the panel. */
+function deltaText(
+  cur: number,
+  prev: number | null | undefined,
+): { text: string; tone: "up" | "down" | "flat" } | null {
   const r = deltaRatio(cur, prev);
   if (r == null) return null;
-  if (r === Infinity) return { text: "new", up: true };
+  if (r === Infinity) return { text: "new", tone: "up" };
   const pct = Math.round(r * 100);
-  if (pct === 0) return { text: "same", up: true };
-  return { text: `${pct > 0 ? "+" : ""}${pct}%`, up: pct > 0 };
+  if (pct === 0) return { text: "same", tone: "flat" };
+  return { text: `${pct > 0 ? "+" : ""}${pct}%`, tone: pct > 0 ? "up" : "down" };
 }
 
 export async function renderShareImage(input: ShareInput): Promise<Blob> {
@@ -174,7 +178,8 @@ export async function renderShareImage(input: ShareInput): Promise<Blob> {
         const d = deltaText(t.cur, t.prev);
         if (d) {
           g.font = `500 14px ${FONT}`;
-          g.fillStyle = d.up ? "rgb(134 239 172)" : "rgb(253 164 175)";
+          g.fillStyle = d.tone === "flat" ? "rgba(255,255,255,0.55)"
+            : d.tone === "up" ? "rgb(134 239 172)" : "rgb(253 164 175)";
           const tw2 = g.measureText(d.text).width;
           g.fillText(d.text, x + tw - 18 - tw2, y + 20);
         }

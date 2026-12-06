@@ -2540,11 +2540,16 @@ px down. The light bridge stays at the row's middle (`rowMidY`).
   (status, premiered, aired, broadcast), Production (studios, producers: three shown, "+N" with the
   full list on hover, licensors), Source material (MAL source, then the Manga / Light novel rows of
   `sourceFacts`, a season line with the series line under it, a MangaUpdates link mark). Content, not
-  glass: a sans heading at white 0.78 plus a hairline, no box. Two stacks balanced by estimated lines
-  once the section is 30rem wide (container query), so the headings cost no height and the list is
-  shorter than the flat one; under 30rem (the right column at about 1500 to 1680 px windows) the
-  headings fold to the hairline (name kept for screen readers). One group: no heading at all (a film).
-  It replaced `FactsBlock` / `FactList` (AnimeExtrasOverlay.tsx, now unused). NOT runtime-checked.
+  glass: a 12 px / 650 heading in `--ln-accent-mark-text` (round 2: white 0.78 blended into the values)
+  plus a white 0.12 hairline, no box. FIXED SLOTS (round 2, the user: Production and Source material
+  swapped places): once the section is 30rem wide (container query) the groups sit on ONE grid, About
+  and Airing on row 1, Production and Source material on row 2 (`SLOT` in DetailFacts.tsx, written as
+  `--facts-col` / `--facts-row`; `.is-split` only when both columns have a group), so a long Airing
+  pushes row 2 down on both sides and the two row-2 headings stay level. Never balance the stacks by
+  estimated lines again (that is what moved them). Under 30rem (the right column at about 1500 to 1680
+  px windows) the groups stack and the headings fold to the hairline (name kept for screen readers).
+  One group: no heading at all (a film). It replaced `FactsBlock` / `FactList` (removed from
+  AnimeExtrasOverlay.tsx). NOT runtime-checked.
 - HEADER (`PanelHeader`): `.aura-detail-head` (rail hairline white 0.09, no strip fill), back =
   `.aura-glass-flat.aura-glass-press` 28 px pill radius 10, accent bar `.aura-detail-headbar`
   (`--ln-accent-mark`, no glow), counts `.aura-detail-count` (mono, white 0.06 wash; `.is-accent` = mark
@@ -2672,7 +2677,9 @@ px down. The light bridge stays at the row's middle (`rowMidY`).
   redirect Rust named (`simklLinkFor`), "Not matched" a Simkl search by name (`simklSearchUrl`), all
   through `openExternalUrl`. A row on no list shows a "+ Add" segment (`.aura-al-seg.is-add`, column
   `.aura-al-c-add`) in both rows: the AniList dock while the entry is writable and has no list entry
-  (rating already worked there, `statusIfNew`; the add names the status), the Simkl row only when the
+  (the add names the status; LIST BEFORE SCORE since 2026-12-06, the user's call: an AniList entry on no list
+  has no score segment and no picker (`rateable` in AnilistDetailBlock.tsx), as on Simkl, so a score never
+  files a title as Completed by itself; add it to a list first), the Simkl row only when the
   state is `unmatched` and not `unresolved` (Simkl's add is the only way to make it rateable). It opens
   `ListAddMenu.tsx` (the ScorePicker surface recipe: `.aura-float-glass` portalled to `document.body`,
   `.aura-glass-pop-in` from the trigger, Escape in a window capture listener, outside press except

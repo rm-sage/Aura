@@ -73,10 +73,24 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Keyboard focus on the time chart: an accent outline, as on other controls. */
+/* Keyboard focus on the time chart: an accent-mark outline, as on the
+   segmented control (a dark custom accent stays visible). */
 .aura-stats-focus:focus-visible {
-  outline: 2px solid rgb(var(--ln-accent-rgb) / 0.75);
+  outline: 2px solid color-mix(in srgb, var(--ln-accent-mark) 75%, transparent);
   outline-offset: 3px;
+}
+
+/* The time chart's hover readout: CONTENT inside the panel (a glass tip
+   here would be a backdrop pass sampling only the panel's own pixels). A
+   near-opaque dark fill, no backdrop, no glass hooks, no cursor light: the
+   same in Matte and Clear. */
+.aura-stats-tip {
+  background: rgb(14 16 22 / 0.92);
+  border: 1px solid rgb(255 255 255 / 0.10);
+  box-shadow: 0 6px 18px -6px rgb(0 0 0 / 0.5);
+}
+:root[data-theme^="contrast"] .aura-stats-tip {
+  border-color: rgb(255 255 255 / 0.35);
 }
 
 /* High Contrast: the content hairlines take the accessibility floor. */

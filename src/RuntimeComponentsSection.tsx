@@ -63,17 +63,24 @@ function YtdlpStatusLines({ status, note, onDisk }: { status: YtdlpStatus; note:
     lines.push("Once installed, yt-dlp keeps itself up to date automatically.");
   }
   if (status.staged) {
-    lines.push(`${status.staged} is downloaded and verified; it goes in as soon as a trailer isn't loading.`);
+    lines.push(`${status.staged} is downloaded and verified; it goes in within a few minutes once no trailer is loading, or use Update now.`);
   } else if (status.behind && status.latest) {
     lines.push(`${status.latest} is available and will install automatically, or use Update now.`);
   }
   if (status.last_error) lines.push(`Last update check failed: ${status.last_error}`);
-  if (note) lines.push(note);
+  // The result of "Update now" (and the staged / available lines the
+  // background updater changes) sit in polite live regions that stay mounted,
+  // so a screen reader hears the text change.
+  const [base, ...changing] = lines;
   return (
     <>
-      {lines.map((l) => (
-        <p key={l} className="text-white/55 text-[11.5px] leading-snug mt-1">{l}</p>
-      ))}
+      <p className="text-white/55 text-[11.5px] leading-snug mt-1">{base}</p>
+      <div role="status" aria-live="polite">
+        {changing.map((l) => (
+          <p key={l} className="text-white/55 text-[11.5px] leading-snug mt-1">{l}</p>
+        ))}
+        <p className="text-white/55 text-[11.5px] leading-snug mt-1 empty:hidden">{note ?? ""}</p>
+      </div>
     </>
   );
 }
@@ -88,6 +95,12 @@ export default function RuntimeComponentsSection() {
   const [ytdlpNote, setYtdlpNote] = useState<string | null>(null);
 
   const refreshYtdlp = useCallback(() => {
+    // Re-read the file too: Settings > Storage's "Downloaded tools" Clear can
+    // delete yt-dlp under this row, and a stale `present` keeps it on
+    // "Update now", which fails for a missing file instead of reinstalling.
+    runtimeDepPresent("yt-dlp.exe")
+      .then((ok) => setPresent((p) => ({ ...p, ["yt-dlp.exe"]: ok })))
+      .catch(() => {});
     return ytdlpStatus()
       .then((s) => setYtdlp(s))
       .catch(() => {});
@@ -226,9 +239,12 @@ export default function RuntimeComponentsSection() {
         })}
       </div>
 
-      {error && (
-        <p className="text-amber-300/90 text-[12px] leading-snug mt-3">{error}</p>
-      )}
+      {/* Mounted at all times, so a failed download or update is announced. */}
+      <div role="alert" aria-live="assertive">
+        {error && (
+          <p className="text-amber-300/90 text-[12px] leading-snug mt-3">{error}</p>
+        )}
+      </div>
     </div>
   );
 }
