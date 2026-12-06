@@ -1,0 +1,2 @@
+# Signed upstream fixtures: their bytes are what the signature covers.
+src-tauri/src/runtime_deps_testdata/** -text
