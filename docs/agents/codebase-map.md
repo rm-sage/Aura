@@ -117,9 +117,16 @@
   manga-chapter feature reads (verified per wiki; `None` where unverified or unusable).
 - **Manga chapters**: `manga_chapters.rs`, one tagged command `manga_chapters` (`series` / `arcs` /
   `episodes`). Series line from MangaUpdates' public API (`anime.start` / `anime.end`, parsed
-  strictly: an unreadable string shows nothing, never the raw text), matched through MAL's
-  "Adaptation" relation (tenrai) and an EXACT normalized title, earliest year, type Manga / Manhwa /
-  Manhua. Arc ranges from the RENDERED infobox of the arc's Fandom page (`action=parse&section=0`),
+  strictly: an unreadable string shows nothing, never the raw text; skip lists and "abridged" notes
+  are accepted), matched through MAL's "Adaptation" relation (tenrai, `media_type` tells a light
+  novel from its manga) and an EXACT normalized title with a trailing "(...)" dropped, several
+  matches settled by MAL's credited author (`tenrai::manga_brief`) or first year, never "the
+  earliest" (Jigokuraku). A novel-sourced anime gets the NOVEL record (volumes), never a manga's
+  chapters; a manga-sourced one also gets the novel when its author matches (Slime). The series
+  reply also carries MangaUpdates' seasons and `aura_seasons`, the season join through Fribb's MAL
+  cours (`join_aura_seasons`, refuses on any numbering mismatch). Frontend contract for the season
+  and source rows: `src/sourceLines.ts` (import-free, node-checkable) and `sourceFacts` in
+  `mangaChapters.ts`. Arc ranges from the RENDERED infobox of the arc's Fandom page (`action=parse&section=0`),
   the arc reaching its page through `arc_art::resolve_arc_pages` (by page, never by episode
   number); a part ("Wano Country Part 2"), a combined name ("Water 7 & Enies Lobby Arc") or a
   one-chapter infobox never takes a range. Per-episode chapters from episode pages fetched 50 per
@@ -128,9 +135,10 @@
   (the One Piece 590 landmine again, `.claude/rules/story-arcs.md`). One Piece's episode pages carry no Japanese air date, so it
   gets arc ranges only, and an episode's hover shows its ARC's range, never an interpolated guess.
   Devlog label `[manga]`. Frontend: `src/mangaChapters.ts` (bounded in-memory store + hooks +
-  formatting), shown as the "Manga" row of the detail page's Details list (under
-  Source; "Checking" / "Not available" with the reason on hover rather than no row, for a manga-type
-  source), on arc tiles and the open arc's breadcrumb, beside
+  formatting), shown as the "Manga" (and "Light novel" / "Novel") rows of the detail page's Details
+  list (`src/DetailFacts.tsx`, its "Source material" group; `sourceFacts`, following the season picked
+  in the episode list in Seasons view, series-level in Arcs view; "Checking" / "Not available" with
+  the reason on hover rather than no row, for a manga-type source), on arc tiles and the open arc's breadcrumb, beside
   the season picker (only where per-episode data covers the season), in episode rows' HOVER text
   only, and next to the episode title in the player (read from the store, never fetched there).
 - **Casting + live TV**: `cast/mod.rs` + `cast/castv2.rs` + `cast/dlna.rs` + `cast/hls.rs` +
@@ -143,8 +151,8 @@
   `[downloads]`.
 - **Settings + infra**: `settings.rs` (per-scope AppSettings + theme + HDR resolver; machine-local
   `gpu_acceleration` and the HDR trio live in `render.json`, read back over every scope), `api_keyring.rs`
-  (user API keys in keyring), `backup.rs` (user-data export), `storage.rs`, `stats.rs`,
-  `crash_reporting.rs` (Sentry + minidump self-spawn), `runtime_deps.rs` (on-demand binary fetch),
+  (user API keys in keyring), `backup.rs` (user-data export), `storage.rs`, `stats.rs` (lifetime counters `get_stats` / `bump_stat`, plus `save_stats_image`: the History Stats panel's share PNG, raw invoke body, into the screenshot folder; devlog `[stats]`),
+  `crash_reporting.rs` (Sentry + minidump self-spawn), `runtime_deps.rs` (on-demand binary fetch; yt-dlp self-updates from signed upstream releases, state in `runtime/yt-dlp.state.json`),
   `tray.rs`, `popup_nav.rs` (in-app browser webview nav), `devlog.rs`, `log_export.rs`.
 - **Watch history**: `history_store.rs` (one compact gzip file per scope under
   `app_data_dir()/history`, no entry cap, coalesced atomic writes, the cloud `history` blob's
@@ -224,6 +232,13 @@
   (Guide, MultiView, PlaylistForm). `DetailView.tsx` takes a `closing` prop (set by App's
   `closeDetail` while the instance stays mounted, inert, fading over the page beneath) and exports
   `DETAIL_EXIT_MS` (220 ms, the fade length App waits before unmounting it).
+- **History Stats panel**: `StatsPanel.tsx` (lazy, opened from the History header's "watched"
+  chip; modal `.aura-float-glass`, content cards in `styles/glass-stats.css`; it holds the old
+  Settings > About "Lifetime" counters), `stats/aggregate.ts` (import-free, node-checked: one
+  O(n) prepare per history change, one O(n) pass per period / type pick; watched time =
+  `watched_seconds` capped at `duration`, skips count as skips; classification is the History
+  pills' own), `stats/format.ts` (fixed per-type colours, labels), `stats/shareImage.ts` (the
+  Copy / Save PNG: posters drawn only through the `/img` proxy's CORS, else left out).
 - **Onboarding**: `views/OnboardingView.tsx` (the setup wizard: welcome + import, look, playback,
   addons, tracking; modes "first-run", "addons-only" from Addons > Suggested addons, "rerun" from
   Settings > Backup & Restore > Run setup again) and `onboarding.ts` (completion flag

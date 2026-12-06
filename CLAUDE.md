@@ -570,7 +570,9 @@ the CONTAINER duration, and plain `-sseof` restarts timestamps at 0).
 
 - `ffmpeg` (skip detection + subsync + cast HLS transcode), `ffprobe` (subsync + cast), and `yt-dlp`
   (trailers) are NOT bundled. They are fetched on demand from a GitHub `runtime-deps` prerelease, SHA-verified
-  (`runtime_deps.rs`). Absent -> the dependent feature ships inert rather than crashing.
+  (`runtime_deps.rs`). Absent -> the dependent feature ships inert rather than crashing. An INSTALLED yt-dlp
+  updates itself from upstream yt-dlp releases (at most daily, never installs unasked): SHA2-256SUMS must carry
+  yt-dlp's OpenPGP signature (key baked, checked with `ring`), staged then renamed in; the pin is first install only.
 
 ## Log files and sensitive data
 

@@ -1753,7 +1753,14 @@ popup, the Airing page). Cards are CONTENT (the user's round 2 call): no backdro
   and Library switched twice, at 500 ms): every visible poster 0 to 1 over the fade on each switch, the
   second visit too. Reduced motion skips it; a caller that sets the image's `opacity` in `imgStyle`
   keeps its own fade. Everything else (player, Next-Up card, hero, detail backdrop, episode
-  thumbnails) keeps the plain 300 ms transition. A new catalog surface passes `catalog`. The loading
+  thumbnails) keeps the plain 300 ms transition. A new catalog surface passes `catalog`. EXCEPTION, History
+  (2026-12-06, scroll FPS over a busy day): a card whose poster already loaded during this visit of the page
+  (`pinnedPosters` in HistoryView.tsx, an LRU of 300 off-DOM `Image`s holding the url, cleared when the page
+  unmounts) shows it at once (`imgStyle` opacity 1, skeleton `hidden`): a windowed card scrolled out and back
+  REMOUNTS, and each remount ran the 1 s fade on two promoted layers and, once a GC dropped the unreferenced
+  poster, re-read it from the HTTP disk cache (Edge: 1600 of 2000 remounts from disk unpinned, 0 pinned;
+  synthetic 4-column scroll, main-thread task time 7.6 s with the fade against 2.9 s without, worst frame 18
+  to 21 ms against 8 to 10). The first load of a poster in a visit still fades. The loading
   tile's colours (`--ln-skeleton-base` / `-highlight`, App.css `:root`) are ONE formula, white tinted
   30% / 40% with the accent (a custom accent carries), at two strengths per theme
   (`--ln-skeleton-a` / `-h`: Haze 0.02 / 0.10, Midnight 0.02 / 0.08, the coloured themes 0.035 /
@@ -1873,7 +1880,7 @@ The rules (every one carries a comment saying what it contains and why overflow 
 |------|-------|----------|----------------|
 | `.card-contain` (older) | App.css; Home CW and poster cards, Library, Queue, Catalog page, Search grid, History cards | `layout paint style` | Everything that bleeds out of a card (the hover underglow, `cardGlow.ts`) is drawn in the ROW's slots, outside the card. The hover scale and drop shadow are the card's own (not clipped by its own containment). Never put a `fixed` child (a dialog, an inline menu) inside a card: it would be confined to the card. |
 | `.cv-auto-hero` (older) | App.css; the Home hero box | `content-visibility: auto`, `auto 480px` | Always at the top of the page; the hero bleed and underglow are siblings, not children. |
-| `.aura-window-spacer` | App.css; the row-window spacer (`position: relative; height: totalHeight`) of Library, Catalog page and Discover | `size layout style` | A relayout boundary in Chromium (it needs layout AND size containment on a positioned box that is not a flex or grid item): a row crossing's mount / unmount no longer lays out the page scroller, header and shell. Height is the inline `totalHeight`, width comes from the block parent, so size containment changes no size. No `paint`: edge cards scale, ring and light past the spacer. The grid holds only cards (no `fixed` child possible). |
+| `.aura-window-spacer` | App.css; the row-window spacer (`position: relative; height: totalHeight`) of Library, Catalog page and Discover, and History's windowed list (`VirtualHistoryList`) | `size layout style` | A relayout boundary in Chromium (it needs layout AND size containment on a positioned box that is not a flex or grid item): a row crossing's mount / unmount no longer lays out the page scroller, header and shell. Height is the inline `totalHeight`, width comes from the block parent, so size containment changes no size. No `paint`: edge cards scale, ring and light past the spacer. The grid holds only cards (no `fixed` child possible). |
 
 Considered and REJECTED (do not add containment here without solving the reason):
 
@@ -2528,6 +2535,16 @@ px down. The light bridge stays at the row's middle (`rowMidY`).
   (`rowOffsetIn` in DetailView, ArcGrid's land), never `row.offsetTop - list.offsetTop`. Both scale the
   rect delta by `offsetHeight / rect height`: the page opens under a scale transform and the landing
   runs during it (the translation cancels in the delta).
+- DETAILS GROUPS (2026-12-06, `src/DetailFacts.tsx`, glass-detail.css "Details list groups"): the HUD
+  Overview's Details list in loose groups, About (genres, demographic, MAL age rating, country), Airing
+  (status, premiered, aired, broadcast), Production (studios, producers: three shown, "+N" with the
+  full list on hover, licensors), Source material (MAL source, then the Manga / Light novel rows of
+  `sourceFacts`, a season line with the series line under it, a MangaUpdates link mark). Content, not
+  glass: a sans heading at white 0.78 plus a hairline, no box. Two stacks balanced by estimated lines
+  once the section is 30rem wide (container query), so the headings cost no height and the list is
+  shorter than the flat one; under 30rem (the right column at about 1500 to 1680 px windows) the
+  headings fold to the hairline (name kept for screen readers). One group: no heading at all (a film).
+  It replaced `FactsBlock` / `FactList` (AnimeExtrasOverlay.tsx, now unused). NOT runtime-checked.
 - HEADER (`PanelHeader`): `.aura-detail-head` (rail hairline white 0.09, no strip fill), back =
   `.aura-glass-flat.aura-glass-press` 28 px pill radius 10, accent bar `.aura-detail-headbar`
   (`--ln-accent-mark`, no glow), counts `.aura-detail-count` (mono, white 0.06 wash; `.is-accent` = mark
@@ -2608,8 +2625,8 @@ px down. The light bridge stays at the row's middle (`rowMidY`).
   (if any) holds the reads. The frontend never claims a change "made elsewhere", drops a click queued
   behind an unconfirmed write, and never retries a toggle. Spec: "Favourite read lag".
   ONE GRID FOR BOTH ROWS (`.aura-al-tier`, DetailView wraps the AniList dock and the Simkl row in it). The
-  tier is a grid `minmax(0, 1fr) repeat(6, auto) minmax(0, 1fr)` (gutter | mark | status | EP | tag |
-  sep | score | gutter) and each row is a `subgrid` spanning it, so the logo, status, EP, tag and SCORE
+  tier is a grid `minmax(0, 1fr) repeat(7, auto) minmax(0, 1fr)` (gutter | mark | status | EP | tag |
+  add | sep | score | gutter; the add column since 2026-12-06, see "Add to list" below) and each row is a `subgrid` spanning it, so the logo, status, EP, tag and SCORE
   columns line up across AniList and Simkl in both materials; the link segment is itself a subgrid over
   columns 2 to 5 (mark + status), so its hover capsule still wraps both. A row places its cells by column
   class (`.aura-al-c-mark`, `-status`, `-ep`, `-tag`, `-score`); a missing cell leaves its column empty
@@ -2649,6 +2666,22 @@ px down. The light bridge stays at the row's middle (`rowMidY`).
   `/sync/ratings` auto-files an unlisted title: completed for a released movie, watching for a series),
   so a rating is only ever written to a row already on a list, by that row's own Simkl id and kind
   (it never moves a listed row).
+  LINKS AND "ADD TO LIST" (2026-12-06; the user: link the Simkl row like AniList's, and offer an add
+  for a title on no list so it can be rated). Every Simkl link segment is a button now: a listed row
+  opens its own page (`row.url`, else `/movies|tv|anime/{id}`), "Not on list" opens the page or Simkl's
+  redirect Rust named (`simklLinkFor`), "Not matched" a Simkl search by name (`simklSearchUrl`), all
+  through `openExternalUrl`. A row on no list shows a "+ Add" segment (`.aura-al-seg.is-add`, column
+  `.aura-al-c-add`) in both rows: the AniList dock while the entry is writable and has no list entry
+  (rating already worked there, `statusIfNew`; the add names the status), the Simkl row only when the
+  state is `unmatched` and not `unresolved` (Simkl's add is the only way to make it rateable). It opens
+  `ListAddMenu.tsx` (the ScorePicker surface recipe: `.aura-float-glass` portalled to `document.body`,
+  `.aura-glass-pop-in` from the trigger, Escape in a window capture listener, outside press except
+  `[data-aura-context-menu]` / `[data-perf-monitor]`, a wheel elsewhere, `closing`; `role="menu"` of
+  `.aura-glass-row` items with the shared status chips, arrows / Home / End / Tab wrap). A pick calls
+  `addAnilistEntry` / `addSimklTitle`; the row is inert ("Adding…") until it answers, a failure shows
+  INLINE in the menu (`role="alert"`) beside the store's toast and leaves the menu open; success closes
+  it and the row re-reads into the listed state with its SCORE. The menu is keyed on the row's slot, so
+  a season or part switch closes it. NOT runtime-checked in the app or against the live services.
   FOLLOWS THE SEASON (2026-12-04; the user: it did not). Root cause: Simkl keeps ONE anime row per cour
   and the IMDb id usually sits on the first cour only, so a match on the series `tt` found the same row
   (or none) for every season. Now the read sends the selected season and episode (`SimklSeasonScope`),

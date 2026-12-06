@@ -235,7 +235,14 @@ Bound every cache (see "Performance and memory" in the root CLAUDE.md).
   the scope is the auth key's prefix, which every Stremio sign-in rotates). Simkl ownership is bound to
   the Simkl account (`sa`, an opaque `account_key` hash from Rust): a reply from another account wipes
   the Simkl records (after a Simkl reconnect one call goes out even with nothing to send, to learn the
-  account), and Rust refuses removals sent under another account's records.
+  account), and Rust refuses removals sent under another account's records. An entry the user adds
+  from the Detail hero's explicit "Add to AniList / Simkl" (`addAnilistEntry` / `addSimklTitle`,
+  Rust `addEntry` / `add`) is the user's, never Queue-owned: it writes no record, and its
+  `aura:list-entry-added` event makes listSync strip `created` from any record naming the same
+  AniList media id or Simkl id (a Simkl removal names only the Simkl id, so a user re-add of an entry
+  an earlier Queue add created would otherwise be deleted by a later Queue removal). Both adds
+  never move an entry that exists (`exists`, nothing sent). The Simkl snapshot rows keep Simkl's
+  `slug` apart from their ids, for the row's simkl.com link.
 - **EPG** (`src/iptv/epgStore.ts`): localStorage, ~4-week retention, parsed off-thread in a worker.
 - **Story arcs**: `aura:story-arcs:v8` (24 h TTL, cap 60) holds the joined arcs per series; the TTL is
   short deliberately because an ongoing show gains an episode weekly and a stale arc would be missing
@@ -255,8 +262,11 @@ Bound every cache (see "Performance and memory" in the root CLAUDE.md).
 - **Manga chapters**: `manga-chapters-v1.json` (Rust, one file, per-entry TTL, cap 5000, oldest
   first): MangaUpdates series matches 7 d (misses 1 d), arc-page infobox ranges and episode pages
   30 d (misses 1 d; an episode that aired in the last 60 days is kept only a day, because new pages
-  are created before their chapter field is filled). Frontend `mangaChapters.ts` holds at most 24
-  series in memory for the session and nothing on disk.
+  are created before their chapter field is filled). The series entry holds the manga AND the novel
+  (`SeriesPair`) under the `mus2:` key (2026-12: novels, MangaUpdates seasons, the open reach; the
+  old `mu:` entries simply age out). The per-season join to Aura's seasons (`aura_seasons`) depends
+  on the episode list and the Fribb map, so it is computed per request and never stored. Frontend
+  `mangaChapters.ts` holds at most 24 series in memory for the session and nothing on disk.
 - **Hero backdrop choice**: `aura:hero-backdrop:v1` (365 d TTL, cap 300) holds the backdrop URL the
   user picked for a title's detail hero (`heroBackdrop.ts`), validated on read, and forgets one whose
   image failed to load on two opens in a row (the count is stored with it). Device-local like
