@@ -1,8 +1,8 @@
-// Aura — © 2026 rm-sage. AGPL-3.0-or-later. See LICENSE for full notice.
+// Aura - © 2026 rm-sage. AGPL-3.0-or-later. See LICENSE for full notice.
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 // ---------------------------------------------------------------------------
-// Runtime deps — on-demand optional binaries.
+// Runtime deps - on-demand optional binaries.
 //
 // ffmpeg.exe (silence detection / Hybrid OP-ED inference) and ffprobe.exe
 // (casting transmux) are NOT bundled in the installer (that kept ~314 MB out
@@ -10,7 +10,9 @@
 // prerelease into a stable per-user dir that survives updates, verified by the
 // Rust side against a baked SHA-256. This is the thin frontend wrapper over the
 // `ensure_runtime_dep` / `runtime_dep_present` commands + `runtime-dep-progress`
-// event. See src-tauri/src/runtime_deps.rs.
+// event. yt-dlp, once installed, updates itself from its signed upstream
+// releases (`ytdlp_staleness` reads that status). See
+// src-tauri/src/runtime_deps.rs.
 // ---------------------------------------------------------------------------
 
 import { invoke } from "@tauri-apps/api/core";
@@ -27,7 +29,7 @@ export interface RuntimeDepProgress {
 }
 
 /** Whether the binary is already downloaded into the runtime dir (cheap
- *  existence check — no hashing). */
+ *  existence check - no hashing). */
 export function runtimeDepPresent(name: RuntimeDepName): Promise<boolean> {
   return invoke<boolean>("runtime_dep_present", { name });
 }
@@ -82,19 +84,34 @@ export function ensureRuntimeDepOnce(
   return p;
 }
 
-export interface YtdlpStaleness {
-  /** Version baked into this build's yt-dlp pin, e.g. "2026.08.19". */
+export interface YtdlpStatus {
+  /** Version baked into this build's pin (the first-install copy). */
   pinned: string;
   /** Latest upstream release tag, or null when the check failed. */
   latest: string | null;
-  /** Upstream is numerically newer than the pin. */
+  /** Installed version; null when absent or not a copy Aura verified. */
+  installed: string | null;
+  /** "aura" = this build's pinned copy, "upstream" = auto-updated. */
+  installed_from: "aura" | "upstream" | null;
+  /** The installed copy is older than `latest`. */
   behind: boolean;
+  /** A verified newer version waiting for yt-dlp to go idle. */
+  staged: string | null;
+  /** Unix ms of the last completed update check. */
+  last_checked_ms: number | null;
+  /** The last update check's error, cleared by the next success. */
+  last_error: string | null;
+  /** This call (action "update") installed a new version. */
+  updated: boolean;
 }
 
-/** Compare the pinned yt-dlp against upstream's latest release. Rust caches
- *  the answer (24 h, 1 h after a failure), so calling it on every mount is
- *  cheap. Informational only: a user cannot update yt-dlp themselves, only an
- *  Aura release that bumps the pin can. */
-export function ytdlpStaleness(): Promise<YtdlpStaleness> {
-  return invoke<YtdlpStaleness>("ytdlp_staleness");
+/** Emitted by Rust after the yt-dlp auto-updater swaps in a new version. */
+export const RUNTIME_DEP_UPDATED_EVENT = "runtime-dep-updated";
+
+/** yt-dlp status, or with `"update"` an immediate update pass first.
+ *  An installed yt-dlp keeps itself current from yt-dlp's signed upstream
+ *  releases (at most one check a day, in Rust); Rust caches the latest-tag
+ *  answer, so calling this on every mount is cheap. */
+export function ytdlpStatus(action: "status" | "update" = "status"): Promise<YtdlpStatus> {
+  return invoke<YtdlpStatus>("ytdlp_staleness", { action });
 }

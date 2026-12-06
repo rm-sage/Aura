@@ -264,6 +264,7 @@ dependencies = [
  "raw-window-handle 0.5.2",
  "realfft",
  "reqwest 0.12.28",
+ "ring",
  "sentry",
  "sentry-rust-minidump",
  "serde",

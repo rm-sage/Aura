@@ -3,20 +3,25 @@
 
 // ---------------------------------------------------------------------------
 // RuntimeComponentsSection - Settings UI for the on-demand optional binaries
-// (ffmpeg / ffprobe). They aren't bundled in the installer (keeps ~314 MB out
-// of every update); the user downloads them here once when they want the
-// dependent features. Downloads are verified against a baked SHA-256 on the
-// Rust side and stored in a per-user dir that survives app updates. See
-// runtimeDeps.ts + src-tauri/src/runtime_deps.rs.
+// (ffmpeg / ffprobe / yt-dlp). They aren't bundled in the installer (keeps
+// ~314 MB out of every update); the user downloads them here once when they
+// want the dependent features. Downloads are verified against a baked SHA-256
+// on the Rust side and stored in a per-user dir that survives app updates.
+// yt-dlp then keeps itself current from its signed upstream releases (Rust,
+// at most one check a day); this row shows its version and offers "Update
+// now". See runtimeDeps.ts + src-tauri/src/runtime_deps.rs.
 // ---------------------------------------------------------------------------
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import {
   ensureRuntimeDep,
   runtimeDepPresent,
-  ytdlpStaleness,
+  ytdlpStatus,
+  RUNTIME_DEP_UPDATED_EVENT,
   type RuntimeDepName,
   type RuntimeDepProgress,
+  type YtdlpStatus,
 } from "./runtimeDeps";
 
 interface DepUi {
@@ -29,19 +34,64 @@ interface DepUi {
 const DEPS: DepUi[] = [
   { name: "ffmpeg.exe",  label: "FFmpeg",  approxMb: 97,  purpose: "Automatic OP/ED skip detection (theme song matching), finding where an episode really ends so autoplay reaches the end screen, Live Subtitle Sync on embedded subtitle tracks, and casting transmux." },
   { name: "ffprobe.exe", label: "FFprobe", approxMb: 97,  purpose: "Casting transmux (files a Chromecast can't natively decode, e.g. some MKVs) and Live Subtitle Sync's embedded-track probe." },
-  { name: "yt-dlp.exe",  label: "yt-dlp",  approxMb: 18,  purpose: "Watch Trailer - resolves a title's YouTube trailer to a direct stream for Aura's player (downloaded automatically on first use)." },
+  { name: "yt-dlp.exe",  label: "yt-dlp",  approxMb: 24,  purpose: "Watch Trailer - resolves a title's YouTube trailer to a direct stream for Aura's player (downloaded automatically on first use)." },
 ];
 
 const fmtMb = (bytes: number) => `${(bytes / (1024 * 1024)).toFixed(0)} MB`;
+
+/** "just now" / "12 min ago" / "5 h ago" / "3 days ago". */
+function fmtAgo(ms: number): string {
+  const s = Math.max(0, (Date.now() - ms) / 1000);
+  if (s < 90) return "just now";
+  const m = Math.round(s / 60);
+  if (m < 60) return `${m} min ago`;
+  const h = Math.round(m / 60);
+  if (h < 36) return `${h} h ago`;
+  const d = Math.round(h / 24);
+  return `${d} day${d === 1 ? "" : "s"} ago`;
+}
+
+/** The yt-dlp row's version / auto-update lines. */
+function YtdlpStatusLines({ status, note, onDisk }: { status: YtdlpStatus; note: string | null; onDisk: boolean }) {
+  const lines: string[] = [];
+  if (status.installed) {
+    const checked = status.last_checked_ms != null ? `, checked ${fmtAgo(status.last_checked_ms)}` : "";
+    lines.push(`Version ${status.installed}. Updated automatically from yt-dlp's signed releases${checked}.`);
+  } else if (onDisk) {
+    lines.push("This copy isn't one Aura verified. Update now replaces it with the latest signed release.");
+  } else {
+    lines.push("Once installed, yt-dlp keeps itself up to date automatically.");
+  }
+  if (status.staged) {
+    lines.push(`${status.staged} is downloaded and verified; it goes in as soon as a trailer isn't loading.`);
+  } else if (status.behind && status.latest) {
+    lines.push(`${status.latest} is available and will install automatically, or use Update now.`);
+  }
+  if (status.last_error) lines.push(`Last update check failed: ${status.last_error}`);
+  if (note) lines.push(note);
+  return (
+    <>
+      {lines.map((l) => (
+        <p key={l} className="text-white/55 text-[11.5px] leading-snug mt-1">{l}</p>
+      ))}
+    </>
+  );
+}
 
 export default function RuntimeComponentsSection() {
   const [present, setPresent] = useState<Record<string, boolean>>({});
   const [busy, setBusy] = useState<RuntimeDepName | null>(null);
   const [progress, setProgress] = useState<RuntimeDepProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
-  // yt-dlp rots as YouTube changes; this is informational only (the pin can
-  // only move with an Aura update). Null = not behind, or the check failed.
-  const [ytdlpBehind, setYtdlpBehind] = useState<{ pinned: string; latest: string } | null>(null);
+  const [ytdlp, setYtdlp] = useState<YtdlpStatus | null>(null);
+  const [ytdlpUpdating, setYtdlpUpdating] = useState(false);
+  const [ytdlpNote, setYtdlpNote] = useState<string | null>(null);
+
+  const refreshYtdlp = useCallback(() => {
+    return ytdlpStatus()
+      .then((s) => setYtdlp(s))
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     let alive = true;
@@ -50,13 +100,21 @@ export default function RuntimeComponentsSection() {
         .then((ok) => { if (alive) setPresent((p) => ({ ...p, [d.name]: ok })); })
         .catch(() => {});
     }
-    ytdlpStaleness()
-      .then((s) => {
-        if (alive && s.behind && s.latest) setYtdlpBehind({ pinned: s.pinned, latest: s.latest });
-      })
+    ytdlpStatus()
+      .then((s) => { if (alive) setYtdlp(s); })
       .catch(() => {});
-    return () => { alive = false; };
-  }, []);
+    // The background updater swapped a new yt-dlp in while this was open.
+    let unlisten: (() => void) | undefined;
+    listen(RUNTIME_DEP_UPDATED_EVENT, () => {
+      if (alive) void refreshYtdlp();
+    })
+      .then((u) => { if (alive) unlisten = u; else u(); })
+      .catch(() => {});
+    return () => {
+      alive = false;
+      unlisten?.();
+    };
+  }, [refreshYtdlp]);
 
   const download = async (name: RuntimeDepName) => {
     setError(null);
@@ -65,11 +123,29 @@ export default function RuntimeComponentsSection() {
     try {
       await ensureRuntimeDep(name, (p) => setProgress(p));
       setPresent((p) => ({ ...p, [name]: true }));
+      if (name === "yt-dlp.exe") void refreshYtdlp();
     } catch (e) {
-      setError(String(e));
+      setError(`Download failed: ${String(e)}`);
     } finally {
       setBusy(null);
       setProgress(null);
+    }
+  };
+
+  const updateYtdlp = async () => {
+    setError(null);
+    setYtdlpNote(null);
+    setYtdlpUpdating(true);
+    try {
+      const s = await ytdlpStatus("update");
+      setYtdlp(s);
+      if (s.updated && s.installed) setYtdlpNote(`Updated to ${s.installed}.`);
+      else if (!s.behind && !s.staged && !s.last_error && s.installed) setYtdlpNote("Already up to date.");
+    } catch (e) {
+      setError(`yt-dlp update failed: ${String(e)}`);
+      void refreshYtdlp();
+    } finally {
+      setYtdlpUpdating(false);
     }
   };
 
@@ -85,6 +161,11 @@ export default function RuntimeComponentsSection() {
         {DEPS.map((d) => {
           const installed = present[d.name];
           const downloading = busy === d.name;
+          const isYtdlp = d.name === "yt-dlp.exe";
+          // An installed yt-dlp is kept current upstream, so its button
+          // checks for a newer release instead of re-fetching the pin.
+          const updateMode = isYtdlp && installed && !downloading;
+          const working = downloading || (isYtdlp && ytdlpUpdating);
           const pct =
             downloading && progress && progress.total > 0
               ? Math.round((progress.downloaded / progress.total) * 100)
@@ -102,16 +183,11 @@ export default function RuntimeComponentsSection() {
                       Installed
                     </span>
                   ) : (
-                    <span className="text-white/40 text-[11px] font-mono tabular-nums">~{d.approxMb} MB</span>
+                    <span className="text-white/55 text-[11px] font-mono tabular-nums">~{d.approxMb} MB</span>
                   )}
                 </div>
-                <p className="text-white/45 text-[11.5px] leading-snug mt-0.5">{d.purpose}</p>
-                {d.name === "yt-dlp.exe" && ytdlpBehind && (
-                  <p className="text-white/45 text-[11.5px] leading-snug mt-1">
-                    yt-dlp {ytdlpBehind.pinned} is behind the latest release ({ytdlpBehind.latest}).
-                    If trailers stop playing, an Aura update will bring the newer one.
-                  </p>
-                )}
+                <p className="text-white/55 text-[11.5px] leading-snug mt-0.5">{d.purpose}</p>
+                {isYtdlp && ytdlp && <YtdlpStatusLines status={ytdlp} note={ytdlpNote} onDisk={!!installed} />}
                 {downloading && (
                   <div className="mt-2">
                     <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
@@ -120,7 +196,7 @@ export default function RuntimeComponentsSection() {
                         style={{ width: `${pct ?? 0}%` }}
                       />
                     </div>
-                    <span className="text-white/45 text-[11px] font-mono tabular-nums mt-1 inline-block">
+                    <span className="text-white/55 text-[11px] font-mono tabular-nums mt-1 inline-block">
                       {pct != null
                         ? `${pct}% · ${fmtMb(progress!.downloaded)} / ${fmtMb(progress!.total)}`
                         : "Starting…"}
@@ -130,14 +206,20 @@ export default function RuntimeComponentsSection() {
               </div>
               <button
                 type="button"
-                disabled={downloading}
-                onClick={() => download(d.name)}
+                disabled={working}
+                onClick={() => (updateMode ? updateYtdlp() : download(d.name))}
                 className={`flex-shrink-0 px-3.5 py-1.5 rounded-lg text-[12.5px] font-medium tracking-wide transition-colors
-                            ${downloading
-                              ? "text-white/40 bg-white/[0.04] border border-white/8 cursor-progress"
+                            ${working
+                              ? "text-white/55 bg-white/[0.04] border border-white/8 cursor-progress"
                               : "text-ln-accent bg-ln-accent/15 border border-ln-accent/35 hover:bg-ln-accent/25 hover:border-ln-accent/55"}`}
               >
-                {downloading ? "Downloading…" : installed ? "Re-download" : "Download"}
+                {downloading
+                  ? "Downloading…"
+                  : isYtdlp && ytdlpUpdating
+                    ? "Checking…"
+                    : updateMode
+                      ? "Update now"
+                      : installed ? "Re-download" : "Download"}
               </button>
             </div>
           );
@@ -145,9 +227,7 @@ export default function RuntimeComponentsSection() {
       </div>
 
       {error && (
-        <p className="text-amber-300/90 text-[12px] leading-snug mt-3">
-          Download failed: {error}
-        </p>
+        <p className="text-amber-300/90 text-[12px] leading-snug mt-3">{error}</p>
       )}
     </div>
   );

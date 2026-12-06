@@ -106,6 +106,10 @@ raw-window-handle = "0.5"
 # features) since hash throughput isn't on any hot path here.
 sha2 = "0.10"
 hex = "0.4"
+# RSA PKCS#1 v1.5 verify for yt-dlp's signed SHA2-256SUMS (runtime_deps.rs
+# auto-update). Already in the graph through rustls, so this adds no new
+# crate: the OpenPGP packet is parsed by hand, ring only does the RSA math.
+ring = "0.17"
 # RFC 3986 resolution for HLS segment URIs (downloads/hls.rs). A media
 # playlist's segment lines are routinely relative ("../v/seg.ts",
 # "/live/seg.ts", "//cdn/seg.ts"), and resolving them by hand is a bug farm
