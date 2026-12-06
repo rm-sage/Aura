@@ -19,6 +19,7 @@
 // plugin relaunches.
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { isImageLightboxOpen } from "./ImageLightbox";
 import type { UpdateInfo } from "./updaterPlugin";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { ReleaseNotesBody } from "./releaseNotesRender";
@@ -164,7 +165,8 @@ export default function UpdatePopup({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        if (installing) return;
+        // A screenshot viewer opened from the notes owns this Escape.
+        if (installing || isImageLightboxOpen()) return;
         e.stopPropagation();
         onDismiss();
       }

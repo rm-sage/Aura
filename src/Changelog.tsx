@@ -9,6 +9,7 @@
 // update popup. Esc / backdrop-click dismiss; pages are cached for the session.
 
 import { useCallback, useEffect, useState } from "react";
+import { isImageLightboxOpen } from "./ImageLightbox";
 import { createPortal } from "react-dom";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { fetchReleasePage, formatReleaseDate, RELEASES_PAGE_SIZE, type ReleaseNote } from "./changelogApi";
@@ -50,7 +51,8 @@ export default function Changelog({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") { e.stopPropagation(); onClose(); }
+      // A screenshot viewer opened from the notes owns this Escape.
+      if (e.key === "Escape" && !isImageLightboxOpen()) { e.stopPropagation(); onClose(); }
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);

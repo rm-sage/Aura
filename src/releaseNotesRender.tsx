@@ -12,10 +12,10 @@
 // bodies too.
 
 import { useId, useMemo, useState, type ReactNode } from "react";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { shrinkPoster } from "./posterSize";
 import { reducedMotionActive } from "./glassStyle";
 import { devLocalNoteImage } from "./changelogApi";
+import ImageLightbox from "./ImageLightbox";
 
 /** CP437 → byte map for the upper-half (0x80–0xEF) range — covers the
  *  characters that show up when UTF-8 box-drawing / accented Latin text was
@@ -104,6 +104,7 @@ function noteImageTargetW(): number {
 
 function NoteImage({ url, alt }: { url: string; alt: string }) {
   const [state, setState] = useState<"loading" | "ready" | "failed">("loading");
+  const [viewing, setViewing] = useState(false);
   const captionId = useId();
   if (state === "failed") return null;
   // A github.com/.../raw/ link redirects; the proxy follows it like any poster.
@@ -119,9 +120,10 @@ function NoteImage({ url, alt }: { url: string; alt: string }) {
       <button
         type="button"
         className="block w-full overflow-hidden rounded-xl border border-white/10 bg-black/20 cursor-zoom-in focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ln-accent/60"
-        onClick={() => openUrl(local ? new URL(local, window.location.href).href : url).catch(() => {})}
-        title="Open full size"
-        aria-label="Open screenshot full size"
+        onClick={() => setViewing(true)}
+        title="View full size"
+        aria-label="View screenshot full size"
+        aria-haspopup="dialog"
         aria-describedby={alt ? captionId : undefined}
       >
         <img
@@ -137,6 +139,18 @@ function NoteImage({ url, alt }: { url: string; alt: string }) {
         />
       </button>
       {alt && <figcaption id={captionId} className="mt-1.5 text-[11.5px] text-white/55">{alt}</figcaption>}
+      {/* The viewer loads the ORIGINAL (not the resized proxy copy): the
+          repository URL directly (CSP img-src allows https), or the working
+          tree file on the dev server. Mounted only while open, so closing
+          drops the full-size bitmap. "Open in browser" keeps the public URL. */}
+      {viewing && (
+        <ImageLightbox
+          src={local ?? url}
+          alt={alt}
+          remoteUrl={url}
+          onClose={() => setViewing(false)}
+        />
+      )}
     </figure>
   );
 }

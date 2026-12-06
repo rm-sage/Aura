@@ -534,3 +534,96 @@ html[data-theme="contrast-azure"] .aura-frost.aura-hero-head {
 .aura-notice-badge.is-info    { color: rgb(125 211 252); }  /* sky-300 */
 .aura-notice-badge.is-stats   { color: rgb(255 255 255 / 0.85); }
 .aura-notice-badge:focus-visible { outline: 1px solid rgb(255 255 255 / 0.5); outline-offset: 1px; }
+
+/* ---- Details list groups (DetailFacts.tsx, 2026-12-06) ----------------- */
+/* The HUD Overview's Details list in loose groups (About, Airing,
+   Production, Source material). Content on the panel, not glass: no box, no
+   backdrop, the same in Matte and Clear. A group heading is a small SANS
+   label at white 0.78 with a hairline running to the edge, so it reads apart
+   from the row keys (mono caps at 0.56) without a box. Two stacks once the
+   section is 30rem wide (a container query on the section, so it follows the
+   HUD's own column, not the window), which is what keeps the headings from
+   adding height: the grouped list is shorter than the old flat one. Keys are
+   one fixed width so values line up down a stack. The heading needs position:
+   relative for its folded label (below). */
+.aura-facts { container-type: inline-size; }
+.aura-facts-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  column-gap: 28px;
+  row-gap: 14px;
+  align-items: start;
+}
+@container (min-width: 30rem) {
+  .aura-facts-grid.is-split { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+}
+.aura-facts-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+.aura-facts-head {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 7px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  line-height: 1.2;
+  color: rgb(255 255 255 / 0.78);
+}
+.aura-facts-head > i {
+  flex: 1;
+  height: 1px;
+  background: rgb(255 255 255 / 0.08);
+}
+.aura-facts-list {
+  display: grid;
+  grid-template-columns: 5.9rem minmax(0, 1fr);
+  column-gap: 14px;
+  row-gap: 6px;
+  margin: 0;
+}
+/* One stack (the section under 30rem: the HUD's right column between about
+   1500 and 1680 px windows): the headings fold to their hairline alone (the
+   name stays for screen readers), so the groups still separate but add about
+   no height to a column that has no second stack to absorb them. */
+@container (width < 30rem) {
+  .aura-facts-head { margin: 0 0 8px; }
+  .aura-facts-head > span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  .aura-facts-grid, .aura-facts-stack { row-gap: 8px; }
+}
+/* The source row's "open on MangaUpdates" mark: a quiet glyph that takes
+   the accent text on hover / focus. */
+.aura-facts-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin-top: 1px;
+  border-radius: 5px;
+  color: rgb(255 255 255 / 0.6);
+  background: transparent;
+  outline: none;
+  transition: color 150ms ease, background-color 150ms ease;
+}
+.aura-facts-link:is(:hover, :focus-visible) {
+  color: var(--ln-accent-mark-text);
+  background: rgb(255 255 255 / 0.07);
+}
+.aura-facts-link:focus-visible { outline: 1px solid rgb(255 255 255 / 0.5); outline-offset: 1px; }
+html:is([data-theme="contrast"], [data-theme="contrast-azure"]) .aura-facts-head > i {
+  background: rgb(255 255 255 / 0.30);
+}

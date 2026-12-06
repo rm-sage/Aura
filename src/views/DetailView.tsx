@@ -43,7 +43,7 @@ import { dedupedInvoke } from "../invokeDedupe";
 import { buildStreamMenu, type StreamMenuContext } from "../downloadsMenu";
 import { getMetaDetail, keptWithoutStreams, peekRichestCachedDetailById, TTL_EMBEDDED_STREAMS_MS } from "../metaCache";
 import DetailHud from "../DetailHud";
-import { FactList, FactsBlock, type FactRow } from "../AnimeExtrasOverlay";
+import DetailFacts from "../DetailFacts";
 import { resolveCourMalIds, type CourRef } from "../animeExtras";
 import { PersistentCache } from "../persistentCache";
 import { BarTooltip, episodeTag, formatProgressPct, type BarTip } from "../progressBar";
@@ -347,7 +347,7 @@ import ArcGrid, { ArcGridSkeleton } from "../ArcGrid";
 import { useListDroplet } from "../glassListDroplet";
 import {
   arcChapterRange, derivedRange, episodeChapterHint, formatRange, hasMangaData, isLastRealArc,
-  mangaEligible, mangaFact, useArcChapterRanges, useEpisodeChapters, useMangaSeries, useMangaState,
+  mangaEligible, sourceFacts, useArcChapterRanges, useEpisodeChapters, useMangaSeries, useMangaState,
 } from "../mangaChapters";
 import GroupingToggle from "../EpisodeGroupingToggle";
 import { ToggleSwitch } from "../settingsControls";
@@ -1286,6 +1286,10 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
   // until EpisodesPanel mounts and emits its initial pick (or, in
   // streams mode, from the active episode: the seeding effect below).
   const [selectedSeason, setSelectedSeason] = useState<number | null>(null);
+  // Whether the episode panel shows ARCS (its Seasons / Arcs toggle), from the
+  // same event. The Details list's manga / light novel line follows the
+  // selected season only in Seasons view.
+  const [episodeArcMode, setEpisodeArcMode] = useState(false);
   // A LAYOUT effect on purpose: EpisodesPanel announces its first pick from a
   // passive effect, and a child's passive effects run before its parent's.
   // When the Detail page mounts with its meta already cached, the panel mounts
@@ -1294,8 +1298,9 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
   // cast) until the user picked a season. Layout effects all run first.
   useLayoutEffect(() => {
     const onChange = (e: Event) => {
-      const detail = (e as CustomEvent<{ season: number }>).detail;
+      const detail = (e as CustomEvent<{ season: number; arcs?: boolean }>).detail;
       if (typeof detail?.season === "number") setSelectedSeason(detail.season);
+      setEpisodeArcMode(detail?.arcs === true);
     };
     window.addEventListener("aura:detail-season-changed", onChange);
     return () => window.removeEventListener("aura:detail-season-changed", onChange);
@@ -1377,10 +1382,19 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
   // episode list; the store dedupes the two.
   useEpisodeChapters(detail ?? null, meta.id);
   const mangaState = useMangaState(meta.id);
-  // The Details list's "Manga" row: a figure, "Checking", or "Not available"
-  // with the reason on hover (mangaFact). Nothing for a title that gets no
-  // lookup at all (not an anime series).
-  const mangaRow = mangaEligible(detail) ? mangaFact(mangaState, detail.videos) : null;
+  // The Details list's source rows (Manga, and Light novel / Novel when one
+  // was found): a figure, "Checking", or "Not available" with the reason on
+  // hover (sourceFacts). They follow the season picked in the episode list
+  // (Seasons view only: in Arcs view each arc tile shows its own chapters, so
+  // the rows stay series-level); a season Rust could not tie to the source's
+  // own seasons falls back to the series line. Nothing for a title that gets
+  // no lookup at all (not an anime series). Memoized: the season and the
+  // store's snapshot are the only inputs, so a playback tick never rebuilds it.
+  const sourceSeason = episodeArcMode ? null : selectedSeason;
+  const sourceRows = useMemo(
+    () => (mangaEligible(detail) ? sourceFacts(mangaState, detail.videos, sourceSeason) : null),
+    [detail, mangaState, sourceSeason],
+  );
   // Library-tab clicks pass `ignoreResumeHint`, which suppresses the
   // CW resume behaviour: from Library, opening a series should drop
   // the user on the episode list at S01E01 regardless of where they
@@ -3150,30 +3164,22 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
                 UNDER Details rather than beside the synopsis, which is what
                 fills the space the tall fact list leaves below itself. */}
             <div className="flex flex-col gap-5 min-w-0">
-            {(() => {
-              const leading: FactRow[] = [];
-              if (detail?.genres?.length) {
-                leading.push(["Genres", detail.genres.join(", ")]);
-              }
-              if (detail?.country) leading.push(["Country", detail.country]);
-              // Studios only when MAL will not supply them; for anime the fact
-              // list below carries a richer version.
-              if (extrasCours.length === 0 && detail?.studios?.length) {
-                leading.push([
-                  detail.studios.length > 1 ? "Studios" : "Studio",
-                  detail.studios.join(", "),
-                ]);
-              }
-              if (!leading.length && extrasCours.length === 0) return null;
-              return (
-                <section>
-                  <HudSectionLabel>Details</HudSectionLabel>
-                  {extrasCours.length > 0
-                    ? <FactsBlock cours={extrasCours} leading={leading} manga={mangaRow} />
-                    : <FactList items={leading} />}
-                </section>
-              );
-            })()}
+            {/* Grouped since 2026-12-06 (DetailFacts.tsx): About, Airing,
+                Production and Source material, in two stacks once the
+                section is wide enough, so the groups cost no height. */}
+            {(detail?.genres?.length || detail?.country || detail?.studios?.length
+              || extrasCours.length > 0) ? (
+              <section>
+                <HudSectionLabel>Details</HudSectionLabel>
+                <DetailFacts
+                  cours={extrasCours}
+                  genres={detail?.genres}
+                  country={detail?.country}
+                  studios={detail?.studios}
+                  sources={sourceRows}
+                />
+              </section>
+            ) : null}
             {/* SORTED, not the addon's raw array. The bar is drawn left to
                 right in whatever order it is handed, and the episode list on
                 this same page sorts before rendering, so an addon that returns
@@ -5241,11 +5247,8 @@ function EpisodesPanel({
   // here in EpisodesPanel — wiring a callback through UnifiedPanel's
   // many props for a single boolean dispatch is more churn than it's
   // worth.
-  useEffect(() => {
-    window.dispatchEvent(new CustomEvent("aura:detail-season-changed", {
-      detail: { season },
-    }));
-  }, [season]);
+  // (Dispatched below, after `arcMode`: the event also says whether the list
+  // shows arcs, which the Details list's source line follows.)
 
   // ── Story arcs ────────────────────────────────────────────────────────────
   // An orthogonal axis to `season`: the panel shows EITHER the season list OR
@@ -5475,6 +5478,14 @@ function EpisodesPanel({
   // last left One Piece in Arcs mode must not get an empty panel when the TMDB
   // fetch fails or the key is missing.
   const arcMode = grouping === "arcs" && arcAvailable;
+  // `arcs`: the list shows arcs, not this season (the Details list's manga /
+  // light novel line then stays series-level: arc tiles carry their own
+  // chapter ranges).
+  useEffect(() => {
+    window.dispatchEvent(new CustomEvent("aura:detail-season-changed", {
+      detail: { season, arcs: arcMode },
+    }));
+  }, [season, arcMode]);
   // A revisit in SEASONS mode where a prior fetch knew this show has arcs, but
   // the 24 h result cache has since expired. Show the toggle right away in a
   // loading state so a long show like One Piece does not pop it in a few seconds

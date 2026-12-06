@@ -1,0 +1,66 @@
+/* Aura - (c) 2026 rm-sage. AGPL-3.0-or-later. See LICENSE for full notice. */
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+
+/* The in-app image viewer (src/ImageLightbox.tsx). Imported by the component
+   itself. The toolbar is the shared control glass (.aura-float-glass
+   .aura-glass-control), so both materials come from App.css; only the dim,
+   the buttons on it and the zoom motion live here. */
+
+/* Dim + blur: a sibling layer under the stage and the toolbar. Darker than a
+   dialog's dim (bg-black/60) because the image is the only thing to look at,
+   and a screenshot of the app over the app reads as part of it otherwise. */
+.aura-lightbox-backdrop {
+  background: rgba(0, 0, 0, 0.78);
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
+}
+
+/* The dim only. Never the image: an animation's filled opacity beats its
+   inline `opacity: 0`, so a still-loading image showed at its natural size
+   in the top-left corner (it has no box yet). The image fades in on its own
+   opacity transition once it is laid out. */
+.aura-lightbox-enter .aura-lightbox-backdrop {
+  animation: aura-lightbox-in 180ms ease-out both;
+}
+@keyframes aura-lightbox-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.aura-lightbox-img {
+  transition: opacity 200ms ease-out;
+  border-radius: 6px;
+  box-shadow: 0 18px 60px rgba(0, 0, 0, 0.55);
+  /* The stage owns pointer handling; the bitmap must not start a native drag. */
+  -webkit-user-drag: none;
+}
+.aura-lightbox-img.aura-lightbox-anim {
+  transition:
+    opacity 200ms ease-out,
+    left 160ms cubic-bezier(0.2, 0.7, 0.2, 1),
+    top 160ms cubic-bezier(0.2, 0.7, 0.2, 1),
+    width 160ms cubic-bezier(0.2, 0.7, 0.2, 1),
+    height 160ms cubic-bezier(0.2, 0.7, 0.2, 1);
+}
+
+/* Toolbar buttons: plain buttons on the control glass, a soft fill on hover,
+   a white focus ring (never the raw accent: a dark custom accent vanishes). */
+.aura-lightbox-btn {
+  transition: background-color 120ms ease-out, color 120ms ease-out;
+}
+.aura-lightbox-btn:not(:disabled):hover {
+  background-color: rgba(255, 255, 255, 0.1);
+}
+.aura-lightbox-btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.6);
+}
+.aura-lightbox-btn:disabled {
+  cursor: default;
+}
+
+html[data-reduced-motion="true"] .aura-lightbox-backdrop,
+html[data-reduced-motion="true"] .aura-lightbox-img {
+  animation: none;
+  transition: none;
+}
