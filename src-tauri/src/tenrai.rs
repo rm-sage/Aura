@@ -153,6 +153,86 @@ pub struct RelationEntryRaw {
     pub kind: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
+    /// The printed format of a `manga`-kind entry: "Manga", "Light Novel",
+    /// "Novel", "Manhwa", "One-shot". MAL files every printed source under
+    /// kind `manga`, so this is what tells a light novel from its manga.
+    #[serde(default)]
+    pub media_type: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// /manga/{id}: the few facts manga_chapters.rs needs about a source work
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct MangaRaw {
+    #[serde(default, rename(deserialize = "type"))]
+    kind: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    chapters: Option<u32>,
+    #[serde(default)]
+    volumes: Option<u32>,
+    #[serde(default)]
+    published: Option<MangaPublished>,
+    #[serde(default)]
+    authors: Vec<NamedRef>,
+}
+
+#[derive(Deserialize)]
+struct MangaPublished {
+    #[serde(default)]
+    prop: Option<MangaPublishedProp>,
+}
+
+#[derive(Deserialize)]
+struct MangaPublishedProp {
+    #[serde(default)]
+    from: Option<MangaDate>,
+}
+
+#[derive(Deserialize)]
+struct MangaDate {
+    #[serde(default)]
+    year: Option<u32>,
+}
+
+/// A MAL manga / light novel entry, reduced to what identifies it on
+/// MangaUpdates (authors "Kaku, Yuuji", first year) and how long it is.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MangaBrief {
+    /// "Manga", "Light Novel", "Novel", ...
+    pub kind: Option<String>,
+    /// "Finished", "Publishing", ...
+    pub status: Option<String>,
+    pub chapters: Option<u32>,
+    pub volumes: Option<u32>,
+    pub year: Option<u32>,
+    pub authors: Vec<String>,
+}
+
+impl MangaBrief {
+    pub fn finished(&self) -> bool {
+        self.status.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("finished"))
+    }
+}
+
+/// `/manga/{id}`, uncached here: the one caller (`manga_chapters::series`)
+/// caches its whole answer on disk for a week. `None` on any failure or 404.
+pub async fn manga_brief(mal_id: u32) -> Option<MangaBrief> {
+    if mal_id == 0 {
+        return None;
+    }
+    let raw = fetch_json::<MangaRaw>(&format!("{TENRAI_API}/manga/{mal_id}")).await.ok().flatten()?;
+    Some(MangaBrief {
+        kind: raw.kind,
+        status: raw.status,
+        chapters: raw.chapters.filter(|c| *c > 0),
+        volumes: raw.volumes.filter(|v| *v > 0),
+        year: raw.published.and_then(|p| p.prop).and_then(|p| p.from).and_then(|f| f.year),
+        authors: raw.authors.into_iter().filter_map(|a| a.name).filter(|n| !n.trim().is_empty()).collect(),
+    })
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]

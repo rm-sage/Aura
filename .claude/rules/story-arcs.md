@@ -6,6 +6,7 @@ paths:
   - "src-tauri/src/manga_chapters.rs"
   - "src/storyArcs.ts"
   - "src/mangaChapters.ts"
+  - "src/sourceLines.ts"
 ---
 
 # Story arcs

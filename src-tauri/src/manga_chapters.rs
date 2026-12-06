@@ -1,16 +1,39 @@
 // Aura - © 2026 rm-sage. AGPL-3.0-or-later. See LICENSE for full notice.
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Which manga chapters an anime adapts.
+//! Which manga chapters (or light-novel volumes) an anime adapts.
 //!
-//! Three answers, from two sources, each at the grain its source actually has:
+//! Four answers, from two sources, each at the grain its source actually has:
 //!
-//! 1. SERIES: how far the anime has got, and where to pick the manga up.
-//!    MangaUpdates' public API (no key) records it per manga as two strings,
-//!    `anime.start` / `anime.end`, e.g. "Vol 113, Chap 1150 (As of EP 1180)".
-//!    The strings are parsed strictly (`parse_mu_anime`): anything the parser
-//!    does not fully understand yields nothing, never the raw text and never a
-//!    guess.
+//! 1. SERIES: how far the anime has got, and where to pick the source up.
+//!    MangaUpdates' public API (no key) records it per series as two strings,
+//!    `anime.start` / `anime.end`, e.g. "Vol 113, Chap 1150 (As of EP 1180)",
+//!    one " / "-separated segment per season or part ("(S2P1)"). The strings
+//!    are parsed strictly (`parse_mu_anime`): anything the parser does not
+//!    fully understand yields nothing, never the raw text and never a guess.
+//!    Accepted beyond a plain segment: a trailing skip list ("Skips Chap
+//!    62.5, 78", "Partly skips ...") and an abridgement note ("Anime
+//!    abridged", "S2&3 abridged", a flag); any other trailing note voids the
+//!    answer. A part that has started and not ended (Slime's airing season 4)
+//!    keeps the last COMPLETED reach (`last_reach`) and the open start
+//!    (`open_from`); the legacy `reach` stays None then.
+//!    WHICH series: MAL (Tenrai) names the source. A manga-sourced anime gets
+//!    the manga; a novel-sourced one (light / web novel) the NOVEL record and
+//!    never a manga adaptation's chapters (Apothecary has two manga with
+//!    different numbering); a manga-sourced anime also gets the novel when it
+//!    matches cleanly (an author shared with the manga: Slime). Titles must
+//!    match exactly once a trailing "(...)" disambiguator is dropped, and
+//!    several matches are settled only by MAL's credited author ("Kaku,
+//!    Yuuji" = "KAKU Yuuji") or, failing that, the first year; never "the
+//!    earliest" (Jigokuraku: the 2005 MORISU Hiroshi manga is not Hell's
+//!    Paradise). A finished manga's latest chapter is MAL's count, because
+//!    MangaUpdates' can be wildly low.
+//! 1b. SEASON: the same span per season, for the season picked in the
+//!    episode list. MangaUpdates' "S2P1" follows the anime's OFFICIAL cours
+//!    and Aura's seasons are the addon's, so the join (`join_aura_seasons`)
+//!    goes through the Fribb map's MAL cours and trusts a season only when
+//!    all three numberings agree; one mismatch stops it for every later
+//!    season. See that function for the rules.
 //! 2. ARC: a chapter range per story arc, read from the RENDERED infobox of
 //!    the arc's Fandom page ("Manga Chapters: 1058-1125, 68 chapters"). The
 //!    wikitext often says `chapter = auto`, so only the rendered HTML has the
@@ -35,7 +58,9 @@
 //! Everything is lazy (the frontend asks only for an anime series' detail
 //! page, and for episodes only while the episode list is shown), batched (50
 //! episode pages per request), and cached on disk, bounded
-//! (`manga-chapters-v1.json`).
+//! (`manga-chapters-v1.json`; the series answer, manga and novel together,
+//! is keyed `mus2:` since its shape changed in 2026-12, and the per-season
+//! join is computed per request, never stored).
 //!
 //! Devlog label: `[manga]`.
 
@@ -62,6 +87,11 @@ const WIKI_TTL: Duration = Duration::from_secs(30 * 24 * 3600);
 /// Every miss, and anything that may still be being written (a recent episode
 /// page): a day. A miss is ambiguous between "not there" and "not there yet".
 const MISS_TTL: Duration = Duration::from_secs(24 * 3600);
+/// A series answer given WITHOUT MAL's verdict on the source although the
+/// caller named a MAL id (Tenrai unreachable or erroring): the title-only
+/// fallback may name a manga for a novel-sourced anime, so it is held only
+/// briefly and asked again once MAL can answer.
+const NO_MAL_TTL: Duration = Duration::from_secs(3600);
 /// An episode page for something that aired within this window is cached like
 /// a miss: new pages are often created before their chapter field is filled.
 const FRESH_EPISODE_DAYS: i64 = 60;
@@ -206,27 +236,131 @@ fn cache_put<T: Serialize>(key: String, value: &T, ttl: Duration) {
 // Public shapes (Rust -> React). No serde renames: see CLAUDE.md's quirk.
 // ---------------------------------------------------------------------------
 
+/// Which kind of source a [`MangaSeries`] describes. A manga counts in
+/// chapters; a (light) novel in volumes, optionally "chapter M of volume N".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceKind {
+    #[default]
+    Manga,
+    Novel,
+}
+
+/// One position in the source, as MangaUpdates wrote it. For a manga `chap`
+/// is the chapter (always present) and `vol` the volume it is in, when
+/// given. For a novel `vol` is the volume (always present, may be 7.5) and
+/// `chap` a chapter WITHIN that volume ("Vol 15, Chap 5": partway in).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SourcePoint {
+    pub vol: Option<f64>,
+    pub chap: Option<u32>,
+    /// The anime stops partway into this point ("Chap 181 Page 14", or a
+    /// novel end given as "Vol 15, Chap 5").
+    pub partial: bool,
+}
+
+/// One MangaUpdates part of a season ("S2P1"). `part` is None for an
+/// untagged season ("S3"). MangaUpdates lists a season's first start and
+/// last end, so a middle part often has only one of the two.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SourcePart {
+    pub part: Option<u32>,
+    pub start: Option<SourcePoint>,
+    pub end: Option<SourcePoint>,
+    pub abridged: bool,
+    /// A trailing note, verbatim and capped: "Skips Chap 62.5, 68-68.5, 78".
+    pub note: Option<String>,
+}
+
+/// One season in MANGAUPDATES' numbering (the anime's official seasons),
+/// all its parts folded together.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SourceSeason {
+    pub season: u32,
+    pub parts: Vec<SourcePart>,
+    pub start: Option<SourcePoint>,
+    pub end: Option<SourcePoint>,
+    /// Started and not ended: the latest part has a start and no end.
+    pub open: bool,
+    pub abridged: bool,
+    pub notes: Vec<String>,
+}
+
+/// A season in AURA's numbering (the user's metadata addon), with the
+/// source span it adapts. Present only for seasons the safe join
+/// ([`join_aura_seasons`]) could tie to a MangaUpdates season.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AuraSeasonSource {
+    /// Aura's season number (the episode list's season).
+    pub season: u32,
+    /// The MangaUpdates season it was joined to (equal by construction today).
+    pub source_season: u32,
+    pub start: Option<SourcePoint>,
+    pub end: Option<SourcePoint>,
+    /// The season is still being adapted: no end recorded yet, or
+    /// MangaUpdates records fewer parts than the season has
+    /// (`parts_recorded < parts_total`), so `end` is only how far it has
+    /// RECORDED, not where the season ends.
+    pub open: bool,
+    pub parts_recorded: u32,
+    pub parts_total: u32,
+    pub abridged: bool,
+    pub notes: Vec<String>,
+}
+
 /// A MangaUpdates series, reduced to what the detail page can say truthfully.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MangaSeries {
     pub series_id: u64,
     pub title: String,
     pub url: Option<String>,
-    /// The first chapter the anime adapts, when that is known.
+    /// MANGA ONLY. The first chapter the anime adapts, when that is known.
     pub adapts_from: Option<u32>,
-    /// The furthest chapter the anime has adapted. `None` when MangaUpdates
-    /// records a segment that has started but not ended (Bleach: TYBW part 4
-    /// starts at 661 with no end yet), because the last recorded end would
-    /// then understate the anime.
+    /// MANGA ONLY. The furthest chapter the anime has adapted. `None` when
+    /// MangaUpdates records a segment that has started but not ended (Bleach:
+    /// TYBW part 4 starts at 661 with no end yet; Slime: season 4 from 119),
+    /// because the last recorded end would then understate the anime. The
+    /// last recorded end is still in `last_reach`, and the open start in
+    /// `open_from`.
     pub reach: Option<u32>,
-    /// The anime stops partway into `reach` ("Chap 181 Page 14"), so the manga
-    /// picks up in that same chapter rather than the next one.
+    /// MANGA ONLY. The anime stops partway into `reach` ("Chap 181 Page 14").
     pub reach_partial: bool,
-    /// MangaUpdates' latest chapter, only when it is past `reach`.
-    /// (Its figure can be wrong: Bleach's reads 250 for a 686-chapter manga,
-    /// and that is below the anime's reach, so it is dropped here.)
+    /// Manga: the latest chapter (MAL's count for a finished manga, else
+    /// MangaUpdates'). Novel: MAL's volume count for a finished series.
+    /// Only when it is past `last_reach`. (MangaUpdates' figure can be wrong:
+    /// Bleach's reads 250 for a 686-chapter manga, Jigokuraku's 3.)
     pub latest: Option<u32>,
     pub completed: bool,
+    #[serde(default)]
+    pub kind: SourceKind,
+    /// The first position adapted.
+    #[serde(default)]
+    pub first: Option<SourcePoint>,
+    /// The furthest END MangaUpdates records, even when a later segment is
+    /// open (then it is the last COMPLETED reach).
+    #[serde(default)]
+    pub last_reach: Option<SourcePoint>,
+    /// The start of a segment that has begun and not ended (an airing
+    /// season), when it lies past `last_reach`.
+    #[serde(default)]
+    pub open_from: Option<SourcePoint>,
+    /// That open segment's MangaUpdates season, when tagged ("S4P1" -> 4).
+    #[serde(default)]
+    pub open_season: Option<u32>,
+    /// Some part of the anime abridges the source (a MangaUpdates note).
+    #[serde(default)]
+    pub abridged: bool,
+    /// MAL's `source` for the anime ("Light novel", "Web novel"), on a novel.
+    #[serde(default)]
+    pub source_label: Option<String>,
+    /// MangaUpdates' seasons, in ITS numbering. Empty unless every segment is
+    /// season-tagged and the tags are consistent.
+    #[serde(default)]
+    pub seasons: Vec<SourceSeason>,
+    /// Aura's seasons joined to `seasons` (see [`join_aura_seasons`]).
+    /// Computed per request from the episode list, never cached.
+    #[serde(default)]
+    pub aura_seasons: Vec<AuraSeasonSource>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -246,10 +380,21 @@ pub struct EpisodeRef {
     pub season: Option<i64>,
 }
 
+/// One of Aura's seasons as the episode list has it.
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct SeasonCount {
+    pub season: i64,
+    pub episodes: u32,
+    /// The season's first episode aired within the last ~200 days (or has
+    /// not aired yet). Only read for the newest season.
+    #[serde(default)]
+    pub recent: bool,
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum MangaAction {
-    /// The detail page's "continue in the manga" line.
+    /// The detail page's "continue in the manga / novel" lines.
     Series {
         /// The anime's own titles (name first), used only when MAL gives no
         /// adaptation title.
@@ -261,6 +406,12 @@ pub enum MangaAction {
         /// `source` and "Adaptation" relation make the match far safer.
         #[serde(default)]
         mal_id: Option<u32>,
+        /// The series' IMDb id ("tt..."), for the per-season join.
+        #[serde(default)]
+        imdb_id: Option<String>,
+        /// Aura's seasons and their episode counts, for the per-season join.
+        #[serde(default)]
+        seasons: Vec<SeasonCount>,
     },
     /// Chapter ranges for a set of TMDB arc names.
     Arcs {
@@ -283,7 +434,11 @@ pub enum MangaAction {
 #[derive(Serialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum MangaReply {
-    Series { series: Option<MangaSeries> },
+    /// `series` is the MANGA (None for an anime adapted from a novel: a
+    /// manga adaptation's chapters are not what the anime adapts); `novel`
+    /// the novel, for a novel-sourced anime, or alongside the manga when a
+    /// manga-sourced anime also has a cleanly matched novel (Slime).
+    Series { series: Option<MangaSeries>, novel: Option<MangaSeries> },
     /// Keyed by the arc name exactly as it was sent.
     Arcs { ranges: HashMap<String, ChapterRange> },
     /// `supported` is false when the show's wiki has no per-episode field.
@@ -296,8 +451,14 @@ pub enum MangaReply {
 pub async fn manga_chapters<R: Runtime>(app: AppHandle<R>, action: MangaAction) -> Result<MangaReply, String> {
     ensure_cache_loaded(&app).await;
     let out = match action {
-        MangaAction::Series { titles, year, mal_id } => {
-            series(&titles, year, mal_id).await.map(|series| MangaReply::Series { series })
+        MangaAction::Series { titles, year, mal_id, imdb_id, seasons } => {
+            match series(&titles, year, mal_id).await {
+                Ok(mut pair) => {
+                    attach_aura_seasons(&mut pair, imdb_id.as_deref(), &seasons).await;
+                    Ok(MangaReply::Series { series: pair.manga, novel: pair.novel })
+                }
+                Err(e) => Err(e),
+            }
         }
         MangaAction::Arcs { tmdb_id, imdb_id, arc_names } => {
             arcs(&app, tmdb_id, imdb_id.as_deref(), &arc_names).await.map(|ranges| MangaReply::Arcs { ranges })
@@ -351,6 +512,16 @@ struct MuSeries {
     latest_chapter: Option<u32>,
     #[serde(default)]
     completed: Option<bool>,
+    #[serde(default)]
+    authors: Vec<MuAuthor>,
+}
+
+#[derive(Deserialize)]
+struct MuAuthor {
+    #[serde(default)]
+    name: String,
+    #[serde(rename(deserialize = "type"), default)]
+    kind: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -361,55 +532,265 @@ struct MuAnime {
     end: Option<String>,
 }
 
-/// One "Vol 113, Chap 1150" in `anime.start` / `anime.end`.
+/// What a segment's parenthesised tag says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SegTag {
+    /// "(S2P1)", "(S3)", "(S1P2 + OVA)".
+    Season { season: u32, part: Option<u32> },
+    /// "(Movie)", "(OVA)": not a season of the series.
+    NonSeason,
+    /// No tag, or one that is not a season ("(As of EP 1180)", "(TYBW P1)").
+    Other,
+}
+
+/// One "Vol 113, Chap 1150 (S3) Skips ..." in `anime.start` / `anime.end`.
+#[derive(Clone, Debug, PartialEq)]
 struct MuSegment {
-    lo: u32,
-    hi: u32,
+    vol: Option<f64>,
+    /// The chapter, or a range "Chap 1150-1151" (`lo..=hi`).
+    lo: Option<u32>,
+    hi: Option<u32>,
     /// "Chap 181 Page 14": only part of the chapter.
     partial: bool,
+    tag: SegTag,
+    abridged: bool,
+    /// Seasons an abridgement note names ("S2&3 abridged" -> [2, 3]); empty
+    /// means the segment's own season.
+    abridged_seasons: Vec<u32>,
+    note: Option<String>,
 }
 
 /// What `anime.start` + `anime.end` say, together.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Adaptation {
-    adapts_from: Option<u32>,
-    reach: Option<u32>,
-    reach_partial: bool,
+    first: Option<SourcePoint>,
+    last_reach: Option<SourcePoint>,
+    open_from: Option<SourcePoint>,
+    open_season: Option<u32>,
+    abridged: bool,
+    seasons: Vec<SourceSeason>,
 }
 
-/// Remove every parenthesised note, "(As of EP 1180)", "(Chap 1 adapted in EP
-/// 4)", "(TYBW P1)". Their numbers are not the segment's chapter. `None` on
-/// unbalanced parentheses, which is text the parser does not understand.
-fn strip_parens(s: &str) -> Option<String> {
-    let mut out = String::with_capacity(s.len());
+impl Adaptation {
+    /// The manga-only legacy fields: (adapts_from, reach, reach_partial).
+    fn chapter_fields(&self) -> (Option<u32>, Option<u32>, bool) {
+        let from = self.first.and_then(|p| p.chap);
+        match (self.open_from, self.last_reach) {
+            (Some(_), _) | (None, None) => (from, None, false),
+            (None, Some(r)) => (from, r.chap, r.partial),
+        }
+    }
+}
+
+const NOTE_CAP: usize = 120;
+
+/// Split a segment into the text before its first parenthesised group, the
+/// contents of every top-level group, and the text after the first group.
+/// `None` on unbalanced parentheses.
+fn split_segment(s: &str) -> Option<(String, Vec<String>, String)> {
+    let mut head = String::new();
+    let mut tail = String::new();
+    let mut groups: Vec<String> = Vec::new();
+    let mut cur = String::new();
     let mut depth = 0i32;
+    let mut seen_group = false;
     for c in s.chars() {
         match c {
-            '(' | '[' => depth += 1,
+            '(' | '[' => {
+                if depth > 0 {
+                    cur.push(c);
+                }
+                depth += 1;
+            }
             ')' | ']' => {
                 depth -= 1;
                 if depth < 0 {
                     return None;
                 }
+                if depth == 0 {
+                    groups.push(std::mem::take(&mut cur));
+                    seen_group = true;
+                } else {
+                    cur.push(c);
+                }
             }
-            _ if depth == 0 => out.push(c),
-            _ => {}
+            _ if depth > 0 => cur.push(c),
+            _ if seen_group => tail.push(c),
+            _ => head.push(c),
         }
     }
-    (depth == 0).then_some(out)
+    (depth == 0).then_some((head, groups, tail))
+}
+
+/// "S2P1", "s3", "S1P2 + OVA", "Season 2 Part 1" -> (2, Some(1)).
+fn parse_season_tag(g: &str) -> Option<(u32, Option<u32>)> {
+    let mut t: String = g.to_ascii_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
+    if let Some((main, extra)) = t.split_once('+') {
+        if !matches!(extra, "ova" | "ovas" | "oad" | "special" | "specials" | "movie" | "movies") {
+            return None;
+        }
+        t = main.to_string();
+    }
+    let rest = t.strip_prefix("season").or_else(|| t.strip_prefix('s'))?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() || digits.len() > 3 {
+        return None;
+    }
+    let season: u32 = digits.parse().ok().filter(|n| *n > 0)?;
+    let rest = &rest[digits.len()..];
+    if rest.is_empty() {
+        return Some((season, None));
+    }
+    let rest = rest.strip_prefix("part").or_else(|| rest.strip_prefix('p'))?;
+    if rest.is_empty() || rest.len() > 2 || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let part: u32 = rest.parse().ok().filter(|n| *n > 0)?;
+    Some((season, Some(part)))
+}
+
+fn is_non_season_tag(g: &str) -> bool {
+    let t = g.trim().to_ascii_lowercase();
+    t.contains("movie") || t.contains("film") || matches!(t.as_str(), "ova" | "ovas" | "oad" | "special" | "specials")
+}
+
+/// Seasons named in an abridgement note: "S2&3 abridged" -> [2, 3],
+/// "S2-4" -> [2, 3, 4]. Empty when the note names none.
+fn note_seasons(note: &str) -> Vec<u32> {
+    let t: Vec<char> = note.to_ascii_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    let num = |t: &[char], i: &mut usize| -> Option<u32> {
+        let s0 = *i;
+        while *i < t.len() && t[*i].is_ascii_digit() {
+            *i += 1;
+        }
+        if *i == s0 || *i - s0 > 2 { None } else { t[s0..*i].iter().collect::<String>().parse().ok() }
+    };
+    while i < t.len() {
+        let boundary = i == 0 || !t[i - 1].is_ascii_alphanumeric();
+        if t[i] == 's' && boundary && t.get(i + 1).is_some_and(|c| c.is_ascii_digit()) {
+            i += 1;
+            let Some(first) = num(&t, &mut i) else { continue };
+            out.push(first);
+            let mut last = first;
+            while i < t.len() && matches!(t[i], '&' | ',' | '/' | '-') {
+                let range = t[i] == '-';
+                i += 1;
+                if t.get(i) == Some(&'s') {
+                    i += 1;
+                }
+                let Some(n) = num(&t, &mut i) else { break };
+                if range && n > last && n - last <= 10 {
+                    out.extend(last + 1..=n);
+                } else {
+                    out.push(n);
+                }
+                last = n;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// A MangaUpdates chapter number. Unlike [`parse_chapter_number`], 0 is a
+/// chapter here (Solo Leveling's prologue is "Chap 0").
+fn parse_mu_chapter(s: &str) -> Option<u32> {
+    let s = s.trim();
+    if s.is_empty() || s.len() > 6 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// "7" or "7.5" (one decimal digit at most). A range or anything else is None.
+fn parse_volume(s: &str) -> Option<f64> {
+    let s = s.trim();
+    let (int, frac) = match s.split_once('.') {
+        Some((a, b)) => (a, Some(b)),
+        None => (s, None),
+    };
+    if int.is_empty() || int.len() > 4 || !int.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut v: f64 = int.parse().ok()?;
+    if let Some(f) = frac {
+        if f.len() != 1 || !f.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        v += f64::from(f.as_bytes()[0] - b'0') / 10.0;
+    }
+    (v > 0.0).then_some(v)
 }
 
 /// Parse one segment strictly. Accepts "Vol 1, Chap 1", "Chap 1150",
-/// "Chapter 1150-1151", "Ch. 12", "Vol 21, Chap 181 Page 14". Anything else,
-/// including a decimal chapter or a second chapter mention, is `None`.
+/// "Chapter 1150-1151", "Ch. 12", "Vol 21, Chap 181 Page 14", "Vol 7.5",
+/// each with optional parenthesised tags, and a trailing note only when it
+/// is a skip list ("Skips Chap 62.5", "Partly skips Chap 79, Skips 80-81",
+/// "Skips most of Chap 2-3") or an abridgement ("Anime abridged", "S2&3
+/// abridged"). Any other trailing note ("Based on material from ...") and
+/// any decimal chapter or second chapter or volume mention is `None`.
+/// Whether a chapter (manga) or a volume (novel) is required is the
+/// caller's business.
 fn parse_mu_segment(raw: &str) -> Option<MuSegment> {
-    let text = strip_parens(raw)?.to_ascii_lowercase().replace(',', " ");
+    let (head, groups, tail) = split_segment(raw.trim())?;
+
+    let tail = tail.trim();
+    let (mut abridged, mut abridged_seasons, mut note) = (false, Vec::new(), None);
+    if !tail.is_empty() {
+        let low = tail.to_ascii_lowercase();
+        if low.starts_with("skips") || low.starts_with("partly skips") {
+            note = Some(tail.chars().take(NOTE_CAP).collect::<String>());
+        } else if low.contains("abridged") {
+            abridged = true;
+            abridged_seasons = note_seasons(&low);
+            note = Some(tail.chars().take(NOTE_CAP).collect::<String>());
+        } else {
+            return None;
+        }
+    }
+
+    let mut tag = SegTag::Other;
+    let mut season_tags = 0;
+    let mut non_season = false;
+    for g in &groups {
+        if let Some((season, part)) = parse_season_tag(g) {
+            season_tags += 1;
+            tag = SegTag::Season { season, part };
+        } else if is_non_season_tag(g) {
+            non_season = true;
+        }
+    }
+    if season_tags > 1 {
+        tag = SegTag::Other;
+    } else if season_tags == 0 && non_season {
+        tag = SegTag::NonSeason;
+    }
+
+    let text = head.to_ascii_lowercase().replace(',', " ");
     let words: Vec<&str> = text.split_whitespace().collect();
-    let mut found: Option<MuSegment> = None;
+    let mut chap: Option<(u32, u32)> = None;
+    let mut vol: Option<f64> = None;
+    let mut partial = false;
     let mut i = 0;
     while i < words.len() {
         let w = words[i];
+        if matches!(w, "vol" | "vol." | "volume" | "v.") || w.strip_prefix("vol.").is_some_and(|r| !r.is_empty()) {
+            let (tok, next) = match w.strip_prefix("vol.").filter(|r| !r.is_empty()) {
+                Some(r) => (r, i + 1),
+                None => (*words.get(i + 1)?, i + 2),
+            };
+            if vol.is_some() {
+                return None;
+            }
+            vol = Some(parse_volume(tok)?);
+            i = next;
+            continue;
+        }
         let is_chap = matches!(w, "chap" | "chap." | "chapter" | "ch" | "ch." | "c.");
         // "ch.1150", "c.1150" written without a space.
         let glued = ["chap.", "ch.", "c."]
@@ -423,31 +804,56 @@ fn parse_mu_segment(raw: &str) -> Option<MuSegment> {
             i += 1;
             continue;
         };
-        if found.is_some() {
+        if chap.is_some() {
             return None; // two chapter mentions in one segment
         }
-        let (lo, hi) = parse_number_or_range(num_token)?;
+        let (lo, hi) = parse_mu_range(num_token)?;
         let mut j = next;
         // "1150 - 1151" spelled with spaces.
         if matches!(words.get(j), Some(&"-") | Some(&"~")) {
-            let (hi2, _) = parse_number_or_range(words.get(j + 1)?)?;
+            let (hi2, _) = parse_mu_range(words.get(j + 1)?)?;
             if hi2 < lo {
                 return None;
             }
-            found = Some(MuSegment { lo, hi: hi2, partial: false });
+            chap = Some((lo, hi2));
             j += 2;
         } else {
-            found = Some(MuSegment { lo, hi, partial: false });
+            chap = Some((lo, hi));
         }
         if matches!(words.get(j), Some(&"page") | Some(&"pages") | Some(&"pg") | Some(&"p.") | Some(&"p")) {
-            if let Some(seg) = found.as_mut() {
-                seg.partial = true;
-            }
+            partial = true;
             j += 2;
         }
         i = j;
     }
-    found
+    if chap.is_none() && vol.is_none() {
+        return None;
+    }
+    Some(MuSegment {
+        vol,
+        lo: chap.map(|c| c.0),
+        hi: chap.map(|c| c.1),
+        partial,
+        tag,
+        abridged,
+        abridged_seasons,
+        note,
+    })
+}
+
+/// "1150" or "1150-1151" (0 allowed). A decimal, a sign, or anything else is `None`.
+fn parse_mu_range(tok: &str) -> Option<(u32, u32)> {
+    let tok = tok.trim();
+    let (a, b) = match tok.split_once(['-', '~']) {
+        Some((a, b)) => (a, Some(b)),
+        None => (tok, None),
+    };
+    let lo = parse_mu_chapter(a)?;
+    let hi = match b {
+        Some(b) => parse_mu_chapter(b)?,
+        None => lo,
+    };
+    (lo <= hi).then_some((lo, hi))
 }
 
 /// "1150" or "1150-1151". A decimal, a sign, or anything else is `None`.
@@ -473,33 +879,350 @@ fn parse_chapter_number(s: &str) -> Option<u32> {
     s.parse().ok().filter(|n: &u32| *n > 0)
 }
 
+impl MuSegment {
+    fn start_point(&self, kind: SourceKind) -> SourcePoint {
+        match kind {
+            SourceKind::Manga => SourcePoint { vol: self.vol, chap: self.lo, partial: false },
+            SourceKind::Novel => SourcePoint { vol: self.vol, chap: self.lo, partial: false },
+        }
+    }
+    fn end_point(&self, kind: SourceKind) -> SourcePoint {
+        match kind {
+            SourceKind::Manga => SourcePoint { vol: self.vol, chap: self.hi, partial: self.partial },
+            SourceKind::Novel => SourcePoint { vol: self.vol, chap: self.hi, partial: self.hi.is_some() },
+        }
+    }
+    /// Ordering key of this segment as a START.
+    fn start_key(&self, kind: SourceKind) -> f64 {
+        match kind {
+            SourceKind::Manga => f64::from(self.lo.unwrap_or(0)),
+            SourceKind::Novel => self.vol.unwrap_or(0.0) + f64::from(self.lo.unwrap_or(0)) / 1000.0,
+        }
+    }
+    /// Ordering key of this segment as an END. A partial manga chapter sits
+    /// just below the whole one; a novel volume with no chapter is the
+    /// whole volume.
+    fn end_key(&self, kind: SourceKind) -> f64 {
+        match kind {
+            SourceKind::Manga => f64::from(self.hi.unwrap_or(0)) - if self.partial { 0.5 } else { 0.0 },
+            SourceKind::Novel => {
+                self.vol.unwrap_or(0.0) + self.hi.map(|c| f64::from(c) / 1000.0).unwrap_or(0.999)
+            }
+        }
+    }
+    fn valid_for(&self, kind: SourceKind) -> bool {
+        match kind {
+            SourceKind::Manga => self.lo.is_some(),
+            SourceKind::Novel => self.vol.is_some(),
+        }
+    }
+    fn season_key(&self) -> Option<(u32, u32)> {
+        match self.tag {
+            SegTag::Season { season, part } => Some((season, part.unwrap_or(0))),
+            _ => None,
+        }
+    }
+}
+
 /// Parse `anime.start` and `anime.end` together. Segments are separated by
 /// " / " (Bleach and Jujutsu Kaisen list one per season or part). Any
-/// segment that does not parse makes the whole answer `None`.
-fn parse_mu_anime(start: &str, end: &str) -> Option<Adaptation> {
+/// segment that does not parse (or lacks the chapter a manga needs, or the
+/// volume a novel needs) makes the whole answer `None`.
+fn parse_mu_anime(start: &str, end: &str, kind: SourceKind) -> Option<Adaptation> {
     let parse_list = |s: &str| -> Option<Vec<MuSegment>> {
         let s = s.trim();
         if s.is_empty() {
             return Some(Vec::new());
         }
-        s.split(" / ").map(parse_mu_segment).collect()
+        s.split(" / ")
+            .map(|seg| parse_mu_segment(seg).filter(|m| m.valid_for(kind)))
+            .collect()
     };
     let starts = parse_list(start)?;
     let ends = parse_list(end)?;
     if starts.is_empty() && ends.is_empty() {
         return None;
     }
-    let adapts_from = starts.iter().map(|s| s.lo).min();
-    let last_end = ends.iter().max_by_key(|e| (e.hi, !e.partial));
-    let last_start = starts.iter().map(|s| s.lo).max();
-    let (reach, reach_partial) = match last_end {
-        // A segment that began after the last recorded end has no end yet.
-        Some(e) if last_start.is_some_and(|s| s > e.hi) => (None, false),
-        Some(e) => (Some(e.hi), e.partial),
-        None => (None, false),
+    let first_seg = starts
+        .iter()
+        .min_by(|a, b| a.start_key(kind).total_cmp(&b.start_key(kind)));
+    let last_end = ends.iter().max_by(|a, b| a.end_key(kind).total_cmp(&b.end_key(kind)));
+    let last_start = starts.iter().max_by(|a, b| a.start_key(kind).total_cmp(&b.start_key(kind)));
+
+    // Open: the latest tagged part has a start and no end, or (untagged) a
+    // start lies past the last end. Either way the open start must lie past
+    // the last end, or the reach still stands.
+    let all_tagged = starts.iter().chain(ends.iter()).all(|s| s.tag != SegTag::Other)
+        && starts.iter().chain(ends.iter()).any(|s| s.season_key().is_some());
+    let open_seg: Option<&MuSegment> = if all_tagged {
+        let latest = starts.iter().chain(ends.iter()).filter_map(MuSegment::season_key).max();
+        latest.and_then(|k| {
+            let in_ends = ends.iter().any(|e| e.season_key() == Some(k));
+            if in_ends { None } else { starts.iter().find(|s| s.season_key() == Some(k)) }
+        })
+    } else {
+        last_start
     };
-    Some(Adaptation { adapts_from, reach, reach_partial })
+    let open_seg = open_seg.filter(|s| match last_end {
+        Some(e) => s.start_key(kind) > e.end_key(kind),
+        None => true,
+    });
+
+    let abridged = starts.iter().chain(ends.iter()).any(|s| s.abridged);
+    Some(Adaptation {
+        first: first_seg.map(|s| s.start_point(kind)),
+        last_reach: last_end.map(|e| e.end_point(kind)),
+        open_from: open_seg.map(|s| s.start_point(kind)),
+        open_season: open_seg.and_then(|s| s.season_key()).map(|k| k.0),
+        abridged,
+        seasons: build_seasons(&starts, &ends, kind),
+    })
 }
+
+/// Fold season-tagged segments into seasons, in MangaUpdates' numbering.
+/// Empty unless every segment is tagged with a season (movie / OVA segments
+/// are left out), the seasons run 1..K with no gap, each season's parts are
+/// all untagged (one) or P1..Pn with no gap, and no part is listed twice on
+/// one side.
+fn build_seasons(starts: &[MuSegment], ends: &[MuSegment], kind: SourceKind) -> Vec<SourceSeason> {
+    use std::collections::BTreeMap;
+    let mut parts: BTreeMap<(u32, u32), SourcePart> = BTreeMap::new();
+    let mut abridged_seasons: HashSet<u32> = HashSet::new();
+    for (is_start, list) in [(true, starts), (false, ends)] {
+        for seg in list {
+            let (season, part) = match seg.tag {
+                SegTag::Season { season, part } => (season, part),
+                SegTag::NonSeason => continue,
+                SegTag::Other => return Vec::new(),
+            };
+            let entry = parts.entry((season, part.unwrap_or(0))).or_insert(SourcePart {
+                part,
+                start: None,
+                end: None,
+                abridged: false,
+                note: None,
+            });
+            if is_start {
+                if entry.start.is_some() {
+                    return Vec::new();
+                }
+                entry.start = Some(seg.start_point(kind));
+            } else {
+                if entry.end.is_some() {
+                    return Vec::new();
+                }
+                entry.end = Some(seg.end_point(kind));
+            }
+            if seg.abridged {
+                if seg.abridged_seasons.is_empty() {
+                    entry.abridged = true;
+                } else {
+                    abridged_seasons.extend(seg.abridged_seasons.iter().copied());
+                }
+            }
+            if let Some(n) = &seg.note {
+                entry.note = Some(match entry.note.take() {
+                    Some(prev) if prev != *n => format!("{prev}; {n}"),
+                    _ => n.clone(),
+                });
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Vec::new();
+    }
+    let mut by_season: BTreeMap<u32, Vec<SourcePart>> = BTreeMap::new();
+    for ((season, _), p) in parts {
+        by_season.entry(season).or_default().push(p);
+    }
+    let mut out = Vec::new();
+    for (i, (season, parts)) in by_season.into_iter().enumerate() {
+        if season != i as u32 + 1 {
+            return Vec::new();
+        }
+        let untagged = parts.iter().filter(|p| p.part.is_none()).count();
+        if untagged > 0 && parts.len() > 1 {
+            return Vec::new();
+        }
+        if untagged == 0 && parts.iter().enumerate().any(|(j, p)| p.part != Some(j as u32 + 1)) {
+            return Vec::new();
+        }
+        let key_s = |p: &SourcePoint| match kind {
+            SourceKind::Manga => f64::from(p.chap.unwrap_or(0)),
+            SourceKind::Novel => p.vol.unwrap_or(0.0) + f64::from(p.chap.unwrap_or(0)) / 1000.0,
+        };
+        let key_e = |p: &SourcePoint| match kind {
+            SourceKind::Manga => f64::from(p.chap.unwrap_or(0)) - if p.partial { 0.5 } else { 0.0 },
+            SourceKind::Novel => p.vol.unwrap_or(0.0) + p.chap.map(|c| f64::from(c) / 1000.0).unwrap_or(0.999),
+        };
+        let start = parts.iter().filter_map(|p| p.start).min_by(|a, b| key_s(a).total_cmp(&key_s(b)));
+        let end = parts.iter().filter_map(|p| p.end).max_by(|a, b| key_e(a).total_cmp(&key_e(b)));
+        let last = parts.last().expect("non-empty");
+        let open = end.is_none() || (last.start.is_some() && last.end.is_none());
+        let abridged = abridged_seasons.contains(&season) || parts.iter().any(|p| p.abridged);
+        let notes: Vec<String> = parts.iter().filter_map(|p| p.note.clone()).collect();
+        out.push(SourceSeason { season, parts, start, end, open, abridged, notes });
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 1b. Aura's seasons -> MangaUpdates' seasons, the safe join
+// ---------------------------------------------------------------------------
+
+/// One main-run (TV / ONA) Fribb cour: its TVDB season and the episode
+/// offset it starts at inside that season.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CourRow {
+    pub season: u32,
+    pub offset: u32,
+}
+
+/// Tie Aura's seasons to MangaUpdates' seasons, or to nothing.
+///
+/// THE NUMBERING LANDMINE: Aura's seasons are the metadata addon's
+/// (TVDB-style for an IMDb id), MangaUpdates' "S2P1" tags follow the anime's
+/// official cours, and the two need not agree (a split cour filed as its
+/// own season, two seasons merged, absolute numbering). A wrong season line
+/// is worse than none, so a season is joined only when THREE independent
+/// numberings line up:
+///
+/// * MangaUpdates: seasons 1..K, each one part or P1..Pn (already checked by
+///   `build_seasons`; empty `mu` joins nothing).
+/// * Fribb (the anime-id map, keyed by IMDb id): its main-run cours, grouped
+///   by TVDB season, must run 1..F with distinct offsets starting at 0 in
+///   each season. This is the MAL entries of the franchise in broadcast
+///   order, which is what MangaUpdates' cours count.
+/// * Aura: seasons with episodes run 1..M, and |M - F| <= 1 (either side may
+///   list one season the other has not caught up with yet).
+///
+/// Then, in order n = 1..K, season n joins only if Aura and Fribb both have
+/// season n, MangaUpdates' part count for n equals Fribb's cour count for n
+/// (fewer is accepted for MangaUpdates' LATEST season only, which is then
+/// `open`: it has not recorded the later part yet), and when Fribb splits
+/// season n, Aura's season n has more episodes than the last cour's offset
+/// (so Aura's season really holds every cour). The first season that fails
+/// stops the join: a mismatch shifts every later season, so nothing after it
+/// is trusted either. Re:Zero is the known conservative miss: MangaUpdates
+/// splits season 3 into two parts that MAL lists as one entry, so seasons 3
+/// and 4 get no season line (the series line still shows).
+pub(crate) fn join_aura_seasons(
+    mu: &[SourceSeason],
+    cours: &[CourRow],
+    aura: &[(u32, u32)],
+    last_recent: bool,
+) -> Vec<AuraSeasonSource> {
+    use std::collections::BTreeMap;
+    if mu.is_empty() || mu.iter().enumerate().any(|(i, s)| s.season != i as u32 + 1) {
+        return Vec::new();
+    }
+    let mut fribb: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for c in cours.iter().filter(|c| c.season >= 1) {
+        fribb.entry(c.season).or_default().push(c.offset);
+    }
+    for (i, (season, offsets)) in fribb.iter_mut().enumerate() {
+        if *season != i as u32 + 1 {
+            return Vec::new();
+        }
+        offsets.sort_unstable();
+        if offsets[0] != 0 || offsets.windows(2).any(|w| w[0] == w[1]) {
+            return Vec::new();
+        }
+    }
+    let mut aura_eps: BTreeMap<u32, u32> = BTreeMap::new();
+    for &(season, episodes) in aura {
+        if season >= 1 && episodes > 0 {
+            *aura_eps.entry(season).or_default() += episodes;
+        }
+    }
+    if aura_eps.keys().enumerate().any(|(i, s)| *s != i as u32 + 1) {
+        return Vec::new();
+    }
+    let (f, m) = (fribb.len() as i64, aura_eps.len() as i64);
+    if f == 0 || m == 0 || (f - m).abs() > 1 {
+        return Vec::new();
+    }
+    // A one-season difference is trusted only in its two legitimate shapes:
+    // the addon lists a NEW airing season the Fribb map has not caught up
+    // with (so Aura's extra season must be the newest one and recent), or
+    // Fribb lists an announced season no addon or MangaUpdates has yet (so
+    // MangaUpdates cannot record more seasons than Aura has). Anything else
+    // is an addon that splits or merges seasons mid-run: no per-season line.
+    if m == f + 1 && !last_recent {
+        return Vec::new();
+    }
+    if f == m + 1 && mu.len() as i64 > m {
+        return Vec::new();
+    }
+
+    let k = mu.len();
+    let mut out = Vec::new();
+    for (i, s) in mu.iter().enumerate() {
+        let n = s.season;
+        let (Some(offsets), Some(&episodes)) = (fribb.get(&n), aura_eps.get(&n)) else { break };
+        let cours_n = offsets.len() as u32;
+        let parts_n = s.parts.len() as u32;
+        let is_latest = i + 1 == k;
+        if !(parts_n == cours_n || (is_latest && parts_n < cours_n)) {
+            break;
+        }
+        if cours_n > 1 && episodes <= *offsets.last().expect("non-empty") {
+            break;
+        }
+        out.push(AuraSeasonSource {
+            season: n,
+            source_season: n,
+            start: s.start,
+            end: s.end,
+            open: s.open || parts_n < cours_n,
+            parts_recorded: parts_n,
+            parts_total: cours_n,
+            abridged: s.abridged,
+            notes: s.notes.clone(),
+        });
+    }
+    out
+}
+
+/// Fill `aura_seasons` on both answers for this request's episode list.
+async fn attach_aura_seasons(pair: &mut SeriesPair, imdb_id: Option<&str>, seasons: &[SeasonCount]) {
+    let wants = |s: &Option<MangaSeries>| s.as_ref().is_some_and(|s| !s.seasons.is_empty());
+    let Some(imdb) = imdb_id.filter(|i| i.starts_with("tt")) else { return };
+    if seasons.is_empty() || !(wants(&pair.manga) || wants(&pair.novel)) {
+        return;
+    }
+    if !crate::anime_id_map::wait_until_loaded(Duration::from_secs(4)).await {
+        return;
+    }
+    let cours: Vec<CourRow> = crate::anime_id_map::rows_for_imdb(imdb)
+        .iter()
+        .filter(|r| r.is_main)
+        .filter_map(|r| r.season().map(|season| CourRow { season, offset: r.season_offset() }))
+        .collect();
+    let aura: Vec<(u32, u32)> = seasons
+        .iter()
+        .filter(|s| s.season >= 1 && s.season <= 500)
+        .map(|s| (s.season as u32, s.episodes))
+        .collect();
+    let last_recent = seasons
+        .iter()
+        .filter(|s| s.season >= 1 && s.season <= 500)
+        .max_by_key(|s| s.season)
+        .is_some_and(|s| s.recent);
+    for s in [&mut pair.manga, &mut pair.novel].into_iter().flatten() {
+        s.aura_seasons = join_aura_seasons(&s.seasons, &cours, &aura, last_recent);
+        crate::devlog!(
+            info, "manga",
+            "{} {}: {} source seasons, {} joined to Aura's {} seasons ({} Fribb cours)",
+            if s.kind == SourceKind::Novel { "novel" } else { "manga" },
+            s.series_id, s.seasons.len(), s.aura_seasons.len(), aura.len(), cours.len()
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1c. Finding the series on MangaUpdates
+// ---------------------------------------------------------------------------
 
 /// The manga types an anime can adapt with chapter numbering.
 fn is_comic_type(kind: Option<&str>) -> bool {
@@ -509,41 +1232,132 @@ fn is_comic_type(kind: Option<&str>) -> bool {
     })
 }
 
-/// Pick the series among search hits: a comic type, a title (or the matched
-/// alternate title) EXACTLY equal to one of `queries` after normalization,
-/// not dated after the anime, and the earliest such. Two candidates tied on
-/// the earliest year are ambiguous: no match beats a wrong one.
-fn pick_series(hits: &[MuHit], queries: &[String], anime_year: Option<u32>) -> Option<u64> {
-    let wanted: HashSet<String> = queries.iter().map(|q| normalize_title(q)).filter(|q| !q.is_empty()).collect();
-    let mut cands: Vec<(u32, u64)> = hits
-        .iter()
-        .filter(|h| is_comic_type(h.record.kind.as_deref()))
-        .filter(|h| {
-            wanted.contains(&normalize_title(&h.record.title))
-                || h.hit_title.as_deref().is_some_and(|t| wanted.contains(&normalize_title(t)))
-        })
-        .filter_map(|h| {
-            let year = h.record.year.as_deref().and_then(|y| y.trim().parse::<u32>().ok());
-            if let (Some(y), Some(a)) = (year, anime_year) {
-                if y > a {
-                    return None;
-                }
-            }
-            Some((year.unwrap_or(u32::MAX), h.record.series_id))
-        })
-        .collect();
-    cands.sort();
-    cands.dedup_by_key(|c| c.1);
-    match cands.as_slice() {
-        [] => None,
-        [only] => Some(only.1),
-        [a, b, ..] if a.0 != b.0 => Some(a.1),
-        _ => None,
+fn type_matches(kind: Option<&str>, want: SourceKind) -> bool {
+    match want {
+        SourceKind::Manga => is_comic_type(kind),
+        SourceKind::Novel => kind.is_some_and(|k| k.eq_ignore_ascii_case("novel")),
     }
 }
 
-async fn mu_search(query: &str) -> Result<Vec<MuHit>, String> {
-    let body = serde_json::json!({ "search": query, "perpage": 25 });
+/// A title with a trailing disambiguator removed: "Jigokuraku (KAKU Yuuji)"
+/// and "Kusuriya no Hitorigoto (Novel)" compare as "Jigokuraku" and
+/// "Kusuriya no Hitorigoto". The disambiguator is exactly why two series can
+/// now share a title, which `choose_series` settles.
+fn base_title(t: &str) -> String {
+    let t = t.trim();
+    if t.ends_with(')') {
+        if let Some(open) = t.rfind(" (") {
+            if open > 0 {
+                return normalize_title(&t[..open]);
+            }
+        }
+    }
+    normalize_title(t)
+}
+
+/// An author name as a set of folded tokens, so "Kaku, Yuuji" (MAL) and
+/// "KAKU Yuuji" (MangaUpdates) are the same person. Long vowels are folded
+/// ("Yuuji" / "Yuji", "Shougo" / "Shogo"); nothing else is.
+fn author_key(name: &str) -> Vec<String> {
+    let mut toks: Vec<String> = name
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(|t| t.replace("uu", "u").replace("ou", "o").replace("oo", "o"))
+        .collect();
+    toks.sort();
+    toks
+}
+
+fn authors_match(a: &[String], b: &[String]) -> bool {
+    let bk: Vec<Vec<String>> = b.iter().map(|n| author_key(n)).filter(|k| !k.is_empty()).collect();
+    a.iter().map(|n| author_key(n)).filter(|k| !k.is_empty()).any(|k| bk.contains(&k))
+}
+
+/// The exact-title candidates among search hits: the wanted type, a title
+/// (or the matched alternate title) EXACTLY equal to one of `queries` after
+/// dropping a trailing "(...)" and normalizing, not dated after the anime.
+/// Returns `(series_id, year)`, deduplicated, in hit order.
+fn title_candidates(hits: &[MuHit], queries: &[String], anime_year: Option<u32>, want: SourceKind) -> Vec<(u64, Option<u32>)> {
+    let wanted: HashSet<String> = queries.iter().map(|q| base_title(q)).filter(|q| !q.is_empty()).collect();
+    let mut out: Vec<(u64, Option<u32>)> = Vec::new();
+    for h in hits {
+        if !type_matches(h.record.kind.as_deref(), want) {
+            continue;
+        }
+        let title_ok = wanted.contains(&base_title(&h.record.title))
+            || h.hit_title.as_deref().is_some_and(|t| wanted.contains(&base_title(t)));
+        if !title_ok {
+            continue;
+        }
+        let year = h.record.year.as_deref().and_then(|y| y.trim().parse::<u32>().ok());
+        if let (Some(y), Some(a)) = (year, anime_year) {
+            if y > a {
+                continue;
+            }
+        }
+        if !out.iter().any(|(id, _)| *id == h.record.series_id) {
+            out.push((h.record.series_id, year));
+        }
+    }
+    out
+}
+
+/// One candidate for `choose_series`.
+#[derive(Clone, Debug)]
+struct Cand {
+    id: u64,
+    year: Option<u32>,
+    /// MangaUpdates' credited people; `None` when not fetched.
+    authors: Option<Vec<String>>,
+}
+
+/// Settle the candidates. With known authors (MAL's credits for the source,
+/// or for a novel next to a manga, the manga's author), exactly one
+/// candidate must share an author, whether there is one candidate or
+/// several. Without them, a lone candidate stands (unless `require_author`),
+/// and several are settled only by a unique match on the source's first
+/// year. Never "the earliest": two exact titles with no other evidence is
+/// no answer (Jigokuraku: the 2005 MORISU Hiroshi manga is not Hell's
+/// Paradise).
+fn choose_series(cands: &[Cand], authors: &[String], year: Option<u32>, require_author: bool) -> Option<u64> {
+    let unique_year = |y: Option<u32>| -> Option<u64> {
+        let y = y?;
+        let mut hits = cands.iter().filter(|c| c.year == Some(y));
+        let first = hits.next()?;
+        hits.next().is_none().then_some(first.id)
+    };
+    if !authors.is_empty() {
+        let matched: Vec<&Cand> =
+            cands.iter().filter(|c| c.authors.as_deref().is_some_and(|a| authors_match(a, authors))).collect();
+        return match matched.as_slice() {
+            [one] => Some(one.id),
+            // Nobody shares an author (a romanization MAL and MangaUpdates
+            // spell differently): only the source's exact first year may
+            // still settle it, and never for a novel found next to a manga.
+            [] if !require_author => unique_year(year),
+            _ => None,
+        };
+    }
+    if require_author {
+        return None;
+    }
+    match cands {
+        [] => None,
+        [only] => Some(only.id),
+        _ => unique_year(year),
+    }
+}
+
+/// More candidates than this means the title is too common to settle.
+const MAX_CANDIDATES: usize = 4;
+
+async fn mu_search(query: &str, want: SourceKind) -> Result<Vec<MuHit>, String> {
+    let types: &[&str] = match want {
+        SourceKind::Manga => &["Manga", "Manhwa", "Manhua"],
+        SourceKind::Novel => &["Novel"],
+    };
+    let body = serde_json::json!({ "search": query, "perpage": 25, "type": types });
     let resp = client()
         .post(format!("{MU_API}/series/search"))
         .json(&body)
@@ -557,48 +1371,153 @@ async fn mu_search(query: &str) -> Result<Vec<MuHit>, String> {
     Ok(parsed.results)
 }
 
-/// The search strings to try, in order: MAL's "Adaptation" manga titles
-/// first (the source material by name), then the anime's own titles. `None`
-/// when MAL says the anime is NOT adapted from a manga.
-async fn series_queries(titles: &[String], mal_id: Option<u32>) -> Option<Vec<String>> {
-    let mut out: Vec<String> = Vec::new();
-    if let Some(full) = match mal_id {
-        Some(id) if id > 0 => crate::tenrai::anime_full(id).await,
-        _ => None,
-    } {
-        if let Some(src) = full.source.as_deref() {
-            // "Manga", "Web manga", "4-koma manga". A light novel, a game or
-            // an original has no chapters for this line to count.
-            if !src.to_ascii_lowercase().contains("manga") {
-                return None;
+async fn mu_series(id: u64) -> Result<MuSeries, String> {
+    let text = get_text(&format!("{MU_API}/series/{id}")).await?;
+    serde_json::from_str(&text).map_err(|e| format!("MangaUpdates series parse: {e}"))
+}
+
+/// What identifies the source: the titles to search, and (when MAL names
+/// the source entry) its credits, first year and length.
+#[derive(Default)]
+struct SourceHints {
+    queries: Vec<String>,
+    authors: Vec<String>,
+    year: Option<u32>,
+    brief: Option<crate::tenrai::MangaBrief>,
+}
+
+/// Look one source up: search the queries in order until one yields exact
+/// title candidates, settle them, and fetch the winner. `Ok(None)` is an
+/// answer (no match); `Err` a failure to ask.
+async fn find_source(
+    hints: &SourceHints,
+    anime_year: Option<u32>,
+    want: SourceKind,
+    require_author: bool,
+) -> Result<Option<MuSeries>, String> {
+    for q in &hints.queries {
+        let hits = mu_search(q, want).await?;
+        let found = title_candidates(&hits, &hints.queries, anime_year, want);
+        if found.is_empty() {
+            continue;
+        }
+        if found.len() > MAX_CANDIDATES {
+            crate::devlog!(info, "manga", "{} exact {:?} titles for {:?}: too many to settle", found.len(), want, hints.queries);
+            return Ok(None);
+        }
+        let mut cands: Vec<Cand> = found.iter().map(|&(id, year)| Cand { id, year, authors: None }).collect();
+        let mut fetched: HashMap<u64, MuSeries> = HashMap::new();
+        if !hints.authors.is_empty() {
+            for c in cands.iter_mut() {
+                let s = mu_series(c.id).await?;
+                c.authors = Some(s.authors.iter().map(|a| a.name.clone()).collect());
+                fetched.insert(c.id, s);
             }
         }
-        for rel in &full.relations {
-            if !rel.relation.as_deref().is_some_and(|r| r.eq_ignore_ascii_case("Adaptation")) {
+        let Some(id) = choose_series(&cands, &hints.authors, hints.year, require_author) else {
+            crate::devlog!(info, "manga", "{} {:?} candidates for {:?} did not settle", cands.len(), want, hints.queries);
+            return Ok(None);
+        };
+        return match fetched.remove(&id) {
+            Some(s) => Ok(Some(s)),
+            None => mu_series(id).await.map(Some),
+        };
+    }
+    Ok(None)
+}
+
+/// MAL's verdict on the source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SourceClass {
+    /// "Manga", "Web manga", "4-koma manga".
+    Manga,
+    /// "Light novel", "Novel", "Web novel" (not "Visual novel", a game).
+    Novel,
+    /// An original, a game, ...: nothing printed to count.
+    Other,
+    /// No MAL answer: the manga lookup runs on titles alone, as before.
+    Unknown,
+}
+
+fn source_class(src: Option<&str>) -> SourceClass {
+    let Some(s) = src.map(str::to_ascii_lowercase) else { return SourceClass::Unknown };
+    if s.contains("manga") {
+        SourceClass::Manga
+    } else if s.contains("novel") && !s.contains("visual") {
+        SourceClass::Novel
+    } else {
+        SourceClass::Other
+    }
+}
+
+fn is_novel_media(m: &str) -> bool {
+    let m = m.to_ascii_lowercase();
+    m.contains("novel") && !m.contains("visual")
+}
+
+/// Both answers for one anime.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct SeriesPair {
+    pub manga: Option<MangaSeries>,
+    pub novel: Option<MangaSeries>,
+}
+
+/// The hints for one kind from MAL's "Adaptation" relations: entry names as
+/// queries, and the credits / year / length of the source entry (up to two
+/// entries of that kind are read; their credits are pooled).
+async fn adaptation_hints(full: Option<&crate::tenrai::AnimeFull>, want: SourceKind) -> SourceHints {
+    let mut hints = SourceHints::default();
+    let Some(full) = full else { return hints };
+    let mut ids: Vec<u32> = Vec::new();
+    for rel in &full.relations {
+        if !rel.relation.as_deref().is_some_and(|r| r.eq_ignore_ascii_case("Adaptation")) {
+            continue;
+        }
+        for e in &rel.entry {
+            if !e.kind.as_deref().is_some_and(|k| k.eq_ignore_ascii_case("manga")) {
                 continue;
             }
-            for e in &rel.entry {
-                if e.kind.as_deref().is_some_and(|k| k.eq_ignore_ascii_case("manga")) {
-                    if let Some(n) = e.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
-                        out.push(n.to_string());
-                    }
-                }
+            let novel = e.media_type.as_deref().is_some_and(is_novel_media);
+            // An entry with no media type is taken as a manga (MAL's
+            // pre-2026 shape, and the old behaviour).
+            if novel != (want == SourceKind::Novel) {
+                continue;
+            }
+            if let Some(n) = e.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+                hints.queries.push(n.to_string());
+            }
+            if !ids.contains(&e.mal_id) {
+                ids.push(e.mal_id);
             }
         }
     }
+    for id in ids.into_iter().take(2) {
+        if let Some(b) = crate::tenrai::manga_brief(id).await {
+            hints.authors.extend(b.authors.iter().cloned());
+            if hints.brief.is_none() {
+                hints.year = b.year;
+                hints.brief = Some(b);
+            }
+        }
+    }
+    hints
+}
+
+fn push_titles(queries: &mut Vec<String>, titles: &[String]) {
     for t in titles {
         let t = t.trim();
         if !t.is_empty() {
-            out.push(t.to_string());
+            queries.push(t.to_string());
         }
     }
     let mut seen = HashSet::new();
-    out.retain(|q| seen.insert(normalize_title(q)));
-    out.truncate(3);
-    Some(out)
+    queries.retain(|q| seen.insert(base_title(q)));
+    queries.truncate(3);
 }
 
-pub(crate) async fn series(titles: &[String], year: Option<u32>, mal_id: Option<u32>) -> Result<Option<MangaSeries>, String> {
+pub(crate) async fn series(titles: &[String], year: Option<u32>, mal_id: Option<u32>) -> Result<SeriesPair, String> {
+    // "mus2": the stored shape changed (novels, seasons, the open reach) in
+    // 2026-12; old "mu:" entries age out on their own TTL.
     let key = {
         use sha2::{Digest, Sha256};
         let mut h = Sha256::new();
@@ -606,60 +1525,132 @@ pub(crate) async fn series(titles: &[String], year: Option<u32>, mal_id: Option<
             h.update(normalize_title(t).as_bytes());
             h.update([0u8]);
         }
-        format!("mu:{}:{}:{}", mal_id.unwrap_or(0), year.unwrap_or(0), hex::encode(&h.finalize()[..6]))
+        format!("mus2:{}:{}:{}", mal_id.unwrap_or(0), year.unwrap_or(0), hex::encode(&h.finalize()[..6]))
     };
-    if let Some(hit) = cache_get::<Option<MangaSeries>>(&key) {
+    if let Some(hit) = cache_get::<SeriesPair>(&key) {
         return Ok(hit);
     }
 
-    let Some(queries) = series_queries(titles, mal_id).await else {
-        crate::devlog!(info, "manga", "mal {:?}: not adapted from a manga; no chapter line", mal_id);
-        cache_put(key, &None::<MangaSeries>, MU_TTL);
-        return Ok(None);
+    let full = match mal_id {
+        Some(id) if id > 0 => crate::tenrai::anime_full(id).await,
+        _ => None,
     };
-    let mut picked: Option<u64> = None;
-    for q in &queries {
-        let hits = mu_search(q).await?;
-        if let Some(id) = pick_series(&hits, &queries, year) {
-            picked = Some(id);
-            break;
+    let class = source_class(full.as_ref().and_then(|f| f.source.as_deref()));
+    let mut pair = SeriesPair::default();
+    if class == SourceClass::Other {
+        crate::devlog!(info, "manga", "mal {:?}: not adapted from a manga or novel; no source line", mal_id);
+        cache_put(key, &pair, MU_TTL);
+        return Ok(pair);
+    }
+
+    // The manga, for a manga-sourced anime (or when MAL gave no answer).
+    let mut manga_raw: Option<MuSeries> = None;
+    if matches!(class, SourceClass::Manga | SourceClass::Unknown) {
+        let mut hints = adaptation_hints(full.as_ref(), SourceKind::Manga).await;
+        push_titles(&mut hints.queries, titles);
+        if let Some(mu) = find_source(&hints, year, SourceKind::Manga, false).await? {
+            pair.manga = build_series(&mu, SourceKind::Manga, hints.brief.as_ref(), None);
+            manga_raw = Some(mu);
+        } else {
+            crate::devlog!(info, "manga", "no MangaUpdates manga matched {:?}", hints.queries);
         }
     }
-    let Some(id) = picked else {
-        crate::devlog!(info, "manga", "no MangaUpdates series matched {:?}", queries);
-        cache_put(key, &None::<MangaSeries>, MISS_TTL);
-        return Ok(None);
-    };
 
-    let text = get_text(&format!("{MU_API}/series/{id}")).await?;
-    let mu: MuSeries = serde_json::from_str(&text).map_err(|e| format!("MangaUpdates series parse: {e}"))?;
-    let result = build_series(&mu);
-    match &result {
-        Some(s) => crate::devlog!(
-            info, "manga",
-            "MangaUpdates {} '{}': from {:?}, reach {:?}{}, latest {:?}",
-            s.series_id, s.title, s.adapts_from, s.reach,
-            if s.reach_partial { " (partway)" } else { "" }, s.latest
-        ),
-        None => crate::devlog!(info, "manga", "MangaUpdates {id}: no parseable anime range; nothing shown"),
+    // The novel: for a novel-sourced anime, and next to the manga when MAL
+    // names the manga as the source but a novel is behind it too (Slime).
+    // The second case must be clean: an author shared with MAL's novel entry
+    // or, failing that, with the matched manga's credited author.
+    if matches!(class, SourceClass::Novel | SourceClass::Manga) {
+        let mut hints = adaptation_hints(full.as_ref(), SourceKind::Novel).await;
+        let alongside = class == SourceClass::Manga;
+        if let Some(m) = &manga_raw {
+            hints.queries.push(m.title.clone());
+            if hints.authors.is_empty() {
+                hints.authors = m
+                    .authors
+                    .iter()
+                    .filter(|a| a.kind.as_deref().is_some_and(|k| k.eq_ignore_ascii_case("author")))
+                    .map(|a| a.name.clone())
+                    .collect();
+            }
+        }
+        if alongside && manga_raw.is_none() && hints.queries.is_empty() {
+            // Nothing names a novel: do not search on the anime's title alone.
+        } else {
+            push_titles(&mut hints.queries, titles);
+            let label = full.as_ref().and_then(|f| f.source.clone()).filter(|_| class == SourceClass::Novel);
+            match find_source(&hints, year, SourceKind::Novel, alongside).await {
+                Ok(Some(mu)) => pair.novel = build_series(&mu, SourceKind::Novel, hints.brief.as_ref(), label),
+                Ok(None) => crate::devlog!(info, "manga", "no MangaUpdates novel matched {:?}", hints.queries),
+                // The manga answer stands on its own; only a novel-sourced
+                // anime fails the whole request.
+                Err(e) if alongside => crate::devlog!(info, "manga", "novel lookup failed: {e}"),
+                Err(e) => return Err(e),
+            }
+        }
     }
-    cache_put(key, &result, if result.is_some() { MU_TTL } else { MISS_TTL });
-    Ok(result)
+
+    for s in [&pair.manga, &pair.novel].into_iter().flatten() {
+        crate::devlog!(
+            info, "manga",
+            "MangaUpdates {} {} '{}': first {:?}, reach {:?}, open {:?} (S{:?}), latest {:?}, {} seasons",
+            if s.kind == SourceKind::Novel { "novel" } else { "manga" },
+            s.series_id, s.title, s.first, s.last_reach, s.open_from, s.open_season, s.latest, s.seasons.len()
+        );
+    }
+    let found = pair.manga.is_some() || pair.novel.is_some();
+    let mal_missing = mal_id.is_some_and(|id| id > 0) && full.is_none();
+    cache_put(key, &pair, if mal_missing { NO_MAL_TTL } else if found { MU_TTL } else { MISS_TTL });
+    Ok(pair)
 }
 
-fn build_series(mu: &MuSeries) -> Option<MangaSeries> {
+fn build_series(
+    mu: &MuSeries,
+    kind: SourceKind,
+    brief: Option<&crate::tenrai::MangaBrief>,
+    source_label: Option<String>,
+) -> Option<MangaSeries> {
     let anime = mu.anime.as_ref()?;
-    let adaptation = parse_mu_anime(anime.start.as_deref().unwrap_or(""), anime.end.as_deref().unwrap_or(""))?;
-    let latest = mu.latest_chapter.filter(|l| adaptation.reach.is_some_and(|r| *l > r));
+    let a = parse_mu_anime(anime.start.as_deref().unwrap_or(""), anime.end.as_deref().unwrap_or(""), kind)?;
+    let finished = brief.is_some_and(|b| b.finished());
+    let completed = mu.completed.unwrap_or(false) || finished;
+    let latest = match kind {
+        // MangaUpdates' latest chapter is unreliable (Jigokuraku: 3, of a
+        // finished 127-chapter manga), so a finished manga takes MAL's count.
+        SourceKind::Manga => {
+            let mal = brief.filter(|b| b.finished()).and_then(|b| b.chapters);
+            let latest = if completed { mal.or(mu.latest_chapter) } else { mu.latest_chapter };
+            latest.filter(|l| a.last_reach.and_then(|r| r.chap).is_some_and(|r| *l > r))
+        }
+        // A novel's MangaUpdates "latest chapter" counts web chapters, not
+        // volumes: only MAL's volume count for a finished series is used.
+        SourceKind::Novel => brief
+            .filter(|b| b.finished())
+            .and_then(|b| b.volumes)
+            .filter(|v| a.last_reach.and_then(|r| r.vol).is_some_and(|r| f64::from(*v) > r.floor())),
+    };
+    let (adapts_from, reach, reach_partial) = match kind {
+        SourceKind::Manga => a.chapter_fields(),
+        SourceKind::Novel => (None, None, false),
+    };
     Some(MangaSeries {
         series_id: mu.series_id,
         title: mu.title.clone(),
         url: mu.url.clone().filter(|u| u.starts_with("https://")),
-        adapts_from: adaptation.adapts_from,
-        reach: adaptation.reach,
-        reach_partial: adaptation.reach_partial,
+        adapts_from,
+        reach,
+        reach_partial,
         latest,
-        completed: mu.completed.unwrap_or(false),
+        completed,
+        kind,
+        first: a.first,
+        last_reach: a.last_reach,
+        open_from: a.open_from,
+        open_season: a.open_season,
+        abridged: a.abridged,
+        source_label,
+        seasons: a.seasons,
+        aura_seasons: Vec::new(),
     })
 }
 
@@ -1472,36 +2463,79 @@ mod tests {
 
     // ------------------------------------------------------- MangaUpdates text
 
+    use SourceKind::{Manga, Novel};
+
+    fn seg(raw: &str) -> Option<(Option<f64>, Option<u32>, Option<u32>, bool, SegTag)> {
+        parse_mu_segment(raw).map(|s| (s.vol, s.lo, s.hi, s.partial, s.tag))
+    }
+
+    fn s_tag(season: u32, part: Option<u32>) -> SegTag {
+        SegTag::Season { season, part }
+    }
+
+    fn pt(vol: Option<f64>, chap: Option<u32>, partial: bool) -> SourcePoint {
+        SourcePoint { vol, chap, partial }
+    }
+
     #[test]
     fn mu_segments_parse_the_live_shapes() {
         // Recorded 2026-09-27 from api.mangaupdates.com.
-        assert_eq!(
-            parse_mu_segment("Vol 1, Chap 1 (Chap 1 adapted in EP 4)"),
-            Some(MuSegment { lo: 1, hi: 1, partial: false })
-        );
-        assert_eq!(
-            parse_mu_segment("Vol 113, Chap 1150 (As of EP 1180)"),
-            Some(MuSegment { lo: 1150, hi: 1150, partial: false })
-        );
-        assert_eq!(
-            parse_mu_segment("Vol 21, Chap 181 Page 14 (S3)"),
-            Some(MuSegment { lo: 181, hi: 181, partial: true })
-        );
-        assert_eq!(parse_mu_segment("Chap 1150-1151"), Some(MuSegment { lo: 1150, hi: 1151, partial: false }));
-        assert_eq!(parse_mu_segment("Chapter 12 - 14"), Some(MuSegment { lo: 12, hi: 14, partial: false }));
-        assert_eq!(parse_mu_segment("Ch.40"), Some(MuSegment { lo: 40, hi: 40, partial: false }));
+        assert_eq!(seg("Vol 1, Chap 1 (Chap 1 adapted in EP 4)"), Some((Some(1.0), Some(1), Some(1), false, SegTag::Other)));
+        assert_eq!(seg("Vol 113, Chap 1150 (As of EP 1180)"), Some((Some(113.0), Some(1150), Some(1150), false, SegTag::Other)));
+        assert_eq!(seg("Vol 21, Chap 181 Page 14 (S3)"), Some((Some(21.0), Some(181), Some(181), true, s_tag(3, None))));
+        assert_eq!(seg("Chap 1150-1151"), Some((None, Some(1150), Some(1151), false, SegTag::Other)));
+        assert_eq!(seg("Chapter 12 - 14"), Some((None, Some(12), Some(14), false, SegTag::Other)));
+        assert_eq!(seg("Ch.40"), Some((None, Some(40), Some(40), false, SegTag::Other)));
+        // Recorded 2026-12-06: no space after the comma (Jigokuraku), the
+        // Solo Leveling prologue, tags with parts.
+        assert_eq!(seg("Vol 1,Chap 1 (S1)"), Some((Some(1.0), Some(1), Some(1), false, s_tag(1, None))));
+        assert_eq!(seg("Chap 0 (S1)"), Some((None, Some(0), Some(0), false, s_tag(1, None))));
+        assert_eq!(seg("Vol 12, Chap 53 (S2P1)"), Some((Some(12.0), Some(53), Some(53), false, s_tag(2, Some(1)))));
+        assert_eq!(seg("Vol 6 (S1P2 + OVA)"), Some((Some(6.0), None, None, false, s_tag(1, Some(2)))));
+        assert_eq!(seg("Vol 7.5 (S2)"), Some((Some(7.5), None, None, false, s_tag(2, None))));
+        assert_eq!(seg("Vol 15, Chap 5 (S3P1)"), Some((Some(15.0), Some(5), Some(5), false, s_tag(3, Some(1)))));
+        assert_eq!(seg("Vol 3 (Movie)").map(|s| s.4), Some(SegTag::NonSeason));
+        assert_eq!(seg("Vol 3 (TYBW P1)").map(|s| s.4), Some(SegTag::Other));
         // Refused rather than guessed.
-        assert_eq!(parse_mu_segment("Vol 113"), None);
         assert_eq!(parse_mu_segment("Chap 1150.5"), None);
         assert_eq!(parse_mu_segment("Chap 10, Chap 12"), None);
+        assert_eq!(parse_mu_segment("Vol 2, Vol 3"), None);
         assert_eq!(parse_mu_segment("Chap 1150 (As of EP 1180"), None);
         assert_eq!(parse_mu_segment("the whole thing"), None);
+        // A manga segment needs a chapter, a novel segment a volume.
+        assert_eq!(parse_mu_anime("Vol 113", "", Manga), None);
+        assert_eq!(parse_mu_anime("Chap 3", "", Novel), None);
+    }
+
+    #[test]
+    fn mu_trailing_notes_skips_and_abridgements_pass_others_refuse() {
+        let s = parse_mu_segment("Vol 13, Chap 87 (S3) Skips Chap 62.5, 68-68.5, 78").unwrap();
+        assert_eq!((s.lo, s.tag), (Some(87), s_tag(3, None)));
+        assert_eq!(s.note.as_deref(), Some("Skips Chap 62.5, 68-68.5, 78"));
+        assert!(!s.abridged);
+        let s = parse_mu_segment("Vol 11, Chap 82 (S2) Partly skips Chap 79, Skips 80-81\n").unwrap();
+        assert_eq!((s.lo, s.tag), (Some(82), s_tag(2, None)));
+        let s = parse_mu_segment("Vol 9, Chap 74 (S1P2) Skips most of Chap 2-3, 16, 32").unwrap();
+        assert_eq!((s.lo, s.tag), (Some(74), s_tag(1, Some(2))));
+        // Abridgements are a flag, not a rejection.
+        let s = parse_mu_segment("Vol 25 (S4P2) Anime abridged\n").unwrap();
+        assert!(s.abridged && s.abridged_seasons.is_empty());
+        assert_eq!(s.vol, Some(25.0));
+        let s = parse_mu_segment("Vol 11 (S3) S2&3 abridged").unwrap();
+        assert!(s.abridged);
+        assert_eq!(s.abridged_seasons, vec![2, 3]);
+        // Any other note voids the segment (Ghost in the Shell, a movie note).
+        assert_eq!(parse_mu_segment("Vol 1, Chap 1 (Movie) Based on material from Chap 3"), None);
+        assert_eq!(parse_mu_segment("Vol 2, Chap 9 (S1) Movies different from the TV run"), None);
+        assert_eq!(note_seasons("s2-4 abridged"), vec![2, 3, 4]);
+        assert_eq!(note_seasons("anime abridged"), Vec::<u32>::new());
     }
 
     #[test]
     fn mu_anime_one_piece_single_segment() {
-        let a = parse_mu_anime("Vol 1, Chap 1 (Chap 1 adapted in EP 4)", "Vol 113, Chap 1150 (As of EP 1180)");
-        assert_eq!(a, Some(Adaptation { adapts_from: Some(1), reach: Some(1150), reach_partial: false }));
+        let a = parse_mu_anime("Vol 1, Chap 1 (Chap 1 adapted in EP 4)", "Vol 113, Chap 1150 (As of EP 1180)", Manga).unwrap();
+        assert_eq!(a.chapter_fields(), (Some(1), Some(1150), false));
+        assert!(a.seasons.is_empty(), "an untagged record has no seasons");
     }
 
     #[test]
@@ -1510,47 +2544,179 @@ mod tests {
         let a = parse_mu_anime(
             "Vol 1, Chap 1 (S1) / Vol 8, Chap 64 (S2) / Vol 16, Chap 138 (S3)",
             "Vol 8, Chap 63 (S1) / Vol 16, Chap 137 (S2) / Vol 21, Chap 181 Page 14 (S3)",
-        );
-        assert_eq!(a, Some(Adaptation { adapts_from: Some(1), reach: Some(181), reach_partial: true }));
+            Manga,
+        )
+        .unwrap();
+        assert_eq!(a.chapter_fields(), (Some(1), Some(181), true));
+        assert_eq!(a.seasons.len(), 3);
+        assert_eq!(a.seasons[2].start, Some(pt(Some(16.0), Some(138), false)));
+        assert_eq!(a.seasons[2].end, Some(pt(Some(21.0), Some(181), true)));
+        assert!(a.seasons.iter().all(|s| !s.open));
     }
 
     #[test]
-    fn mu_anime_open_segment_withholds_the_reach() {
+    fn mu_anime_open_segment_keeps_the_last_completed_reach() {
         // Bleach: TYBW part 4 has started (661) and has no end yet, so the
-        // last recorded end (660) would understate the anime.
+        // last recorded end (660) would understate the anime: `reach` stays
+        // None, but the last completed reach and the open start are kept.
         let a = parse_mu_anime(
             "Vol 1, Chap 1 (Bleach) / Vol 55, Chap 480 (TYBW P1) / Vol 61, Chap 543 (TYBW P2) / Vol 67, Chap 610 (TYBW P3) / Vol 72, Chap 661 (TYBW P4)",
             "Vol 54, Chap 479 (Bleach) / Vol 61, Chap 542 (TYBW P1) / Vol 67, Chap 609 (TYBW P2) / Vol 72, Chap 660 (TYBW P3)",
+            Manga,
+        )
+        .unwrap();
+        assert_eq!(a.chapter_fields(), (Some(1), None, false));
+        assert_eq!(a.last_reach.and_then(|p| p.chap), Some(660));
+        assert_eq!(a.open_from.and_then(|p| p.chap), Some(661));
+        assert_eq!(a.open_season, None);
+        assert!(a.seasons.is_empty());
+
+        // Slime (manga, live 2026-12-06): season 4 is airing.
+        let a = parse_mu_anime(
+            "Vol 1, Chap 1 (S1) / Vol 12, Chap 53 (S2P1) / Vol 19, Chap 87 (S3) / Vol 27, Chap 119 (S4P1)",
+            "Vol 11, Chap 52 (S1) / Vol 19, Chap 86 (S2P2) / Vol 27, Chap 118 (S3)",
+            Manga,
+        )
+        .unwrap();
+        assert_eq!(a.chapter_fields(), (Some(1), None, false));
+        assert_eq!(a.last_reach, Some(pt(Some(27.0), Some(118), false)));
+        assert_eq!(a.open_from, Some(pt(Some(27.0), Some(119), false)));
+        assert_eq!(a.open_season, Some(4));
+        let s: Vec<(u32, Option<u32>, Option<u32>, bool, usize)> = a
+            .seasons
+            .iter()
+            .map(|s| (s.season, s.start.and_then(|p| p.chap), s.end.and_then(|p| p.chap), s.open, s.parts.len()))
+            .collect();
+        assert_eq!(
+            s,
+            vec![
+                (1, Some(1), Some(52), false, 1),
+                (2, Some(53), Some(86), false, 2),
+                (3, Some(87), Some(118), false, 1),
+                (4, Some(119), None, true, 1),
+            ]
         );
-        assert_eq!(a, Some(Adaptation { adapts_from: Some(1), reach: None, reach_partial: false }));
+        assert_eq!(a.seasons[1].start.and_then(|p| p.vol), Some(12.0));
+        assert_eq!(a.seasons[1].end.and_then(|p| p.vol), Some(19.0));
     }
 
     #[test]
-    fn mu_anime_refuses_any_unreadable_segment() {
-        assert_eq!(parse_mu_anime("Vol 1, Chap 1 / Vol 3", "Vol 5, Chap 40"), None);
-        assert_eq!(parse_mu_anime("", ""), None);
+    fn mu_anime_unreadable_segment_voids_the_answer() {
+        assert_eq!(parse_mu_anime("Vol 1, Chap 1 / Vol 3", "Vol 5, Chap 40", Manga), None);
+        assert_eq!(parse_mu_anime("", "", Manga), None);
         // A start with no end at all: the anime has begun, reach unknown.
-        assert_eq!(
-            parse_mu_anime("Vol 1, Chap 1", ""),
-            Some(Adaptation { adapts_from: Some(1), reach: None, reach_partial: false })
-        );
+        let a = parse_mu_anime("Vol 1, Chap 1", "", Manga).unwrap();
+        assert_eq!(a.chapter_fields(), (Some(1), None, false));
+        assert_eq!(a.open_from.and_then(|p| p.chap), Some(1));
+    }
+
+    #[test]
+    fn mu_novels_by_volume() {
+        // Apothecary Diaries (novel, live 2026-12-06).
+        let a = parse_mu_anime("Vol 1 (S1) / Vol 3 (S2)", "Vol 2 (S1) / Vol 4 (S2)", Novel).unwrap();
+        assert_eq!(a.chapter_fields(), (None, None, false), "a novel has no chapter fields");
+        assert_eq!(a.last_reach, Some(pt(Some(4.0), None, false)));
+        assert_eq!(a.open_from, None);
+        assert_eq!(a.seasons.len(), 2);
+
+        // Re:Zero: a season's first part has only a start and its last part
+        // only an end; S2 starts in the volume S1 ended in; abridged S4P2.
+        let a = parse_mu_anime(
+            "Vol 1 (S1) / Vol 9 (S2P1) / Vol 16 (S3P1) / Vol 21 (S4P1)",
+            "Vol 9 (S1) / Vol 15 (S2P2) / Vol 20 (S3P2) / Vol 25 (S4P2) Anime abridged\n",
+            Novel,
+        )
+        .unwrap();
+        assert_eq!(a.last_reach.and_then(|p| p.vol), Some(25.0));
+        assert_eq!(a.open_from, None);
+        assert!(a.abridged);
+        let s2 = &a.seasons[1];
+        assert_eq!((s2.start.and_then(|p| p.vol), s2.end.and_then(|p| p.vol), s2.open), (Some(9.0), Some(15.0), false));
+        assert!(a.seasons[3].abridged && !a.seasons[2].abridged);
+
+        // Mushoku Tensei: "S1P2 + OVA", and an end partway into a volume.
+        let a = parse_mu_anime(
+            "Vol 1 (S1P1) / Vol 7 (S2P1) / Vol 13 (S3P1)",
+            "Vol 6 (S1P2 + OVA) / Vol 12 (S2P2) / Vol 15, Chap 5 (S3P1)",
+            Novel,
+        )
+        .unwrap();
+        assert_eq!(a.last_reach, Some(pt(Some(15.0), Some(5), true)));
+        assert_eq!(a.seasons.iter().map(|s| s.parts.len()).collect::<Vec<_>>(), vec![2, 2, 1]);
+
+        // Classroom of the Elite: a decimal volume and a note naming two seasons.
+        let a = parse_mu_anime(
+            "Vol 1 (S1) / Vol 4 (S2) / Vol 8 (S3)",
+            "Vol 3 (S1) / Vol 7.5 (S2) / Vol 11 (S3) S2&3 abridged",
+            Novel,
+        )
+        .unwrap();
+        assert_eq!(a.seasons[1].end.and_then(|p| p.vol), Some(7.5));
+        assert_eq!(a.seasons.iter().map(|s| s.abridged).collect::<Vec<_>>(), vec![false, true, true]);
+    }
+
+    #[test]
+    fn seasons_refuse_inconsistent_tags() {
+        // A gap (S1, S3), a part P2 with no P1, a part listed twice, a mix of
+        // tagged and untagged segments: no seasons at all.
+        assert!(parse_mu_anime("Chap 1 (S1) / Chap 50 (S3)", "Chap 49 (S1)", Manga).unwrap().seasons.is_empty());
+        assert!(parse_mu_anime("Chap 1 (S1P2)", "Chap 49 (S1P2)", Manga).unwrap().seasons.is_empty());
+        assert!(parse_mu_anime("Chap 1 (S1) / Chap 2 (S1)", "", Manga).unwrap().seasons.is_empty());
+        assert!(parse_mu_anime("Chap 1 (S1) / Chap 50", "Chap 49 (S1)", Manga).unwrap().seasons.is_empty());
+        // A movie segment is left out of the seasons, not a reason to drop them.
+        let a = parse_mu_anime("Chap 1 (S1) / Chap 60 (Movie)", "Chap 49 (S1) / Chap 70 (Movie)", Manga).unwrap();
+        assert_eq!(a.seasons.len(), 1);
+    }
+
+    fn mu_record(series_id: u64, start: &str, end: &str, latest: Option<u32>, completed: bool) -> MuSeries {
+        MuSeries {
+            series_id,
+            title: "X".into(),
+            url: Some("https://www.mangaupdates.com/series/x".into()),
+            anime: Some(MuAnime { start: Some(start.into()), end: Some(end.into()) }),
+            latest_chapter: latest,
+            completed: Some(completed),
+            authors: Vec::new(),
+        }
     }
 
     #[test]
     fn build_series_drops_a_latest_below_the_reach() {
-        let mu = MuSeries {
-            series_id: 70994361491,
-            title: "Bleach".into(),
-            url: Some("https://www.mangaupdates.com/series/x/bleach".into()),
-            anime: Some(MuAnime { start: Some("Vol 1, Chap 1".into()), end: Some("Vol 54, Chap 479".into()) }),
-            latest_chapter: Some(250),
-            completed: Some(true),
-        };
-        let s = build_series(&mu).expect("parses");
+        let mu = mu_record(70994361491, "Vol 1, Chap 1", "Vol 54, Chap 479", Some(250), true);
+        let s = build_series(&mu, Manga, None, None).expect("parses");
         assert_eq!(s.reach, Some(479));
         assert_eq!(s.latest, None, "250 is below the anime's reach, so it is not the manga's latest");
         let mu = MuSeries { latest_chapter: Some(1194), ..mu };
-        assert_eq!(build_series(&mu).unwrap().latest, Some(1194));
+        assert_eq!(build_series(&mu, Manga, None, None).unwrap().latest, Some(1194));
+    }
+
+    #[test]
+    fn a_finished_manga_takes_mals_chapter_count() {
+        // Jigokuraku (live 2026-12-06): MangaUpdates says latest 3, completed.
+        let mu = mu_record(61508275290, "Vol 1,Chap 1 (S1) / Vol 5, Chap 45 (S2)", "Vol 5, Chap 45 (S1) / Vol 10, Chap 89 (S2)", Some(3), true);
+        assert_eq!(build_series(&mu, Manga, None, None).unwrap().latest, None);
+        let brief = crate::tenrai::MangaBrief {
+            kind: Some("Manga".into()),
+            status: Some("Finished".into()),
+            chapters: Some(128),
+            volumes: Some(13),
+            year: Some(2018),
+            authors: vec!["Kaku, Yuuji".into()],
+        };
+        let s = build_series(&mu, Manga, Some(&brief), None).unwrap();
+        assert_eq!((s.reach, s.latest, s.completed), (Some(89), Some(128), true));
+        // Slime: MangaUpdates' 106 is below the anime's 118, so no latest.
+        let mu = mu_record(
+            270105846,
+            "Vol 1, Chap 1 (S1) / Vol 12, Chap 53 (S2P1) / Vol 19, Chap 87 (S3) / Vol 27, Chap 119 (S4P1)",
+            "Vol 11, Chap 52 (S1) / Vol 19, Chap 86 (S2P2) / Vol 27, Chap 118 (S3)",
+            Some(106),
+            false,
+        );
+        let s = build_series(&mu, Manga, None, None).unwrap();
+        assert_eq!((s.reach, s.latest, s.open_season), (None, None, Some(4)));
+        assert_eq!(s.last_reach.and_then(|p| p.chap), Some(118));
+        assert_eq!(s.open_from.and_then(|p| p.chap), Some(119));
     }
 
     fn hit(id: u64, title: &str, hit_title: Option<&str>, kind: &str, year: &str) -> MuHit {
@@ -1565,26 +2731,256 @@ mod tests {
         }
     }
 
+    fn pick(hits: &[MuHit], queries: &[&str], anime_year: Option<u32>, want: SourceKind, authors: &[(u64, &[&str])], mal_authors: &[&str], year: Option<u32>, require: bool) -> Option<u64> {
+        let q: Vec<String> = queries.iter().map(|s| s.to_string()).collect();
+        let cands: Vec<Cand> = title_candidates(hits, &q, anime_year, want)
+            .into_iter()
+            .map(|(id, y)| Cand {
+                id,
+                year: y,
+                authors: authors.iter().find(|(a, _)| *a == id).map(|(_, n)| n.iter().map(|s| s.to_string()).collect()),
+            })
+            .collect();
+        let mal: Vec<String> = mal_authors.iter().map(|s| s.to_string()).collect();
+        choose_series(&cands, &mal, year, require)
+    }
+
     #[test]
-    fn pick_series_requires_an_exact_comic_title_and_prefers_the_earliest() {
+    fn pick_requires_an_exact_title_and_never_takes_the_earliest_of_several() {
         let hits = vec![
             hit(1, "One Piece dj - Short Piece", None, "Doujinshi", "2009"),
             hit(2, "Odekake One Piece", None, "Manga", "2015"),
             hit(3, "One Piece", Some("One Piece"), "Manga", "1997"),
             hit(4, "One Piece Color Walk", None, "Artbook", "2001"),
         ];
-        assert_eq!(pick_series(&hits, &["One Piece".into()], Some(1999)), Some(3));
+        assert_eq!(pick(&hits, &["One Piece"], Some(1999), Manga, &[], &[], None, false), Some(3));
         // Matched through an alternate title.
         let hits = vec![hit(9, "Kimetsu no Yaiba", Some("Demon Slayer: Kimetsu no Yaiba"), "Manga", "2016")];
-        assert_eq!(pick_series(&hits, &["Demon Slayer: Kimetsu no Yaiba".into()], Some(2019)), Some(9));
+        assert_eq!(pick(&hits, &["Demon Slayer: Kimetsu no Yaiba"], Some(2019), Manga, &[], &[], None, false), Some(9));
         // A manga dated after the anime is not its source.
-        assert_eq!(pick_series(&hits, &["Kimetsu no Yaiba".into()], Some(2010)), None);
-        // Two exact matches in the same year: ambiguous, so none.
-        let hits = vec![hit(5, "Monster", None, "Manga", "1994"), hit(6, "Monster", None, "Manga", "1994")];
-        assert_eq!(pick_series(&hits, &["Monster".into()], None), None);
+        assert_eq!(pick(&hits, &["Kimetsu no Yaiba"], Some(2010), Manga, &[], &[], None, false), None);
+        // Two exact matches, nothing else known: none (not the earliest).
+        let hits = vec![hit(5, "Monster", None, "Manga", "1994"), hit(6, "Monster", None, "Manga", "1998")];
+        assert_eq!(pick(&hits, &["Monster"], None, Manga, &[], &[], None, false), None);
+        // ... unless the source's first year settles it.
+        assert_eq!(pick(&hits, &["Monster"], None, Manga, &[], &[], Some(1994), false), Some(5));
         // Only a similar title: none.
         let hits = vec![hit(7, "Bleach Unmasked", None, "Manga", "2011")];
-        assert_eq!(pick_series(&hits, &["Bleach".into()], None), None);
+        assert_eq!(pick(&hits, &["Bleach"], None, Manga, &[], &[], None, false), None);
+    }
+
+    #[test]
+    fn jigokuraku_is_settled_by_the_author() {
+        // Live search for "Jigokuraku", 2026-12-06 (first four hits). MAL
+        // 46569 (Hell's Paradise) names its source "Jigokuraku" by
+        // "Kaku, Yuuji"; MangaUpdates' plain "Jigokuraku" is MORISU
+        // Hiroshi's 2005 manga, which the old earliest-exact rule picked.
+        let hits = vec![
+            hit(10294535868, "Jigokuraku", Some("Jigokuraku"), "Manga", "2005"),
+            hit(76554797640, "Jigokuraku (Oohashi)", Some("Jigokuraku (Oohashi)"), "Manga", "2020"),
+            hit(55431132229, "Jigokuraku Mandara", Some("Jigokuraku Mandara"), "Manga", "2011"),
+            hit(61508275290, "Jigokuraku (KAKU Yuuji)", Some("Jigokuraku (KAKU Yuuji)"), "Manga", "2018"),
+        ];
+        let q: Vec<String> = vec!["Jigokuraku".into()];
+        let ids: Vec<u64> = title_candidates(&hits, &q, Some(2023), Manga).into_iter().map(|c| c.0).collect();
+        assert_eq!(ids, vec![10294535868, 76554797640, 61508275290], "the parenthetical is dropped before comparing");
+        let authors: &[(u64, &[&str])] = &[
+            (10294535868, &["MORISU Hiroshi", "HANAKOJI Yumi"]),
+            (76554797640, &["OOHASHI Kaoru"]),
+            (61508275290, &["KAKU Yuuji", "KAKU Yuuji"]),
+        ];
+        assert_eq!(
+            pick(&hits, &["Jigokuraku"], Some(2023), Manga, authors, &["Kaku, Yuuji"], Some(2018), false),
+            Some(61508275290)
+        );
+        // Without the author the three cannot be told apart by title.
+        assert_eq!(pick(&hits, &["Jigokuraku"], Some(2023), Manga, &[], &[], None, false), None);
+        // A lone exact title whose author is someone else is refused.
+        let lone = vec![hit(10294535868, "Jigokuraku", None, "Manga", "2005")];
+        assert_eq!(pick(&lone, &["Jigokuraku"], Some(2023), Manga, authors, &["Kaku, Yuuji"], Some(2018), false), None);
+    }
+
+    #[test]
+    fn author_names_fold_across_sites() {
+        assert!(authors_match(&["Kaku, Yuuji".into()], &["KAKU Yuuji".into()]));
+        assert!(authors_match(&["Oda, Eiichirou".into()], &["ODA Eiichiro".into()]));
+        assert!(authors_match(&["Hyuuga, Natsu".into()], &["SHINO Touko".into(), "HYUUGA Natsu".into()]));
+        assert!(!authors_match(&["Kaku, Yuuji".into()], &["MORISU Hiroshi".into()]));
+        assert!(!authors_match(&["Kaku, Yuuji".into()], &["Kaku Yuuta".into()]));
+    }
+
+    #[test]
+    fn novels_only_match_novel_records_and_a_side_novel_needs_its_author() {
+        // Live type-filtered search, 2026-12-06.
+        let hits = vec![
+            hit(15124812002, "Kusuriya no Hitorigoto", None, "Manga", "2017"),
+            hit(78134994925, "Kusuriya no Hitorigoto (Novel)", None, "Novel", "2011"),
+            hit(65911780085, "Kusuriya no Hitorigoto: Maomao no Koukyuu Nazotoki Techou", None, "Manga", "2017"),
+        ];
+        let q: Vec<String> = vec!["Kusuriya no Hitorigoto".into()];
+        assert_eq!(title_candidates(&hits, &q, Some(2023), Novel), vec![(78134994925, Some(2011))]);
+        let authors: &[(u64, &[&str])] = &[(78134994925, &["HYUUGA Natsu", "SHINO Touko"])];
+        assert_eq!(
+            pick(&hits, &["Kusuriya no Hitorigoto"], Some(2023), Novel, authors, &["Hyuuga, Natsu", "Shino, Touko"], Some(2014), false),
+            Some(78134994925)
+        );
+        // Slime: a novel looked up NEXT TO the manga must share the manga's author.
+        let hits = vec![
+            hit(52148786668, "Tensei Shitara Kyuuketsuki-san Datta Ken (Novel)", None, "Novel", "2016"),
+            hit(56937377860, "Tensei Shitara Slime datta Ken (Novel)", None, "Novel", "2013"),
+        ];
+        let authors: &[(u64, &[&str])] = &[(56937377860, &["Fuse", "Mitz Vah"])];
+        assert_eq!(pick(&hits, &["Tensei Shitara Slime datta Ken"], Some(2018), Novel, authors, &["Fuse"], None, true), Some(56937377860));
+        assert_eq!(pick(&hits, &["Tensei Shitara Slime datta Ken"], Some(2018), Novel, &[], &[], None, true), None);
+    }
+
+    #[test]
+    fn source_classes() {
+        assert_eq!(source_class(Some("Manga")), SourceClass::Manga);
+        assert_eq!(source_class(Some("Web manga")), SourceClass::Manga);
+        assert_eq!(source_class(Some("Light novel")), SourceClass::Novel);
+        assert_eq!(source_class(Some("Web novel")), SourceClass::Novel);
+        assert_eq!(source_class(Some("Visual novel")), SourceClass::Other);
+        assert_eq!(source_class(Some("Original")), SourceClass::Other);
+        assert_eq!(source_class(None), SourceClass::Unknown);
+    }
+
+    // ------------------------------------------------------- season join
+
+    /// Fribb main-run cours (season, offset), recorded from the live
+    /// anime-list-full.json on 2026-11-29.
+    fn cours(rows: &[(u32, u32)]) -> Vec<CourRow> {
+        rows.iter().map(|&(season, offset)| CourRow { season, offset }).collect()
+    }
+
+    fn joined(a: &[AuraSeasonSource]) -> Vec<(u32, bool, u32, u32)> {
+        a.iter().map(|s| (s.season, s.open, s.parts_recorded, s.parts_total)).collect()
+    }
+
+    fn slime_manga() -> Vec<SourceSeason> {
+        parse_mu_anime(
+            "Vol 1, Chap 1 (S1) / Vol 12, Chap 53 (S2P1) / Vol 19, Chap 87 (S3) / Vol 27, Chap 119 (S4P1)",
+            "Vol 11, Chap 52 (S1) / Vol 19, Chap 86 (S2P2) / Vol 27, Chap 118 (S3)",
+            Manga,
+        )
+        .unwrap()
+        .seasons
+    }
+
+    #[test]
+    fn join_slime_split_second_season() {
+        // tt9054364: 37430 S1, 39551 S2, 41487 S2 from episode 13, 53580 S3,
+        // 59970 S4 (season 0 OVA / ONA rows are not main-run seasons).
+        let fribb = cours(&[(1, 0), (2, 0), (2, 12), (3, 0), (4, 0), (0, 1), (0, 9)]);
+        let aura = [(1, 24), (2, 24), (3, 24), (4, 6)];
+        let j = join_aura_seasons(&slime_manga(), &fribb, &aura, true);
+        assert_eq!(joined(&j), vec![(1, false, 1, 1), (2, false, 2, 2), (3, false, 1, 1), (4, true, 1, 1)]);
+        assert_eq!((j[1].start.and_then(|p| p.chap), j[1].end.and_then(|p| p.chap)), (Some(53), Some(86)));
+        assert_eq!((j[3].start.and_then(|p| p.chap), j[3].end), (Some(119), None));
+
+        // An addon that files Season 2 Part 2 as its own season 3 has a
+        // 12-episode season 2: Fribb's second cour (from episode 13) is not
+        // in it, so season 2 and everything after it is refused.
+        let aura = [(1, 24), (2, 12), (3, 12), (4, 24), (5, 6)];
+        let j = join_aura_seasons(&slime_manga(), &fribb, &aura, true);
+        assert_eq!(joined(&j), vec![(1, false, 1, 1)]);
+    }
+
+    #[test]
+    fn join_apothecary_three_aura_seasons_two_recorded() {
+        // tt26743760: 54492 S1, 58514 S2, 61987 S3, 62841 S4 (announced).
+        let mu = parse_mu_anime("Vol 1 (S1) / Vol 3 (S2)", "Vol 2 (S1) / Vol 4 (S2)", Novel).unwrap().seasons;
+        let fribb = cours(&[(1, 0), (2, 0), (3, 0), (4, 0)]);
+        let j = join_aura_seasons(&mu, &fribb, &[(1, 24), (2, 24), (3, 12)], true);
+        assert_eq!(joined(&j), vec![(1, false, 1, 1), (2, false, 1, 1)]);
+        assert_eq!(j[1].end.and_then(|p| p.vol), Some(4.0));
+        // Season 3 has no MangaUpdates season: no line, never season 2's.
+        assert!(j.iter().all(|s| s.season != 3));
+    }
+
+    #[test]
+    fn join_mushoku_tensei_split_first_season() {
+        // tt13293588: 39535 S1, 45576 S1 from episode 12, 51179 S2, 55888 S2
+        // from episode 13, 59193 S3.
+        let mu = parse_mu_anime(
+            "Vol 1 (S1P1) / Vol 7 (S2P1) / Vol 13 (S3P1)",
+            "Vol 6 (S1P2 + OVA) / Vol 12 (S2P2) / Vol 15, Chap 5 (S3P1)",
+            Novel,
+        )
+        .unwrap()
+        .seasons;
+        let fribb = cours(&[(1, 0), (1, 11), (2, 0), (2, 12), (3, 0)]);
+        let j = join_aura_seasons(&mu, &fribb, &[(1, 23), (2, 25), (3, 12)], true);
+        assert_eq!(joined(&j), vec![(1, false, 2, 2), (2, false, 2, 2), (3, false, 1, 1)]);
+        assert_eq!((j[0].start.and_then(|p| p.vol), j[0].end.and_then(|p| p.vol)), (Some(1.0), Some(6.0)));
+        // Season 3 part 2 airing: Fribb gains a second cour MangaUpdates has
+        // not recorded. The latest season joins, marked open.
+        let fribb = cours(&[(1, 0), (1, 11), (2, 0), (2, 12), (3, 0), (3, 12)]);
+        let j = join_aura_seasons(&mu, &fribb, &[(1, 23), (2, 25), (3, 16)], true);
+        assert_eq!(joined(&j)[2], (3, true, 1, 2));
+        // An addon that splits season 1's cours into seasons 1 and 2 has an
+        // 11-episode season 1, and four seasons to Fribb's three.
+        let fribb = cours(&[(1, 0), (1, 11), (2, 0), (2, 12), (3, 0)]);
+        assert!(join_aura_seasons(&mu, &fribb, &[(1, 11), (2, 12), (3, 13), (4, 12), (5, 12)], true).is_empty());
+    }
+
+    #[test]
+    fn join_hells_paradise_and_refusals() {
+        // tt13911284: 46569 S1, 55825 S2.
+        let mu = parse_mu_anime(
+            "Vol 1,Chap 1 (S1) / Vol 5, Chap 45 (S2)",
+            "Vol 5, Chap 45 (S1) / Vol 10, Chap 89 (S2)",
+            Manga,
+        )
+        .unwrap()
+        .seasons;
+        let fribb = cours(&[(1, 0), (2, 0)]);
+        let j = join_aura_seasons(&mu, &fribb, &[(1, 13), (2, 13)], true);
+        assert_eq!(joined(&j), vec![(1, false, 1, 1), (2, false, 1, 1)]);
+        assert_eq!((j[1].start.and_then(|p| p.chap), j[1].end.and_then(|p| p.chap)), (Some(45), Some(89)));
+
+        // Absolute numbering (One Piece style: one Fribb row, many addon
+        // seasons): nothing.
+        assert!(join_aura_seasons(&mu, &cours(&[(1, 0)]), &[(1, 8), (2, 22), (3, 17), (4, 13)], true).is_empty());
+        // A gap in Aura's seasons, or in Fribb's: nothing.
+        assert!(join_aura_seasons(&mu, &fribb, &[(1, 13), (3, 13)], true).is_empty());
+        assert!(join_aura_seasons(&mu, &cours(&[(1, 0), (3, 0)]), &[(1, 13), (2, 13)], true).is_empty());
+        // No Fribb rows (map not loaded, or the show is not in it): nothing.
+        assert!(join_aura_seasons(&mu, &[], &[(1, 13), (2, 13)], true).is_empty());
+        // Re:Zero: MangaUpdates splits season 3 into two parts MAL lists as
+        // one entry. Seasons 1 and 2 join; 3 and 4 are refused (the known
+        // conservative miss).
+        let rz = parse_mu_anime(
+            "Vol 1 (S1) / Vol 9 (S2P1) / Vol 16 (S3P1) / Vol 21 (S4P1)",
+            "Vol 9 (S1) / Vol 15 (S2P2) / Vol 20 (S3P2) / Vol 25 (S4P2) Anime abridged\n",
+            Novel,
+        )
+        .unwrap()
+        .seasons;
+        let j = join_aura_seasons(&rz, &cours(&[(1, 0), (2, 0), (2, 13), (3, 0), (4, 0)]), &[(1, 25), (2, 25), (3, 16), (4, 12)], true);
+        assert_eq!(joined(&j), vec![(1, false, 1, 1), (2, false, 2, 2)]);
+    }
+
+    #[test]
+    fn join_refuses_a_one_season_mismatch_that_is_not_a_new_or_announced_season() {
+        let mu = parse_mu_anime(
+            "Vol 1,Chap 1 (S1) / Vol 5, Chap 45 (S2)",
+            "Vol 5, Chap 45 (S1) / Vol 10, Chap 89 (S2)",
+            Manga,
+        )
+        .unwrap()
+        .seasons;
+        let fribb = cours(&[(1, 0), (2, 0)]);
+        // The addon splits season 1 into two seasons: three to Fribb's two,
+        // and the third is old. Nothing joins.
+        assert!(join_aura_seasons(&mu, &fribb, &[(1, 6), (2, 7), (3, 13)], false).is_empty());
+        // A new season airing now that Fribb does not list yet: the two
+        // mapped seasons still join.
+        let j = join_aura_seasons(&mu, &fribb, &[(1, 13), (2, 13), (3, 4)], true);
+        assert_eq!(joined(&j), vec![(1, false, 1, 1), (2, false, 1, 1)]);
+        // The addon merges both seasons into one while MangaUpdates records
+        // two: nothing.
+        assert!(join_aura_seasons(&mu, &fribb, &[(1, 26)], true).is_empty());
     }
 
     // ------------------------------------------------------- rendered infobox
@@ -1817,13 +3213,46 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn live_end_to_end() {
-        for (name, year, mal) in [("One Piece", 1999, 21), ("Bleach", 2004, 269), ("Jujutsu Kaisen", 2020, 40748)] {
-            let s = series(&[name.to_string()], Some(year), Some(mal)).await;
-            println!("SERIES {name}: {s:?}");
-            if let Ok(s) = s {
-                println!("   (the detail line would read from reach {:?}, latest {:?})", s.as_ref().and_then(|s| s.reach), s.as_ref().and_then(|s| s.latest));
+        live_series().await;
+        live_wiki().await;
+    }
+
+    /// `cargo test --lib manga_chapters::tests::live_series_only -- --ignored --nocapture`
+    /// MangaUpdates + Tenrai only.
+    #[tokio::test]
+    #[ignore]
+    async fn live_series_only() {
+        live_series().await;
+    }
+
+    async fn live_series() {
+        for (name, year, mal) in [
+            ("One Piece", 1999, 21),
+            ("Bleach", 2004, 269),
+            ("Jujutsu Kaisen", 2020, 40748),
+            ("Hell's Paradise", 2023, 46569),
+            ("That Time I Got Reincarnated as a Slime", 2018, 37430),
+            ("The Apothecary Diaries", 2023, 54492),
+            ("Mushoku Tensei: Jobless Reincarnation", 2021, 39535),
+        ] {
+            match series(&[name.to_string()], Some(year), Some(mal)).await {
+                Ok(pair) => {
+                    for s in [&pair.manga, &pair.novel].into_iter().flatten() {
+                        println!(
+                            "SERIES {name}: {:?} {} '{}' first {:?} reach {:?} open {:?} S{:?} latest {:?} seasons {}",
+                            s.kind, s.series_id, s.title, s.first, s.last_reach, s.open_from, s.open_season, s.latest, s.seasons.len()
+                        );
+                    }
+                    if pair.manga.is_none() && pair.novel.is_none() {
+                        println!("SERIES {name}: nothing");
+                    }
+                }
+                Err(e) => println!("SERIES {name}: error {e}"),
             }
         }
+    }
+
+    async fn live_wiki() {
         let tmdb_key = env!("AURA_TMDB_KEY");
         for (tv, imdb) in [(37854i64, "tt0388629"), (30984, "tt0434665"), (95479, "tt12343534")] {
             let wiki = arc_art::wiki_for(tv).unwrap();

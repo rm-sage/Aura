@@ -4,9 +4,15 @@
 // ---------------------------------------------------------------------------
 // mangaChapters: the frontend face of the Rust `manga_chapters` module.
 //
-// Which manga chapters an anime adapts, at three grains:
+// Which manga chapters (or light-novel volumes) an anime adapts, at four
+// grains:
 //   * series:  "The anime reaches chapter 1,150 · continue from 1,151"
-//              (MangaUpdates, via the detail page),
+//              (MangaUpdates, via the detail page); for a novel-sourced
+//              anime "Reaches volume 4" from the NOVEL record instead,
+//   * season:  "Season 2 adapts chapters 53-86 (vol. 12-19)" for the season
+//              picked in the episode list, ONLY when Rust's join could tie
+//              Aura's season to MangaUpdates' season (see sourceLines.ts,
+//              which documents the renderer contract: `sourceFacts` below),
 //   * arc:     "Ch. 1,058-1,125" on an arc tile (the arc's Fandom infobox, or
 //              derived from per-episode data when that covers the arc),
 //   * episode: "Ch. 402-404" in an episode row's hover text and the player
@@ -27,24 +33,14 @@ import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useSyncExternalStore } from "react";
 
 import { isAnimeMeta } from "./aiometadata";
+import {
+  formatChapter, mangaSeriesLine, seasonLineFor, seriesLineFor, seriesTooltip, sourceLabel,
+  type MangaSeries, type SourceKind,
+} from "./sourceLines";
 import { NEWER_EPISODES_ARC_ID, type ArcResult, type StoryArc } from "./storyArcs";
 import type { MetaDetail, VideoEntry } from "./types";
 
-export interface MangaSeries {
-  series_id: number;
-  title: string;
-  url: string | null;
-  /** First chapter the anime adapts, when known. */
-  adapts_from: number | null;
-  /** Furthest chapter adapted. Null when MangaUpdates records a part that has
-   *  started without an end, since the last recorded end would understate it. */
-  reach: number | null;
-  /** The anime stops partway into `reach`. */
-  reach_partial: boolean;
-  /** MangaUpdates' latest chapter, only when it is past `reach`. */
-  latest: number | null;
-  completed: boolean;
-}
+export * from "./sourceLines";
 
 export interface ChapterRange {
   start: number;
@@ -52,8 +48,13 @@ export interface ChapterRange {
 }
 
 export interface SeriesState {
-  /** undefined = not asked yet; null = asked, nothing to show. */
+  /** The MANGA. undefined = not asked yet; null = asked, nothing to show
+   *  (also null for a novel-sourced anime: a manga adaptation's chapters are
+   *  not what it adapts). */
   series?: MangaSeries | null;
+  /** The NOVEL, asked in the same call as `series`: for a novel-sourced
+   *  anime, or alongside the manga when one was matched cleanly (Slime). */
+  novel?: MangaSeries | null;
   /** Aura video id -> chapters. An empty list is the wiki saying "adapts
    *  nothing" (an anime original). `null` = this show's wiki has no
    *  per-episode field. */
@@ -152,11 +153,35 @@ export function useMangaSeries(
       const y = parseInt((detail.release_info ?? detail.released ?? "").slice(0, 4), 10);
       return Number.isFinite(y) && y > 1900 ? y : null;
     })();
+    // Aura's seasons and their episode counts, for Rust's per-season join
+    // (season 0, specials, never joins).
+    // `recent`: the season's first episode aired in the last ~200 days (or
+    // has no date yet), so Rust can tell a new airing season from an addon
+    // that splits an old one.
+    const counts = new Map<number, number>();
+    const firstAired = new Map<number, number>();
+    for (const v of detail.videos) {
+      if (typeof v.season !== "number" || v.season <= 0) continue;
+      counts.set(v.season, (counts.get(v.season) ?? 0) + 1);
+      const t = v.released ? Date.parse(v.released) : NaN;
+      if (Number.isFinite(t)) firstAired.set(v.season, Math.min(firstAired.get(v.season) ?? t, t));
+    }
+    const recentSince = Date.now() - 200 * 86_400_000;
+    const seasons = [...counts].sort((a, b) => a[0] - b[0]).map(([season, episodes]) => {
+      const first = firstAired.get(season);
+      return { season, episodes, recent: first === undefined || first >= recentSince };
+    });
     once(`series:${seriesId}`, async () => {
-      const reply = await invoke<{ result: "series"; series: MangaSeries | null }>("manga_chapters", {
-        action: { op: "series", titles: [detail.name], year, mal_id: malId },
-      });
-      update(seriesId, { series: reply.series ?? null });
+      const reply = await invoke<{ result: "series"; series: MangaSeries | null; novel: MangaSeries | null }>(
+        "manga_chapters",
+        {
+          action: {
+            op: "series", titles: [detail.name], year, mal_id: malId,
+            imdb_id: imdbRootOf(seriesId), seasons,
+          },
+        },
+      );
+      update(seriesId, { series: reply.series ?? null, novel: reply.novel ?? null });
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ok, seriesId, malId, state.series === undefined]);
@@ -237,10 +262,6 @@ const arcsAsked = new Map<string, Set<string>>();
 // ---------------------------------------------------------------------------
 // Formatting. ASCII hyphens only.
 // ---------------------------------------------------------------------------
-
-export function formatChapter(n: number): string {
-  return n.toLocaleString("en-US");
-}
 
 export function formatRange(r: ChapterRange): string {
   return r.start === r.end ? formatChapter(r.start) : `${formatChapter(r.start)}-${formatChapter(r.end)}`;
@@ -357,30 +378,9 @@ export function hasMangaData(state: SeriesState): boolean {
   return !!state.series || !!state.episodes || Object.keys(state.arcRanges ?? {}).length > 0;
 }
 
-/** The detail page's line, or null. MangaUpdates' numbers as-is; the episode
- *  it was recorded at is never printed, because MangaUpdates counts episodes
- *  the official way and Aura's list may not. */
+/** The detail page's manga line, or null (see `mangaSeriesLine`). */
 export function seriesChapterLine(s: MangaSeries | null): string | null {
-  if (!s) return null;
-  const from = s.adapts_from != null && s.adapts_from > 1
-    ? `adapts from chapter ${formatChapter(s.adapts_from)}`
-    : null;
-  if (s.reach == null) {
-    return s.adapts_from != null && s.adapts_from > 1
-      ? `Adapts from chapter ${formatChapter(s.adapts_from)}`
-      : null;
-  }
-  const reached = s.reach_partial
-    ? `Reaches partway into chapter ${formatChapter(s.reach)}`
-    : `Reaches chapter ${formatChapter(s.reach)}`;
-  const next = s.reach_partial ? s.reach : s.reach + 1;
-  // Without a latest chapter past the reach, a finished manga may have been
-  // adapted to its end, so "continue from" would point past the last page.
-  const canContinue = s.latest != null || !s.completed;
-  const cont = canContinue
-    ? ` · continue from ${formatChapter(next)}${s.latest != null ? ` (latest: ${formatChapter(s.latest)})` : ""}`
-    : "";
-  return `${reached}${cont}${from ? ` · ${from}` : ""}`;
+  return mangaSeriesLine(s);
 }
 
 /** The detail line's FALLBACK, from the fan wiki's per-episode chapters,
@@ -424,13 +424,11 @@ export interface MangaFact {
 export function mangaFact(state: SeriesState, videos: VideoEntry[]): MangaFact {
   const s = state.series ?? null;
   const fromMu = seriesChapterLine(s);
-  if (fromMu && s) {
-    return {
-      value: fromMu,
-      title: `From MangaUpdates (${s.title}), as of the anime's position it last recorded.`,
-      available: true,
-    };
-  }
+  const muTitle = s ? seriesTooltip(s) : "";
+  // A closed MangaUpdates reach wins. With a part still open (Bleach's last
+  // part, Slime's airing season) the fan wiki's per-episode reach is more
+  // current when the show has one, so it goes first.
+  if (fromMu && s && s.reach != null) return { value: fromMu, title: muTitle, available: true };
   const fromWiki = wikiChapterLine(state.episodes, videos, s);
   if (fromWiki) {
     return {
@@ -439,6 +437,7 @@ export function mangaFact(state: SeriesState, videos: VideoEntry[]): MangaFact {
       available: true,
     };
   }
+  if (fromMu && s) return { value: fromMu, title: muTitle, available: true };
   if (state.series === undefined || state.episodes === undefined) {
     return { value: "Checking…", title: "Looking up the manga chapters this anime adapts.", available: false };
   }
@@ -449,6 +448,84 @@ export function mangaFact(state: SeriesState, videos: VideoEntry[]): MangaFact {
       : "No chapter data was found: MangaUpdates has no matching manga for this anime, and no fan wiki Aura reads lists its chapters per episode.",
     available: false,
   };
+}
+
+/** One row of the detail page's source facts (see the contract at the top
+ *  of sourceLines.ts). */
+export interface SourceFact extends MangaFact {
+  kind: SourceKind;
+  /** "Manga", "Light novel", "Web novel" or "Novel". */
+  label: string;
+  /** The series-level line when `value` is a season line, else null. */
+  detail: string | null;
+  url: string | null;
+  /** What `value` describes: the selected season, the whole anime, or
+   *  nothing (Checking / Not available). */
+  scope: "season" | "series" | "none";
+}
+
+/** The fan wiki's season range, for a show whose wiki lists chapters per
+ *  episode (joined by air date in Rust) when MangaUpdates has no season line.
+ *  Same 80% coverage rule as an arc tile. */
+function wikiSeasonLine(state: SeriesState, videos: VideoEntry[], season: number): string | null {
+  const ids = videos.filter((v) => v.season === season).map((v) => v.id);
+  const r = derivedRange(ids, state.episodes);
+  if (!r) return null;
+  return r.start === r.end
+    ? `Season ${season} adapts chapter ${formatChapter(r.start)}`
+    : `Season ${season} adapts chapters ${formatRange(r)}`;
+}
+
+/** The detail page's source rows for the season picked in the episode list
+ *  (`season` null or 0: series lines only). Manga row first, then the novel
+ *  row when a novel was found. See sourceLines.ts for the contract. */
+export function sourceFacts(state: SeriesState, videos: VideoEntry[], season: number | null | undefined): SourceFact[] {
+  const out: SourceFact[] = [];
+  const manga = state.series ?? null;
+  const novel = state.novel ?? null;
+  const multiSeason = new Set(videos.map((v) => v.season).filter((x) => typeof x === "number" && x > 0)).size > 1;
+
+  // Manga row: omitted only when the anime is novel-sourced and the novel
+  // was found (manga null, novel present).
+  if (!(state.series === null && novel)) {
+    const base = mangaFact(state, videos);
+    const mu = seasonLineFor(manga, season);
+    const wiki = !mu && multiSeason && season != null && season > 0 ? wikiSeasonLine(state, videos, season) : null;
+    if (mu) {
+      out.push({
+        kind: "manga", label: "Manga", value: mu.text, detail: base.available ? base.value : null,
+        title: mu.tooltip, url: manga?.url ?? null, scope: "season", available: true,
+      });
+    } else if (wiki) {
+      out.push({
+        kind: "manga", label: "Manga", value: wiki, detail: base.available ? base.value : null,
+        title: "From the fan wiki's episode pages, joined to this season's episodes by air date: the chapters most of them adapt.",
+        url: manga?.url ?? null, scope: "season", available: true,
+      });
+    } else {
+      out.push({
+        ...base, kind: "manga", label: "Manga", detail: null, url: manga?.url ?? null,
+        scope: base.available ? "series" : "none",
+      });
+    }
+  }
+
+  if (novel) {
+    const line = seriesLineFor(novel);
+    const se = seasonLineFor(novel, season);
+    if (se) {
+      out.push({
+        kind: "novel", label: sourceLabel(novel), value: se.text, detail: line,
+        title: se.tooltip, url: novel.url, scope: "season", available: true,
+      });
+    } else if (line) {
+      out.push({
+        kind: "novel", label: sourceLabel(novel), value: line, detail: null,
+        title: seriesTooltip(novel), url: novel.url, scope: "series", available: true,
+      });
+    }
+  }
+  return out;
 }
 
 /** Synchronous lookup for the player: the label for an episode, from
