@@ -143,8 +143,9 @@ const RULES = (
     Watched time is each play&rsquo;s watched seconds, capped at the runtime (a play with no
     watched time counts its runtime). Skipped episodes count as skips, not time. A play
     belongs to the day it ended, like the History list. Anime movies count under both
-    Anime and Movies, as on the page, and are coloured Anime in the charts. Finished
-    means 90% of the runtime or more. A session is plays less than 30 minutes apart.
+    Anime and Movies, as on the page, and are coloured Anime in the charts. Watched to
+    the end means the play stopped within the last 4 minutes or 10% of the runtime,
+    whichever is longer, so leaving as the ending starts counts. A session is plays less than 30 minutes apart.
     Daily average is per active day (a day with at least one play).
     The Lifetime counters are kept by Aura since install, separately from History.
   </span>
@@ -643,9 +644,7 @@ const TimeChart = memo(function TimeChart({ stats }: { stats: PeriodStats }) {
                   height={plotH}
                   fill="transparent"
                   onPointerEnter={() => setHover(i)}
-                >
-                  <title>{`${bucketTitle(b, g)}: ${formatHours(b.total)}`}</title>
-                </rect>
+                />
               </g>
             );
           })}
@@ -1000,7 +999,7 @@ function BingeFacts({ stats }: { stats: PeriodStats }) {
           : undefined}
       />
       <Fact
-        label="Finished plays"
+        label="Watched to the end"
         value={finishedPct != null ? `${finishedPct}%` : "-"}
         sub={done > 0 ? `${NUM.format(stats.finished)} of ${NUM.format(done)}` : undefined}
       />

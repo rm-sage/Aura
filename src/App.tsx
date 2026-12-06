@@ -2397,13 +2397,12 @@ export default function App() {
       setTrailerLaunching(ytId);
       try {
       const center = { x: window.innerWidth / 2, y: window.innerHeight / 2 };
-      // Verify yt-dlp against the baked SHA on EVERY launch, not only when the
-      // file is missing. This used to be gated on runtimeDepPresent, which is
-      // existence-only, so a bumped pin never reached anyone who already had a
-      // copy: the stale binary kept running and every trailer kept failing.
-      // yt-dlp is the one runtime dep that rots (see runtime_deps.rs), so the
-      // pin is only useful if it is actually enforced. ensure_runtime_dep is a
-      // no-op after one SHA-256 of an ~18 MB file when the copy is current,
+      // Verify yt-dlp on EVERY launch, not only when the file is missing
+      // (runtimeDepPresent is existence-only). ensure_runtime_dep accepts the
+      // copy when its SHA-256 is this build's pin OR the recorded hash of a
+      // signed upstream release it updated to (runtime_deps.rs "yt-dlp
+      // auto-update"; the pin is only the first install), and reinstalls
+      // anything else. One hash of an ~18 MB file when the copy is current,
       // which is noise next to the ~2 s yt-dlp resolve that follows.
       // Progress is only shown once bytes actually start moving, so the check
       // itself never flashes "Setting up".

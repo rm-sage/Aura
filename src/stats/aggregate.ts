@@ -28,8 +28,14 @@
 //   Movies and Anime, as on the page).
 // - An episode is a play with a series root (`parent_id`) or an episode
 //   number; a movie is any other play classed as a movie.
-// - Finished: watched at least 90 % of a known runtime; partial below that;
-//   unknown with no runtime.
+// - Finished ("watched to the end"): the play stopped within the last
+//   `ENDING_ALLOWANCE_S` (4 min) or 10 % of a known runtime, whichever is
+//   longer, and past half of it; partial below that; unknown with no runtime.
+//   A flat 90 % missed every episode left as its ending started (2026-12-06,
+//   the user: an anime episode left at its ED is about 87 % in, so 0 of 40
+//   plays counted); 4 min covers an ED plus a preview, and on a film the 10 %
+//   wins, so the bar there is the old one. `watched_seconds` is the playhead,
+//   so a skipped opening does not lower it.
 // - A session is a run of plays where each starts (end minus watched time)
 //   within 30 minutes of the previous one's end.
 // ---------------------------------------------------------------------------
@@ -82,6 +88,15 @@ export interface PreparedPlay {
 
 const DAY_MS = 86_400_000;
 const FINISHED_SHARE = 0.9;
+const ENDING_ALLOWANCE_S = 240;
+
+/** Whether a play of `secs` into a `dur` second runtime reached the end
+ *  (the rule above). `dur` must be above 0. */
+export function reachedEnd(secs: number, dur: number): boolean {
+  if (!(dur > 0)) return false;
+  if (secs >= dur * FINISHED_SHARE) return true;
+  return secs >= dur * 0.5 && dur - secs <= Math.max(ENDING_ALLOWANCE_S, dur * (1 - FINISHED_SHARE));
+}
 const SESSION_GAP_S = 30 * 60;
 export const TOP_TITLES = 8;
 
@@ -152,7 +167,7 @@ export function preparePlays(plays: readonly StatPlay[]): PreparedPlay[] {
       poster: p.poster ?? null,
       episode,
       skipped: !!p.skipped,
-      finished: p.skipped || dur <= 0 ? -1 : secs >= dur * FINISHED_SHARE ? 1 : 0,
+      finished: p.skipped || dur <= 0 ? -1 : reachedEnd(secs, dur) ? 1 : 0,
     });
   }
   // Oldest first: sessions walk forward in time. Already ordered lists (the

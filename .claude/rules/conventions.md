@@ -2,6 +2,7 @@
 paths:
   - "src/views/SettingsView.tsx"
   - "src/settingsControls.tsx"
+  - "src/ImageLightbox.tsx"
   - "src/backendSettings.ts"
   - "src/views/OnboardingView.tsx"
   - "src/onboarding.ts"
@@ -72,6 +73,12 @@ paths:
   `useMenuEscape` (`src/playerMenu.tsx`), except the hover-opened VolumeControl. The onboarding wizard in addons-only
   mode ("Suggested addons") takes Escape as Done through a capture listener that yields to a context menu, the open
   paste field (`data-onboarding-paste`) and any `aria-modal` dialog; first-run and rerun modes do not bind Escape.
+- Images open IN the app, never in the browser: `ImageLightbox` (`src/ImageLightbox.tsx`, first user the release-notes
+  screenshots in `releaseNotesRender.tsx`) is the one viewer (fit, wheel / button / key zoom toward the cursor, drag to
+  pan, double-click toggles fit and 100%, "open in browser" only as an explicit toolbar action). It is portalled to
+  `document.body` at z 300 and takes Escape in its own capture listener; a host that was open before it (the Changelog,
+  the update popup) checks `isImageLightboxOpen()` in ITS Escape listener and yields. Mount it only while open, so a
+  close drops the full-size bitmap.
 - A title-bar panel keeps Space / Enter on its controls and Up / Down from the player keybindings through
   `keepPanelKeysFromPlayer` (`downloadsPanel.ts`), stopping at the document because dnd-kit's keyboard drag listens
   there. Both title-bar panels hold "closing" for at least a macrotask (`anyMenuOpen` must stay true through a

@@ -20,10 +20,15 @@
 //                series line; the series line rides under a season line.
 //
 // A title with one group shows no heading at all (a film is just its list).
-// Groups fill TWO stacks once the section is at least 30rem wide (a container
-// query, glass-detail.css `.aura-facts`), so grouping costs no height: the
-// headings are paid for by the second stack, and the list is shorter than the
-// flat one was. Stacks are balanced by an estimate of each group's lines.
+// Once the section is at least 30rem wide (a container query, glass-detail.css
+// `.aura-facts`) the groups sit in FIXED slots of a two by two grid: About |
+// Airing on the first row, Production | Source material on the second
+// (2026-12-06, the user: the two lower groups swapped places "seemingly
+// randomly" while they were balanced by length, and a long Airing group pushed
+// Source material out of line with Production). A missing group leaves its
+// slot empty rather than moving another group into it, and the second row
+// starts under the taller of the first, so both lower headings line up. When
+// one whole column would be empty, it is one column in the same order.
 //
 // Everything is content on the HUD panel (no glass, no backdrop pass), so
 // Matte and Clear draw it alike. MAL facts are the cached /anime/{id}/full
@@ -31,7 +36,7 @@
 // request the old list did not already make.
 // ---------------------------------------------------------------------------
 
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type CSSProperties, type ReactNode } from "react";
 
 import { fetchExtras, type AnimeFacts, type CourRef } from "./animeExtras";
 import { openExternalUrl } from "./externalUrl";
@@ -52,12 +57,20 @@ interface Fact {
   url?: string | null;
   /** A placeholder value ("Checking…", "Not available"): drawn dimmer. */
   muted?: boolean;
-  /** Rough rendered lines, for balancing the two stacks. */
-  weight: number;
 }
 
+type GroupId = "about" | "airing" | "production" | "source";
+
+/** Each group's slot in the two-column grid (column, row), fixed. */
+const SLOT: Record<GroupId, { col: 1 | 2; row: 1 | 2 }> = {
+  about: { col: 1, row: 1 },
+  airing: { col: 2, row: 1 },
+  production: { col: 1, row: 2 },
+  source: { col: 2, row: 2 },
+};
+
 interface Group {
-  id: "about" | "airing" | "production" | "source";
+  id: GroupId;
   label: string;
   items: Fact[];
 }
@@ -74,13 +87,8 @@ export interface DetailFactsProps {
   sources?: SourceFact[] | null;
 }
 
-/** Long values wrap in a half-width stack: about 30 characters a line. */
-function lines(text: string): number {
-  return Math.max(1, Math.ceil(text.length / 30));
-}
-
 function fact(k: string, v: string, title?: string): Fact {
-  return { k, v, title, weight: lines(v) };
+  return { k, v, title };
 }
 
 export default function DetailFacts({ cours, genres, country, studios, sources }: DetailFactsProps) {
@@ -128,7 +136,6 @@ export default function DetailFacts({ cours, genres, country, studios, sources }
         k: "Producers",
         v: more > 0 ? <>{shown} <span className="text-white/55">+{more}</span></> : shown,
         title: more > 0 ? all.join(", ") : undefined,
-        weight: lines(shown) + (more > 0 ? 0.2 : 0),
       });
     }
     if (f?.licensors.length) production.push(fact("Licensors", f.licensors.join(", ")));
@@ -147,7 +154,6 @@ export default function DetailFacts({ cours, genres, country, studios, sources }
         sub: s.detail,
         url: s.available ? s.url : null,
         muted: !s.available,
-        weight: lines(s.value) + (s.detail ? lines(s.detail) * 0.85 : 0),
       });
     }
 
@@ -160,39 +166,31 @@ export default function DetailFacts({ cours, genres, country, studios, sources }
     return out.filter((g) => g.items.length > 0);
   }, [f, genres, country, studios, cours.length, sources]);
 
-  // Two stacks, balanced greedily in reading order (a group's heading counts
-  // as a line). One stack when there is only one group.
-  const stacks = useMemo(() => {
-    const a: Group[] = [];
-    const b: Group[] = [];
-    let wa = 0;
-    let wb = 0;
-    for (const g of groups) {
-      const w = 1 + g.items.reduce((n, i) => n + i.weight, 0);
-      if (wa <= wb) { a.push(g); wa += w; } else { b.push(g); wb += w; }
-    }
-    return b.length ? [a, b] : [a];
-  }, [groups]);
-
   if (!groups.length) return null;
   const labelled = groups.length > 1;
+  // Two columns only when each holds a group; otherwise one, in slot order.
+  const split = groups.some((g) => SLOT[g.id].col === 1) && groups.some((g) => SLOT[g.id].col === 2);
   return (
     <div className="aura-facts">
-      <div className={`aura-facts-grid${stacks.length > 1 ? " is-split" : ""}`}>
-        {stacks.map((stack, i) => (
-          <div key={i} className="aura-facts-stack">
-            {stack.map((g) => <FactGroup key={g.id} group={g} labelled={labelled} />)}
-          </div>
+      <div className={`aura-facts-grid${split ? " is-split" : ""}`}>
+        {groups.map((g) => (
+          <FactGroup key={g.id} group={g} labelled={labelled} split={split} />
         ))}
       </div>
     </div>
   );
 }
 
-function FactGroup({ group, labelled }: { group: Group; labelled: boolean }) {
+function FactGroup({ group, labelled, split }: { group: Group; labelled: boolean; split: boolean }) {
   const headId = `aura-facts-${group.id}`;
+  const slot = SLOT[group.id];
   return (
-    <section className="aura-facts-group" aria-labelledby={labelled ? headId : undefined}>
+    <section
+      className="aura-facts-group"
+      aria-labelledby={labelled ? headId : undefined}
+      // The fixed slot (read only by the two-column container query).
+      style={split ? ({ "--facts-col": slot.col, "--facts-row": slot.row } as CSSProperties) : undefined}
+    >
       {labelled && (
         <h4 id={headId} className="aura-facts-head">
           <span>{group.label}</span>

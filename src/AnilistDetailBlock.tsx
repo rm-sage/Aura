@@ -43,9 +43,13 @@
 // Simkl mark with the status chip (opens the title on Simkl), EP when Simkl
 // reports a count, and SCORE (1 to 10, the ScorePicker's Simkl-only chips).
 // No favourite: Simkl has none. A title on no Simkl list shows "Not on list"
-// and no SCORE: rating it there would make Simkl file it on a list. Since
-// 2026-12-06 both rows offer "+ Add" for a title on no list (ListAddMenu.tsx:
-// pick a status, the row re-reads and SCORE appears), and every Simkl link
+// and no SCORE: rating it there would make Simkl file it on a list. The
+// AniList row follows the same rule since 2026-12-06 (the user: keep the two
+// consistent, a list first, never a list picked FOR you by a score): an entry
+// on no AniList list shows no SCORE (and so no favourite toggle, which lives
+// in the score menu) until it is added. Both rows offer "+ Add" for a title
+// on no list (ListAddMenu.tsx: pick a status, the row re-reads and SCORE
+// appears), and every Simkl link
 // segment opens Simkl (the row's page, Rust's link for an unlisted title, or a
 // Simkl search when the season is not matched). An anime
 // follows the selected season (and part): Simkl keeps one anime row per cour,
@@ -689,7 +693,10 @@ export function useAnilistDetailEntry({
   // A title-level answer with several seasons (no season list to pick from) is
   // shown, never written: which season a score belongs to is not known.
   const writable = title.state === "ready" && anilistId != null && !title.multiSeason;
-  const pickerOpen = writable && pickerFor !== null && pickerFor.slot === slot;
+  // A score (and the favourite, in the same menu) needs a list entry first,
+  // as on the Simkl row: "+ Add" files it, then SCORE appears.
+  const rateable = writable && entry != null;
+  const pickerOpen = rateable && pickerFor !== null && pickerFor.slot === slot;
   // Forget an open picker once its slot is gone (a switch, a reload through
   // "loading", a drop): `pickerOpen` above already hides it this render.
   useLayoutEffect(() => {
@@ -861,6 +868,7 @@ export function useAnilistDetailEntry({
     /** The season the title-level answer stands for (multi-season only). */
     titleSeason: title.season,
     writable,
+    rateable,
     pickerOpen,
     pickerFocus: pickerFor?.focus ?? "score",
     togglePicker,
@@ -876,7 +884,6 @@ export function useAnilistDetailEntry({
     seasonPart: sp,
     partPending,
     services: simklItem ? ["AniList", "Simkl"] : ["AniList"],
-    note: entry ? null : `Adds it to your list as ${statusLabel(statusIfNew)}`,
   };
 }
 
@@ -1109,7 +1116,7 @@ export default function AnilistHeroDock(props: Props) {
         sp={sp}
         plain={plainTag}
         service="AniList"
-        onOpenPicker={d.writable ? d.openPartPicker : null}
+        onOpenPicker={d.rateable ? d.openPartPicker : null}
         tagRef={d.tagRef}
         expanded={d.pickerOpen && d.pickerFocus === "parts"}
       />
@@ -1130,7 +1137,7 @@ export default function AnilistHeroDock(props: Props) {
         </>
       )}
 
-      {d.writable ? (
+      {d.rateable ? (
         <>
           <i className="aura-al-dock-sep" aria-hidden />
           <button
@@ -1160,7 +1167,6 @@ export default function AnilistHeroDock(props: Props) {
             onClose={d.closePicker}
             services={d.services}
             subject={d.entryTitle}
-            note={d.note}
             closing={closing}
             busy={d.partPending}
             part={pickerPart(sp)}

@@ -324,6 +324,28 @@ html:not([data-glass="liquid"]) .aura-al-seg.is-tag[data-manual] .aura-al-tag {
   background: rgb(255 255 255 / 0.55);
 }
 
+/* The picked score (2026-12-06, the user: "a little hard to notice at first
+   glance"). The shared filter chip's selected state is a faint wash in Matte
+   and only an accent label in Clear, which read as one more chip among ten.
+   The picked score chip goes further in both materials, with shared hooks
+   only: a bolder label, and
+   - Matte: a denser accent wash (0.32 to 0.24) and a stronger accent edge;
+   - Clear: the strongest lift (0.1) and the segmented thumb's faint
+     accent-mark inset rim, the one accent mark Clear allows on a selected
+     raised face (frontend-ui.md "Segmented control and switch"), as an
+     inset `--lg-ring` with no shift, so the chip keeps its size.
+   Its label is the accent TEXT token (4.5:1 on dark glass) in both. */
+.aura-filter-chip[data-score-chip][aria-pressed="true"] { font-weight: 700; }
+html:not([data-glass="liquid"]) .aura-filter-chip[data-score-chip][aria-pressed="true"] {
+  --lg-face: linear-gradient(rgb(var(--ln-accent-rgb) / 0.32), rgb(var(--ln-accent-rgb) / 0.24));
+  --lg-border-c: rgb(var(--ln-accent-rgb) / 0.70);
+}
+html[data-glass="liquid"] .aura-filter-chip[data-score-chip][aria-pressed="true"] {
+  --lg-lift: 0.1;
+  --lg-ring: inset 0 0 0 1px color-mix(in oklab, var(--ln-accent-mark) 45%, transparent);
+  color: var(--ln-accent-mark-text);
+}
+
 /* A star chip lit by the hover preview (or the score) reads in the accent
    TEXT token; the pressed chip keeps the filter chip's own selected colour. */
 .aura-filter-chip.aura-score-star-lit:not([aria-pressed="true"]) {

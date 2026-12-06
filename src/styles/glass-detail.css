@@ -538,14 +538,19 @@ html[data-theme="contrast-azure"] .aura-frost.aura-hero-head {
 /* ---- Details list groups (DetailFacts.tsx, 2026-12-06) ----------------- */
 /* The HUD Overview's Details list in loose groups (About, Airing,
    Production, Source material). Content on the panel, not glass: no box, no
-   backdrop, the same in Matte and Clear. A group heading is a small SANS
-   label at white 0.78 with a hairline running to the edge, so it reads apart
-   from the row keys (mono caps at 0.56) without a box. Two stacks once the
-   section is 30rem wide (a container query on the section, so it follows the
-   HUD's own column, not the window), which is what keeps the headings from
-   adding height: the grouped list is shorter than the old flat one. Keys are
-   one fixed width so values line up down a stack. The heading needs position:
-   relative for its folded label (below). */
+   backdrop, the same in Matte and Clear. A group heading is a SANS label in
+   the accent TEXT token (`--ln-accent-mark-text`, 4.5:1 on dark glass) with a
+   hairline running to the edge: the user found the white 0.78 heading
+   blended into the values (2026-12-06), so it now differs in colour, size
+   and face from both the mono caps keys and the white values. Two columns
+   once the section is 30rem wide (a container query on the section, so it
+   follows the HUD's own column, not the window), which is what keeps the
+   headings from adding height. Each group has a FIXED slot (DetailFacts.tsx
+   `SLOT`, written as --facts-col / --facts-row): About | Airing, then
+   Production | Source material, as grid ROWS, so the second row's headings
+   always line up across the columns. Keys are one fixed width so values line
+   up down a column. The heading needs position: relative for its folded
+   label (below). */
 .aura-facts { container-type: inline-size; }
 .aura-facts-grid {
   display: grid;
@@ -556,29 +561,28 @@ html[data-theme="contrast-azure"] .aura-frost.aura-hero-head {
 }
 @container (min-width: 30rem) {
   .aura-facts-grid.is-split { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .aura-facts-grid.is-split > .aura-facts-group {
+    grid-column: var(--facts-col, auto);
+    grid-row: var(--facts-row, auto);
+  }
 }
-.aura-facts-stack {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  min-width: 0;
-}
+.aura-facts-group { min-width: 0; }
 .aura-facts-head {
   position: relative;
   display: flex;
   align-items: center;
   gap: 10px;
-  margin: 0 0 7px;
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
+  margin: 0 0 8px;
+  font-size: 12px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
   line-height: 1.2;
-  color: rgb(255 255 255 / 0.78);
+  color: var(--ln-accent-mark-text);
 }
 .aura-facts-head > i {
   flex: 1;
   height: 1px;
-  background: rgb(255 255 255 / 0.08);
+  background: rgb(255 255 255 / 0.12);
 }
 .aura-facts-list {
   display: grid;
@@ -601,7 +605,7 @@ html[data-theme="contrast-azure"] .aura-frost.aura-hero-head {
     clip-path: inset(50%);
     white-space: nowrap;
   }
-  .aura-facts-grid, .aura-facts-stack { row-gap: 8px; }
+  .aura-facts-grid { row-gap: 8px; }
 }
 /* The source row's "open on MangaUpdates" mark: a quiet glyph that takes
    the accent text on hover / focus. */

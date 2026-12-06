@@ -346,7 +346,7 @@ import { hasUsableRating } from "../ratingValue";
 import ArcGrid, { ArcGridSkeleton } from "../ArcGrid";
 import { useListDroplet } from "../glassListDroplet";
 import {
-  arcChapterRange, derivedRange, episodeChapterHint, formatRange, hasMangaData, isLastRealArc,
+  arcChapterRange, episodeChapterHint, formatRange, hasMangaData, isLastRealArc,
   mangaEligible, sourceFacts, useArcChapterRanges, useEpisodeChapters, useMangaSeries, useMangaState,
 } from "../mangaChapters";
 import GroupingToggle from "../EpisodeGroupingToggle";
@@ -5596,11 +5596,9 @@ function EpisodesPanel({
     () => countFillerRecap(inArc, cloudSignal?.episode_kinds ?? []),
     [inArc, cloudSignal],
   );
-  // The selected season's chapters, only where per-episode data covers it.
-  const seasonChapters = useMemo(
-    () => derivedRange(inSeason.map((v) => v.id), mangaState.episodes),
-    [inSeason, mangaState],
-  );
+  // The selected season's chapters are shown in Details > Source material
+  // (DetailFacts); the old "Ch. N-M" chip beside the season picker clipped the
+  // header on a long season name and is gone (2026-12-06).
   const openArcChapters = openArc ? arcChapterLabel(openArc) : null;
   // Only anime with any filler/recap get the hover breakdown; live-action shows
   // (zero of both show-wide) render the plain chip with no tooltip.
@@ -5890,11 +5888,6 @@ function EpisodesPanel({
                   recap={seasonRecap}
                   scope="this season"
                 />
-                {seasonChapters && (
-                  <span className="text-[12px] text-white/40 font-mono tabular-nums whitespace-nowrap" title="Manga chapters this season adapts">
-                    Ch. {formatRange(seasonChapters)}
-                  </span>
-                )}
               </div>
             )}
 
