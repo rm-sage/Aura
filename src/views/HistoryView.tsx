@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import {
-  memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState,
+  lazy, memo, Suspense, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState,
   useSyncExternalStore,
 } from "react";
 import { flushSync } from "react-dom";
@@ -63,6 +63,9 @@ import {
 import HistoryDateJump from "../HistoryDateJump";
 import { sheet } from "../glassSheet";
 
+// The Stats panel (and its charts and share image) loads on first open only.
+const StatsPanel = lazy(() => import("../StatsPanel"));
+
 // Which scrobble services are connected for the active account. Drives
 // whether each History row offers the "Scrobble to AniList / Simkl"
 // actions. We never render an action for a service the user hasn't
@@ -122,9 +125,16 @@ const METRICS: LayoutMetrics = {
 /** Card columns: as many ~200 px cards as fit, between 2 and 4 (what the old
  *  md / lg breakpoints gave inside the 1100 px column). */
 const MIN_CARD_W = 200;
-/** Items within this distance of the viewport stay mounted, so a normal
+/** Items within this distance of the viewport are mounted, so a normal
  *  scroll never shows an unfilled row. */
 const OVERSCAN_PX = 600;
+/** ...and a mounted item stays mounted until it is this far out (hysteresis).
+ *  With one edge for both, scrolling back and forth over the same plays (a
+ *  busy day read up and down) unmounted and remounted the same cards on every
+ *  pass: each remount is a React mount of about 25 nodes, an image load, a
+ *  decode and a 1 s fade. Bounded: at most the viewport plus 2 x KEEP_PX of
+ *  items is ever mounted. */
+const KEEP_PX = 1100;
 /** Gap kept under the sticky header when jumping to a day. */
 const JUMP_MARGIN = 12;
 /** The sticky header's `top-3`. */
@@ -218,6 +228,10 @@ function HistoryViewBody({ onSelectMeta }: Props) {
     () => onScrobbledChange(() => setScrobbledVersion((v) => v + 1)),
     [],
   );
+
+  // The poster pins live for one visit of the page: released when it goes, so
+  // they hold no memory elsewhere and the next visit fades its posters in.
+  useEffect(() => () => pinnedPosters.clear(), []);
 
   // Connection state now lives in scrobbleConn.ts, shared with the skip
   // actions so both surfaces resolve "can we push, and to what" identically.
@@ -331,6 +345,18 @@ function HistoryViewBody({ onSelectMeta }: Props) {
     [conn],
   );
   const anyService = connectedList.length > 0;
+
+  // ---- Stats panel ------------------------------------------------------------
+  // Opened from the header's "watched" chip; reads the WHOLE index (not the
+  // page's search or title filter), starting on the page's type pill.
+  const [statsOpener, setStatsOpener] = useState<HTMLElement | null>(null);
+  const [statsOpen, setStatsOpen] = useState(false);
+  const openStats = useCallback((opener: HTMLElement) => {
+    setStatsOpener(opener);
+    setStatsOpen(true);
+  }, []);
+  const closeStats = useCallback(() => setStatsOpen(false), []);
+
   const selectedEntries = useMemo(
     () => entries.filter((e) => selected.has(keyOf(e))),
     [entries, selected],
@@ -689,6 +715,7 @@ function HistoryViewBody({ onSelectMeta }: Props) {
             stuck={stuck}
             services={connectedList}
             busy={busy}
+            onOpenStats={openStats}
             onScrobbleAll={(only) => void runScrobble(entries, "your entire history", only)}
             onScrobbleShown={(only) => void runScrobble(
               shownEntries,
@@ -857,6 +884,17 @@ function HistoryViewBody({ onSelectMeta }: Props) {
       )}
 
       {dialog}
+      {statsOpen && (
+        <Suspense fallback={null}>
+          <StatsPanel
+            items={index.items}
+            loaded={loaded}
+            initialType={kind}
+            onClose={closeStats}
+            opener={statsOpener}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }
@@ -969,8 +1007,19 @@ const VirtualHistoryList = memo(function VirtualHistoryList({
     if (!scroll || hasNoBox(scroll)) return;
     scrollPosRef.current = scroll.scrollTop;
     const within = scroll.scrollTop - listTopRef.current;
-    const [a, b] = visibleRange(L, within - OVERSCAN_PX, within + scroll.clientHeight + OVERSCAN_PX);
-    setRange((prev) => (prev[0] === a && prev[1] === b ? prev : [a, b]));
+    const view = scroll.clientHeight;
+    const [a, b] = visibleRange(L, within - OVERSCAN_PX, within + view + OVERSCAN_PX);
+    const [ka, kb] = visibleRange(L, within - KEEP_PX, within + view + KEEP_PX);
+    // Each edge keeps the items already mounted past the overscan while they
+    // are still within KEEP_PX (never below the overscan range, never past
+    // the keep range), so only a real move of the window mounts or unmounts.
+    // A `prev` from a rebuilt layout is clamped into the new ranges the same
+    // way, so a stale index can only keep a few extra items mounted.
+    setRange((prev) => {
+      const s = prev[0] <= a && prev[0] >= ka ? prev[0] : a;
+      const e = prev[1] >= b && prev[1] <= kb ? prev[1] : b;
+      return prev[0] === s && prev[1] === e ? prev : [s, e];
+    });
     // The day at the top edge of what is actually visible, i.e. just under
     // the sticky header. Before the list has scrolled under it, the newest.
     const n = L.items.length;
@@ -1176,7 +1225,14 @@ const VirtualHistoryList = memo(function VirtualHistoryList({
       // leaves the scrollport, so without it a control under the stuck
       // header took focus invisibly. The clearance is measured, since the
       // header's height depends on its filter row.
-      className="relative [&_button]:scroll-mt-[var(--hist-clear)]"
+      // aura-window-spacer (App.css, frontend-ui.md "Containment"): size +
+      // layout + style containment makes this box a relayout boundary, so a
+      // row of cards mounting or unmounting mid-scroll no longer lays out the
+      // page scroller and the sticky header with its filter row. Exact: the
+      // height is the inline totalHeight and the width comes from the column.
+      // No paint containment (focus rings and the lit bezels stay unclipped),
+      // and nothing in the list is `fixed` (menus and dialogs are portalled).
+      className="aura-window-spacer relative [&_button]:scroll-mt-[var(--hist-clear)]"
       style={{
         height: layout.totalHeight,
         ["--hist-clear" as string]: `${clearance}px`,
@@ -1281,7 +1337,7 @@ function ScrobbleSplitButton({
  */
 function HistoryHeader({
   headerRef, total, loading, shownCount, shownSecs, filtered, selectedCount, hiddenSelected,
-  allShownSelected, stuck, services, busy,
+  allShownSelected, stuck, services, busy, onOpenStats,
   onScrobbleAll, onScrobbleShown, onSelectShown, onClearHistory, onScrobbleSelected,
   onRemoveSelected, onCancelSelection, children,
 }: {
@@ -1304,6 +1360,8 @@ function HistoryHeader({
   services: ScrobbleService[];
   /** A bulk scrobble job is running (module-level, see scrobbleRun.ts). */
   busy: boolean;
+  /** Open the Stats panel; the button passes itself (focus returns there). */
+  onOpenStats: (opener: HTMLElement) => void;
   /** No argument: every connected service. A service: that one only. */
   onScrobbleAll: (only?: ScrobbleService) => void;
   /** Same, over the filtered plays only. */
@@ -1496,8 +1554,26 @@ function HistoryHeader({
                   : total === 0
                   ? "Your watch history is empty. Items you finish playing, or skip, show up here automatically."
                   : filtered
-                    ? `${shownCount} of ${total} item${total === 1 ? "" : "s"} shown${shownSecs > 0 ? ` · ${formatDuration(shownSecs)} watched` : ""}`
-                    : `${total} item${total === 1 ? "" : "s"} from playback and skips${shownSecs > 0 ? ` · ${formatDuration(shownSecs)} watched` : ""}`}
+                    ? `${shownCount} of ${total} item${total === 1 ? "" : "s"} shown`
+                    : `${total} item${total === 1 ? "" : "s"} from playback and skips`}
+                {/* The watched total is the way into the Stats panel (which
+                    took over Settings > About's "Lifetime" block). */}
+                {total > 0 && (
+                  <button
+                    type="button"
+                    onClick={(e) => onOpenStats(e.currentTarget)}
+                    aria-haspopup="dialog"
+                    className="aura-glass-flat aura-glass-press ml-2.5 inline-flex items-center gap-1.5 px-2.5 py-[3px]
+                               rounded-full text-[12px] font-medium align-[1px] text-white/80 hover:text-white"
+                  >
+                    <StatsIcon />
+                    {shownSecs > 0 && (
+                      <span className="tabular-nums">{formatDuration(shownSecs)} watched</span>
+                    )}
+                    {shownSecs > 0 && <span aria-hidden className="w-px h-3 bg-white/20" />}
+                    <span>Stats</span>
+                  </button>
+                )}
               </p>
             </div>
             {/* With a filter on, the actions here act on what is SHOWN and
@@ -1756,6 +1832,56 @@ function subscribeRowPushes(listener: () => void) {
  *  different card instance (see the X's onClick). */
 let lastRowRemoveAt = 0;
 
+// ---------------------------------------------------------------------------
+// Posters already shown during this visit of the page (scroll performance).
+//
+// The list is windowed, so a card scrolled out and back REMOUNTS, and with
+// it its poster. Two costs came back with every remount, worst over a busy
+// day (four cards per 132 px instead of one card and a day header per 200):
+//   - The bytes. Nothing on the page referenced an unmounted poster, so after
+//     a garbage collection the webview dropped it from its memory cache and the
+//     remount read it back from the HTTP DISK cache (measured in Edge, the
+//     WebView2 engine: 400 posters, 5 unmount / GC / remount cycles: 1600 of
+//     2000 remounts from disk unpinned, 0 pinned). Plus a fresh decode.
+//   - The catalog fade: a 1 s Web Animation on the poster and its skeleton,
+//     each promoted to its own compositor layer for the whole second. A fast
+//     scroll over a busy day kept a dozen or more of them running at once.
+// So each poster that loaded is PINNED (an off-DOM Image holding the same
+// url, which keeps it in the memory cache), and a card whose poster is pinned
+// shows it at once: no fade, no skeleton. It looks as it would have if the
+// card had never unmounted. The first time a poster loads in a visit it
+// still takes the catalog fade (frontend-ui.md "CATALOG FADE"), and the set
+// is cleared when the page unmounts, so coming back to History fades again.
+// A busy day is usually one show binged, so its repeats of one poster skip
+// the fade from the second card on.
+// ---------------------------------------------------------------------------
+
+/** Bounded LRU: about 20 KB of encoded JPEG each (the proxy's 180 px). */
+const POSTER_PIN_CAP = 300;
+const pinnedPosters = new Map<string, HTMLImageElement>();
+/** A pinned poster's <img> style: opaque from its first frame, so the
+ *  ImageLoader runs no fade (a caller-set opacity opts out of it). */
+const PINNED_IMG_STYLE: React.CSSProperties = { opacity: 1 };
+
+function pinPoster(key: string, loaded: HTMLImageElement) {
+  const have = pinnedPosters.get(key);
+  if (have) {
+    pinnedPosters.delete(key);
+    pinnedPosters.set(key, have);
+    return;
+  }
+  const url = loaded.currentSrc || loaded.src;
+  if (!url) return;
+  const keep = new Image();
+  keep.decoding = "async";
+  keep.src = url;
+  pinnedPosters.set(key, keep);
+  if (pinnedPosters.size > POSTER_PIN_CAP) {
+    const oldest = pinnedPosters.keys().next().value;
+    if (oldest !== undefined) pinnedPosters.delete(oldest);
+  }
+}
+
 const HistoryCard = memo(function HistoryCard({
   item, onSelectMeta, conn, isSelected, selectionActive, onToggleSelect, onShowTitle,
   titleFilterActive, scrobbledVersion, runActive,
@@ -1788,6 +1914,13 @@ const HistoryCard = memo(function HistoryCard({
     () => rowPushes.get(pushKey) ?? null,
   );
   const setBusy = (service: ScrobbleService | null) => setRowPush(pushKey, service);
+
+  // ~68 CSS px at up to 2.5x DPI. The default 360 decoded a poster five
+  // times the size this thumb can show.
+  const posterSrc = entry.poster ? shrinkPoster(entry.poster, 180) ?? null : null;
+  // Decided once, at mount: a pin landing later (this card's own load) must
+  // not turn a running fade off halfway.
+  const [posterPinned] = useState(() => posterSrc !== null && pinnedPosters.has(posterSrc));
 
   const eligible = servicesFor(entry, conn);
   const showAnilist = eligible.includes("anilist");
@@ -1945,11 +2078,9 @@ const HistoryCard = memo(function HistoryCard({
         <div
           className="relative flex-shrink-0 w-[68px] h-[102px] rounded-md overflow-hidden bg-white/5"
         >
-          {entry.poster ? (
+          {posterSrc ? (
             <ImageLoader catalog
-              // ~68 CSS px at up to 2.5x DPI. The default 360 decoded a
-              // poster five times the size this thumb can show.
-              src={shrinkPoster(entry.poster, 180)}
+              src={posterSrc}
               alt={entry.name}
               // Eager: the list already mounts only near-viewport rows, so a
               // per-card IntersectionObserver would be one more observer per
@@ -1957,6 +2088,11 @@ const HistoryCard = memo(function HistoryCard({
               loading="eager"
               className="absolute inset-0 w-full h-full"
               imgClassName="w-full h-full object-cover"
+              // Already shown this visit: at once, no fade or skeleton (see
+              // pinnedPosters).
+              imgStyle={posterPinned ? PINNED_IMG_STYLE : undefined}
+              skeletonClassName={posterPinned ? "hidden" : undefined}
+              onLoad={(img) => pinPoster(posterSrc, img)}
             />
           ) : null}
           <span aria-hidden className="aura-card-bezel" data-glass-light="rim" />
@@ -2225,6 +2361,13 @@ function formatDuration(secs: number): string {
   if (h > 0) return `${h}h ${m}m`;
   return `${m}m`;
 }
+
+const StatsIcon = () => (
+  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+       strokeWidth="2.4" strokeLinecap="round" aria-hidden style={{ color: "var(--ln-accent-mark)" }}>
+    <path d="M5 20V12M12 20V5M19 20v-9" />
+  </svg>
+);
 
 const CalendarIcon = () => (
   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor"

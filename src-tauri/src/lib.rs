@@ -2590,6 +2590,7 @@ pub fn run() {
             // ── Local fun-stats (hours watched, etc.) ───────────────────────
             stats::get_stats,
             stats::bump_stat,
+            stats::save_stats_image,
             // ── Disk / cache management ──────────────────────────────────────
             storage::get_storage_report,
             storage::clear_storage_item,

@@ -999,21 +999,11 @@ function UnifiedHomeSourcesPicker({
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
-// AboutSection - condensed app-info panel + fun-stats readout
-//
-// Replaces the spaced-out "Aura · Phase 3 Optimization / Installed addons / 8"
-// pair with a single tight info row, the bundled app icon, the live version
-// (mirroring APP_VERSION above), and a small grid of self-tracked counters
-// pulled from the stats backend.
+// AboutSection - condensed app-info panel: the bundled app icon, the live
+// version (mirroring APP_VERSION above) and the data-source attribution. The
+// old "Lifetime" counters moved to the Stats panel (History page header,
+// src/StatsPanel.tsx).
 // ---------------------------------------------------------------------------
-
-interface AuraStats {
-  watched_movie_secs: number;
-  watched_series_secs: number;
-  watched_anime_secs: number;
-  streams_played: number;
-  home_view_secs: number;
-}
 
 // ---------------------------------------------------------------------------
 // BackupRestoreSection - portable settings export/import.
@@ -2477,11 +2467,7 @@ function formatAgo(diffMs: number): string {
 }
 
 function AboutSection() {
-  const [stats, setStats] = useState<AuraStats | null>(null);
   const [changelogOpen, setChangelogOpen] = useState(false);
-  useEffect(() => {
-    invoke<AuraStats>("get_stats").then(setStats).catch(() => {});
-  }, []);
 
   return (
     <Section title="About">
@@ -2515,25 +2501,6 @@ function AboutSection() {
 
       <div className="h-px bg-white/6" />
 
-      <div>
-        <p className="text-white/40 text-[10.5px] font-mono uppercase tracking-[0.18em] mb-2">
-          Lifetime
-        </p>
-        <div className="grid grid-cols-2 gap-x-6 gap-y-1.5 text-[12.5px]">
-          <StatRow label="Movies watched"  value={fmtHrs(stats?.watched_movie_secs)} />
-          <StatRow label="Series watched"  value={fmtHrs(stats?.watched_series_secs)} />
-          <StatRow label="Anime watched"   value={fmtHrs(stats?.watched_anime_secs)} />
-          <StatRow label="Streams played"  value={(stats?.streams_played ?? 0).toLocaleString()} />
-          <StatRow
-            label="Hovered Home"
-            value={fmtHrs(stats?.home_view_secs)}
-            tooltip="Time spent staring at the home screen, instead of pressing play."
-          />
-        </div>
-      </div>
-
-      <div className="h-px bg-white/6" />
-
       {/* Data-source attribution.
           Arc key art is CC BY-SA, which requires credit wherever it is used.
           ArcGrid carries its own contextual line, but arc art now also
@@ -2548,15 +2515,6 @@ function AboutSection() {
         from Fandom, licensed CC BY-SA.
       </p>
     </Section>
-  );
-}
-
-function StatRow({ label, value, tooltip }: { label: string; value: string; tooltip?: string }) {
-  return (
-    <div className="flex items-baseline justify-between gap-2" title={tooltip}>
-      <span className="text-white/55 truncate">{label}</span>
-      <span className="text-white/85 font-mono tabular-nums">{value}</span>
-    </div>
   );
 }
 
@@ -2649,15 +2607,6 @@ function CheckForUpdatesButton() {
       {label}
     </button>
   );
-}
-
-function fmtHrs(secs: number | undefined): string {
-  if (!secs || secs < 60) return "-";
-  const h = Math.floor(secs / 3600);
-  const m = Math.floor((secs % 3600) / 60);
-  if (h === 0) return `${m}m`;
-  if (m === 0) return `${h}h`;
-  return `${h}h ${m}m`;
 }
 
 // ---------------------------------------------------------------------------

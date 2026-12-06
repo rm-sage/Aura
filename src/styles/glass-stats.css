@@ -1,0 +1,86 @@
+/* Aura - (c) 2026 rm-sage. AGPL-3.0-or-later. See LICENSE for full notice.
+   SPDX-License-Identifier: AGPL-3.0-or-later */
+
+/* ------------------------------------------------------------------------ */
+/* The History Stats panel (src/StatsPanel.tsx).                              */
+/*                                                                            */
+/* The panel itself is the menu-tier .aura-float-glass (CSS face: too large   */
+/* for a Liquid lens). Everything inside is CONTENT, identical in Matte and   */
+/* Clear: no backdrop pass, no glass hooks, no glint (never glass on glass).  */
+/* Text inside is white 0.55 or brighter.                                     */
+/* ------------------------------------------------------------------------ */
+
+.aura-stats-panel {
+  width: min(1180px, calc(100vw - 48px));
+  height: min(920px, calc(100vh - 76px));
+}
+
+.aura-stats-body {
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.1) transparent;
+}
+
+/* A section: a faint fill and hairline, the same in both materials. */
+.aura-stats-card {
+  border-radius: 16px;
+  padding: 14px 16px 16px;
+  background: rgb(255 255 255 / 0.035);
+  border: 1px solid rgb(255 255 255 / 0.07);
+}
+
+.aura-stats-tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(138px, 1fr));
+  gap: 10px;
+}
+
+.aura-stats-tile {
+  border-radius: 14px;
+  padding: 10px 14px 11px;
+  background: rgb(255 255 255 / 0.035);
+  border: 1px solid rgb(255 255 255 / 0.07);
+  min-width: 0;
+}
+/* The headline tile takes a faint accent wash (a raw-accent wash is fine:
+   no text sits in accent). */
+.aura-stats-tile.is-strong {
+  background:
+    linear-gradient(135deg, rgb(var(--ln-accent-rgb) / 0.12), rgb(var(--ln-accent-rgb) / 0.03)),
+    rgb(255 255 255 / 0.035);
+  border-color: rgb(var(--ln-accent-rgb) / 0.22);
+}
+
+/* Two columns, the left one wider; one column on a narrow window. */
+.aura-stats-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1.75fr) minmax(260px, 1fr);
+  gap: 16px;
+}
+@media (max-width: 900px) {
+  .aura-stats-split { grid-template-columns: minmax(0, 1fr); }
+}
+
+.aura-stats-axis {
+  fill: rgb(255 255 255 / 0.55);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+.aura-stats-donut-value {
+  fill: rgb(255 255 255 / 0.92);
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Keyboard focus on the time chart: an accent outline, as on other controls. */
+.aura-stats-focus:focus-visible {
+  outline: 2px solid rgb(var(--ln-accent-rgb) / 0.75);
+  outline-offset: 3px;
+}
+
+/* High Contrast: the content hairlines take the accessibility floor. */
+:root[data-theme^="contrast"] .aura-stats-card,
+:root[data-theme^="contrast"] .aura-stats-tile {
+  border-color: rgb(255 255 255 / 0.35);
+}

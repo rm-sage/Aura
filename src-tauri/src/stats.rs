@@ -1,9 +1,10 @@
 // Aura — © 2026 rm-sage. AGPL-3.0-or-later. See LICENSE for full notice.
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Local-only "fun stats" — total seconds watched (split by media type),
+//! Local-only "fun stats": total seconds watched (split by media type),
 //! total seconds spent on the home screen, etc. Persisted to a small
-//! JSON file in app_data_dir, surfaced in the Settings → About panel.
+//! JSON file in app_data_dir, surfaced in the History page's Stats panel
+//! (`src/StatsPanel.tsx`, "Lifetime"; it used to be Settings > About).
 //!
 //! Never sent to a remote service. Best-effort: a corrupt or missing
 //! file is treated as a fresh slate so a partial loss never blocks the
@@ -96,7 +97,7 @@ pub async fn get_stats<R: Runtime>(app: AppHandle<R>) -> AuraStats {
     cache().lock().map(|g| g.clone()).unwrap_or_default()
 }
 
-/// Bump a stat by an arbitrary delta (in the unit native to that stat —
+/// Bump a stat by an arbitrary delta (in the unit native to that stat:
 /// seconds for time fields, count for counters). Persists to disk best-
 /// effort. Negative deltas are accepted (rarely useful).
 #[tauri::command]
@@ -120,4 +121,99 @@ pub async fn bump_stat<R: Runtime>(
     };
     save_to_disk(&app, &snapshot);
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Share image (the History Stats panel's "Save image")
+// ---------------------------------------------------------------------------
+
+/// Largest PNG the panel may hand over. Its canvas is about 1200 x 1350 CSS px
+/// at up to 2x, which encodes well under this; anything bigger is refused.
+const MAX_SHARE_PNG_BYTES: usize = 16 * 1024 * 1024;
+const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+/// Where a share image lands: the user's screenshot folder (Settings), else
+/// Pictures/Aura, else app_data_dir/screenshots, the same order as a player
+/// screenshot (`save_screenshot` in lib.rs), so both end up side by side.
+fn share_dir<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
+    let configured = crate::settings::snapshot().screenshot_dir.trim().to_string();
+    if !configured.is_empty() && std::fs::create_dir_all(&configured).is_ok() {
+        return Ok(PathBuf::from(configured));
+    }
+    if let Some(p) = app
+        .path()
+        .picture_dir()
+        .ok()
+        .map(|p| p.join("Aura"))
+        .filter(|p| std::fs::create_dir_all(p).is_ok())
+    {
+        return Ok(p);
+    }
+    let fallback = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("screenshots");
+    std::fs::create_dir_all(&fallback).map_err(|e| e.to_string())?;
+    Ok(fallback)
+}
+
+/// The share image's bytes must be a PNG of a sane size. Pure, so it is tested.
+fn validate_share_png(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() > MAX_SHARE_PNG_BYTES {
+        return Err("Image too large".into());
+    }
+    if bytes.len() < PNG_MAGIC.len() || bytes[..PNG_MAGIC.len()] != PNG_MAGIC {
+        return Err("Not a PNG image".into());
+    }
+    Ok(())
+}
+
+/// Write the Stats panel's share PNG and return the saved path. The file name
+/// is generated here (`aura-stats-<ms>.png`); the frontend never names a path.
+/// The PNG arrives as the RAW invoke body (`invoke("save_stats_image", bytes)`
+/// with a Uint8Array), not a JSON number array four times its size.
+#[tauri::command]
+pub async fn save_stats_image<R: Runtime>(
+    app: AppHandle<R>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<String, String> {
+    let bytes = match request.body() {
+        tauri::ipc::InvokeBody::Raw(b) => b.clone(),
+        _ => return Err("Expected the image bytes".into()),
+    };
+    validate_share_png(&bytes)?;
+    let dir = share_dir(&app)?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let path = dir.join(format!("aura-stats-{stamp}.png"));
+    tokio::task::spawn_blocking({
+        let path = path.clone();
+        move || std::fs::write(&path, &bytes)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    crate::devlog!(info, "stats", "share image saved ({} bytes)", path.metadata().map(|m| m.len()).unwrap_or(0));
+    Ok(path.to_string_lossy().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn share_png_validation() {
+        let mut ok = PNG_MAGIC.to_vec();
+        ok.extend_from_slice(&[0, 0, 0, 13]);
+        assert!(validate_share_png(&ok).is_ok());
+        assert!(validate_share_png(b"GIF89a").is_err());
+        assert!(validate_share_png(&[]).is_err());
+        assert!(validate_share_png(&PNG_MAGIC[..4]).is_err());
+        let mut big = PNG_MAGIC.to_vec();
+        big.resize(MAX_SHARE_PNG_BYTES + 1, 0);
+        assert!(validate_share_png(&big).is_err());
+    }
 }

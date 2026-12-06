@@ -332,8 +332,8 @@ commands.allow = ["get_title_state", "set_title_state", "get_all_title_state", "
 # ── Local stats (hours watched, etc.) ────────────────────────────────────────
 [[permission]]
 identifier = "allow-stats"
-description = "Allows the frontend to read and bump local-only fun stats (hours watched, streams played)"
-commands.allow = ["get_stats", "bump_stat"]
+description = "Allows the frontend to read and bump local-only fun stats (hours watched, streams played) and save the History Stats share image"
+commands.allow = ["get_stats", "bump_stat", "save_stats_image"]
 
 # ── Disk / cache storage management ──────────────────────────────────────────
 [[permission]]
