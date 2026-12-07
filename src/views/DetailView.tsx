@@ -3165,7 +3165,7 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
                 <HudSectionLabel>Details</HudSectionLabel>
                 <DetailFacts
                   cours={extrasCours}
-                  season={selectedSeason}
+                  season={sourceSeason}
                   genres={detail?.genres}
                   country={detail?.country}
                   studios={detail?.studios}
@@ -4988,7 +4988,10 @@ const EpisodeRow = memo(({
           </span>
           {unaired && airMs != null ? (
             <span className="text-white/45 tracking-wide whitespace-nowrap">
-              Airs {new Date(episodeDayMs(video.released) ?? airMs).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" })}
+              {/* The INSTANT, not the listed day (calendarDay.ts): the countdown
+                  chip and the aired gate count to it, and a day-shifted label
+                  read "Airs Dec 8" beside a 4 h chip on Dec 7. */}
+              Airs {new Date(airMs).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" })}
             </span>
           ) : video.released ? (
             <span className="text-white/45 tracking-wide whitespace-nowrap">

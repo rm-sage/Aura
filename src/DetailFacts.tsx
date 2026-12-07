@@ -121,7 +121,12 @@ function useFacts(malId: number | null): { answered: boolean; value: AnimeFacts 
  *  series root for a one-entry show. Null when the selected season maps to no
  *  entry: the root's slot and dates would be another season's. */
 function airingCour(cours: CourRef[], season: number | null | undefined): CourRef | null {
-  if (cours.length <= 1) return cours[0] ?? null;
+  if (cours.length <= 1) {
+    // One entry: the root, unless it is known NOT to cover the selected
+    // season (a newly airing season with no MAL row yet).
+    const c = cours[0] ?? null;
+    return c && season != null && season >= 1 && c.seasons?.length && !c.seasons.includes(season) ? null : c;
+  }
   if (season == null || season < 1) return cours[cours.length - 1];
   const own = cours.filter((c) => c.seasons?.includes(season));
   return own.length ? own[own.length - 1] : null;

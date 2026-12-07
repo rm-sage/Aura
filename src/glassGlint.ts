@@ -590,18 +590,19 @@ export function installGlassGlint(): () => void {
 
   /** Under an open modal dialog: inside the app shell (the page, the rail,
    *  the title bar) and not inside any `aria-modal="true"` dialog, a context
-   *  menu or a rail popup. A dialog dims and blurs the page, and the
+   *  menu, a rail popup or a tip (the app, fly-up and party toasts and the
+   *  scrobble run bar render inline in the shell ABOVE the dialogs). A dialog dims and blurs the page, and the
    *  IntersectionObserver ignores occlusion, so without this every control
    *  of the page beneath stayed lit and repainted on every light frame under
    *  the blur (2026-12-07, the user: the changelog over Settings ran at about
    *  half the frame rate with the pointer over its right side, where the
-   *  Settings controls lie). Surfaces portalled to <body> (the dialogs, their
-   *  menus, toasts) are outside the shell and keep the light. */
+   *  Settings controls lie). Surfaces portalled to <body> (most dialogs and
+   *  their menus) are outside the shell and keep the light. */
   const underModal = (el: Element, modals: Element[]): boolean =>
     modals.length > 0
       && !!el.closest(".aura-app-shell")
       && !modals.some((m) => m.contains(el))
-      && !el.closest("[data-aura-context-menu], [data-rail-popups]");
+      && !el.closest("[data-aura-context-menu], [data-rail-popups], .aura-glass-tip");
 
   const measure = (now: number) => {
     if (listDirty && now - lastList >= LIST_MIN_MS) {

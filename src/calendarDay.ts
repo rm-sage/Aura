@@ -18,7 +18,9 @@
 // midnight, Dec 31 of the year before in the Americas).
 //
 // These are LABEL and GROUPING days only. Whether an episode has aired is
-// releasedMs / isVideoAired, which keep the instant.
+// releasedMs / isVideoAired, which keep the instant, and so does an UNAIRED
+// episode's "Airs <date>" label (Detail rows, the player's episode panel): it
+// sits beside a countdown to that instant, and the two must agree.
 
 const DATE_ONLY = /^(\d{4})-(\d{2})-(\d{2})(?:T00:00(?::00(?:\.0+)?)?(?:Z|[+-]00:?00))?$/;
 const DAY_PREFIX = /^(\d{4})-(\d{2})-(\d{2})/;
