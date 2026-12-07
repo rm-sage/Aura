@@ -1199,7 +1199,11 @@ Mechanics and cost:
     view wrapper (`PageColumn`, `src/app/PageColumn.tsx`) and the rail's aside (NavSidebar `covered`) while a Detail page is open
     (`selectedMeta && !isPlayerActive`, so the page lights again during the exit fade). The
     `[data-rail-popups]` host is NOT marked (the notifications sheet sits above the Detail page). The
-    body MutationObserver watches the attribute.
+    body MutationObserver watches the attribute. Likewise, while any `aria-modal="true"` dialog is open, a candidate
+    inside `.aura-app-shell` and outside every such dialog (and outside `[data-aura-context-menu]` /
+    `[data-rail-popups]`) is never lit (`underModal`, 2026-12-07: the changelog over Settings ran at
+    about half the frame rate over the Settings controls under its blur). A new dialog must carry
+    `aria-modal="true"` to stop the page under it from being lit.
   - LEVEL OF DETAIL: positions are whole pixels within `LOD_NEAR` (0.25) of the reach, then coarser
     steps up to `LOD_MAX_STEP` (10 px) at its edge, where the glint is 6% of its peak or less (a slow
     pointer repaints far surfaces a few times less often; moving slowly 159 to 176).
