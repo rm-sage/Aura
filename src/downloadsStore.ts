@@ -317,10 +317,11 @@ export function formatFinishedAt(ms: number | null | undefined): string {
   const now = new Date();
   const time = then.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
 
+  // Both from the date, never midnight minus 24 h (a DST day is 23 or 25 h).
   const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-  const DAY = 86_400_000;
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1).getTime();
   if (ms >= midnight) return `Today at ${time}`;
-  if (ms >= midnight - DAY) return `Yesterday at ${time}`;
+  if (ms >= yesterday) return `Yesterday at ${time}`;
 
   const sameYear = then.getFullYear() === now.getFullYear();
   const date = then.toLocaleDateString(undefined, {

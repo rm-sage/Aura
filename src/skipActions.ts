@@ -29,6 +29,7 @@
 //      skip is always re-scrobblable by hand from the History tab later.
 // ---------------------------------------------------------------------------
 
+import { localIsoDay } from "./calendarDay";
 import { invoke } from "@tauri-apps/api/core";
 
 import { isAnimeMeta } from "./aiometadata";
@@ -181,6 +182,7 @@ export async function markEpisodesSkipped(
         name: t.name,
         scope: opts.scrobbleScope,
         playedAt,
+        playedOn: localIsoDay(playedAt),
         anilistId: t.anilistId,
         anilistEpisode: t.anilistEpisode,
       });

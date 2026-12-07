@@ -1084,9 +1084,13 @@ pub(crate) async fn save_entry_unlocked(
     res.save.ok_or(AnilistError::MissingData)
 }
 
-/// Today's UTC calendar date, for `startedAt` (day precision, no chrono).
-pub(crate) fn today_utc() -> FuzzyDate {
-    let (year, month, day) = crate::scrobble_simkl::civil_from_days((now_secs() / 86_400) as i64);
+/// Today's LOCAL calendar date, for `startedAt` (day precision, no chrono):
+/// the user's own day, with the offset (daylight saving included) in force
+/// now. It was the UTC day, so an evening watch in the Americas was dated
+/// tomorrow on AniList (and a morning one in Asia yesterday).
+pub(crate) fn today_local() -> FuzzyDate {
+    let local_secs = now_secs() as i64 + crate::devlog::local_utc_offset_minutes() as i64 * 60;
+    let (year, month, day) = crate::scrobble_simkl::civil_from_days(local_secs.div_euclid(86_400));
     FuzzyDate { year: year as i32, month, day }
 }
 
@@ -1101,13 +1105,13 @@ pub struct FuzzyDate {
     pub day:   u32,
 }
 
-/// Parse the leading `YYYY-MM-DD` out of an ISO 8601 timestamp (what a
-/// History item's `played_at` carries, e.g. `2026-07-12T21:04:00.000Z`).
+/// Parse the leading `YYYY-MM-DD` out of a date or an ISO 8601 timestamp.
 /// String-sliced rather than pulled through a date crate to avoid adding
-/// a `chrono` dependency for one field. The date is the UTC calendar
-/// date; near local midnight this can differ by a day from the date the
-/// user sees in their History grouping, which is an acceptable
-/// limitation for AniList's day-precision `completedAt`.
+/// a `chrono` dependency for one field. The History push passes the row's
+/// LOCAL day (`played_on`, computed by the frontend, which knows the
+/// daylight-saving offset of a past date); a bare `played_at`
+/// (`2026-07-12T21:04:00.000Z`) gives the UTC day, the fallback for a
+/// caller that sends no `played_on`.
 pub fn parse_fuzzy_date(iso: &str) -> Option<FuzzyDate> {
     let date = iso.get(0..10)?;
     let mut parts = date.split('-');
@@ -1663,7 +1667,7 @@ async fn commit_progress(
     let entry = media.media_list_entry.as_ref();
     let has_start = entry.and_then(|e| e.started_at).and_then(|d| d.year).is_some();
     let first_episode = entry.map_or(true, |e| e.progress == 0);
-    let started_at = start_date_for(has_start, first_episode, to_save, completed_at, today_utc);
+    let started_at = start_date_for(has_start, first_episode, to_save, completed_at, today_local);
     // Privacy applies only to an entry Aura is about to CREATE; an existing
     // entry's `private` is the user's and is never touched.
     let private = (entry.is_none() && crate::settings::snapshot().anilist_private_entries).then_some(true);
@@ -2376,7 +2380,7 @@ mod tests {
         assert_eq!(civil_from_days(11_016), (2000, 2, 29));
         assert_eq!(civil_from_days(19_782), (2024, 2, 29));
         assert_eq!(civil_from_days(20_789), (2026, 12, 2));
-        let today = today_utc();
+        let today = today_local();
         assert!(today.year >= 2026 && (1..=12).contains(&today.month) && (1..=31).contains(&today.day));
     }
 

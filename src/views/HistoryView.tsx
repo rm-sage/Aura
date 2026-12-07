@@ -1,6 +1,7 @@
 // Aura — © 2026 rm-sage. AGPL-3.0-or-later. See LICENSE for full notice.
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { localIsoDay } from "../calendarDay";
 import {
   lazy, memo, Suspense, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState,
   useSyncExternalStore,
@@ -1968,6 +1969,7 @@ const HistoryCard = memo(function HistoryCard({
         name:      entry.name,
         scope:     conn.scope,
         playedAt:  entry.played_at,
+        playedOn:  localIsoDay(entry.played_at),
         anilistId:      entry.anilist_id ?? null,
         anilistEpisode: entry.anilist_episode ?? null,
       });

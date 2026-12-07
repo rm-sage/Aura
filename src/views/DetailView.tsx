@@ -1,6 +1,7 @@
 // Aura — © 2026 rm-sage. AGPL-3.0-or-later. See LICENSE for full notice.
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { episodeDayMs, titleDayMs } from "../calendarDay";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import { createPortal, flushSync } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
@@ -2728,8 +2729,9 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
               //     selectedSeason. Hidden when no dates parse.
               const isEpisodicNow = ["series", "anime"].includes((mediaTypeNow ?? "").toLowerCase());
               if (!isEpisodicNow) {
-                const iso = detail?.released ?? null;
-                const ts = iso ? Date.parse(iso) : NaN;
+                // A movie date is a day (calendarDay.ts): as an instant, a
+                // UTC-midnight date read one day early west of UTC.
+                const ts = titleDayMs(detail?.released) ?? NaN;
                 if (Number.isFinite(ts)) {
                   const formatted = new Date(ts).toLocaleDateString(undefined, {
                     month: "short", day: "numeric", year: "numeric",
@@ -2740,8 +2742,8 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
                 const ts: number[] = [];
                 for (const v of detail.videos) {
                   if ((v.season ?? 0) !== selectedSeason || !v.released) continue;
-                  const t = Date.parse(v.released);
-                  if (Number.isFinite(t)) ts.push(t);
+                  const t = episodeDayMs(v.released);
+                  if (t != null) ts.push(t);
                 }
                 if (ts.length > 0) {
                   ts.sort((a, b) => a - b);
@@ -4986,11 +4988,11 @@ const EpisodeRow = memo(({
           </span>
           {unaired && airMs != null ? (
             <span className="text-white/45 tracking-wide whitespace-nowrap">
-              Airs {new Date(airMs).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" })}
+              Airs {new Date(episodeDayMs(video.released) ?? airMs).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" })}
             </span>
           ) : video.released ? (
             <span className="text-white/45 tracking-wide whitespace-nowrap">
-              {new Date(video.released).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" })}
+              {new Date(episodeDayMs(video.released) ?? video.released).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" })}
             </span>
           ) : null}
         </p>

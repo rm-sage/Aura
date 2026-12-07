@@ -694,6 +694,7 @@ pub async fn scrobble_history_anilist<R: Runtime>(
     name:            String,
     scope:           String,
     played_at:       String,
+    played_on:       Option<String>,
     anilist_id:      Option<u64>,
     anilist_episode: Option<u32>,
 ) -> Result<String, String> {
@@ -709,7 +710,11 @@ pub async fn scrobble_history_anilist<R: Runtime>(
         id, parent_id, media_type, season, episode, name, true, scope.clone(),
         anilist_id, anilist_episode,
     );
-    let completed_at = crate::scrobble_anilist::parse_fuzzy_date(&played_at);
+    // The row's local day (the frontend's `played_on`), else the UTC day of
+    // `played_at` (one day off near local midnight).
+    let completed_at = played_on.as_deref()
+        .and_then(crate::scrobble_anilist::parse_fuzzy_date)
+        .or_else(|| crate::scrobble_anilist::parse_fuzzy_date(&played_at));
     crate::devlog!(
         info, "scrobble",
         "scrobble_history_anilist: id={} scope={} completed_at={:?} embedded=({:?},{:?})",

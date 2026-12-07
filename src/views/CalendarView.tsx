@@ -1,6 +1,7 @@
 // Aura — © 2026 rm-sage. AGPL-3.0-or-later. See LICENSE for full notice.
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { episodeDayMs, titleDayMs } from "../calendarDay";
 import { memo, useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback, type MouseEvent as ReactMouseEvent } from "react";
 import { createPortal } from "react-dom";
 import type { LibraryItem, AddonEntry, MetaDetail, MetaPreview, VideoEntry } from "../types";
@@ -80,10 +81,12 @@ function parseReleaseDate(detail: MetaDetail | null, item: LibraryItem): Date | 
     item.year,
   ].filter((x): x is string => !!x);
 
+  // A title's date is a DAY (calendarDay.ts): read as an instant, a
+  // UTC-midnight "2026-03-08" sat in the Mar 7 cell west of UTC, and a bare
+  // "2026" on Dec 31 2025.
   for (const c of candidates) {
-    const iso = Date.parse(c);
-    if (!isNaN(iso)) return startOfDay(new Date(iso));
-    if (/^\d{4}$/.test(c)) return startOfDay(new Date(parseInt(c, 10), 0, 1));
+    const day = titleDayMs(c);
+    if (day != null) return new Date(day);
   }
   return null;
 }
@@ -100,10 +103,10 @@ function episodeDays(detail: MetaDetail): { video: VideoEntry; day: Date; key: s
   if (out) return out;
   out = [];
   for (const v of detail.videos ?? []) {
-    if (!v.released) continue;
-    const ts = Date.parse(v.released);
-    if (isNaN(ts)) continue;
-    const day = startOfDay(new Date(ts));
+    // A day stamp is that calendar day, a real air time its local day.
+    const dayMs = episodeDayMs(v.released);
+    if (dayMs == null) continue;
+    const day = new Date(dayMs);
     out.push({ video: v, day, key: dateKey(day) });
   }
   episodeDaysCache.set(detail, out);

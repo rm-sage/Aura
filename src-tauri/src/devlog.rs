@@ -122,10 +122,25 @@ fn cached_local_offset_seconds(now_secs: u64) -> u64 {
 /// in UTC, which is still useful relative-to-each-other.
 ///
 /// Call `cached_local_offset_seconds` instead: this one is expensive.
-#[cfg(target_os = "windows")]
 fn local_offset_seconds() -> u64 {
+    let offset_min = local_utc_offset_minutes();
+    if offset_min < 0 {
+        // Negative offset (west of UTC): represent by adding (24h - |offset|)
+        // since we're working in unsigned seconds-of-day arithmetic.
+        ((24 * 60 + offset_min) as u64) * 60
+    } else {
+        (offset_min as u64) * 60
+    }
+}
+
+/// The local zone's offset east of UTC, in minutes, in force NOW (daylight
+/// saving included: GetTimeZoneInformation reports which bias applies). 0 when
+/// the platform call fails or off Windows. Probes the OS on every call: a
+/// caller that runs often caches it (the log clock re-probes hourly).
+#[cfg(target_os = "windows")]
+pub(crate) fn local_utc_offset_minutes() -> i32 {
     // GetTimeZoneInformation returns Bias in MINUTES, where local = UTC - Bias.
-    // We want offset east of UTC, so it's -Bias (in seconds).
+    // We want offset east of UTC, so it's -Bias.
     #[repr(C)]
     #[derive(Default)]
     struct SystemTimeRec {
@@ -163,20 +178,13 @@ fn local_offset_seconds() -> u64 {
             2 => tz.dlt_bias,
             _ => 0,
         };
-        // local = UTC - bias  →  offset_east = -bias (in minutes)
-        let offset_min = -total_bias_min;
-        if offset_min < 0 {
-            // Negative offset (west of UTC) — represent by adding (24h - |offset|)
-            // since we're working in unsigned seconds-of-day arithmetic.
-            ((24 * 60 + offset_min) as u64) * 60
-        } else {
-            (offset_min as u64) * 60
-        }
+        // local = UTC - bias  ->  offset_east = -bias (in minutes)
+        -total_bias_min
     }
 }
 
 #[cfg(not(target_os = "windows"))]
-fn local_offset_seconds() -> u64 {
+pub(crate) fn local_utc_offset_minutes() -> i32 {
     // Cross-platform fallback: stay in UTC for non-Windows builds.
     // (Aura is Windows-only in practice; macOS/Linux can extend if needed.)
     0

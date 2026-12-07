@@ -1,6 +1,7 @@
 // Aura — © 2026 rm-sage. AGPL-3.0-or-later. See LICENSE for full notice.
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { localIsoDay } from "./calendarDay";
 import { useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { isScrobbled, markIneligible, markIneligibleMany, markScrobbledMany } from "./scrobbledStore";
@@ -248,6 +249,8 @@ export async function startScrobbleRun(
               name:      entry.name,
               scope,
               playedAt:  entry.played_at,
+              // The row's local day, for AniList's completedAt (calendarDay.ts).
+              playedOn:  localIsoDay(entry.played_at),
               // The addon's AniList mapping, captured when the row was written.
               // Without it, split-cour anime resolve to the wrong entry.
               anilistId:      entry.anilist_id ?? null,

@@ -444,14 +444,17 @@ function cssEscape(s: string): string {
 interface Group { label: string; items: Notification[] }
 
 function groupByDay(sorted: Notification[], now: number): Group[] {
+  // Each boundary is a local midnight built from the date, never today minus
+  // N x 24 h: around a DST change a local day is 23 or 25 hours, and the
+  // fixed step put the Yesterday / This week edges an hour off.
   const d = new Date(now);
-  d.setHours(0, 0, 0, 0);
-  const today = d.getTime();
-  const DAY = 86_400_000;
+  const startOf = (daysAgo: number) =>
+    new Date(d.getFullYear(), d.getMonth(), d.getDate() - daysAgo).getTime();
+  const today = startOf(0), yesterday = startOf(1), weekStart = startOf(6);
   const labelOf = (ts: number) =>
     ts >= today ? "Today"
-      : ts >= today - DAY ? "Yesterday"
-      : ts >= today - 6 * DAY ? "This week"
+      : ts >= yesterday ? "Yesterday"
+      : ts >= weekStart ? "This week"
       : "Earlier";
   const out: Group[] = [];
   for (const n of sorted) {
