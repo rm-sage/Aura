@@ -267,7 +267,8 @@ pub async fn skip_detect(app: AppHandle, action: SkipDetectAction) -> Result<Ski
 }
 
 async fn forget(app: AppHandle, req: ForgetRequest) -> Result<SkipDetectReply, String> {
-    let id: String = req.stremio_id.chars().filter(|c| !c.is_control()).take(160).collect();
+    // Cleaned as a Detect's id is, so the key matches the stored one.
+    let id = job::clean_stremio_id(&req.stremio_id);
     if id.is_empty() || !(req.duration > 0.0) || !req.duration.is_finite() {
         return Err("forget: missing stremio id or duration".into());
     }

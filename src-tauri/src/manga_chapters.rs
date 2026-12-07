@@ -2689,6 +2689,14 @@ enum NTok {
     Sep,
     Dash,
     Colon,
+    /// `(` or `[`: an aside opens. Its numbers are not chapters ("(1/2)",
+    /// "(2)") unless a chapter word inside it says so.
+    Open,
+    /// `)` or `]`: the aside ends and the reading before it resumes
+    /// ("Chapters 8 (partial)-9").
+    Close,
+    /// Something no reading can name: a decimal point ("Chapter 12.5").
+    Other,
     /// A link to a MANGA page: what follows cites the manga, not the novel.
     Stop,
 }
@@ -2799,9 +2807,20 @@ fn novel_tokens(text: &str) -> Vec<NTok> {
         } else {
             chars.next();
             match c {
-                ',' | '&' | ';' | '/' | '\n' => out.push(NTok::Sep),
-                '-' | '~' => out.push(NTok::Dash),
+                ',' | '&' | ';' | '/' | '\n' | '\u{FF0C}' | '\u{3001}' => out.push(NTok::Sep),
+                // Hyphens, dashes and the wave dashes (U+FF5E, U+301C) a
+                // Japanese-styled wiki writes for a range.
+                '-' | '~' | '\u{2010}'..='\u{2015}' | '\u{2212}' | '\u{FF0D}' | '\u{FF5E}' | '\u{301C}' => {
+                    out.push(NTok::Dash)
+                }
                 ':' => out.push(NTok::Colon),
+                '(' | '[' | '\u{FF08}' => out.push(NTok::Open),
+                ')' | ']' | '\u{FF09}' => out.push(NTok::Close),
+                // A point between two digits is a decimal; anywhere else
+                // ("Vol. 3", "Ch. 4") it is an abbreviation.
+                '.' if matches!(out.last(), Some(NTok::Num(_))) && chars.peek().is_some_and(|d| d.is_ascii_digit()) => {
+                    out.push(NTok::Other)
+                }
                 '\u{1}' => out.push(NTok::Stop),
                 _ => {}
             }
@@ -2811,7 +2830,7 @@ fn novel_tokens(text: &str) -> Vec<NTok> {
 }
 
 /// Words that carry nothing in a volume's text.
-const NOVEL_FILLER_WORDS: &[&str] = &["original", "partial", "light", "novel", "ln", "the", "pp", "p"];
+const NOVEL_FILLER_WORDS: &[&str] = &["original", "partial", "light", "novel", "ln", "the"];
 
 /// Read one volume's tokens into items, or `None` when anything in them
 /// cannot be named (the caller then keeps the volume alone).
@@ -2820,6 +2839,8 @@ fn novel_items(toks: &[NTok]) -> Option<Vec<NovelItem>> {
     let mut items: Vec<NovelItem> = Vec::new();
     let mut chapter_mode = false;
     let mut in_range = false;
+    // The chapter reading an open aside interrupted (None: not in one).
+    let mut aside: Option<bool> = None;
     let mut i = 0;
     let push = |items: &mut Vec<NovelItem>, in_range: &mut bool, m: NovelMark| {
         if *in_range {
@@ -2846,6 +2867,9 @@ fn novel_items(toks: &[NTok]) -> Option<Vec<NovelItem>> {
                 let w = w.as_str();
                 if matches!(w, "ch" | "chap" | "chapter" | "chapters" | "chs") {
                     chapter_mode = true;
+                } else if matches!(w, "p" | "pp" | "page" | "pages") {
+                    // A page reference: the number after it is no chapter.
+                    chapter_mode = false;
                 } else if let Some(two) = [next, after_dash].into_iter().flatten().find_map(|n| {
                     let name = format!("{w} {n}");
                     NOVEL_PARTS.contains(&name.as_str()).then_some(name)
@@ -2870,7 +2894,12 @@ fn novel_items(toks: &[NTok]) -> Option<Vec<NovelItem>> {
                 // A dash between two marks is a range; anywhere else it is
                 // decoration ("- " before a list).
                 if !items.is_empty() && !in_range && items.last().is_some_and(|l| l.to.is_none()) {
-                    let prev_is_mark = matches!(toks.get(i.wrapping_sub(1)), Some(NTok::Num(_)) | Some(NTok::Word(_)));
+                    // An aside between a mark and the dash belongs to the
+                    // mark ("8 (partial)-9").
+                    let prev_is_mark = matches!(
+                        toks.get(i.wrapping_sub(1)),
+                        Some(NTok::Num(_)) | Some(NTok::Word(_)) | Some(NTok::Close)
+                    );
                     if prev_is_mark {
                         in_range = true;
                     }
@@ -2891,6 +2920,22 @@ fn novel_items(toks: &[NTok]) -> Option<Vec<NovelItem>> {
                     }
                 }
             }
+            NTok::Open => {
+                if in_range || aside.is_some() {
+                    return None;
+                }
+                aside = Some(chapter_mode);
+                chapter_mode = false;
+            }
+            NTok::Close => {
+                if in_range {
+                    return None;
+                }
+                if let Some(mode) = aside.take() {
+                    chapter_mode = mode;
+                }
+            }
+            NTok::Other => return None,
             NTok::Stop => break,
         }
         if items.len() > MAX_ITEMS {
@@ -2898,7 +2943,7 @@ fn novel_items(toks: &[NTok]) -> Option<Vec<NovelItem>> {
         }
         i += 1;
     }
-    if in_range {
+    if in_range || aside.is_some() {
         return None;
     }
     // A range runs forward: "Ch 5-Ch 3" is a typo, not something to show.
@@ -4008,6 +4053,26 @@ mod tests {
         assert_eq!(ln("Volume 2 (4, 5)"), Some(vec![vol(2, vec![])]));
         // A reference inside the field is not read.
         assert_eq!(ln("Volume 2 Ch 1<ref>Volume 7 Ch 9</ref>"), Some(vec![vol(2, vec![one(ch(1))])]));
+        // Numbers that are no chapter: a decimal, a page, an aside.
+        assert_eq!(ln("[[Light Novel Volume 3]] Chapter 12.5"), Some(vec![vol(3, vec![])]));
+        assert_eq!(ln("Volume 3: Chapter 4, p. 120"), Some(vec![vol(3, vec![])]));
+        assert_eq!(ln("Volume 2: Chapters 1-3 (1/2)"), Some(vec![vol(2, vec![])]));
+        assert_eq!(ln("Volume 2: Chapter 3 (2)"), Some(vec![vol(2, vec![])]));
+        // An aside of words keeps the chapters; "Vol." and "Ch." abbreviate.
+        assert_eq!(ln("Vol. 2: Ch. 3 (partial)"), Some(vec![vol(2, vec![one(ch(3))])]));
+        // The Apothecary Diaries writes the aside inside a range.
+        assert_eq!(
+            ln("Volume 3\u{FF1A}Chapters 8 (partial)-9"),
+            Some(vec![vol(3, vec![run(ch(8), ch(9))])])
+        );
+        assert_eq!(
+            ln("Volume 2\u{FF1A}Chapters 5-6 (partial), 8 (partial)"),
+            Some(vec![vol(2, vec![run(ch(5), ch(6)), one(ch(8))])])
+        );
+        // Wave and other dashes are ranges.
+        assert_eq!(ln("Volume 3: Chapters 1\u{FF5E}5"), Some(vec![vol(3, vec![run(ch(1), ch(5))])]));
+        assert_eq!(ln("Volume 3: Chapters 1\u{301C}5"), Some(vec![vol(3, vec![run(ch(1), ch(5))])]));
+        assert_eq!(ln("Volume 3: Chapters 1\u{2013}5"), Some(vec![vol(3, vec![run(ch(1), ch(5))])]));
     }
 
     #[test]

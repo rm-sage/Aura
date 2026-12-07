@@ -104,6 +104,24 @@ fn yes() -> bool {
     true
 }
 
+/// A request's free-text field as the detector keeps it: control characters
+/// dropped, at most `n` characters, and anything URL-shaped redacted (it is
+/// logged, and an addon can put a token in it).
+pub fn clean_field(s: &str, n: usize) -> String {
+    let s: String = s.chars().filter(|c| !c.is_control()).take(n).collect();
+    if s.contains("://") {
+        "<redacted>".into()
+    } else {
+        s
+    }
+}
+
+/// The Stremio id as the result cache keys it. `forget` cleans its id the
+/// same way, or it would miss the entry a detect stored.
+pub fn clean_stremio_id(id: &str) -> String {
+    clean_field(id, 160)
+}
+
 impl Request {
     /// Reject anything that is not a plain remote stream and bound the rest.
     pub fn validate(mut self) -> Result<Self, String> {
@@ -121,15 +139,8 @@ impl Request {
         if !(self.duration.is_finite() && self.duration > 0.0 && self.duration < 6.0 * 3600.0) {
             return Err("duration out of range".into());
         }
-        let clean = |s: &str, n: usize| -> String {
-            let s: String = s.chars().filter(|c| !c.is_control()).take(n).collect();
-            if s.contains("://") {
-                "<redacted>".into()
-            } else {
-                s
-            }
-        };
-        self.stremio_id = clean(&self.stremio_id, 160);
+        let clean = clean_field;
+        self.stremio_id = clean_stremio_id(&self.stremio_id);
         if self.stremio_id.is_empty() {
             return Err("missing stremio id".into());
         }

@@ -1059,7 +1059,10 @@ export async function playStream(
                 await runDetectInner(duration, wantOpIn, wantEdIn, edCardOnlyIn, token);
               } finally {
                 detectsRunning -= 1;
-                if (!stale() && token === detectToken) releaseLayer1("detect ended");
+                // A detect a "Scan again" cut short keeps the hold: the rescan
+                // holds the same kinds for its own detect, and releasing here
+                // would publish a crowd window as automatic until it does.
+                if (!stale() && token === detectToken && token > abandonedToken) releaseLayer1("detect ended");
               }
             };
             const runDetectInner = async (
