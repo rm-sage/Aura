@@ -18,11 +18,12 @@
 // We do NOT close on the "Install" button — the parent handles that after the
 // plugin relaunches.
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { isImageLightboxOpen } from "./ImageLightbox";
 import type { UpdateInfo } from "./updaterPlugin";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { ReleaseNotesBody } from "./releaseNotesRender";
+import { BackToTop, ReleaseJumpMenu, type JumpItem } from "./ReleaseJump";
 import { compareVersions, fetchReleasePage, formatReleaseDate, RELEASES_PAGE_SIZE, type ReleaseNote } from "./changelogApi";
 
 interface Props {
@@ -48,13 +49,15 @@ const MISSED_MAX_PAGES = 5;
 
 /** One release's heading and notes card (the offered version, a skipped one,
  *  or an earlier one). */
-function ReleaseSection({ version, date, notes, badge }: {
+function ReleaseSection({ version, date, notes, badge, domId }: {
   version: string; date: string; notes: string; badge?: string;
+  /** The heading's id, the "Jump to version" target. */
+  domId: string;
 }) {
   return (
     <section className="space-y-2.5">
       <div className="flex items-baseline gap-2.5">
-        <h3 className="text-white text-[15px] font-semibold tracking-tight">Aura {version}</h3>
+        <h3 id={domId} tabIndex={-1} className="text-white text-[15px] font-semibold tracking-tight outline-none">Aura {version}</h3>
         {badge && (
           <span className="px-1.5 py-px rounded text-[9px] font-bold uppercase tracking-wider
                            bg-ln-accent/20 text-ln-accent border border-ln-accent/30">
@@ -95,6 +98,12 @@ export default function UpdatePopup({
   const [missed, setMissed] = useState<ReleaseNote[]>([]);
   const [missedLoading, setMissedLoading] = useState(true);
   const [missedError, setMissedError] = useState(false);
+  // The notes' scroller (Back to top), the jump menu's open state (it owns
+  // Escape while open) and the per-version heading ids.
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const jumpOpenRef = useRef(false);
+  const uid = useId();
+  const versionId = (v: string) => `${uid}-v-${v}`;
 
   // On open (and on Retry after a failed one): read release pages until one
   // reaches the installed version (or the list ends). Everything newer than it
@@ -166,7 +175,8 @@ export default function UpdatePopup({
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         // A screenshot viewer opened from the notes owns this Escape.
-        if (installing || e.defaultPrevented || isImageLightboxOpen()) return;
+        // So does the open "Jump to version" menu (it closes itself on this key).
+        if (installing || e.defaultPrevented || isImageLightboxOpen() || jumpOpenRef.current) return;
         e.stopPropagation();
         onDismiss();
       }
@@ -176,6 +186,16 @@ export default function UpdatePopup({
   }, [onDismiss, installing]);
 
   const targetTag = `v${release.version}`;
+  // Every version whose notes are on screen, in their order: the offered one,
+  // the skipped ones, then the earlier ones once revealed.
+  const jumpItems: JumpItem[] = [
+    { version: release.version, domId: versionId(release.version), date: release.date ?? "", badge: "New" },
+    ...missed.map((r) => ({ version: r.version, domId: versionId(r.version), date: r.date })),
+    ...(showPrior ? prior.map((r) => ({
+      version: r.version, domId: versionId(r.version), date: r.date,
+      badge: r.version === currentVersion ? "Installed" : undefined,
+    })) : []),
+  ];
   const releasePageUrl = `https://github.com/rm-sage/Aura/releases/tag/${targetTag}`;
 
   const handleInstall = async () => {
@@ -218,6 +238,7 @@ export default function UpdatePopup({
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
+        <div className="flex items-start justify-between gap-3">
         <div className="flex flex-col gap-1">
           <h2
             id="aura-update-title"
@@ -235,6 +256,8 @@ export default function UpdatePopup({
             )}
           </p>
         </div>
+        {jumpItems.length >= 2 && <ReleaseJumpMenu openRef={jumpOpenRef} items={jumpItems} />}
+        </div>
 
         {/* Notes — the new version at top, then lazily-loaded prior versions.
             Mirrors the Settings changelog (Changelog.tsx): each release is a
@@ -244,16 +267,20 @@ export default function UpdatePopup({
             in both surfaces. Thin translucent scrollbar matches the app-wide
             convention (and the Settings changelog) instead of the default chunky
             WebView2 bar. */}
+        <div className="relative">
         <div
-          className="max-h-[50vh] overflow-y-auto space-y-5"
+          ref={scrollRef}
+          tabIndex={-1}
+          className="max-h-[50vh] overflow-y-auto space-y-5 outline-none"
           style={{ scrollbarWidth: "thin", scrollbarColor: "rgba(255,255,255,0.08) transparent" }}
         >
           {/* The version being offered. */}
-          <ReleaseSection version={release.version} date={release.date ?? ""} notes={release.body ?? ""} badge="New" />
+          <ReleaseSection version={release.version} date={release.date ?? ""} notes={release.body ?? ""} badge="New"
+            domId={versionId(release.version)} />
 
           {/* Every version skipped since the installed one, newest first. */}
           {missed.map((r) => (
-            <ReleaseSection key={r.tag} version={r.version} date={r.date} notes={r.notes} />
+            <ReleaseSection key={r.tag} version={r.version} date={r.date} notes={r.notes} domId={versionId(r.version)} />
           ))}
           {missedError && (
             <div className="flex flex-col items-center gap-1.5">
@@ -273,7 +300,7 @@ export default function UpdatePopup({
           {/* Earlier versions, revealed by the pager below. */}
           {showPrior && prior.map((r) => (
             <ReleaseSection key={r.tag} version={r.version} date={r.date} notes={r.notes}
-              badge={r.version === currentVersion ? "Installed" : undefined} />
+              badge={r.version === currentVersion ? "Installed" : undefined} domId={versionId(r.version)} />
           ))}
 
           {/* Pager — reveals the changelog of earlier versions inline. */}
@@ -293,6 +320,8 @@ export default function UpdatePopup({
             )}
             {priorError && <span className="text-red-200/80 text-[10.5px]">{priorError}</span>}
           </div>
+        </div>
+        <BackToTop scrollerRef={scrollRef} />
         </div>
 
         {/* Inline install error. */}

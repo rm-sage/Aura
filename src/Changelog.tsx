@@ -8,12 +8,13 @@
 // rendering each with the shared release-notes renderer so it matches the
 // update popup. Esc / backdrop-click dismiss; pages are cached for the session.
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { isImageLightboxOpen } from "./ImageLightbox";
 import { createPortal } from "react-dom";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { fetchReleasePage, formatReleaseDate, RELEASES_PAGE_SIZE, type ReleaseNote } from "./changelogApi";
 import { ReleaseNotesBody } from "./releaseNotesRender";
+import { BackToTop, ReleaseJumpMenu } from "./ReleaseJump";
 
 export default function Changelog({
   currentVersion,
@@ -28,6 +29,12 @@ export default function Changelog({
   const [error, setError] = useState<string | null>(null);
   // True once a page returns fewer than a full batch — no older releases left.
   const [done, setDone] = useState(false);
+  // The notes' scroller (Back to top) and the jump menu's open state (it owns
+  // Escape while open, see the key handler below).
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const jumpOpenRef = useRef(false);
+  const uid = useId();
+  const versionId = (v: string) => `${uid}-v-${v}`;
 
   const loadMore = useCallback(async () => {
     if (loading || done) return;
@@ -52,7 +59,11 @@ export default function Changelog({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       // A screenshot viewer opened from the notes owns this Escape.
-      if (e.key === "Escape" && !e.defaultPrevented && !isImageLightboxOpen()) { e.stopPropagation(); onClose(); }
+      // So does the open "Jump to version" menu (it closes itself on this key).
+      if (e.key === "Escape" && !e.defaultPrevented && !isImageLightboxOpen() && !jumpOpenRef.current) {
+        e.stopPropagation();
+        onClose();
+      }
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
@@ -88,6 +99,18 @@ export default function Changelog({
             </h2>
             <p className="text-white/45 text-xs tracking-wide">Currently on Aura {currentVersion}</p>
           </div>
+          <div className="flex items-center gap-2">
+          {releases.length >= 2 && (
+            <ReleaseJumpMenu
+              openRef={jumpOpenRef}
+              items={releases.map((r) => ({
+                version: r.version,
+                domId: versionId(r.version),
+                date: r.date,
+                badge: r.version === currentVersion ? "Installed" : r.preview ? "Preview" : undefined,
+              }))}
+            />
+          )}
           <button
             type="button"
             onClick={onClose}
@@ -99,19 +122,23 @@ export default function Changelog({
               <path d="M18.3 5.71 12 12l6.3 6.29-1.41 1.42L10.59 13.4 5.7 18.3l-1.42-1.42L9.17 12 4.29 5.71 5.7 4.29l4.89 4.88 4.88-4.88z" />
             </svg>
           </button>
+          </div>
         </div>
 
         {/* Scrollable body. Thin translucent scrollbar (the app-wide convention)
             so it reads as part of the frosted glass instead of the default chunky
             WebView2 bar that crowded the release cards. */}
+        <div className="relative flex-1 min-h-0 flex flex-col">
         <div
-          className="flex-1 min-h-0 overflow-y-auto px-7 py-5 space-y-5"
+          ref={scrollRef}
+          tabIndex={-1}
+          className="flex-1 min-h-0 overflow-y-auto px-7 py-5 space-y-5 outline-none"
           style={{ scrollbarWidth: "thin", scrollbarColor: "rgba(255,255,255,0.08) transparent" }}
         >
           {releases.map((r) => (
             <section key={r.tag} className="space-y-2.5">
               <div className="flex items-baseline gap-2.5">
-                <h3 className="text-white text-[15px] font-semibold tracking-tight">Aura {r.version}</h3>
+                <h3 id={versionId(r.version)} tabIndex={-1} className="text-white text-[15px] font-semibold tracking-tight outline-none">Aura {r.version}</h3>
                 {r.version === currentVersion && (
                   <span className="px-1.5 py-px rounded text-[9px] font-bold uppercase tracking-wider
                                    bg-ln-accent/20 text-ln-accent border border-ln-accent/30">
@@ -164,6 +191,8 @@ export default function Changelog({
               </button>
             )}
           </div>
+        </div>
+        <BackToTop scrollerRef={scrollRef} />
         </div>
 
         {/* Footer */}

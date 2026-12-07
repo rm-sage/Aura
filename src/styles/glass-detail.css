@@ -17,6 +17,17 @@
 .aura-detail-panel {
   border-radius: 20px;
 }
+/* The HUD panel grows to fit its Overview (DetailHud `fitH`, 2026-12-06):
+   the height eases, so the identity block above rises smoothly when the
+   Details facts arrive instead of jumping. The panel sets no other
+   transition (the float glass has none of its own). */
+.aura-hud-fit {
+  transition: height 260ms ease-out;
+}
+html[data-reduced-motion="true"] .aura-hud-fit { transition: none; }
+@media (prefers-reduced-motion: reduce) {
+  .aura-hud-fit { transition: none; }
+}
 /* The HUD panel's scroller sits INSIDE the glass (a mask on the glass itself
    would fade its face too): scrolled, the content fades out under the top
    edge over 12 px (`data-scrolled`, set only when the state flips; a 12 px

@@ -328,3 +328,17 @@ html[data-glass="liquid"] .aura-glass-flat.is-primary.aura-primary-strong {
 .aura-glass-tone-accent { --lg-ring: 0 0 0 1px rgb(var(--ln-accent-rgb) / 0.35); }
 html[data-glass="liquid"] .aura-glass-tone-success { --lg-ring: inset 0 0 0 1px rgb(110 231 183 / 0.22); }
 html[data-glass="liquid"] .aura-glass-tone-accent { --lg-ring: inset 0 0 0 1px rgb(var(--ln-accent-rgb) / 0.22); }
+
+/* Changelog "Back to top" (ReleaseJump.tsx BackToTop): a floating control
+   over the notes, faded in once they are scrolled down. Opacity only (never a
+   translate: a text-bearing glass element resamples soft while it moves).
+   Hidden it is inert and at opacity 0, so the cursor light skips it. */
+.aura-back-to-top {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 180ms ease-out, --lg-lift 160ms ease;
+}
+.aura-back-to-top.is-shown {
+  opacity: 1;
+  pointer-events: auto;
+}

@@ -216,9 +216,19 @@ paths:
   features as images (`docs/release-notes/img/<tag>/`); README screenshots (`docs/screenshots/`) are refreshed when a
   pictured surface changes.
 - Release notes OPEN with one short sentence naming the headline changes (not a paragraph), then a contents list:
-  one `- [Section](#section)` bullet per `##` heading, in order (2026-12-05, the user). The anchor is GitHub's
-  (`headingSlug` in `src/releaseNotesRender.tsx`: lower case, punctuation dropped, spaces to hyphens), so the same
-  list jumps on GitHub and in Aura: a list made only of such links renders as a row of section chips, each scrolling
-  the notes' own scroller (never the page behind) and focusing the heading. Heading ids are scoped per notes body;
-  a link to a heading that is not there (another release, cut by truncation) and every non-anchor link render as
-  plain text, so a release body can never make the app open a URL.
+  one `- [Section](#user-content-section)` bullet per `##` heading, in order (2026-12-05, the user), and EVERY
+  `##` heading has its own anchor line right above it, `<a id="section"></a>` (blank line before the heading).
+  WHY (2026-12-06): GitHub gives a RELEASE body's headings no ids at all (a repository file's it does), so v2.5.0's
+  `#section` links jumped nowhere on its release page. GitHub keeps the anchor as `id="user-content-section"` and
+  the browser follows `#user-content-section` natively (checked with `gh api markdown`). `section` is the heading's
+  slug (`headingSlug` in `src/releaseNotesRender.tsx`: lower case, punctuation dropped, spaces to hyphens). Aura
+  draws nothing for an anchor line, takes its id as an alias of the heading under it and strips `user-content-`
+  from a link (`fragmentKey`), so old `#section` notes still jump too: a list made only of such links renders as a
+  row of section chips, each scrolling the notes' own scroller (never the page behind) and focusing the heading.
+  Heading ids are scoped per notes body; a link to a heading that is not there (another release, cut by
+  truncation) and every non-anchor link render as plain text, so a release body can never make the app open a URL.
+  The tag body counts toward the 8000-char cap with PowerShell's CRLF join (+1 per line), anchors included.
+- Both changelog surfaces (Settings > Changelog, the update popup) carry `ReleaseJump.tsx`: a "Back to top"
+  control once the notes are scrolled past 240 px, and "Jump to version" when two or more versions are shown
+  (each version heading is focusable and carries its own id). The jump menu owns Escape while open: the dialog's
+  window capture handler checks `openRef` first.

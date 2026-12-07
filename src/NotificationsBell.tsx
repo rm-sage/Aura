@@ -112,7 +112,9 @@ export default function NotificationsBell({ library }: { library: LibraryItem[] 
   // never floats bright over a dim that exists to focus the search.
   const searchDim = useSearchDim(!!popupActive);
   // A modal dialog over the page (a row's or Continue Watching's View all, a
-  // confirm dialog, the update popup): the bubble waits for it.
+  // confirm dialog, the update popup, the Settings changelog): the bubble waits
+  // for it, since it would sit hidden behind the dialog. Any new overlay that
+  // covers the rail must carry `aria-modal="true"` to be held the same way.
   // Watched only while nothing else holds the bubble (no page / window hold
   // and no search dim): the dim already keeps it waiting, and the observer's
   // per-frame document query would run for nothing while the search re-renders.

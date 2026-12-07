@@ -70,6 +70,11 @@ interface Props {
   resetKey: string;
 }
 
+/** The panel's base height (what it always was) and the most the Overview can
+ *  grow it to (the page column may cap it lower; see fitH in DetailHud). */
+const PANEL_BASE = "min(44vh, 31rem)";
+const PANEL_CEIL = "min(62vh, 44rem)";
+
 const BASE_TABS: { id: HudTab; label: string }[] = [
   { id: "overview", label: "Overview" },
   { id: "cast",     label: "Cast" },
@@ -187,6 +192,35 @@ export default function DetailHud({
     el.removeAttribute("data-scrolled");
   }, [tab, resetKey]);
 
+  // The panel GROWS to fit the Overview, so a Details list a little too long
+  // for the base height shows whole instead of behind a scrollbar (the user's
+  // call, 2026-12-06). The height is the Overview's, measured while it shows,
+  // and every tab keeps it: a tab switch still never moves the layout (why the
+  // panel was fixed to begin with), and the long tabs (Cast, Staff) scroll in
+  // it as before. Never under the old fixed height, never over PANEL_CEIL, and
+  // the page column caps it again: the identity block above is `shrink-0` and
+  // this panel shrinks first (overflow-hidden, `min-h-0` up the chain), so the
+  // logo can never be pushed off the top.
+  const overviewRef = useRef<HTMLDivElement | null>(null);
+  const [fitH, setFitH] = useState(0);
+  useEffect(() => { setFitH(0); }, [resetKey]);
+  useEffect(() => {
+    if (tab !== "overview") return;
+    const el = overviewRef.current;
+    const scroller = scrollRef.current;
+    if (!el || !scroller || typeof ResizeObserver === "undefined") return;
+    const measure = () => {
+      const cs = getComputedStyle(scroller);
+      const pad = parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom);
+      const h = Math.ceil(el.offsetHeight + pad);
+      setFitH((prev) => (Math.abs(prev - h) > 1 ? h : prev));
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [tab, resetKey]);
+
   return (
     // WIDTH IS CAPPED, and this is the fix for the panel reading as dead
     // space on an ultrawide. Spanning the full column meant a ~2900px glass
@@ -247,12 +281,15 @@ export default function DetailHud({
         role="tabpanel"
         data-liquid="off"
         data-glass-light="panel"
-        className="aura-float-glass aura-detail-panel flex flex-col overflow-hidden"
+        className="aura-float-glass aura-detail-panel aura-hud-fit flex flex-col overflow-hidden"
         style={{
-          // FIXED, not a max. A panel that resized to its content made every
-          // tab switch jump the layout, which is worse than the dead space a
-          // fixed box sometimes leaves. Roughly 50% taller than the first cut.
-          height: "min(44vh, 31rem)",
+          // The base height (roughly 50% taller than the first cut), grown to
+          // the Overview's measured height up to the ceiling (see fitH above).
+          // Never sized by the CURRENT tab's content: a panel that resized per
+          // tab made every switch jump the layout.
+          height: fitH > 0
+            ? `max(${PANEL_BASE}, min(${fitH}px, ${PANEL_CEIL}))`
+            : PANEL_BASE,
         }}
       >
       <div
@@ -264,7 +301,7 @@ export default function DetailHud({
           scrollbarColor: "rgba(255,255,255,0.12) transparent",
         }}
       >
-        {tab === "overview" && overview}
+        {tab === "overview" && <div ref={overviewRef}>{overview}</div>}
         {/* Anime get the MAL character grid, whose tiles carry both the
             character's art and the actor's. Everything else gets the same
             grid with one face per tile (PersonGrid, assembled in DetailView),

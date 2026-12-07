@@ -157,7 +157,7 @@ function NoteImage({ url, alt }: { url: string; alt: string }) {
 
 type NoteBlock =
   | { kind: "rule" }
-  | { kind: "heading"; text: string; level: 1 | 2; md?: boolean }
+  | { kind: "heading"; text: string; level: 1 | 2; md?: boolean; alias?: string }
   | { kind: "lead"; text: string }
   | { kind: "bullets"; items: string[] }
   | { kind: "toc"; items: { label: string; key: string }[] }
@@ -165,6 +165,16 @@ type NoteBlock =
   | { kind: "image"; url: string; alt: string };
 
 const RULE_RE = /^[─━═\-_=]{6,}$/;
+/** A line that is ONLY an empty HTML anchor, `<a id="fixes"></a>`: release
+ *  notes put one above each `##` heading because GitHub gives a RELEASE body's
+ *  headings no ids at all (a repository file's it does), so a contents link to
+ *  `#fixes` went nowhere there. GitHub keeps the anchor as
+ *  `id="user-content-fixes"`, and the notes link to `#user-content-fixes`,
+ *  which the browser follows natively. Aura draws nothing for the line and
+ *  takes its id as an alias of the heading under it. */
+const ANCHOR_RE = /^<a\s+(?:id|name)\s*=\s*"([^"<>]+)"\s*>\s*<\/a>$/i;
+/** GitHub's prefix on every id it keeps from user HTML. */
+const GH_ID_PREFIX = "user-content-";
 const HEADING_RE = /^(#{1,3})\s+(.+?)\s*#*$/;
 /** A markdown link, `[label](target)`, never an inline image (`![alt](src)`); the
  *  target may hold one level of balanced parentheses (a Wikipedia url). */
@@ -200,11 +210,14 @@ export function headingSlug(text: string): string {
 }
 
 /** A link's `#fragment` as a slug key: percent-decoded (GitHub's copied link to
- *  a non-ASCII heading is encoded) and lower case. */
-function fragmentKey(fragment: string): string {
+ *  a non-ASCII heading is encoded), lower case, and without GitHub's
+ *  `user-content-` prefix (the form the notes' contents links take, see
+ *  ANCHOR_RE), so `#user-content-fixes` and `#fixes` both name "fixes". */
+export function fragmentKey(fragment: string): string {
   let f = fragment;
   try { f = decodeURIComponent(f); } catch { /* keep it as written */ }
-  return f.toLowerCase();
+  f = f.toLowerCase();
+  return f.startsWith(GH_ID_PREFIX) ? f.slice(GH_ID_PREFIX.length) : f;
 }
 
 /** One anchor per MARKDOWN heading block (null for every other block,
@@ -226,7 +239,7 @@ function headingSlugs(blocks: NoteBlock[]): (string | null)[] {
  *  behind it (`scrollIntoView` would scroll every ancestor, overflow-hidden ones
  *  included), then moves focus to the heading for keyboard and screen reader
  *  users. */
-function jumpToHeading(domId: string) {
+export function jumpToHeading(domId: string) {
   const target = document.getElementById(domId);
   if (!target) return;
   let scroller: HTMLElement | null = target.parentElement;
@@ -285,11 +298,23 @@ function renderInline(text: string, ctx?: InlineCtx, keyBase = ""): ReactNode[] 
 export function parseNoteBlocks(notes: string): NoteBlock[] {
   const lines = notes.split(/\r?\n/);
   const blocks: NoteBlock[] = [];
+  // An anchor line's id, waiting for the heading it sits above.
+  let pendingAlias: string | undefined;
   let i = 0;
   while (i < lines.length) {
     const line = lines[i];
     const trimmed = line.trim();
     if (!trimmed) { i += 1; continue; }
+    const anchor = ANCHOR_RE.exec(trimmed);
+    if (anchor) {
+      pendingAlias = fragmentKey(anchor[1]);
+      i += 1;
+      continue;
+    }
+    // Only the very next block may take the alias: an anchor above anything
+    // but a markdown heading names nothing in Aura.
+    const alias = pendingAlias;
+    pendingAlias = undefined;
     const img = IMAGE_RE.exec(trimmed);
     if (img) {
       // A disallowed host is dropped outright, never shown as raw markdown.
@@ -299,7 +324,7 @@ export function parseNoteBlocks(notes: string): NoteBlock[] {
     }
     const h = HEADING_RE.exec(trimmed);
     if (h) {
-      blocks.push({ kind: "heading", text: h[2].trim(), level: h[1].length <= 1 ? 1 : 2, md: true });
+      blocks.push({ kind: "heading", text: h[2].trim(), level: h[1].length <= 1 ? 1 : 2, md: true, alias });
       i += 1;
       continue;
     }
@@ -407,8 +432,16 @@ export function ReleaseNotesBody({ notes, max = 2200 }: { notes: string; max?: n
   const ctx = useMemo<InlineCtx>(() => {
     const anchors = new Map<string, string>();
     slugs.forEach((slug) => { if (slug) anchors.set(slug, `${uid}-${slug}`); });
+    // An anchor line's id names the heading under it too (the GitHub-safe
+    // contents links), unless it already names another heading.
+    blocks.forEach((b, idx) => {
+      const slug = slugs[idx];
+      if (b.kind === "heading" && b.alias && slug && !anchors.has(b.alias)) {
+        anchors.set(b.alias, `${uid}-${slug}`);
+      }
+    });
     return { anchors };
-  }, [slugs, uid]);
+  }, [blocks, slugs, uid]);
 
   return (
     <div className="text-white/75 text-[13px] leading-relaxed space-y-3">
