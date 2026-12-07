@@ -181,7 +181,10 @@ export function preparePlays(plays: readonly StatPlay[]): PreparedPlay[] {
       poster: p.poster ?? null,
       episode,
       skipped: !!p.skipped,
-      finished: p.skipped || dur <= 0 || loggedAtMark(secs, dur) ? -1 : reachedEnd(secs, dur) ? 1 : 0,
+      // The logged playhead settles it when it already reached the end (a
+      // short episode at 80 %: the real stop is at or past it); otherwise a
+      // play logged at the 80 % mark has no recorded stop point.
+      finished: p.skipped || dur <= 0 ? -1 : reachedEnd(secs, dur) ? 1 : loggedAtMark(secs, dur) ? -1 : 0,
     });
   }
   // Oldest first: sessions walk forward in time. Already ordered lists (the

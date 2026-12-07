@@ -2229,8 +2229,10 @@ export default function App() {
           anilist_episode: activeTarget.anilist_episode ?? null,
         });
         // Claim the guard so handleExitPlayback (and a same-play onAdvance)
-        // won't re-log this episode. Reset per-load in notifyNewLoad.
+        // won't re-log this episode. Released when another episode loads.
+        // This row holds where the play stopped, so nothing raises it.
         autoHistoryWrittenId.current = playedEpisodeId;
+        autoHistoryPlayedAt.current = null;
       } else if (playedEpisodeId && autoHistoryWrittenId.current === playedEpisodeId
           && autoHistoryPlayedAt.current && !streamTruncatedRef.current) {
         // The 80 % path logged this play at 80 %: record where it stopped.
@@ -5430,14 +5432,25 @@ export default function App() {
    *  auto-complete path (onAdvance) for the CURRENT play. Lets
    *  handleExitPlayback skip its duplicate append (addHistoryEntry
    *  dedups only on exact id+played_at, and the two paths fire at
-   *  different timestamps). Reset per load in notifyNewLoad so a
-   *  re-watch in the same session still logs a fresh row. */
+   *  different timestamps). Released when another episode loads (the
+   *  effect below), so a re-watch in the same session still logs a fresh
+   *  row; a source switch or a retry of the same episode keeps it. */
   const autoHistoryWrittenId = useRef<string | null>(null);
   /** The `played_at` of the row the 80 % path wrote for this play. That row
    *  holds the playhead at 80 %; the exit and Play-next paths raise its
    *  `watched_seconds` to where the play really stopped (Stats' "Watched to
    *  the end" reads it), instead of leaving every such row at 80 %. */
   const autoHistoryPlayedAt = useRef<string | null>(null);
+  // Another episode loading ends the play those two name: a later replay
+  // (Next then Previous) must neither be suppressed nor raise the earlier
+  // play's row with its own stop point.
+  const activeTargetId = activeTarget?.id ?? null;
+  useEffect(() => {
+    if (activeTargetId != null && autoHistoryWrittenId.current !== activeTargetId) {
+      autoHistoryWrittenId.current = null;
+      autoHistoryPlayedAt.current = null;
+    }
+  }, [activeTargetId]);
 
   /** Stable, sync writer used in cleanup/pause paths so we don't capture stale
    *  state from old renders. Calls library_put best-effort.

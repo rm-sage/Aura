@@ -3051,7 +3051,12 @@ fn join_main_run_first(aura: &[AuraEpisode], videos: &[EpisodeRef], wiki: &[Wiki
     let main: Vec<AuraEpisode> = (0..aura.len()).filter(|&i| !is_special(i)).map(|i| aura[i].clone()).collect();
     let mut joined = join_by_air_date(&main, wiki);
     let used: std::collections::HashSet<usize> = joined.values().copied().collect();
-    let rest_idx: Vec<usize> = (0..wiki.len()).filter(|w| !used.contains(w)).collect();
+    // A page a main-run episode could still be (dated within a day of one the
+    // main join left unmatched, as two episodes on one day are) is never the
+    // specials': the main join dropped it as ambiguous, not as a special's.
+    let open_days: Vec<i64> = main.iter().filter(|e| !joined.contains_key(&e.id)).filter_map(|e| e.day).collect();
+    let claimable = |w: &WikiEpisode| w.days.iter().any(|d| open_days.iter().any(|o| (d - o).abs() <= 1));
+    let rest_idx: Vec<usize> = (0..wiki.len()).filter(|&w| !used.contains(&w) && !claimable(&wiki[w])).collect();
     let rest: Vec<WikiEpisode> = rest_idx.iter().map(|&w| wiki[w].clone()).collect();
     let specials: Vec<AuraEpisode> = (0..aura.len()).filter(|&i| is_special(i)).map(|i| aura[i].clone()).collect();
     if !specials.is_empty() && !rest.is_empty() {
@@ -4175,6 +4180,12 @@ mod tests {
         assert_eq!(j.get("r:0:55"), None);
         // A special with a page of its own still joins.
         assert_eq!(j.get("r:0:9"), Some(&1));
+        // Two main-run episodes on the page's day: the main join drops the
+        // page as ambiguous, and the same-day special never takes it.
+        let videos = vec![v("r:3:1", 3, "2024-10-02"), v("r:3:2", 3, "2024-10-02"), v("r:0:55", 0, "2024-10-02")];
+        let aura = aura_episodes(&videos);
+        let wiki = vec![WikiEpisode { days: vec![day("2024-10-02")], title: String::new(), chapters: None }];
+        assert!(join_main_run_first(&aura, &videos, &wiki).is_empty());
     }
 
     #[test]
