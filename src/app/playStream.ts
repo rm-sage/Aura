@@ -978,6 +978,11 @@ export async function playStream(
             // cannot release the hold the new scan set.
             let detectToken = 0;
             let detectsRunning = 0;
+            // Detects numbered at or below this were cut short by a "Scan
+            // again": one still on its way to Rust (an ffmpeg check, its own
+            // cancel) stands down instead of running a whole detect that the
+            // rescan would wait for and then throw away.
+            let abandonedToken = 0;
             const rescan = async (): Promise<boolean> => {
               const args = lastDetect;
               if (stale() || !args || !url || rescanBusy) return false;
@@ -999,6 +1004,7 @@ export async function playStream(
               const previous = detectRun;
               const cutShort = detectsRunning > 0;
               if (previous && cutShort) {
+                abandonedToken = detectToken;
                 await invoke("skip_detect", { action: { op: "cancel" } }).catch(() => {});
                 await previous.catch(() => {});
               }
@@ -1050,7 +1056,7 @@ export async function playStream(
               }
               detectsRunning += 1;
               try {
-                await runDetectInner(duration, wantOpIn, wantEdIn, edCardOnlyIn);
+                await runDetectInner(duration, wantOpIn, wantEdIn, edCardOnlyIn, token);
               } finally {
                 detectsRunning -= 1;
                 if (!stale() && token === detectToken) releaseLayer1("detect ended");
@@ -1058,8 +1064,10 @@ export async function playStream(
             };
             const runDetectInner = async (
               duration: number, wantOpIn: boolean, wantEdIn: boolean, edCardOnlyIn: boolean,
+              token: number,
             ): Promise<void> => {
               if (!url || !(duration > 0)) return;
+              const dropped = (): boolean => stale() || token <= abandonedToken;
               // With detection switched off, or no kind left to detect, the
               // detect still runs PROBE-ONLY: one bounded ffmpeg probe (no
               // HEAD, no TAIL) for the mapped track's DURATION tag, which the
@@ -1122,7 +1130,7 @@ export async function playStream(
                 console.warn(`[skipdetect] cancel failed: ${String(e)}`);
                 return;
               }
-              if (stale()) return;
+              if (dropped()) return;
               // The theme match's live readout (skipMatchProgress.ts): not for
               // probe-only runs, nor for an ending read only for the card.
               beginSkipMatch(expected, { op: wantOp, ed: wantEd && !edCardOnlyIn });
@@ -1135,7 +1143,7 @@ export async function playStream(
                 skipMatchProgress(ev.payload);
               });
               try {
-                if (stale()) return;
+                if (dropped()) return;
                 console.info(
                   `[skipdetect] detect ${target.media_type ?? "?"}/${target.id} `
                   + `op=${wantOp} ed=${wantEd}${wantEd && edCardOnlyIn ? " (next-up only)" : ""}`
