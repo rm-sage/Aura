@@ -2751,6 +2751,16 @@ fn novel_plain_text(values: &[&str]) -> String {
             let label = parts.next();
             if target.to_ascii_lowercase().contains("manga") {
                 out.push_str(" \u{1} ");
+            } else if let Some(n) = label
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && l.len() <= 3 && l.chars().all(|c| c.is_ascii_digit()))
+                .filter(|_| target.to_ascii_lowercase().contains("volume"))
+            {
+                // A bare number labelling a volume page ("[[Re:Zero Light
+                // Novel Volume 25|25]]") is that volume.
+                out.push_str(" Volume ");
+                out.push_str(n);
+                out.push(' ');
             } else {
                 out.push(' ');
                 out.push_str(label.unwrap_or(target));
@@ -4113,6 +4123,11 @@ mod tests {
         assert_eq!(ln("Volume 2: Chapter 3 (2)"), Some(vec![vol(2, vec![])]));
         // An aside of words keeps the chapters; "Vol." and "Ch." abbreviate.
         assert_eq!(ln("Vol. 2: Ch. 3 (partial)"), Some(vec![vol(2, vec![one(ch(3))])]));
+        // A volume page linked under its bare number.
+        assert_eq!(
+            ln("[[Re:Zero Light Novel Volume 25|25]] Chapter 3"),
+            Some(vec![vol(25, vec![one(ch(3))])])
+        );
         // A side volume is no whole-numbered one.
         assert_eq!(ln("[[Light Novel Volume 7.5]]: Chapter 1"), None);
         assert_eq!(ln("Volume 6: Ch 2, Volume 7.5: Ch 1"), Some(vec![vol(6, vec![])]));
