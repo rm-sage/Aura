@@ -36,19 +36,30 @@ export default function Changelog({
   const uid = useId();
   const versionId = (v: string) => `${uid}-v-${v}`;
 
+  // A page fetch in flight. A ref, not `loading`: StrictMode runs the mount
+  // effect twice before the state update lands, and both runs fetched page 1,
+  // so every version was listed twice (in the notes and in Jump to version).
+  const inFlightRef = useRef(false);
+
   const loadMore = useCallback(async () => {
-    if (loading || done) return;
+    if (inFlightRef.current || loading || done) return;
+    inFlightRef.current = true;
     setLoading(true);
     setError(null);
     const next = page + 1;
     try {
       const batch = await fetchReleasePage(next);
-      setReleases((prev) => [...prev, ...batch.items]);
+      // Merge by tag: a release never shows twice, whatever answers twice.
+      setReleases((prev) => {
+        const seen = new Set(prev.map((r) => r.tag));
+        return [...prev, ...batch.items.filter((r) => !seen.has(r.tag) && (seen.add(r.tag), true))];
+      });
       setPage(next);
       if (!batch.full) setDone(true);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
+      inFlightRef.current = false;
       setLoading(false);
     }
   }, [loading, done, page]);

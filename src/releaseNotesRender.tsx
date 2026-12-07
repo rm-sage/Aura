@@ -474,10 +474,14 @@ export function ReleaseNotesBody({ notes, max = 2200 }: { notes: string; max?: n
                     return (
                       <li key={j}>
                         {domId ? (
+                          // CONTENT, not glass (a plain pill): each glass chip was a
+                          // cursor-light surface with a var()-built background and a
+                          // shadow list, and a changelog holds dozens of them, so the
+                          // light and every scroll frame repainted them all.
                           <button
                             type="button"
                             onClick={() => jumpToHeading(domId)}
-                            className="aura-glass-flat rounded-full px-2.5 py-1 text-[11.5px] leading-none text-white/80 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ln-accent/60"
+                            className="bg-white/6 hover:bg-white/12 border border-white/10 hover:border-white/20 transition-colors rounded-full px-2.5 py-1 text-[11.5px] leading-none text-white/80 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ln-accent/60"
                           >
                             {renderInline(item.label, undefined, `t${j}.`)}
                           </button>

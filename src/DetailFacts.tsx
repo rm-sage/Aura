@@ -11,7 +11,8 @@
 // a small sans heading with a hairline, no box of its own:
 //
 //   About        Genres, Demographic, Rating (MAL's age rating), Country
-//   Airing       Status, Premiered, Aired, Broadcast
+//   Airing       Status, Premiered, Aired, Broadcast (JST, with the user's
+//                local weekday and time under it: broadcastLocal.ts)
 //   Production   Studio(s), Producers, Licensors
 //   Source       Source (MAL), then one row per source the anime adapts:
 //                "Manga" and / or "Light novel" (sourceFacts in
@@ -37,6 +38,7 @@
 // ---------------------------------------------------------------------------
 
 import { useEffect, useMemo, useState, type CSSProperties, type ReactNode } from "react";
+import { localBroadcast, nextBroadcastMs } from "./broadcastLocal";
 
 import { fetchExtras, type AnimeFacts, type CourRef } from "./animeExtras";
 import { openExternalUrl } from "./externalUrl";
@@ -124,7 +126,21 @@ export default function DetailFacts({ cours, genres, country, studios, sources }
     if (f?.status) airing.push(fact("Status", f.status));
     if (f?.premiered) airing.push(fact("Premiered", f.premiered));
     if (f?.aired) airing.push(fact("Aired", f.aired));
-    if (f?.broadcast) airing.push(fact("Broadcast", f.broadcast));
+    if (f?.broadcast) {
+      // MAL's slot is in JST; the line under it is the same slot in the
+      // user's own zone (weekday and time), plus the next date while the
+      // show is airing (a weekly slot: a skipped week is MAL's to know).
+      const now = Date.now();
+      const local = localBroadcast(f.broadcast, now);
+      const nextAt = local && /currently airing/i.test(f.status ?? "") ? nextBroadcastMs(f.broadcast, now) : null;
+      const nextDate = nextAt != null
+        ? new Date(nextAt).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" })
+        : null;
+      airing.push({
+        ...fact("Broadcast", f.broadcast),
+        sub: local ? `${local}${nextDate ? `, next ${nextDate}` : ""}` : null,
+      });
+    }
 
     // Studios: MAL's for an anime (richer), the addon's otherwise, and the
     // addon's for an anime too once MAL answers with no studios or the lookup
