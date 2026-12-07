@@ -140,7 +140,8 @@ const WIKI_BY_TMDB: &[Wiki] = &[
     Wiki::art(57041,  "gintama.fandom.com"),
     Wiki::art(45790,  "jojo.fandom.com"),
     Wiki::art(30983,  "detectiveconan.fandom.com"),
-    Wiki::art(65942,  "rezero.fandom.com"),
+    Wiki::art(65942,  "rezero.fandom.com")
+        .novel(NovelFields { field: "Volume", airdate: "Air Date", pages: EpisodePages::Numbered }),
     Wiki::art(67075,  "mob-psycho-100.fandom.com"),
     Wiki::art(114410, "chainsaw-man.fandom.com")
         .episodes(EpisodeFields { chapters: "adapted from", airdate: "air date", title: None }),
@@ -160,6 +161,17 @@ const WIKI_BY_TMDB: &[Wiki] = &[
     // is listed for its EPISODE pages, which carry per-episode chapters.
     Wiki::chapters_only(30984, "bleach.fandom.com")
         .episodes(EpisodeFields { chapters: "chapters", airdate: "japair", title: None }),
+    // Light-novel adaptations, listed for the novel volume and chapters their
+    // episode pages give (`novel` below). Not art wikis. Fields read off live
+    // pages across every season on 2026-12-06.
+    Wiki::chapters_only(94664, "mushokutensei.fandom.com")      // Mushoku Tensei
+        .novel(NovelFields { field: "adaptation", airdate: "airdate", pages: EpisodePages::Numbered }),
+    Wiki::chapters_only(220542, "kusuriya.fandom.com")          // The Apothecary Diaries
+        .novel(NovelFields { field: "source_ln", airdate: "air_date_(jp)", pages: EpisodePages::Seasoned }),
+    Wiki::chapters_only(83095, "shield-hero.fandom.com")        // The Rising of the Shield Hero
+        .novel(NovelFields { field: "adaptation", airdate: "airdate", pages: EpisodePages::Numbered }),
+    Wiki::chapters_only(100565, "86-eighty-six.fandom.com")     // 86 EIGHTY-SIX
+        .novel(NovelFields { field: "adaptation", airdate: "broadcast", pages: EpisodePages::Numbered }),
 ];
 
 /// One curated wiki. `art` gates `resolve_arc_art`; `episodes` names the
@@ -176,13 +188,37 @@ const WIKI_BY_TMDB: &[Wiki] = &[
 /// gintama ("Lesson N"), jojo (bare ranges and a date field named per page),
 /// fairytail (numbered "Adapted 2/3" fields; readable, but not verified past
 /// two pages), mob-psycho-100 (no air date), rezero (no chapter field; it
-/// adapts a light novel).
+/// adapts a light novel, so it has `novel` instead).
+///
+/// `novel` names the episode-infobox field that gives the LIGHT NOVEL volume
+/// and chapters an episode adapts (Re:Zero, Mushoku Tensei, ...). A wiki may
+/// have both; none does today.
 #[derive(Clone, Copy, Debug)]
 pub struct Wiki {
     pub tmdb_id: i64,
     pub host: &'static str,
     pub art: bool,
     pub episodes: Option<EpisodeFields>,
+    pub novel: Option<NovelFields>,
+}
+
+/// How a wiki names its episode pages. Only a NAME: episodes are joined to
+/// Aura's by air date, never by this number (`manga_chapters.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EpisodePages {
+    /// "Episode 12" (often a redirect to the titled page).
+    Numbered,
+    /// "Season 2 Episode 01", numbered within each season.
+    Seasoned,
+}
+
+/// The light-novel field of a wiki's episode infobox, its Japanese air-date
+/// field, and how its episode pages are named.
+#[derive(Clone, Copy, Debug)]
+pub struct NovelFields {
+    pub field: &'static str,
+    pub airdate: &'static str,
+    pub pages: EpisodePages,
 }
 
 /// Field names in a wiki's episode infobox. `chapters` also matches numbered
@@ -199,13 +235,17 @@ pub struct EpisodeFields {
 
 impl Wiki {
     const fn art(tmdb_id: i64, host: &'static str) -> Self {
-        Wiki { tmdb_id, host, art: true, episodes: None }
+        Wiki { tmdb_id, host, art: true, episodes: None, novel: None }
     }
     const fn chapters_only(tmdb_id: i64, host: &'static str) -> Self {
-        Wiki { tmdb_id, host, art: false, episodes: None }
+        Wiki { tmdb_id, host, art: false, episodes: None, novel: None }
     }
     const fn episodes(mut self, f: EpisodeFields) -> Self {
         self.episodes = Some(f);
+        self
+    }
+    const fn novel(mut self, f: NovelFields) -> Self {
+        self.novel = Some(f);
         self
     }
 }

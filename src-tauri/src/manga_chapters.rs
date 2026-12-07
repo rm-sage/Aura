@@ -73,7 +73,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Runtime};
 
 use crate::arc_align::{dice_bigram, normalize_title};
-use crate::arc_art::{self, EpisodeFields, Wiki};
+use crate::arc_art::{self, EpisodeFields, EpisodePages, NovelFields, Wiki};
 
 const MU_API: &str = "https://api.mangaupdates.com/v1";
 const TIMEOUT: Duration = Duration::from_secs(12);
@@ -449,8 +449,15 @@ pub enum MangaReply {
     Arcs { ranges: HashMap<String, ChapterRange> },
     /// `supported` is false when the show's wiki has no per-episode field.
     /// An empty chapter list is the wiki saying the episode adapts nothing
-    /// (an anime original).
-    Episodes { supported: bool, chapters: HashMap<String, Vec<u32>> },
+    /// (an anime original). `novel_supported` / `novel` are the same for a
+    /// wiki whose episode pages give the LIGHT NOVEL volume and chapters
+    /// instead (an empty list: an anime original).
+    Episodes {
+        supported: bool,
+        chapters: HashMap<String, Vec<u32>>,
+        novel_supported: bool,
+        novel: HashMap<String, Vec<NovelVolume>>,
+    },
 }
 
 #[tauri::command]
@@ -471,7 +478,12 @@ pub async fn manga_chapters<R: Runtime>(app: AppHandle<R>, action: MangaAction) 
         }
         MangaAction::Episodes { tmdb_id, imdb_id, videos } => episodes(&app, tmdb_id, imdb_id.as_deref(), &videos)
             .await
-            .map(|(supported, chapters)| MangaReply::Episodes { supported, chapters }),
+            .map(|e| MangaReply::Episodes {
+                supported: e.supported,
+                chapters: e.chapters,
+                novel_supported: e.novel_supported,
+                novel: e.novel,
+            }),
     };
     persist_if_dirty(&app).await;
     out
@@ -2008,11 +2020,22 @@ pub struct WikiEpisode {
 }
 
 /// `|key = value` parameters of the page's templates, one per line. Keys are
-/// lowercased and trimmed; the value runs to the end of its line.
+/// lowercased and trimmed; the value runs to the end of its line, plus any
+/// bulleted lines (`* ...`) right under it, joined with a newline (Mushoku
+/// Tensei lists its Japanese and English air dates that way).
 fn template_params(wikitext: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut open = false;
     for line in wikitext.lines() {
         let l = line.trim_start();
+        if open && l.starts_with('*') {
+            if let Some((_, v)) = out.last_mut() {
+                v.push_str("\n");
+                v.push_str(l.trim());
+            }
+            continue;
+        }
+        open = false;
         let Some(rest) = l.strip_prefix('|') else { continue };
         let Some((k, v)) = rest.split_once('=') else { continue };
         let key = k.trim().to_ascii_lowercase();
@@ -2020,6 +2043,7 @@ fn template_params(wikitext: &str) -> Vec<(String, String)> {
             continue;
         }
         out.push((key, v.trim().to_string()));
+        open = true;
     }
     out
 }
@@ -2192,13 +2216,14 @@ pub(crate) fn parse_air_dates(value: &str) -> Vec<i64> {
     let mut days = Vec::new();
     for seg in lowered.split('\n') {
         let l = seg.to_ascii_lowercase();
-        if ["dub", "toonami", "simul", "english", "(us", "us)", "netflix", "crunchyroll", "director", "re-air", "rerun", "remaster"]
+        if ["dub", "toonami", "simul", "english", "(us", "us)", "(en)", "<sup>en", "netflix", "crunchyroll", "director", "re-air", "rerun", "remaster", "premiere"]
             .iter()
             .any(|m| l.contains(m))
         {
             continue;
         }
-        if let Some(d) = parse_date_text(&clean_date_text(seg)) {
+        // A bulleted line ("*January 10, 2021"): the bullet is no part of it.
+        if let Some(d) = parse_date_text(&clean_date_text(seg.trim_start().trim_start_matches('*'))) {
             if !days.contains(&d) {
                 days.push(d);
             }
@@ -2246,7 +2271,15 @@ fn episode_title_from_page(t: &str) -> String {
             s.truncate(open);
         }
     }
-    let lower = s.to_ascii_lowercase();
+    let mut lower = s.to_ascii_lowercase();
+    // "Season 2 Episode 01" (the Apothecary Diaries wiki) is a number too.
+    if let Some(rest) = lower.strip_prefix("season ") {
+        if let Some((n, tail)) = rest.split_once(' ') {
+            if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && tail.starts_with("episode ") {
+                lower = tail.to_string();
+            }
+        }
+    }
     if let Some(n) = lower.strip_prefix("episode ") {
         if n.split(['-', ' ']).next().is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())) {
             return String::new();
@@ -2422,22 +2455,19 @@ struct SlotMain {
     content: String,
 }
 
-/// Fetch "Episode {n}" pages for every `n` in `numbers`, 50 per request,
-/// returning `n -> page` for the ones that exist. Only the lead section
-/// (`rvsection=0`) is fetched: the infobox lives there, and the rest of a page
-/// is a long plot summary.
-async fn fetch_episode_pages(
-    wiki: &Wiki,
-    fields: &EpisodeFields,
-    numbers: &[u32],
-) -> Result<HashMap<u32, Option<WikiEpisode>>, String> {
-    let mut out: HashMap<u32, Option<WikiEpisode>> = HashMap::new();
-    for chunk in numbers.chunks(TITLES_PER_REQUEST) {
-        let titles: Vec<String> = chunk.iter().map(|n| format!("Episode {n}")).collect();
+/// Fetch the lead section (`rvsection=0`: the infobox lives there, and the
+/// rest of a page is a long plot summary) of every page in `titles`, 50 per
+/// request, following redirects. Returns `requested title -> (landed page
+/// title, wikitext)`, `None` for a page that does not exist.
+async fn fetch_lead_sections(
+    host: &str,
+    titles: &[String],
+) -> Result<HashMap<String, Option<(String, String)>>, String> {
+    let mut out: HashMap<String, Option<(String, String)>> = HashMap::new();
+    for chunk in titles.chunks(TITLES_PER_REQUEST) {
         let url = format!(
-            "https://{}/api.php?action=query&titles={}&prop=revisions&rvprop=content&rvslots=main&rvsection=0&redirects=1&format=json&formatversion=2",
-            wiki.host,
-            urlencode(&titles.join("|"))
+            "https://{host}/api.php?action=query&titles={}&prop=revisions&rvprop=content&rvslots=main&rvsection=0&redirects=1&format=json&formatversion=2",
+            urlencode(&chunk.join("|"))
         );
         let text = get_text(&url).await?;
         let resp: RevQueryResponse = serde_json::from_str(&text).map_err(|e| format!("episode pages parse: {e}"))?;
@@ -2445,7 +2475,7 @@ async fn fetch_episode_pages(
         let normalized: HashMap<&str, &str> = q.normalized.iter().map(|m| (m.from.as_str(), m.to.as_str())).collect();
         let redirects: HashMap<&str, &str> = q.redirects.iter().map(|m| (m.from.as_str(), m.to.as_str())).collect();
         let pages: HashMap<&str, &RevPage> = q.pages.iter().map(|p| (p.title.as_str(), p)).collect();
-        for (n, requested) in chunk.iter().zip(titles.iter()) {
+        for requested in chunk {
             let mut t = requested.as_str();
             if let Some(to) = normalized.get(t) {
                 t = to;
@@ -2456,14 +2486,43 @@ async fn fetch_episode_pages(
                     None => break,
                 }
             }
-            let ep = pages.get(t).filter(|p| p.missing.is_none()).and_then(|p| {
-                let content = p.revisions.first()?.slots.as_ref()?.main.as_ref()?.content.as_str();
-                Some(parse_episode_page(&p.title, content, fields))
+            let page = pages.get(t).filter(|p| p.missing.is_none()).and_then(|p| {
+                let content = p.revisions.first()?.slots.as_ref()?.main.as_ref()?.content.clone();
+                Some((p.title.clone(), content))
             });
-            out.insert(*n, ep);
+            out.insert(requested.clone(), page);
         }
     }
     Ok(out)
+}
+
+/// Fetch "Episode {n}" pages for every `n` in `numbers`, returning `n ->
+/// page` for the ones that exist.
+async fn fetch_episode_pages(
+    wiki: &Wiki,
+    fields: &EpisodeFields,
+    numbers: &[u32],
+) -> Result<HashMap<u32, Option<WikiEpisode>>, String> {
+    let titles: Vec<String> = numbers.iter().map(|n| format!("Episode {n}")).collect();
+    let pages = fetch_lead_sections(wiki.host, &titles).await?;
+    Ok(numbers
+        .iter()
+        .zip(titles.iter())
+        .map(|(n, t)| {
+            let ep = pages.get(t).cloned().flatten().map(|(title, content)| parse_episode_page(&title, &content, fields));
+            (*n, ep)
+        })
+        .collect())
+}
+
+/// What the episode list asks for: manga chapters and / or light-novel
+/// volumes per Aura episode id.
+#[derive(Default)]
+struct EpisodesOut {
+    supported: bool,
+    chapters: HashMap<String, Vec<u32>>,
+    novel_supported: bool,
+    novel: HashMap<String, Vec<NovelVolume>>,
 }
 
 async fn episodes<R: Runtime>(
@@ -2471,12 +2530,39 @@ async fn episodes<R: Runtime>(
     tmdb_id: Option<i64>,
     imdb_id: Option<&str>,
     videos: &[EpisodeRef],
-) -> Result<(bool, HashMap<String, Vec<u32>>), String> {
-    let Some(tv) = crate::arcs::resolve_tv_id(app, tmdb_id, imdb_id).await? else { return Ok((false, HashMap::new())) };
-    let Some(wiki) = arc_art::wiki_for(tv) else { return Ok((false, HashMap::new())) };
-    let Some(fields) = wiki.episodes else { return Ok((false, HashMap::new())) };
-    let chapters = episode_chapters_for(wiki, &fields, videos).await?;
-    Ok((true, chapters))
+) -> Result<EpisodesOut, String> {
+    let Some(tv) = crate::arcs::resolve_tv_id(app, tmdb_id, imdb_id).await? else { return Ok(EpisodesOut::default()) };
+    let Some(wiki) = arc_art::wiki_for(tv) else { return Ok(EpisodesOut::default()) };
+    let mut out = EpisodesOut::default();
+    if let Some(fields) = wiki.episodes {
+        out.chapters = episode_chapters_for(wiki, &fields, videos).await?;
+        out.supported = true;
+    }
+    if let Some(fields) = wiki.novel {
+        out.novel = episode_novel_for(wiki, &fields, videos).await?;
+        out.novel_supported = true;
+    }
+    Ok(out)
+}
+
+/// The Aura side of the air-date join.
+fn aura_episodes(videos: &[EpisodeRef]) -> Vec<AuraEpisode> {
+    videos
+        .iter()
+        .map(|v| AuraEpisode {
+            id: v.id.clone(),
+            day: v.released.as_deref().and_then(crate::arc_align::parse_day),
+            title: v.title.clone().unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// A page for something that aired recently (or has no date yet) may not
+/// have its chapters filled in: keep it only for a day.
+fn page_ttl(days: Option<&Vec<i64>>) -> Duration {
+    let today = (now_secs() / 86_400) as i64;
+    let settled = days.and_then(|d| d.iter().max()).is_some_and(|d| today - d > FRESH_EPISODE_DAYS);
+    if settled { WIKI_TTL } else { MISS_TTL }
 }
 
 pub(crate) async fn episode_chapters_for(
@@ -2506,15 +2592,8 @@ pub(crate) async fn episode_chapters_for(
     }
     if !need.is_empty() {
         let fetched = fetch_episode_pages(wiki, fields, &need).await?;
-        let today = (now_secs() / 86_400) as i64;
         for (n, ep) in fetched {
-            // A page for something that aired recently (or has no date yet)
-            // may not have its chapters filled in: keep it only for a day.
-            let settled = ep
-                .as_ref()
-                .and_then(|e| e.days.iter().max())
-                .is_some_and(|d| today - d > FRESH_EPISODE_DAYS);
-            cache_put(format!("ep:{}:{n}", wiki.host), &ep, if settled { WIKI_TTL } else { MISS_TTL });
+            cache_put(format!("ep:{}:{n}", wiki.host), &ep, page_ttl(ep.as_ref().map(|e| &e.days)));
             pages.insert(n, ep);
         }
     }
@@ -2522,14 +2601,7 @@ pub(crate) async fn episode_chapters_for(
     let mut numbers: Vec<u32> = pages.iter().filter(|(_, e)| e.is_some()).map(|(n, _)| *n).collect();
     numbers.sort_unstable();
     let wiki_eps: Vec<WikiEpisode> = numbers.iter().filter_map(|n| pages.get(n).cloned().flatten()).collect();
-    let aura: Vec<AuraEpisode> = videos
-        .iter()
-        .map(|v| AuraEpisode {
-            id: v.id.clone(),
-            day: v.released.as_deref().and_then(crate::arc_align::parse_day),
-            title: v.title.clone().unwrap_or_default(),
-        })
-        .collect();
+    let aura = aura_episodes(videos);
     let joined = join_by_air_date(&aura, &wiki_eps);
     let mut out: HashMap<String, Vec<u32>> = HashMap::new();
     for (id, w) in &joined {
@@ -2540,6 +2612,480 @@ pub(crate) async fn episode_chapters_for(
     crate::devlog!(
         info, "manga",
         "{}: {} episode pages, {} joined by air date to {} addon episodes, {} with chapter data",
+        wiki.host, wiki_eps.len(), joined.len(), aura.len(), out.len()
+    );
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Per-episode LIGHT NOVEL volumes, from the same kind of episode pages
+// ---------------------------------------------------------------------------
+//
+// A light novel is cited by volume, then by chapter within it, and every wiki
+// writes it its own way ("Volume 1 Ch 1-3", "[[Light Novel Volume 1]]:
+// Prologue & Chapter 1", "Volume 3：Chapters 18-19 (partial) & Epilogue",
+// "(Ch 8-Final Chapter)", "Chapter 11: The Final Push"). The parser below
+// reads only what it can name: chapter numbers introduced by "Ch" /
+// "Chapter(s)", ranges and lists of them, and a fixed set of named parts
+// (prologue, epilogue, interlude, ...). A volume whose text holds anything
+// else (86's chapters go by name: "Varlet, Banks of Lethe, & Fido") keeps the
+// volume and drops the detail: a volume alone is never wrong, a misread
+// chapter would be. A manga volume cited beside the novel (Shield Hero) is
+// never read as the novel's.
+
+/// One point in a light-novel volume: a numbered chapter or a named part.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NovelMark {
+    Chapter(u32),
+    /// One of `NOVEL_PARTS`' names, lowercase.
+    Part(String),
+}
+
+/// A chapter, a named part, or a run of them ("Prologue-Ch 1").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NovelItem {
+    pub from: NovelMark,
+    #[serde(default)]
+    pub to: Option<NovelMark>,
+}
+
+/// One light-novel volume an episode adapts. `items` empty: the wiki names
+/// the volume and nothing it can be read for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NovelVolume {
+    pub volume: u32,
+    #[serde(default)]
+    pub items: Vec<NovelItem>,
+}
+
+/// One wiki episode page, reduced, for the novel join.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WikiNovelEpisode {
+    /// The page the request landed on, so two page names redirecting to one
+    /// page count once (the Apothecary wiki's "Season 2 Episode 25" is its
+    /// "Season 2 Episode 01").
+    pub page: String,
+    pub days: Vec<i64>,
+    pub title: String,
+    /// `None`: no usable field. `Some(empty)`: the wiki says the episode
+    /// adapts nothing from the novel (an anime original).
+    pub volumes: Option<Vec<NovelVolume>>,
+}
+
+/// Named parts of a light-novel volume, as the parser emits them. Two-word
+/// names are matched as two words ("extra chapter", "side story", or
+/// "side-story").
+const NOVEL_PARTS: &[&str] = &[
+    "prologue", "epilogue", "interlude", "intermission", "afterword", "extra chapter", "side story",
+    "short story", "final chapter",
+];
+
+#[derive(Clone, Debug, PartialEq)]
+enum NTok {
+    Word(String),
+    Num(u32),
+    /// `,` `&` `;` `/` a line break, or the word "and".
+    Sep,
+    Dash,
+    Colon,
+    /// A link to a MANGA page: what follows cites the manga, not the novel.
+    Stop,
+}
+
+/// Wikitext to plain text for the novel parser: comments, references and
+/// templates dropped, links replaced by their label (a link to a manga page
+/// by `\u{1}`), tags and entities folded, `<br>` kept as a newline. Lines
+/// about a director's cut are dropped (Re:Zero cites its re-edit beside the
+/// broadcast).
+fn novel_plain_text(values: &[&str]) -> String {
+    let mut t = values.join("\n");
+    // Comments.
+    while let Some(a) = t.find("<!--") {
+        let b = t[a..].find("-->").map(|n| a + n + 3).unwrap_or(t.len());
+        t.replace_range(a..b, " ");
+    }
+    // References, with their content.
+    loop {
+        let lower = t.to_ascii_lowercase();
+        let Some(a) = lower.find("<ref") else { break };
+        let b = match (lower[a..].find("</ref>"), lower[a..].find("/>")) {
+            (Some(c), Some(s)) if s < c && !lower[a..a + s].contains('>') => a + s + 2,
+            (Some(c), _) => a + c + 6,
+            (None, Some(s)) => a + s + 2,
+            (None, None) => t.len(),
+        };
+        t.replace_range(a..b, " ");
+    }
+    for br in ["<br />", "<br/>", "<br>", "<BR>", "<Br>"] {
+        t = t.replace(br, "\n");
+    }
+    // Links and templates.
+    let mut out = String::with_capacity(t.len());
+    let mut rest = t.as_str();
+    loop {
+        let link = rest.find("[[");
+        let tpl = rest.find("{{");
+        let (pos, is_link) = match (link, tpl) {
+            (Some(l), Some(p)) => if l < p { (l, true) } else { (p, false) },
+            (Some(l), None) => (l, true),
+            (None, Some(p)) => (p, false),
+            (None, None) => break,
+        };
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 2..];
+        let close = if is_link { "]]" } else { "}}" };
+        let end = after.find(close).unwrap_or(after.len());
+        if is_link {
+            let inner = &after[..end];
+            let mut parts = inner.splitn(2, '|');
+            let target = parts.next().unwrap_or("");
+            let label = parts.next();
+            if target.to_ascii_lowercase().contains("manga") {
+                out.push_str(" \u{1} ");
+            } else {
+                out.push(' ');
+                out.push_str(label.unwrap_or(target));
+                out.push(' ');
+            }
+        } else {
+            out.push(' ');
+        }
+        rest = after.get(end + 2..).unwrap_or("");
+    }
+    out.push_str(rest);
+    let plain = decode_entities(&strip_tags(&out)).replace('\u{FF1A}', ":");
+    plain
+        .lines()
+        .filter(|l| !l.to_ascii_lowercase().contains("director"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn novel_tokens(text: &str) -> Vec<NTok> {
+    let mut out = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_ascii_alphabetic() {
+            let mut w = String::new();
+            while let Some(&d) = chars.peek() {
+                if d.is_ascii_alphabetic() || d == '\'' {
+                    w.push(d.to_ascii_lowercase());
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            if w == "and" {
+                out.push(NTok::Sep);
+            } else {
+                out.push(NTok::Word(w));
+            }
+        } else if c.is_ascii_digit() {
+            let mut n = String::new();
+            while let Some(&d) = chars.peek() {
+                if d.is_ascii_digit() {
+                    n.push(d);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            match n.parse::<u32>() {
+                Ok(v) if n.len() <= 4 => out.push(NTok::Num(v)),
+                // A number too long to be a chapter: nothing here can be read.
+                _ => out.push(NTok::Word(n)),
+            }
+        } else {
+            chars.next();
+            match c {
+                ',' | '&' | ';' | '/' | '\n' => out.push(NTok::Sep),
+                '-' | '~' => out.push(NTok::Dash),
+                ':' => out.push(NTok::Colon),
+                '\u{1}' => out.push(NTok::Stop),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Words that carry nothing in a volume's text.
+const NOVEL_FILLER_WORDS: &[&str] = &["original", "partial", "light", "novel", "ln", "the", "pp", "p"];
+
+/// Read one volume's tokens into items, or `None` when anything in them
+/// cannot be named (the caller then keeps the volume alone).
+fn novel_items(toks: &[NTok]) -> Option<Vec<NovelItem>> {
+    const MAX_ITEMS: usize = 12;
+    let mut items: Vec<NovelItem> = Vec::new();
+    let mut chapter_mode = false;
+    let mut in_range = false;
+    let mut i = 0;
+    let push = |items: &mut Vec<NovelItem>, in_range: &mut bool, m: NovelMark| {
+        if *in_range {
+            if let Some(last) = items.last_mut() {
+                last.to = Some(m);
+            }
+            *in_range = false;
+        } else {
+            items.push(NovelItem { from: m, to: None });
+        }
+    };
+    while i < toks.len() {
+        match &toks[i] {
+            NTok::Word(w) => {
+                let next = match toks.get(i + 1) {
+                    Some(NTok::Word(n)) => Some(n.as_str()),
+                    _ => None,
+                };
+                // "Side-Story" arrives as side, dash, story.
+                let after_dash = match (toks.get(i + 1), toks.get(i + 2)) {
+                    (Some(NTok::Dash), Some(NTok::Word(n))) => Some(n.as_str()),
+                    _ => None,
+                };
+                let w = w.as_str();
+                if matches!(w, "ch" | "chap" | "chapter" | "chapters" | "chs") {
+                    chapter_mode = true;
+                } else if let Some(two) = [next, after_dash].into_iter().flatten().find_map(|n| {
+                    let name = format!("{w} {n}");
+                    NOVEL_PARTS.contains(&name.as_str()).then_some(name)
+                }) {
+                    i += if next.is_some() && format!("{w} {}", next.unwrap_or("")) == two { 1 } else { 2 };
+                    push(&mut items, &mut in_range, NovelMark::Part(two));
+                    chapter_mode = false;
+                } else if NOVEL_PARTS.contains(&w) {
+                    push(&mut items, &mut in_range, NovelMark::Part(w.to_string()));
+                    chapter_mode = false;
+                } else if !NOVEL_FILLER_WORDS.contains(&w) {
+                    return None;
+                }
+            }
+            NTok::Num(n) => {
+                if !chapter_mode || *n == 0 || *n > 500 {
+                    return None;
+                }
+                push(&mut items, &mut in_range, NovelMark::Chapter(*n));
+            }
+            NTok::Dash => {
+                // A dash between two marks is a range; anywhere else it is
+                // decoration ("- " before a list).
+                if !items.is_empty() && !in_range && items.last().is_some_and(|l| l.to.is_none()) {
+                    let prev_is_mark = matches!(toks.get(i.wrapping_sub(1)), Some(NTok::Num(_)) | Some(NTok::Word(_)));
+                    if prev_is_mark {
+                        in_range = true;
+                    }
+                }
+            }
+            NTok::Sep => {
+                if in_range {
+                    return None; // "Ch 4-" with no end
+                }
+            }
+            NTok::Colon => {
+                // A colon after a chapter or part opens its TITLE ("Chapter
+                // 11: The Final Push"): skip to the next separator. Anywhere
+                // else (right after the volume) it is punctuation.
+                if !items.is_empty() {
+                    while i + 1 < toks.len() && !matches!(toks[i + 1], NTok::Sep | NTok::Stop) {
+                        i += 1;
+                    }
+                }
+            }
+            NTok::Stop => break,
+        }
+        if items.len() > MAX_ITEMS {
+            return None;
+        }
+        i += 1;
+    }
+    if in_range {
+        return None;
+    }
+    // A range runs forward: "Ch 5-Ch 3" is a typo, not something to show.
+    for it in &items {
+        if let (NovelMark::Chapter(a), Some(NovelMark::Chapter(b))) = (&it.from, &it.to) {
+            if b < a {
+                return None;
+            }
+        }
+    }
+    Some(items)
+}
+
+/// The light-novel volumes in an episode's novel field. `None` when the
+/// field is empty or names no volume (unknown: a page written before its
+/// field is filled must not read as an anime original), `Some(empty)` when it
+/// says the episode is an anime original.
+pub(crate) fn parse_novel_field(values: &[&str]) -> Option<Vec<NovelVolume>> {
+    const MAX_VOLUMES: usize = 6;
+    let text = novel_plain_text(values);
+    let toks = novel_tokens(&text);
+    // Volume starts: "Volume N" / "Vol N" / "Vol. N", not after a manga link
+    // on the same citation (the Stop token ends a citation).
+    let mut starts: Vec<(usize, u32)> = Vec::new();
+    for i in 0..toks.len() {
+        if let (NTok::Word(w), Some(NTok::Num(n))) = (&toks[i], toks.get(i + 1)) {
+            if matches!(w.as_str(), "volume" | "vol") && (1..=200).contains(n) {
+                starts.push((i, *n));
+            }
+        }
+    }
+    if starts.is_empty() {
+        let lowered = text.trim().to_ascii_lowercase();
+        let lowered = lowered.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '/');
+        return matches!(lowered, "anime original" | "original" | "none" | "n/a" | "anime-original")
+            .then(Vec::new);
+    }
+    let mut out: Vec<NovelVolume> = Vec::new();
+    for (k, &(at, volume)) in starts.iter().enumerate() {
+        let end = starts.get(k + 1).map(|s| s.0).unwrap_or(toks.len());
+        let seg = &toks[at + 2..end];
+        let seg_end = seg.iter().position(|t| *t == NTok::Stop).unwrap_or(seg.len());
+        let items = novel_items(&seg[..seg_end]);
+        match out.iter_mut().find(|v| v.volume == volume) {
+            // Cited twice: keep both readings only when both were readable.
+            Some(v) => match items {
+                Some(mut more) if !v.items.is_empty() => v.items.append(&mut more),
+                _ => v.items.clear(),
+            },
+            None => out.push(NovelVolume { volume, items: items.unwrap_or_default() }),
+        }
+    }
+    if out.len() > MAX_VOLUMES {
+        return None;
+    }
+    Some(out)
+}
+
+/// `join_by_air_date`, main-run episodes first, then specials (season 0)
+/// against the pages left over. Cinemeta lists Re:Zero's "Break Time" shorts
+/// as specials dated the same day as every season 3 and 4 episode, so in one
+/// join each such day held two Aura episodes against one wiki page, no title
+/// settled it, and both went unanswered (35 of 85 episodes, live 2026-12-06).
+/// The wiki's episode pages are the broadcast run; a special still joins
+/// when a page on its day is left for it.
+fn join_main_run_first(aura: &[AuraEpisode], videos: &[EpisodeRef], wiki: &[WikiEpisode]) -> HashMap<String, usize> {
+    let is_special = |i: usize| videos.get(i).and_then(|v| v.season) == Some(0);
+    let main: Vec<AuraEpisode> = (0..aura.len()).filter(|&i| !is_special(i)).map(|i| aura[i].clone()).collect();
+    let mut joined = join_by_air_date(&main, wiki);
+    let used: std::collections::HashSet<usize> = joined.values().copied().collect();
+    let rest_idx: Vec<usize> = (0..wiki.len()).filter(|w| !used.contains(w)).collect();
+    let rest: Vec<WikiEpisode> = rest_idx.iter().map(|&w| wiki[w].clone()).collect();
+    let specials: Vec<AuraEpisode> = (0..aura.len()).filter(|&i| is_special(i)).map(|i| aura[i].clone()).collect();
+    if !specials.is_empty() && !rest.is_empty() {
+        for (id, w) in join_by_air_date(&specials, &rest) {
+            joined.insert(id, rest_idx[w]);
+        }
+    }
+    joined
+}
+
+/// Reduce one episode page for the novel join.
+pub(crate) fn parse_novel_page(page_title: &str, wikitext: &str, f: &NovelFields) -> WikiNovelEpisode {
+    let params = template_params(wikitext);
+    let key = f.field.to_ascii_lowercase();
+    let values: Vec<&str> = params.iter().filter(|(k, _)| key_matches(k, &key)).map(|(_, v)| v.as_str()).collect();
+    let volumes = if values.is_empty() { None } else { parse_novel_field(&values) };
+    let air_key = f.airdate.to_ascii_lowercase();
+    let days = params.iter().find(|(k, _)| *k == air_key).map(|(_, v)| parse_air_dates(v)).unwrap_or_default();
+    WikiNovelEpisode {
+        page: page_title.to_string(),
+        days,
+        title: episode_title_from_page(page_title),
+        volumes,
+    }
+}
+
+/// The page names to ask a novel wiki for. Numbered wikis: "Episode N" a
+/// little past the addon's main run. Seasoned wikis: "Season S Episode NN"
+/// for one season past the addon's last, each up to the addon's longest
+/// season plus a few (a wiki's seasons need not be the addon's; the join is
+/// by air date, so a page asked for and not there costs only a cached miss).
+fn novel_page_titles(pages: EpisodePages, videos: &[EpisodeRef]) -> Vec<String> {
+    let main: Vec<&EpisodeRef> = videos.iter().filter(|v| v.season.unwrap_or(1) >= 1).collect();
+    if main.is_empty() {
+        return Vec::new();
+    }
+    match pages {
+        EpisodePages::Numbered => {
+            let n = main.len() as u32;
+            let upto = (n + (n / 10).max(5)).min(MAX_EPISODE_PAGES);
+            (1..=upto).map(|n| format!("Episode {n}")).collect()
+        }
+        EpisodePages::Seasoned => {
+            let mut counts: HashMap<i64, u32> = HashMap::new();
+            for v in &main {
+                *counts.entry(v.season.unwrap_or(1)).or_default() += 1;
+            }
+            let seasons = counts.keys().copied().max().unwrap_or(1).clamp(1, 30) + 1;
+            let longest = counts.values().copied().max().unwrap_or(1).min(200) + 3;
+            let mut out = Vec::new();
+            for s in 1..=seasons {
+                for e in 1..=longest {
+                    out.push(format!("Season {s} Episode {e:02}"));
+                }
+            }
+            out.truncate(MAX_EPISODE_PAGES as usize);
+            out
+        }
+    }
+}
+
+pub(crate) async fn episode_novel_for(
+    wiki: &Wiki,
+    fields: &NovelFields,
+    videos: &[EpisodeRef],
+) -> Result<HashMap<String, Vec<NovelVolume>>, String> {
+    let titles = novel_page_titles(fields.pages, videos);
+    if titles.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let key = |t: &str| format!("ln:{}:{t}", wiki.host);
+    let mut pages: HashMap<String, Option<WikiNovelEpisode>> = HashMap::new();
+    let mut need: Vec<String> = Vec::new();
+    for t in &titles {
+        match cache_get::<Option<WikiNovelEpisode>>(&key(t)) {
+            Some(hit) => {
+                pages.insert(t.clone(), hit);
+            }
+            None => need.push(t.clone()),
+        }
+    }
+    if !need.is_empty() {
+        let fetched = fetch_lead_sections(wiki.host, &need).await?;
+        for t in &need {
+            let ep = fetched
+                .get(t)
+                .cloned()
+                .flatten()
+                .map(|(title, content)| parse_novel_page(&title, &content, fields));
+            cache_put(key(t), &ep, page_ttl(ep.as_ref().map(|e| &e.days)));
+            pages.insert(t.clone(), ep);
+        }
+    }
+
+    // In page-name order, each landed page once.
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let wiki_eps: Vec<WikiNovelEpisode> = titles
+        .iter()
+        .filter_map(|t| pages.get(t).cloned().flatten())
+        .filter(|e| seen.insert(e.page.clone()))
+        .collect();
+    let for_join: Vec<WikiEpisode> = wiki_eps
+        .iter()
+        .map(|e| WikiEpisode { days: e.days.clone(), title: e.title.clone(), chapters: None })
+        .collect();
+    let aura = aura_episodes(videos);
+    let joined = join_main_run_first(&aura, videos, &for_join);
+    let mut out: HashMap<String, Vec<NovelVolume>> = HashMap::new();
+    for (id, w) in &joined {
+        if let Some(v) = wiki_eps[*w].volumes.clone() {
+            out.insert(id.clone(), v);
+        }
+    }
+    crate::devlog!(
+        info, "manga",
+        "{}: {} episode pages, {} joined by air date to {} addon episodes, {} with light novel data",
         wiki.host, wiki_eps.len(), joined.len(), aura.len(), out.len()
     );
     Ok(out)
@@ -3377,6 +3923,152 @@ mod tests {
         assert!(join_by_air_date(&undated, &wiki_eps).is_empty());
     }
 
+    // ------------------------------------------------------- light novel
+
+    fn ch(n: u32) -> NovelMark { NovelMark::Chapter(n) }
+    fn part(p: &str) -> NovelMark { NovelMark::Part(p.into()) }
+    fn one(m: NovelMark) -> NovelItem { NovelItem { from: m, to: None } }
+    fn run(a: NovelMark, b: NovelMark) -> NovelItem { NovelItem { from: a, to: Some(b) } }
+    fn vol(volume: u32, items: Vec<NovelItem>) -> NovelVolume { NovelVolume { volume, items } }
+    fn ln(v: &str) -> Option<Vec<NovelVolume>> { parse_novel_field(&[v]) }
+
+    #[test]
+    fn novel_fields_of_every_listed_wiki() {
+        // Re:Zero (live, 2026-12-06).
+        assert_eq!(ln("[[Re:Zero Light Novel Volume 1|Volume 1]] Ch 1-3"), Some(vec![vol(1, vec![run(ch(1), ch(3))])]));
+        assert_eq!(ln("[[Re:Zero Light Novel Volume 10|Volume 10]] (Ch 3,5)"), Some(vec![vol(10, vec![one(ch(3)), one(ch(5))])]));
+        assert_eq!(ln("[[Re:Zero Light Novel Volume 9|Volume 9]] (Interlude-Ch 6)"), Some(vec![vol(9, vec![run(part("interlude"), ch(6))])]));
+        assert_eq!(ln("[[Re:Zero Light Novel Volume 15|Volume 15]] (Ch 8-Final Chapter)"), Some(vec![vol(15, vec![run(ch(8), part("final chapter"))])]));
+        assert_eq!(
+            ln("[[Re:Zero Light Novel Volume 16|Volume 16]] (Ch 1-Ch 5), [[Re:Zero Light Novel Volume 17|Volume 17]] (Ch 4)"),
+            Some(vec![vol(16, vec![run(ch(1), ch(5))]), vol(17, vec![one(ch(4))])])
+        );
+        assert_eq!(ln("[[Re:Zero Light Novel Volume 20|Volume 20]] (Ch 1, Ch 6-Ch 7)"), Some(vec![vol(20, vec![one(ch(1)), run(ch(6), ch(7))])]));
+        // Its director's cut line is not the broadcast's.
+        assert_eq!(
+            ln("[[Re:Zero Light Novel Volume 9|Volume 9]] Ch 4-5 (Original)<br>[[Re:Zero Light Novel Volume 9|Volume 9]] Ch 4- (Director's Cut)"),
+            Some(vec![vol(9, vec![run(ch(4), ch(5))])])
+        );
+        // Shield Hero: the manga volume beside it is never the novel's.
+        assert_eq!(
+            ln("[[Light Novel Volume 1]] (Chapter 1-9)<br>[[Manga Volume 1]] (Chapter 1-2)"),
+            Some(vec![vol(1, vec![run(ch(1), ch(9))])])
+        );
+        assert_eq!(
+            ln("[[Light Novel Volume 3]] (Chapter 15-20, epilogue) <br> [[Manga Volume 5]] (Chapter 19-20)"),
+            Some(vec![vol(3, vec![run(ch(15), ch(20)), one(part("epilogue"))])])
+        );
+        assert_eq!(ln("[[Light Novel Volume 6]]<br>[[Manga Volume 11]] (Chapter 44)"), Some(vec![vol(6, vec![])]));
+        assert_eq!(ln("[[Light Novel Volume 9]]<br>Epilogue"), Some(vec![vol(9, vec![one(part("epilogue"))])]));
+        assert_eq!(ln("[[Light Novel Volume 13]] (Prologue, Chapters 1-3)"), Some(vec![vol(13, vec![one(part("prologue")), run(ch(1), ch(3))])]));
+        // 86: named chapters keep the volume alone; "Epilogue 1 & 2" is not
+        // chapters 1 and 2.
+        assert_eq!(ln("[[Light Novel Volume 1]]: Prologue & Chapter 1"), Some(vec![vol(1, vec![one(part("prologue")), one(ch(1))])]));
+        assert_eq!(ln("[[Light Novel Volume 1]]: Chapter 3 & 4"), Some(vec![vol(1, vec![one(ch(3)), one(ch(4))])]));
+        assert_eq!(
+            ln("[[Light Novel Volume 10]]: Varlet, Banks of Lethe, & Fido<br>[[Side Story: For Nameless Soldiers Have No Graves]]"),
+            Some(vec![vol(10, vec![])])
+        );
+        assert_eq!(
+            ln("[[Light Novel Volume 1]]: Epilogue 1 & 2<br>[[Light Novel Volume 3]]: Epilogue"),
+            Some(vec![vol(1, vec![]), vol(3, vec![one(part("epilogue"))])])
+        );
+        // Mushoku Tensei.
+        assert_eq!(ln("[[Light Novel Volume 1]]: Prologue, Chapter 4-6"), Some(vec![vol(1, vec![one(part("prologue")), run(ch(4), ch(6))])]));
+        assert_eq!(ln("[[Light Novel Volume 4]]: Chapter 1-3, Side-Story"), Some(vec![vol(4, vec![run(ch(1), ch(3)), one(part("side story"))])]));
+        assert_eq!(
+            ln("[[Light Novel Volume 1]]:<br>Extra Chapter <br> [[Light Novel Volume 6]]:<br>Chapter 13 & Interlude <br>"),
+            Some(vec![vol(1, vec![one(part("extra chapter"))]), vol(6, vec![one(ch(13)), one(part("interlude"))])])
+        );
+        assert_eq!(ln("[[Light Novel Volume 9]] Chapter 11: The Final Push"), Some(vec![vol(9, vec![one(ch(11))])]));
+        assert_eq!(ln("[[Light Novel Volume 8]] Chapters 4-6"), Some(vec![vol(8, vec![run(ch(4), ch(6))])]));
+        // The Apothecary Diaries: a full-width colon inside the link label.
+        assert_eq!(
+            ln("[[Light Novel Volume 01#Chapters|Volume 1\u{FF1A}Chapters 1-5]]"),
+            Some(vec![vol(1, vec![run(ch(1), ch(5))])])
+        );
+        assert_eq!(
+            ln("[[Light Novel Volume 03#Chapters|Volume 3\u{FF1A}Chapters 18-19 (partial) & Epilogue]]"),
+            Some(vec![vol(3, vec![run(ch(18), ch(19)), one(part("epilogue"))])])
+        );
+    }
+
+    #[test]
+    fn novel_field_unknowns_and_originals() {
+        // Empty or a comment: not filled in yet, never "anime original".
+        assert_eq!(ln(""), None);
+        assert_eq!(ln("<!--Chapter ??-->"), None);
+        assert_eq!(ln("TBA"), None);
+        assert_eq!(ln("Anime Original"), Some(vec![]));
+        assert_eq!(ln("N/A"), Some(vec![]));
+        // An open range, or one that runs backwards, is not shown.
+        assert_eq!(ln("Volume 2 Ch 4-"), Some(vec![vol(2, vec![])]));
+        assert_eq!(ln("Volume 2 Ch 5-3"), Some(vec![vol(2, vec![])]));
+        // Numbers with no chapter word are not chapters.
+        assert_eq!(ln("Volume 2 (4, 5)"), Some(vec![vol(2, vec![])]));
+        // A reference inside the field is not read.
+        assert_eq!(ln("Volume 2 Ch 1<ref>Volume 7 Ch 9</ref>"), Some(vec![vol(2, vec![one(ch(1))])]));
+    }
+
+    #[test]
+    fn novel_pages_parse_and_join_by_air_date() {
+        // Mushoku Tensei: bulleted dates under the field, English one skipped.
+        let mt = NovelFields { field: "adaptation", airdate: "airdate", pages: EpisodePages::Numbered };
+        let text = "{{Infobox Anime Episode\n|season     = 1\n|airdate    = \n*January 10, 2021<ref>The episode was pre-broadcasted in December 27, 2020 in NicoNico</ref><sup>JP</sup>\n*February 14, 2021 <sup>EN</sup>\n|adaptation = [[Light Novel Volume 1]]: Chapter 1-4\n|next       = [[Master (Episode)|Master]]}}";
+        let ep = parse_novel_page("Jobless Reincarnation", text, &mt);
+        assert_eq!(ep.days, vec![parse_date_text("2021-01-10").unwrap()]);
+        assert_eq!(ep.volumes, Some(vec![vol(1, vec![run(ch(1), ch(4))])]));
+        assert_eq!(ep.title, "Jobless Reincarnation");
+        let text = "|airdate    = * {{flags|ja|Japanese}} July 02, 2023 \n* {{flags|en-us|English}} July 16, 2023\n|adaptation = [[Light Novel Volume 7]] Prologue, Chapters 1-2\n";
+        let ep = parse_novel_page("Guardian Fitz", text, &mt);
+        assert_eq!(ep.days, vec![parse_date_text("2023-07-02").unwrap()]);
+        // The Apothecary Diaries: "Season N Episode NN" is no title.
+        let ad = NovelFields { field: "source_ln", airdate: "air_date_(jp)", pages: EpisodePages::Seasoned };
+        let text = "|air_date_(jp)     = October 22, 2023 (1:05 AM)\n|air_sub_(en)      = October 21, 2023\n|source_ln         = [[Light Novel Volume 01#Chapters|Volume 1\u{FF1A}Chapters 1-5]]\n|source_manga_main = [[Manga Chapter 001|Ch.1]]\n";
+        let ep = parse_novel_page("Season 1 Episode 01", text, &ad);
+        assert_eq!(ep.title, "");
+        assert_eq!(ep.days, vec![parse_date_text("2023-10-22").unwrap()]);
+        assert_eq!(ep.volumes, Some(vec![vol(1, vec![run(ch(1), ch(5))])]));
+        // 86: "(EN)" lines are not broadcasts.
+        assert_eq!(parse_air_dates("April 10, 2021 (JP)<br>June 19, 2021 (EN)"), vec![parse_date_text("2021-04-10").unwrap()]);
+        // Re:Zero: a premiere screening is not the broadcast.
+        assert_eq!(
+            parse_air_dates("November 1, 2025 (Premiere)<br>April 8, 2026"),
+            vec![parse_date_text("2026-04-08").unwrap()]
+        );
+    }
+
+    #[test]
+    fn novel_join_prefers_the_broadcast_over_a_same_day_special() {
+        let v = |id: &str, s: i64, d: &str| EpisodeRef { id: id.into(), released: Some(d.into()), title: None, season: Some(s) };
+        let videos = vec![v("r:3:1", 3, "2024-10-02"), v("r:0:55", 0, "2024-10-02"), v("r:0:9", 0, "2024-12-25")];
+        let aura = aura_episodes(&videos);
+        let wiki = vec![
+            WikiEpisode { days: vec![day("2024-10-02")], title: String::new(), chapters: None },
+            WikiEpisode { days: vec![day("2024-12-25")], title: String::new(), chapters: None },
+        ];
+        // One join over everything drops the shared day.
+        assert!(!join_by_air_date(&aura, &wiki).contains_key("r:3:1"));
+        let j = join_main_run_first(&aura, &videos, &wiki);
+        assert_eq!(j.get("r:3:1"), Some(&0));
+        assert_eq!(j.get("r:0:55"), None);
+        // A special with a page of its own still joins.
+        assert_eq!(j.get("r:0:9"), Some(&1));
+    }
+
+    #[test]
+    fn novel_page_names() {
+        let v = |id: &str, s: i64| EpisodeRef { id: id.into(), released: None, title: None, season: Some(s) };
+        let videos = vec![v("a:1:1", 1), v("a:1:2", 1), v("a:2:1", 2), v("a:0:1", 0)];
+        let t = novel_page_titles(EpisodePages::Seasoned, &videos);
+        assert_eq!(t.first().map(String::as_str), Some("Season 1 Episode 01"));
+        assert_eq!(t.last().map(String::as_str), Some("Season 3 Episode 05"));
+        assert_eq!(t.len(), 15);
+        let t = novel_page_titles(EpisodePages::Numbered, &videos);
+        assert_eq!(t.len(), 8);
+        assert_eq!(t[0], "Episode 1");
+    }
+
     // ------------------------------------------------------- live (ignored)
 
     /// `cargo test --lib manga_chapters::tests::live -- --ignored --nocapture`
@@ -3421,6 +4113,48 @@ mod tests {
                 }
                 Err(e) => println!("SERIES {name}: error {e}"),
             }
+        }
+    }
+
+    /// `cargo test --lib manga_chapters::tests::live_novel -- --ignored --nocapture`
+    /// Fandom + Cinemeta: every light-novel wiki, joined to Cinemeta's list.
+    #[tokio::test]
+    #[ignore]
+    async fn live_novel() {
+        for (tv, imdb) in [
+            (65942i64, "tt5607616"),
+            (94664, "tt13293588"),
+            (220542, "tt26743760"),
+            (83095, "tt9529546"),
+            (100565, "tt13718450"),
+        ] {
+            let wiki = arc_art::wiki_for(tv).unwrap();
+            let fields = wiki.novel.unwrap();
+            let meta: serde_json::Value = client()
+                .get(format!("https://v3-cinemeta.strem.io/meta/series/{imdb}.json"))
+                .send().await.unwrap().json().await.unwrap();
+            let videos: Vec<EpisodeRef> = meta["meta"]["videos"].as_array().cloned().unwrap_or_default()
+                .iter().map(|v| EpisodeRef {
+                    id: v["id"].as_str().unwrap_or_default().to_string(),
+                    released: v["released"].as_str().map(str::to_string),
+                    title: v["name"].as_str().or(v["title"].as_str()).map(str::to_string),
+                    season: v["season"].as_i64(),
+                }).collect();
+            let got = episode_novel_for(wiki, &fields, &videos).await.unwrap();
+            let main = videos.iter().filter(|v| v.season.unwrap_or(1) >= 1).count();
+            let mut ids: Vec<&String> = got.keys().collect();
+            ids.sort_by_key(|id| {
+                let p: Vec<i64> = id.split(':').skip(1).filter_map(|x| x.parse().ok()).collect();
+                (p.first().copied().unwrap_or(0), p.get(1).copied().unwrap_or(0))
+            });
+            println!("NOVEL {}: {} of {} main-run episodes", wiki.host, got.len(), main);
+            for id in &ids {
+                let v = videos.iter().find(|v| &&v.id == id);
+                println!("   {id:18} {:12} {:?}", v.and_then(|v| v.released.as_deref()).unwrap_or("").get(..10).unwrap_or(""), got[*id]);
+            }
+            let missing: Vec<&str> = videos.iter().filter(|v| v.season.unwrap_or(1) >= 1 && !got.contains_key(&v.id))
+                .map(|v| v.id.as_str()).collect();
+            println!("   missing: {missing:?}");
         }
     }
 

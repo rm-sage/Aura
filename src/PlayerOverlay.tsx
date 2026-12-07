@@ -1497,7 +1497,8 @@ export default function PlayerOverlay({
   // The playhead, from its own store (playbackClock.tsx): this overlay
   // re-renders per tick, App does not.
   const time = usePlaybackTime();
-  // Manga chapters for the playing episode ("Ch. 590"), read from what the
+  // Manga chapters ("Ch. 590") or light-novel volume ("Vol. 1 ch. 1-4") for
+  // the playing episode, read from what the
   // detail page or the episode drawer already fetched (mangaChapters.ts). The
   // player never fetches it: no data, no label.
   const chapterLabel = useEpisodeChapterLabel(activeTarget?.series_id ?? activeTarget?.id, activeTarget?.id);
@@ -2942,8 +2943,8 @@ export default function PlayerOverlay({
                   <span className="text-white/90">{activeTarget.episode_title}</span>
                 )}
                 {chapterLabel && (
-                  <span className="font-mono text-white/75 text-[12px] ml-2.5" title="Manga chapters this episode adapts">
-                    {chapterLabel}
+                  <span className="font-mono text-white/75 text-[12px] ml-2.5" title={chapterLabel.title}>
+                    {chapterLabel.text}
                   </span>
                 )}
               </p>

@@ -346,7 +346,7 @@ import { hasUsableRating } from "../ratingValue";
 import ArcGrid, { ArcGridSkeleton } from "../ArcGrid";
 import { useListDroplet } from "../glassListDroplet";
 import {
-  arcChapterRange, episodeChapterHint, formatRange, hasMangaData, isLastRealArc,
+  arcChapterRange, episodeSourceHint, formatRange, hasMangaData, isLastRealArc,
   mangaEligible, sourceFacts, useArcChapterRanges, useEpisodeChapters, useMangaSeries, useMangaState,
 } from "../mangaChapters";
 import GroupingToggle from "../EpisodeGroupingToggle";
@@ -5426,17 +5426,16 @@ function EpisodesPanel({
     },
     [arcResult, mangaState],
   );
-  /** An episode row's chapter hover text: the wiki's per-episode chapters,
-   *  else "anime original" for a filler, else the ARC's range (One Piece has
-   *  no per-episode chapters, and an interpolated guess is never shown). */
+  /** An episode row's source hover text: the wiki's per-episode light-novel
+   *  volume or manga chapters, else "anime original" for a filler, else the
+   *  ARC's range (One Piece has no per-episode chapters, and an interpolated
+   *  guess is never shown). */
   const chapterHintFor = useCallback(
     (v: VideoEntry): string => {
-      if (!mangaKnown) return "";
-      const own = episodeChapterHint(mangaState.episodes?.[v.id]);
+      const filler = mergedKindFlags(v, cloudSignal?.episode_kinds ?? []).filler;
+      const own = episodeSourceHint(mangaState, v.id, filler);
       if (own) return own;
-      if (mergedKindFlags(v, cloudSignal?.episode_kinds ?? []).filler) {
-        return "Anime original: filler, not adapted from the manga.";
-      }
+      if (!mangaKnown) return "";
       const pos = arcResult ? arcPositionOf(arcResult, v.id) : null;
       const r = pos && arcResult ? arcChapterRange(pos.arc, mangaState, isLastRealArc(arcResult, pos.arc)) : null;
       return pos && r ? `${stripArcKindSuffix(pos.arc.name)}: manga chapters ${formatRange(r)}.` : "";

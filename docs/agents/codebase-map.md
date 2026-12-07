@@ -134,6 +134,14 @@
   (`join_by_air_date`), never by number: wikis number episodes officially, Aura's addon may not
   (the One Piece 590 landmine again, `.claude/rules/story-arcs.md`). One Piece's episode pages carry no Japanese air date, so it
   gets arc ranges only, and an episode's hover shows its ARC's range, never an interpolated guess.
+  LIGHT NOVEL per episode (2026-12-06): a wiki in `arc_art::WIKI_BY_TMDB` with `.novel(NovelFields)`
+  (Re:Zero, Mushoku Tensei, Apothecary Diaries, Shield Hero, 86) gives each episode's novel volume
+  and chapters; `parse_novel_field` reads only chapter numbers after "Ch"/"Chapter(s)" and a fixed set
+  of named parts, keeps the VOLUME alone for anything else, and never reads a manga volume cited
+  beside it; pages are "Episode N" or "Season S Episode NN" (`EpisodePages`), deduped by the page they
+  land on, and joined main-run first (`join_main_run_first`: Cinemeta's same-day specials otherwise
+  void the day). Same `episodes` reply (`novel_supported` / `novel`), same hover and player label
+  (`episodeSourceHint`, `useEpisodeChapterLabel`); `live_novel` (ignored test) measures the join.
   Devlog label `[manga]`. Frontend: `src/mangaChapters.ts` (bounded in-memory store + hooks +
   formatting), shown as the "Manga" (and "Light novel" / "Novel") rows of the detail page's Details
   list (`src/DetailFacts.tsx`, its "Source material" group; `sourceFacts`, following the season picked

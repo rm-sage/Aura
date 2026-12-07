@@ -17,7 +17,9 @@
 //              derived from per-episode data when that covers the arc),
 //   * episode: "Ch. 402-404" in an episode row's hover text and the player
 //              (per-episode Fandom pages, joined to Aura's episodes by AIR
-//              DATE in Rust, never by number: see manga_chapters.rs).
+//              DATE in Rust, never by number: see manga_chapters.rs); for a
+//              light-novel adaptation whose wiki lists it per episode
+//              (Re:Zero, Mushoku Tensei, ...) "Vol. 1 ch. 1-4" the same way.
 //
 // Everything is lazy and degrades to nothing. A show with no match, no wiki,
 // or no per-episode field simply shows no chapter text anywhere; a guess is
@@ -47,6 +49,23 @@ export interface ChapterRange {
   end: number;
 }
 
+/** A point in a light-novel volume (Rust `NovelMark`): a numbered chapter or
+ *  a named part ("prologue", "epilogue", "extra chapter", ...). */
+export type NovelMark = { chapter: number } | { part: string };
+
+/** A chapter, a named part, or a run of them ("prologue" to "chapter 1"). */
+export interface NovelItem {
+  from: NovelMark;
+  to?: NovelMark | null;
+}
+
+/** One light-novel volume an episode adapts. `items` empty: the wiki names
+ *  the volume only. */
+export interface NovelVolume {
+  volume: number;
+  items: NovelItem[];
+}
+
 export interface SeriesState {
   /** The MANGA. undefined = not asked yet; null = asked, nothing to show
    *  (also null for a novel-sourced anime: a manga adaptation's chapters are
@@ -61,6 +80,11 @@ export interface SeriesState {
   episodes?: Record<string, number[]> | null;
   /** Arc NAME -> the range its wiki page's infobox gives. */
   arcRanges?: Record<string, ChapterRange>;
+  /** Aura video id -> the light-novel volumes it adapts, for a show whose
+   *  wiki lists them per episode. An empty list: an anime original. `null`:
+   *  this show's wiki has no per-episode novel field. Fetched with
+   *  `episodes`, in the same call. */
+  novelEpisodes?: Record<string, NovelVolume[]> | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -206,11 +230,20 @@ export function useEpisodeChapters(
       const videos = detail.videos.map((v: VideoEntry) => ({
         id: v.id, released: v.released, title: v.title, season: v.season,
       }));
-      const reply = await invoke<{ result: "episodes"; supported: boolean; chapters: Record<string, number[]> }>(
+      const reply = await invoke<{
+        result: "episodes";
+        supported: boolean;
+        chapters: Record<string, number[]>;
+        novel_supported?: boolean;
+        novel?: Record<string, NovelVolume[]>;
+      }>(
         "manga_chapters",
         { action: { op: "episodes", tmdb_id: detail.tmdb_id ?? null, imdb_id: imdbRootOf(seriesId), videos } },
       );
-      update(seriesId, { episodes: reply.supported ? reply.chapters : null });
+      update(seriesId, {
+        episodes: reply.supported ? reply.chapters : null,
+        novelEpisodes: reply.novel_supported ? reply.novel ?? {} : null,
+      });
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ok, seriesId, count, state.episodes === undefined]);
@@ -322,6 +355,96 @@ export function episodeChapterHint(chapters: number[] | undefined | null): strin
   const main = `Adapts manga chapter${one ? "" : "s"} ${formatRange(core)}.`;
   const extra = chapters.filter((c) => c < core.start || c > core.end);
   return extra.length > 0 ? `${main} Also draws on ${compressedList(extra)}.` : main;
+}
+
+// ---------------------------------------------------------------------------
+// Light-novel volumes per episode. ASCII hyphens only.
+// ---------------------------------------------------------------------------
+
+function isChapter(m: NovelMark | null | undefined): m is { chapter: number } {
+  return !!m && typeof (m as { chapter?: unknown }).chapter === "number";
+}
+
+function markText(m: NovelMark, short: boolean): string {
+  if (isChapter(m)) return `${short ? "ch." : "chapter"} ${formatChapter(m.chapter)}`;
+  return m.part;
+}
+
+/** A volume's items as phrases: runs of plain chapters gathered into one
+ *  ("chapters 1, 6-7"), named parts by name, a mixed run as "prologue to
+ *  chapter 1". */
+function novelPhrases(items: NovelItem[], short: boolean): string[] {
+  const out: string[] = [];
+  let nums: string[] = [];
+  let many = false;
+  const flush = () => {
+    if (nums.length === 0) return;
+    const word = short ? "ch." : many || nums.length > 1 ? "chapters" : "chapter";
+    out.push(`${word} ${nums.join(", ")}`);
+    nums = [];
+    many = false;
+  };
+  for (const it of items) {
+    const to = it.to ?? null;
+    if (isChapter(it.from) && (to == null || isChapter(to))) {
+      if (to && to.chapter !== it.from.chapter) {
+        nums.push(`${formatChapter(it.from.chapter)}-${formatChapter(to.chapter)}`);
+        many = true;
+      } else {
+        nums.push(formatChapter(it.from.chapter));
+      }
+      continue;
+    }
+    flush();
+    out.push(to ? `${markText(it.from, short)} to ${markText(to, short)}` : markText(it.from, short));
+  }
+  flush();
+  return out;
+}
+
+function joinAnd(parts: string[]): string {
+  if (parts.length <= 1) return parts[0] ?? "";
+  return `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}`;
+}
+
+/** Sentence for an episode row's hover text: "Adapts light novel volume 1
+ *  (chapters 1-4).", "Adapts light novel volume 2 (chapter 7) and volume 3
+ *  (prologue).". Null when nothing is known. */
+export function episodeNovelHint(volumes: NovelVolume[] | undefined | null): string | null {
+  if (!volumes) return null;
+  if (volumes.length === 0) return "Anime original: this episode does not adapt the light novel.";
+  const parts = volumes.map((v) => {
+    const p = novelPhrases(v.items, false);
+    return p.length > 0 ? `volume ${v.volume} (${p.join(", ")})` : `volume ${v.volume}`;
+  });
+  return `Adapts light novel ${joinAnd(parts)}.`;
+}
+
+/** Short label for the player: "Vol. 1 ch. 1-4", "Vol. 1 prologue, ch. 1",
+ *  "Vol. 7-8" (several volumes give their numbers only). */
+export function episodeNovelLabel(volumes: NovelVolume[] | undefined | null): string | null {
+  if (!volumes) return null;
+  if (volumes.length === 0) return "Anime original";
+  if (volumes.length === 1) {
+    const p = novelPhrases(volumes[0].items, true);
+    return `Vol. ${volumes[0].volume}${p.length > 0 ? ` ${p.join(", ")}` : ""}`;
+  }
+  const nums = [...new Set(volumes.map((v) => v.volume))].sort((a, b) => a - b);
+  const contiguous = nums.every((n, i) => i === 0 || n === nums[i - 1] + 1);
+  return contiguous ? `Vol. ${nums[0]}-${nums[nums.length - 1]}` : `Vol. ${nums.join(", ")}`;
+}
+
+/** An episode row's source hover: the light novel when the wiki lists it per
+ *  episode, else the manga chapters. `filler`: the episode is flagged filler
+ *  (an "anime original" only when the show has source data to say so).
+ *  Null when nothing is known; DetailView adds the arc range after this. */
+export function episodeSourceHint(state: SeriesState, id: string, filler: boolean): string | null {
+  const novel = episodeNovelHint(state.novelEpisodes?.[id]);
+  if (novel) return novel;
+  if (state.novelEpisodes && filler) return "Anime original: filler, not adapted from the light novel.";
+  if (!hasMangaData(state)) return null;
+  return episodeChapterHint(state.episodes?.[id])
+    ?? (filler ? "Anime original: filler, not adapted from the manga." : null);
 }
 
 /** Range derived from per-episode data over a set of episodes (an arc or a
@@ -536,10 +659,17 @@ export function sourceFacts(state: SeriesState, videos: VideoEntry[], season: nu
   return out;
 }
 
-/** Synchronous lookup for the player: the label for an episode, from
- *  whatever the detail page or the episode drawer already fetched. */
-export function useEpisodeChapterLabel(seriesId: string | null | undefined, episodeId: string | null | undefined): string | null {
+/** Synchronous lookup for the player: the label for an episode and what it
+ *  cites, from whatever the detail page or the episode drawer already
+ *  fetched. The light novel wins when the wiki lists it per episode. */
+export function useEpisodeChapterLabel(
+  seriesId: string | null | undefined,
+  episodeId: string | null | undefined,
+): { text: string; title: string } | null {
   const state = useMangaState(seriesId);
   if (!episodeId) return null;
-  return episodeChapterLabel(state.episodes?.[episodeId]);
+  const novel = episodeNovelLabel(state.novelEpisodes?.[episodeId]);
+  if (novel) return { text: novel, title: "Light novel volume and chapters this episode adapts" };
+  const manga = episodeChapterLabel(state.episodes?.[episodeId]);
+  return manga ? { text: manga, title: "Manga chapters this episode adapts" } : null;
 }
