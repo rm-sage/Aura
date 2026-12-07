@@ -2913,11 +2913,14 @@ fn novel_items(toks: &[NTok]) -> Option<Vec<NovelItem>> {
             NTok::Colon => {
                 // A colon after a chapter or part opens its TITLE ("Chapter
                 // 11: The Final Push"): skip to the next separator. Anywhere
-                // else (right after the volume) it is punctuation.
+                // else (right after the volume) it is punctuation. A title can
+                // hold a separator of its own ("Days 1, 2"), so after it only
+                // a chapter word or a part name reads on.
                 if !items.is_empty() {
                     while i + 1 < toks.len() && !matches!(toks[i + 1], NTok::Sep | NTok::Stop) {
                         i += 1;
                     }
+                    chapter_mode = false;
                 }
             }
             NTok::Open => {
@@ -2970,7 +2973,12 @@ pub(crate) fn parse_novel_field(values: &[&str]) -> Option<Vec<NovelVolume>> {
     let mut starts: Vec<(usize, u32)> = Vec::new();
     for i in 0..toks.len() {
         if let (NTok::Word(w), Some(NTok::Num(n))) = (&toks[i], toks.get(i + 1)) {
-            if matches!(w.as_str(), "volume" | "vol") && (1..=200).contains(n) {
+            // "Volume 7.5" is a side volume, no whole-numbered one: it is not
+            // read as volume 7 (its text then leaves the rest unreadable).
+            if matches!(w.as_str(), "volume" | "vol")
+                && (1..=200).contains(n)
+                && !matches!(toks.get(i + 2), Some(NTok::Other))
+            {
                 starts.push((i, *n));
             }
         }
@@ -2982,11 +2990,7 @@ pub(crate) fn parse_novel_field(values: &[&str]) -> Option<Vec<NovelVolume>> {
             .then(Vec::new);
     }
     let mut out: Vec<NovelVolume> = Vec::new();
-    for (k, &(at, volume)) in starts.iter().enumerate() {
-        let end = starts.get(k + 1).map(|s| s.0).unwrap_or(toks.len());
-        let seg = &toks[at + 2..end];
-        let seg_end = seg.iter().position(|t| *t == NTok::Stop).unwrap_or(seg.len());
-        let items = novel_items(&seg[..seg_end]);
+    let add = |out: &mut Vec<NovelVolume>, volume: u32, items: Option<Vec<NovelItem>>| {
         match out.iter_mut().find(|v| v.volume == volume) {
             // Cited twice: keep both readings only when both were readable.
             Some(v) => match items {
@@ -2995,6 +2999,39 @@ pub(crate) fn parse_novel_field(values: &[&str]) -> Option<Vec<NovelVolume>> {
             },
             None => out.push(NovelVolume { volume, items: items.unwrap_or_default() }),
         }
+    };
+    // A range that ran on from the previous volume ("Volume 3 Ch 5-Volume 4
+    // Ch 2"): this volume's chapters are only its end, so none are shown.
+    let mut ran_in = false;
+    for (k, &(at, volume)) in starts.iter().enumerate() {
+        let end = starts.get(k + 1).map(|s| s.0).unwrap_or(toks.len());
+        let seg = &toks[at + 2..end];
+        let seg_end = seg.iter().position(|t| *t == NTok::Stop).unwrap_or(seg.len());
+        let seg = &seg[..seg_end];
+        // A list or range of volumes ("Volume 1-2", "Volume 1 & 2: Chapters
+        // 3-4"): each is named, none with chapters (which one they are in
+        // cannot be told).
+        let mut listed: Vec<u32> = Vec::new();
+        let mut j = 0;
+        while let (Some(NTok::Dash | NTok::Sep), Some(NTok::Num(m))) = (seg.get(j), seg.get(j + 1)) {
+            let from = listed.last().copied().unwrap_or(volume);
+            if !(1..=200).contains(m) {
+                return None;
+            }
+            if seg[j] == NTok::Dash && *m > from && *m - from <= MAX_VOLUMES as u32 {
+                listed.extend(from + 1..=*m);
+            } else {
+                listed.push(*m);
+            }
+            j += 2;
+        }
+        let runs_on = seg.last() == Some(&NTok::Dash) && k + 1 < starts.len();
+        let items = if ran_in || !listed.is_empty() { None } else { novel_items(seg) };
+        add(&mut out, volume, items);
+        for m in listed {
+            add(&mut out, m, None);
+        }
+        ran_in = runs_on;
     }
     if out.len() > MAX_VOLUMES {
         return None;
@@ -3085,7 +3122,8 @@ pub(crate) async fn episode_novel_for(
     if titles.is_empty() {
         return Ok(HashMap::new());
     }
-    let key = |t: &str| format!("ln:{}:{t}", wiki.host);
+    // Versioned: the entry is the PARSED page, so a parser change bumps it.
+    let key = |t: &str| format!("ln2:{}:{t}", wiki.host);
     let mut pages: HashMap<String, Option<WikiNovelEpisode>> = HashMap::new();
     let mut need: Vec<String> = Vec::new();
     for t in &titles {
@@ -4060,6 +4098,24 @@ mod tests {
         assert_eq!(ln("Volume 2: Chapter 3 (2)"), Some(vec![vol(2, vec![])]));
         // An aside of words keeps the chapters; "Vol." and "Ch." abbreviate.
         assert_eq!(ln("Vol. 2: Ch. 3 (partial)"), Some(vec![vol(2, vec![one(ch(3))])]));
+        // A side volume is no whole-numbered one.
+        assert_eq!(ln("[[Light Novel Volume 7.5]]: Chapter 1"), None);
+        assert_eq!(ln("Volume 6: Ch 2, Volume 7.5: Ch 1"), Some(vec![vol(6, vec![])]));
+        // A range across volumes, a list or range of volumes.
+        assert_eq!(ln("Volume 3 Ch 5-Volume 4 Ch 2"), Some(vec![vol(3, vec![]), vol(4, vec![])]));
+        assert_eq!(
+            ln("[[LN 16|Volume 16]] (Ch 6)-[[LN 17|Volume 17]] (Ch 2)"),
+            Some(vec![vol(16, vec![]), vol(17, vec![])])
+        );
+        assert_eq!(ln("Volume 1-2"), Some(vec![vol(1, vec![]), vol(2, vec![])]));
+        assert_eq!(ln("Volume 1 & 2: Chapters 3-4"), Some(vec![vol(1, vec![]), vol(2, vec![])]));
+        // A number in a chapter's title is no chapter (and a bare number
+        // after a title cannot be placed: the volume alone).
+        assert_eq!(ln("Volume 3: Chapter 7: Days 1, 2"), Some(vec![vol(3, vec![])]));
+        assert_eq!(
+            ln("Volume 3: Chapter 7: Days 1, Chapter 8"),
+            Some(vec![vol(3, vec![one(ch(7)), one(ch(8))])])
+        );
         // The Apothecary Diaries writes the aside inside a range.
         assert_eq!(
             ln("Volume 3\u{FF1A}Chapters 8 (partial)-9"),
