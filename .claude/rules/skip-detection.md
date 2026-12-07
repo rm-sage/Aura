@@ -434,6 +434,17 @@ after-credits scene on 10 of the 11 episodes that have one.
   preempted by every Detect, is NOT stopped by Cancel (exit playback: the next episode may be
   watched later), and is stopped by `prescan_cancel` (every load, the health abort), `cancel_all`
   (page reload), the Storage clear and a newer pre-scan.
+- **Scan again (`src/skipRescan.ts`, the AuraSkip menu; `skip_detect` `forget`).** Forgets the
+  playing file's stored result (both duration keys) and runs the load's last detect again. A detect
+  still running for the load is CANCELLED AND AWAITED first (if the forget then fails, it is started
+  again as it was); the stored windows go and the kinds it decides are held "pending" as at load
+  start. Only the NEWEST runDetect releases the Layer 1 hold (`detectToken`), and the chain's own
+  "no detect ran" release stands down while a rescan runs, so a replaced detect cannot release the
+  new scan's hold (a crowd opening would turn automatic). The rescan marks the load's detect
+  unsettled (`skipDetectSettledSeqRef` null) and settled again when it ends, so the next-episode
+  pre-scan waits instead of burning its busy budget. In Rust, `remove_results` records each key it
+  drops (`FORGOTTEN`, cap 64) and `put_result_since` refuses that key from any job that started
+  before (`WriteSince`): an aborted job's blocking write can land after its abort.
 - **Theme-match readout.** `stream_region` reports how far HEAD / TAIL has decoded (per whole
   percent, held under 100 until the region ends) as its OWN event, `skipdetect-progress`
   (`job::Progress`, same generation filter), never a Snapshot field: every snapshot re-stamps the

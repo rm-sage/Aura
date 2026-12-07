@@ -1667,8 +1667,9 @@ pub async fn run(ctx: &Ctx, req: &Request) -> Snapshot {
 
 /// `run`, plus whether the final result was written to the result cache.
 async fn run_stored(ctx: &Ctx, req: &Request) -> (Snapshot, bool) {
-    // A Settings > Storage clear after this point wins over the write below.
-    let since = cache::clear_generation();
+    // A Settings > Storage clear, or a "Scan again" forget of this file, after
+    // this point wins over the write below.
+    let since = cache::write_since();
     let who = req.who();
     crate::devlog!(
         info, "skipdetect",

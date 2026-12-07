@@ -674,6 +674,9 @@ export async function playStream(
           // Declared outside the try so the finally below can tell when
           // this file's detect has settled.
           let detectRun: Promise<void> | null = null;
+          // A "Scan again" (rescan below) is running: it marks the detect
+          // settled itself when it ends.
+          let rescanBusy = false;
           // A duration mpv reports only AFTER the chapter poll gave up (a
           // slow debrid open can outlast its ~6 s) still starts the
           // detector: `loadDuration` is the chain's one watch of the
@@ -970,9 +973,36 @@ export async function playStream(
             // again" (src/skipRescan.ts): only a detect that looks for a
             // kind with the cour's MAL id is worth re-running.
             let lastDetect: [number, boolean, boolean, boolean] | null = null;
+            // Each runDetect takes a number; only the newest releases the
+            // Layer 1 hold when it ends, so a detect a "Scan again" replaced
+            // cannot release the hold the new scan set.
+            let detectToken = 0;
+            let detectsRunning = 0;
             const rescan = async (): Promise<boolean> => {
               const args = lastDetect;
-              if (stale() || !args || !url) return false;
+              if (stale() || !args || !url || rescanBusy) return false;
+              rescanBusy = true;
+              // The next-episode pre-scan waits for this load's detect to
+              // settle: it is running again now.
+              skipDetectSettledSeqRef.current = null;
+              try {
+                return await rescanInner(args);
+              } finally {
+                rescanBusy = false;
+                markDetectSettled();
+              }
+            };
+            const rescanInner = async (args: [number, boolean, boolean, boolean]): Promise<boolean> => {
+              // Stop a detect still running for this load first and let it
+              // end, so its reply and release land before the forget (Rust
+              // also refuses its late result write for the forgotten key).
+              const previous = detectRun;
+              const cutShort = detectsRunning > 0;
+              if (previous && cutShort) {
+                await invoke("skip_detect", { action: { op: "cancel" } }).catch(() => {});
+                await previous.catch(() => {});
+              }
+              if (stale() || !url) return false;
               try {
                 await invoke("skip_detect", {
                   action: {
@@ -982,6 +1012,11 @@ export async function playStream(
                 });
               } catch (e) {
                 console.warn(`[skipdetect] forget failed: ${String(e)}`);
+                // The detect this cut short runs again, as it was.
+                if (cutShort && !stale()) {
+                  detectRun = runDetect(...args);
+                  await detectRun;
+                }
                 return false;
               }
               if (stale()) return false;
@@ -1008,14 +1043,17 @@ export async function playStream(
                *  is Off): never a reason to download ffmpeg. */
               edCardOnlyIn: boolean,
             ): Promise<void> => {
+              const token = ++detectToken;
               if (opts.malId != null && autoDetect && (wantOpIn || wantEdIn) && !stale()) {
                 lastDetect = [duration, wantOpIn, wantEdIn, edCardOnlyIn];
                 setSkipRescan(rescan);
               }
+              detectsRunning += 1;
               try {
                 await runDetectInner(duration, wantOpIn, wantEdIn, edCardOnlyIn);
               } finally {
-                if (!stale()) releaseLayer1("detect ended");
+                detectsRunning -= 1;
+                if (!stale() && token === detectToken) releaseLayer1("detect ended");
               }
             };
             const runDetectInner = async (
@@ -1274,17 +1312,21 @@ export async function playStream(
             if (!detectRun && fileDuration > 0) {
               detectRun = runDetect(fileDuration, false, false, false);
             }
+            const awaited = detectToken;
             if (detectRun) await detectRun;
             // No detect ever ran for a kind it was holding (no duration).
-            if (!stale()) releaseLayer1("no detect ran");
+            // Never while a "Scan again" holds the kinds for its own detect
+            // (that detect releases them when it ends).
+            if (!stale() && !rescanBusy && detectToken === awaited) releaseLayer1("no detect ran");
           } catch (err) {
             console.warn(`[auraskip] finish/chapter merge failed: ${String(err)}`);
           } finally {
             // Every exit, the early ones included: a detect still running
             // (started from the duration watch) settles when it ends.
             const running = detectRun as Promise<void> | null;
-            if (running) void running.then(markDetectSettled, markDetectSettled);
-            else markDetectSettled();
+            const settle = (): void => { if (!rescanBusy) markDetectSettled(); };
+            if (running) void running.then(settle, settle);
+            else settle();
           }
         };
 

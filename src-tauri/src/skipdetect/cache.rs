@@ -75,6 +75,36 @@ pub fn clear_generation() -> u64 {
     CLEAR_GEN.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Bumped by `remove_results` under `LOCK`, which records each key it drops
+/// in `FORGOTTEN` with the new value. A result write for such a key from a job
+/// that started before (`WriteSince::forget` older) is dropped: "Scan again"
+/// forgets a file while the load's first detect may still be finishing, and
+/// an aborted job's blocking write can land after its abort.
+static FORGET_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Keys `remove_results` dropped, with the `FORGET_SEQ` value of that call.
+/// Bounded (oldest out): a session forgets a handful of files at most.
+static FORGOTTEN: Mutex<std::collections::VecDeque<(String, u64)>> =
+    Mutex::new(std::collections::VecDeque::new());
+const FORGOTTEN_CAP: usize = 64;
+
+/// What a job read when it started, so its result write can be refused when
+/// the cache was cleared, or its key forgotten, since.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WriteSince {
+    pub clear: u64,
+    pub forget: u64,
+}
+
+/// Read at the start of a job (before it reads the result cache).
+pub fn write_since() -> WriteSince {
+    WriteSince { clear: clear_generation(), forget: FORGET_SEQ.load(std::sync::atomic::Ordering::SeqCst) }
+}
+
+/// Whether `key` was forgotten after `since` (call under `LOCK`).
+fn forgotten_since(key: &str, since: u64) -> bool {
+    FORGOTTEN.lock().map(|f| f.iter().any(|(k, s)| k == key && *s > since)).unwrap_or(false)
+}
+
 /// Tests only: `CLEAR_GEN` is process-wide while every test has its own cache
 /// dir, so a test that clears and a test that asserts a stored result hold this
 /// rather than race on the counter under parallel `cargo test`.
@@ -137,8 +167,8 @@ fn put_entry<T: Serialize + DeserializeOwned>(path: &Path, key: &str, value: T, 
 }
 
 /// `put_entry`, refused (false) when `since` names a clear generation older
-/// than the current one. Checked under `LOCK`, which `clear_all` holds while
-/// it bumps the generation.
+/// than the current one, or `key` was forgotten after `since`. Checked under
+/// `LOCK`, which `clear_all` and `remove_results` hold while they bump.
 fn put_entry_since<T: Serialize + DeserializeOwned>(
     path: &Path,
     key: &str,
@@ -146,10 +176,10 @@ fn put_entry_since<T: Serialize + DeserializeOwned>(
     ttl: u64,
     cap: usize,
     now: u64,
-    since: Option<u64>,
+    since: Option<WriteSince>,
 ) -> bool {
     let Ok(_g) = LOCK.lock() else { return false };
-    if since.is_some_and(|g| g != clear_generation()) {
+    if since.is_some_and(|g| g.clear != clear_generation() || forgotten_since(key, g.forget)) {
         return false;
     }
     let mut map = load_map::<T>(path);
@@ -172,10 +202,22 @@ fn put_entry_since<T: Serialize + DeserializeOwned>(
 /// Drop the given keys from the result cache (the AuraSkip menu's "Scan
 /// again" for the playing file). Returns how many entries went. Does not bump
 /// the clear generation: only that file's entries go, and the caller's own
-/// fresh detect is what writes the next one.
+/// fresh detect is what writes the next one. A job that started before this
+/// call can no longer write these keys (`FORGOTTEN`), even one already
+/// aborted whose blocking write is still queued.
 pub fn remove_results(dir: &Path, keys: &[String]) -> usize {
     let path = dir.join(RESULT_FILE);
     let Ok(_g) = LOCK.lock() else { return 0 };
+    let seq = FORGET_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    if let Ok(mut f) = FORGOTTEN.lock() {
+        for k in keys {
+            f.retain(|(old, _)| old != k);
+            f.push_back((k.clone(), seq));
+        }
+        while f.len() > FORGOTTEN_CAP {
+            f.pop_front();
+        }
+    }
     let mut map = load_map::<serde_json::Value>(&path);
     let before = map.len();
     for k in keys {
@@ -254,9 +296,9 @@ pub fn put_result<T: Serialize + DeserializeOwned>(dir: &Path, key: &str, value:
 }
 
 /// The job's result write (`ttl` as for `put_result`), from a job that read
-/// `since = clear_generation()` when it started: false (nothing written) when
-/// the cache was cleared since.
-pub fn put_result_since<T: Serialize + DeserializeOwned>(dir: &Path, key: &str, value: T, ttl: u64, since: u64) -> bool {
+/// `since = write_since()` when it started: false (nothing written) when the
+/// cache was cleared, or this key forgotten, since.
+pub fn put_result_since<T: Serialize + DeserializeOwned>(dir: &Path, key: &str, value: T, ttl: u64, since: WriteSince) -> bool {
     put_entry_since(&dir.join(RESULT_FILE), key, value, ttl.min(RESULT_TTL), RESULT_CAP, now_secs(), Some(since))
 }
 
@@ -551,17 +593,37 @@ mod tests {
         let _c = clear_test_lock();
         let d = tmp();
         // A job that started before a clear (its generation is stale).
-        let stale = clear_generation().wrapping_sub(1);
+        let stale = WriteSince { clear: clear_generation().wrapping_sub(1), ..write_since() };
         assert!(!put_result_since(&d, "k", 1u32, 100, stale));
         assert!(!d.join(RESULT_FILE).exists(), "the cleared cache stays empty");
         // A current one writes.
-        assert!(put_result_since(&d, "k", 2u32, 100, clear_generation()));
+        assert!(put_result_since(&d, "k", 2u32, 100, write_since()));
         assert_eq!(get_result::<u32>(&d, "k"), Some(2));
-        let before = clear_generation();
+        let before = write_since();
         clear_all(&d).unwrap();
-        assert!(clear_generation() > before);
+        assert!(clear_generation() > before.clear);
         assert!(!put_result_since(&d, "k", 3u32, 100, before));
         assert_eq!(get_result::<u32>(&d, "k"), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_result_write_from_before_a_forget_is_refused_for_that_key_only() {
+        let _c = clear_test_lock();
+        let d = tmp();
+        let key = format!("forget-{}", now_secs());
+        let other = format!("{key}-other");
+        // A job that started before "Scan again" forgot its file.
+        let before = write_since();
+        assert!(put_result_since(&d, &key, 1u32, 100, before));
+        assert_eq!(remove_results(&d, std::slice::from_ref(&key)), 1);
+        assert!(!put_result_since(&d, &key, 2u32, 100, before), "the old job's late write is refused");
+        assert_eq!(get_result::<u32>(&d, &key), None);
+        // Another file's job of the same age still writes.
+        assert!(put_result_since(&d, &other, 3u32, 100, before));
+        // The fresh detect, started after the forget, writes.
+        assert!(put_result_since(&d, &key, 4u32, 100, write_since()));
+        assert_eq!(get_result::<u32>(&d, &key), Some(4));
         let _ = std::fs::remove_dir_all(&d);
     }
 
