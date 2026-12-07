@@ -178,7 +178,9 @@ export default function SeasonSelect({
 
   const popoverStyle: React.CSSProperties = {
     maxHeight: `${SEASON_VISIBLE_CAP * 36 + 8}px`,
-    minWidth: triggerRef.current?.offsetWidth ?? 160,
+    // The trigger is already as wide as the widest label (see the label
+    // stack below), so the popover takes exactly its width.
+    width: triggerRef.current?.offsetWidth ?? 160,
     // Cap the width so a long cour title ("Season 3 · Mushoku Tensei: Jobless
     // Reincarnation Season 3") can't blow the popover out. The options are
     // `truncate` (white-space: nowrap), so their min-content width is the WHOLE
@@ -205,11 +207,28 @@ export default function SeasonSelect({
                    appearance-none inline-flex items-center max-w-[340px] min-w-0"
         style={{ color: "var(--text-primary)" }}
       >
-        <span className="truncate min-w-0">
-          {baseLabel(value)}
-          {extraName(value) && (
-            <span className="text-white/55"> · {extraName(value)}</span>
+        {/* Every season's label is stacked in ONE grid cell and only the
+            picked one is visible: the trigger is as wide as the WIDEST label
+            (capped by max-w), so it keeps one width whichever season is picked
+            and the popover, which matches its width, opens straight under it.
+            Sized to the picked label alone, "Specials" left a narrow centred
+            trigger with the popover running off its right edge. */}
+        <span className="grid grid-cols-[minmax(0,1fr)] min-w-0 text-left">
+          {seasons.includes(value) ? null : (
+            <span className="truncate min-w-0 [grid-area:1/1]">{baseLabel(value)}</span>
           )}
+          {seasons.map((s) => (
+            <span
+              key={s}
+              aria-hidden={s !== value || undefined}
+              className={`truncate min-w-0 [grid-area:1/1] ${s === value ? "" : "invisible"}`}
+            >
+              {baseLabel(s)}
+              {extraName(s) && (
+                <span className="text-white/55"> · {extraName(s)}</span>
+              )}
+            </span>
+          ))}
         </span>
       </button>
       {open && (
