@@ -3163,6 +3163,7 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
                 <HudSectionLabel>Details</HudSectionLabel>
                 <DetailFacts
                   cours={extrasCours}
+                  season={selectedSeason}
                   genres={detail?.genres}
                   country={detail?.country}
                   studios={detail?.studios}

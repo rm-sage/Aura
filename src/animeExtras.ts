@@ -125,6 +125,10 @@ export interface CourRef {
   /** One cour of a season split into several entries ("Season 2 Part 2", by
    *  its real Fribb part): its label is final. */
   split?: boolean;
+  /** The Stremio seasons (1 and up) whose episodes this entry covers, when
+   *  known: the Details list takes a season's airing facts (status, dates,
+   *  broadcast slot) from its own entry, never the series root's. */
+  seasons?: number[];
 }
 
 /** The MAL entries of a season Fribb splits into several entries, in episode
@@ -320,6 +324,7 @@ export async function resolveCourMalIds(
   // Relabel from what each entry ACTUALLY absorbed. One entry for the whole
   // show is named after the show; an entry spanning a contiguous span of
   // seasons says so; a single season keeps "Season N".
+  for (const c of out) c.seasons = seasonsFor.get(c.malId) ?? [];
   if (out.length === 1) {
     out[0].label = seriesName;
   } else {

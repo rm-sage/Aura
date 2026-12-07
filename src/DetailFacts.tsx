@@ -12,7 +12,8 @@
 //
 //   About        Genres, Demographic, Rating (MAL's age rating), Country
 //   Airing       Status, Premiered, Aired, Broadcast (JST, with the user's
-//                local weekday and time under it: broadcastLocal.ts)
+//                local weekday and time under it: broadcastLocal.ts), from
+//                the SELECTED season's MAL entry (airingCour), not the root's
 //   Production   Studio(s), Producers, Licensors
 //   Source       Source (MAL), then one row per source the anime adapts:
 //                "Manga" and / or "Light novel" (sourceFacts in
@@ -33,8 +34,9 @@
 //
 // Everything is content on the HUD panel (no glass, no backdrop pass), so
 // Matte and Clear draw it alike. MAL facts are the cached /anime/{id}/full
-// payload (fetchExtras "facts", the SERIES-root cour only), so this costs no
-// request the old list did not already make.
+// payload (fetchExtras "facts": the series-root cour for About, Production and
+// Source; the selected season's cour for Airing, one cached request more when
+// it is not the root).
 // ---------------------------------------------------------------------------
 
 import { useEffect, useMemo, useState, type CSSProperties, type ReactNode } from "react";
@@ -83,6 +85,9 @@ export interface DetailFactsProps {
   cours: CourRef[];
   genres?: string[] | null;
   country?: string | null;
+  /** The season picked in the episode list (null: none, or arc view): the
+   *  Airing group follows its MAL entry. */
+  season?: number | null;
   /** The addon's studios: used only when MAL will not supply them. */
   studios?: string[] | null;
   /** The source rows for the selected season (null: not an anime with an
@@ -94,10 +99,9 @@ function fact(k: string, v: string, title?: string): Fact {
   return { k, v, title };
 }
 
-export default function DetailFacts({ cours, genres, country, studios, sources }: DetailFactsProps) {
-  // The SERIES-root entry only: a per-cour list would repeat "Manga",
-  // "Shounen" and the studio once per season.
-  const malId = cours[0]?.malId ?? null;
+/** MAL's /full facts for one entry: null while out, then the answer (null
+ *  value: none, or the lookup failed). */
+function useFacts(malId: number | null): { answered: boolean; value: AnimeFacts | null } {
   const [facts, setFacts] = useState<{ malId: number; value: AnimeFacts | null } | null>(null);
   useEffect(() => {
     if (malId == null) return;
@@ -107,10 +111,39 @@ export default function DetailFacts({ cours, genres, country, studios, sources }
     });
     return () => { cancelled = true; };
   }, [malId]);
-  const f = facts && facts.malId === malId ? facts.value : null;
+  const answered = malId == null || (facts != null && facts.malId === malId);
+  return { answered, value: facts && facts.malId === malId ? facts.value : null };
+}
+
+/** The entry whose airing facts the Details list shows: the selected season's
+ *  own (the last of its cours when MAL splits it, which is the latest one
+ *  with listed episodes), the latest entry with no season selected, and the
+ *  series root for a one-entry show. Null when the selected season maps to no
+ *  entry: the root's slot and dates would be another season's. */
+function airingCour(cours: CourRef[], season: number | null | undefined): CourRef | null {
+  if (cours.length <= 1) return cours[0] ?? null;
+  if (season == null || season < 1) return cours[cours.length - 1];
+  const own = cours.filter((c) => c.seasons?.includes(season));
+  return own.length ? own[own.length - 1] : null;
+}
+
+export default function DetailFacts({ cours, season, genres, country, studios, sources }: DetailFactsProps) {
+  // About and Production: the SERIES-root entry only (a per-cour list would
+  // repeat "Manga", "Shounen" and the studio once per season).
+  const malId = cours[0]?.malId ?? null;
+  const root = useFacts(malId);
+  const f = root.value;
   // MAL has answered for this id (with facts, with none, or the lookup
   // failed): only then may the addon's studios stand in.
-  const malAnswered = malId == null || (facts != null && facts.malId === malId);
+  const malAnswered = root.answered;
+  // Airing: the selected season's entry (2026-12-07, the user: The Apothecary
+  // Diaries S03 read Season 1's "Sundays at 01:05 (JST)", Saturday morning in
+  // New York, where Season 3 airs Fridays at 23:00 JST).
+  const airCour = airingCour(cours, season);
+  const airingOwn = useFacts(airCour && airCour.malId !== malId ? airCour.malId : null);
+  const fa = airCour == null ? null : airCour.malId === malId ? f : airingOwn.value;
+  // Which entry the Airing group speaks for, when the show has several.
+  const airingLabel = cours.length > 1 && airCour ? airCour.label : null;
 
   const groups = useMemo<Group[]>(() => {
     const about: Fact[] = [];
@@ -123,21 +156,21 @@ export default function DetailFacts({ cours, genres, country, studios, sources }
     if (f?.rating) about.push(fact("Rating", f.rating));
     if (country) about.push(fact("Country", country));
 
-    if (f?.status) airing.push(fact("Status", f.status));
-    if (f?.premiered) airing.push(fact("Premiered", f.premiered));
-    if (f?.aired) airing.push(fact("Aired", f.aired));
-    if (f?.broadcast) {
+    if (fa?.status) airing.push(fact("Status", fa.status));
+    if (fa?.premiered) airing.push(fact("Premiered", fa.premiered));
+    if (fa?.aired) airing.push(fact("Aired", fa.aired));
+    if (fa?.broadcast) {
       // MAL's slot is in JST; the line under it is the same slot in the
       // user's own zone (weekday and time), plus the next date while the
       // show is airing (a weekly slot: a skipped week is MAL's to know).
       const now = Date.now();
-      const local = localBroadcast(f.broadcast, now);
-      const nextAt = local && /currently airing/i.test(f.status ?? "") ? nextBroadcastMs(f.broadcast, now) : null;
+      const local = localBroadcast(fa.broadcast, now);
+      const nextAt = local && /currently airing/i.test(fa.status ?? "") ? nextBroadcastMs(fa.broadcast, now) : null;
       const nextDate = nextAt != null
         ? new Date(nextAt).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" })
         : null;
       airing.push({
-        ...fact("Broadcast", f.broadcast),
+        ...fact("Broadcast", fa.broadcast),
         sub: local ? `${local}${nextDate ? `, next ${nextDate}` : ""}` : null,
       });
     }
@@ -189,12 +222,12 @@ export default function DetailFacts({ cours, genres, country, studios, sources }
 
     const out: Group[] = [
       { id: "about", label: "About", items: about },
-      { id: "airing", label: "Airing", items: airing },
+      { id: "airing", label: airingLabel ? `Airing (${airingLabel})` : "Airing", items: airing },
       { id: "production", label: "Production", items: production },
       { id: "source", label: "Source material", items: source },
     ];
     return out.filter((g) => g.items.length > 0);
-  }, [f, malAnswered, genres, country, studios, cours.length, sources]);
+  }, [f, fa, airingLabel, malAnswered, genres, country, studios, cours.length, sources]);
 
   if (!groups.length) return null;
   const labelled = groups.length > 1;

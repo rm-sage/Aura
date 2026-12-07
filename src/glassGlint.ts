@@ -588,12 +588,28 @@ export function installGlassGlint(): () => void {
       && !el.closest('[data-real-glass="on"]')
       && !el.closest("[data-glass-covered]") ? el as HTMLElement : null;
 
+  /** Under an open modal dialog: inside the app shell (the page, the rail,
+   *  the title bar) and not inside any `aria-modal="true"` dialog, a context
+   *  menu or a rail popup. A dialog dims and blurs the page, and the
+   *  IntersectionObserver ignores occlusion, so without this every control
+   *  of the page beneath stayed lit and repainted on every light frame under
+   *  the blur (2026-12-07, the user: the changelog over Settings ran at about
+   *  half the frame rate with the pointer over its right side, where the
+   *  Settings controls lie). Surfaces portalled to <body> (the dialogs, their
+   *  menus, toasts) are outside the shell and keep the light. */
+  const underModal = (el: Element, modals: Element[]): boolean =>
+    modals.length > 0
+      && !!el.closest(".aura-app-shell")
+      && !modals.some((m) => m.contains(el))
+      && !el.closest("[data-aura-context-menu], [data-rail-popups]");
+
   const measure = (now: number) => {
     if (listDirty && now - lastList >= LIST_MIN_MS) {
       lastList = now;
       cands = [];
+      const modals = Array.from(document.querySelectorAll('[aria-modal="true"]'));
       for (const el of document.querySelectorAll<HTMLElement>(LIGHT_SELECTOR)) {
-        if (usable(el)) cands.push(el);
+        if (usable(el) && !underModal(el, modals)) cands.push(el);
       }
       const prev = candSet;
       candSet = new Set(cands);
@@ -858,8 +874,11 @@ export function installGlassGlint(): () => void {
   // or becomes a candidate, or a light opt in / out. The rail's droplet and
   // pill, toasts and hovers flip classes constantly; a full re-query (plus a
   // rect per candidate) on each would run at 10 Hz during ordinary movement.
+  const MODAL = '[aria-modal="true"]';
   const holdsCandidate = (n: Node): boolean =>
-    n instanceof Element && (n.matches(LIGHT_SELECTOR) || n.querySelector(LIGHT_SELECTOR) !== null);
+    n instanceof Element && (n.matches(LIGHT_SELECTOR) || n.querySelector(LIGHT_SELECTOR) !== null
+      // A modal opening or closing changes which surfaces are under it.
+      || n.matches(MODAL) || n.querySelector(MODAL) !== null);
   const mo = new MutationObserver((records) => {
     if (listDirty) return;
     for (const r of records) {
@@ -881,7 +900,7 @@ export function installGlassGlint(): () => void {
   if (document.body) {
     mo.observe(document.body, {
       childList: true, subtree: true, attributes: true,
-      attributeFilter: ["class", "data-glass-light", "data-glass-glint", "data-glass-covered"],
+      attributeFilter: ["class", "data-glass-light", "data-glass-glint", "data-glass-covered", "aria-modal"],
     });
   }
 
