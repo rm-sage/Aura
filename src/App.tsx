@@ -5444,12 +5444,17 @@ export default function App() {
   // Another episode loading ends the play those two name: a later replay
   // (Next then Previous) must neither be suppressed nor raise the earlier
   // play's row with its own stop point.
+  // A play that ends with no exit (a Watch Party Join drops the target) still
+  // settles its row first: the playhead is still this play's.
   const activeTargetId = activeTarget?.id ?? null;
   useEffect(() => {
-    if (activeTargetId != null && autoHistoryWrittenId.current !== activeTargetId) {
-      autoHistoryWrittenId.current = null;
-      autoHistoryPlayedAt.current = null;
+    const written = autoHistoryWrittenId.current;
+    if (written == null || written === activeTargetId) return;
+    if (activeTargetId == null && autoHistoryPlayedAt.current && !streamTruncatedRef.current) {
+      raiseHistoryWatched(written, autoHistoryPlayedAt.current, wtTimeRef.current, durationLiveRef.current);
     }
+    autoHistoryWrittenId.current = null;
+    autoHistoryPlayedAt.current = null;
   }, [activeTargetId]);
 
   /** Stable, sync writer used in cleanup/pause paths so we don't capture stale

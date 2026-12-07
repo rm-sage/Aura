@@ -3014,11 +3014,21 @@ pub(crate) fn parse_novel_field(values: &[&str]) -> Option<Vec<NovelVolume>> {
         let mut listed: Vec<u32> = Vec::new();
         let mut j = 0;
         while let (Some(NTok::Dash | NTok::Sep), Some(NTok::Num(m))) = (seg.get(j), seg.get(j + 1)) {
+            // Only a number that stands alone names a volume: "2nd half"
+            // (2, nd) after a dash is a part of this one.
+            if matches!(seg.get(j + 2), Some(NTok::Word(_) | NTok::Num(_) | NTok::Other)) {
+                break;
+            }
             let from = listed.last().copied().unwrap_or(volume);
             if !(1..=200).contains(m) {
                 return None;
             }
-            if seg[j] == NTok::Dash && *m > from && *m - from <= MAX_VOLUMES as u32 {
+            if seg[j] == NTok::Dash {
+                // A range runs forward and stays short ("Volume 1-10" is not
+                // something to list, "Volume 12-1" is a typo).
+                if *m <= from || *m - from > MAX_VOLUMES as u32 {
+                    return None;
+                }
                 listed.extend(from + 1..=*m);
             } else {
                 listed.push(*m);
@@ -4114,6 +4124,11 @@ mod tests {
         );
         assert_eq!(ln("Volume 1-2"), Some(vec![vol(1, vec![]), vol(2, vec![])]));
         assert_eq!(ln("Volume 1 & 2: Chapters 3-4"), Some(vec![vol(1, vec![]), vol(2, vec![])]));
+        // An ordinal after a dash is part of the volume, not another one; a
+        // long or backwards volume range names nothing.
+        assert_eq!(ln("Volume 5 - 2nd half: Chapters 1-3"), Some(vec![vol(5, vec![])]));
+        assert_eq!(ln("Volume 1-10"), None);
+        assert_eq!(ln("Volume 12-1"), None);
         // A number in a chapter's title is no chapter (and a bare number
         // after a title cannot be placed: the volume alone).
         assert_eq!(ln("Volume 3: Chapter 7: Days 1, 2"), Some(vec![vol(3, vec![])]));
