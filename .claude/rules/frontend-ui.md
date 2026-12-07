@@ -1201,8 +1201,10 @@ Mechanics and cost:
     `[data-rail-popups]` host is NOT marked (the notifications sheet sits above the Detail page). The
     body MutationObserver watches the attribute. Likewise, while any `aria-modal="true"` dialog is open, a candidate
     inside `.aura-app-shell` and outside every such dialog (and outside `[data-aura-context-menu]`,
-    `[data-rail-popups]` and `.aura-glass-tip`: the toasts and the scrobble run bar render inline in the
-    shell above the dialogs) is never lit (`underModal`, 2026-12-07: the changelog over Settings ran at
+    `[data-rail-popups]`, `.aura-glass-tip` (the toasts and the scrobble run bar render inline in the
+    shell above the dialogs) and `[data-above-modal]` (a non-modal layer over a dialog: the episode
+    drawer over the EOS Spotlight, the stream-lost card); a new in-shell layer drawn over a dialog
+    takes that attribute) is never lit (`underModal`, 2026-12-07: the changelog over Settings ran at
     about half the frame rate over the Settings controls under its blur). A new dialog must carry
     `aria-modal="true"` to stop the page under it from being lit.
   - LEVEL OF DETAIL: positions are whole pixels within `LOD_NEAR` (0.25) of the reach, then coarser

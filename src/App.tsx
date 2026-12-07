@@ -6726,6 +6726,9 @@ export default function App() {
           // PlayerOverlay's video-click handler (togglePause) instead
           // of landing on the modal.
           className="fixed inset-0 z-[10500] flex items-center justify-center"
+          // Above any open dialog (the end-of-stream Spotlight): keeps the
+          // cursor light (glassGlint.ts underModal).
+          data-above-modal=""
         >
           {/* The dim is a SIBLING layer (the ConfirmDialog pattern), and the
               card is a PLAYER surface: it floats over the mpv video, which no

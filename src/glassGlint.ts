@@ -591,7 +591,10 @@ export function installGlassGlint(): () => void {
   /** Under an open modal dialog: inside the app shell (the page, the rail,
    *  the title bar) and not inside any `aria-modal="true"` dialog, a context
    *  menu, a rail popup or a tip (the app, fly-up and party toasts and the
-   *  scrobble run bar render inline in the shell ABOVE the dialogs). A dialog dims and blurs the page, and the
+   *  scrobble run bar render inline in the shell ABOVE the dialogs), or a
+   *  `[data-above-modal]` layer (a non-modal panel or card drawn over a
+   *  dialog: the episode drawer over the end-of-stream Spotlight, the
+   *  stream-lost card). A dialog dims and blurs the page, and the
    *  IntersectionObserver ignores occlusion, so without this every control
    *  of the page beneath stayed lit and repainted on every light frame under
    *  the blur (2026-12-07, the user: the changelog over Settings ran at about
@@ -602,7 +605,7 @@ export function installGlassGlint(): () => void {
     modals.length > 0
       && !!el.closest(".aura-app-shell")
       && !modals.some((m) => m.contains(el))
-      && !el.closest("[data-aura-context-menu], [data-rail-popups], .aura-glass-tip");
+      && !el.closest("[data-aura-context-menu], [data-rail-popups], .aura-glass-tip, [data-above-modal]");
 
   const measure = (now: number) => {
     if (listDirty && now - lastList >= LIST_MIN_MS) {

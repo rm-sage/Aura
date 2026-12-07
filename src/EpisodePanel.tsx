@@ -403,6 +403,9 @@ function EpisodePanel({
         style={{ top: isFullscreen ? 0 : 36 }}
         role="dialog"
         aria-label="Episodes"
+        // Opened from the end-of-stream Spotlight (an aria-modal dialog) it
+        // sits ABOVE it: keeps the cursor light (glassGlint.ts underModal).
+        data-above-modal=""
         onClick={(e) => e.stopPropagation()}
         onPointerDown={(e) => e.stopPropagation()}
         onMouseDown={(e) => e.stopPropagation()}
