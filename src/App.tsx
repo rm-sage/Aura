@@ -5973,6 +5973,15 @@ export default function App() {
     // first pass would otherwise disable auto-advance for the whole replay too.
     setAutoAdvanceCancelled(false);
     autoAdvanceStreakRef.current = 0;
+    // The first play is over: its 80 % row takes where it stopped, and the
+    // replay is a play of its own (its own row, never a raise of this one).
+    const replayed = activeTargetRef.current?.id ?? null;
+    if (replayed && autoHistoryWrittenId.current === replayed
+        && autoHistoryPlayedAt.current && !streamTruncatedRef.current) {
+      raiseHistoryWatched(replayed, autoHistoryPlayedAt.current, wtTimeRef.current, durationLiveRef.current);
+    }
+    autoHistoryWrittenId.current = null;
+    autoHistoryPlayedAt.current = null;
     notifyNewLoad();
     // A replay is issued from 0, so clear the "offset this load was issued
     // with" fallback that the auto-retry and the recovery modal's Reload read.
