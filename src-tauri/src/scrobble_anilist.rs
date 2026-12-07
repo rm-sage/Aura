@@ -1697,7 +1697,7 @@ async fn commit_progress(
 
 /// The `startedAt` a progress save sends: only when the entry has no start
 /// date and nothing tracked yet (no entry, or progress 0), so a date the user
-/// set is never touched. A live save (`watched_at` None) sends today (UTC).
+/// set is never touched. A live save (`watched_at` None) sends today (the local day).
 /// The History path sends its row's watch date only when that row IS the
 /// entry's first episode (`to_save == 1`): History pushes an entry's HIGHEST
 /// episode (and pushes newest first), so the row's date is usually the last
