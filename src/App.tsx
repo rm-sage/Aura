@@ -4998,6 +4998,9 @@ export default function App() {
         firstEp && firstEp.season != null && firstEp.episode != null
           ? `S${String(firstEp.season).padStart(2, "0")}E${String(firstEp.episode).padStart(2, "0")}`
           : undefined;
+      // The outgoing play is over: its 80 % row takes where it stopped,
+      // before the new load zeroes the clock.
+      settleAutoHistoryRow();
       await handlePlayStream(stream, {
         id:            targetId,
         series_id:     nextRootId,
@@ -5078,6 +5081,9 @@ export default function App() {
         return;
       }
       const ep = candidate.title || `Episode ${candidate.episode ?? "?"}`;
+      // The outgoing play is over: its 80 % row takes where it stopped,
+      // before the new load zeroes the clock.
+      settleAutoHistoryRow();
       await handlePlayStream(stream, {
         id:           candidate.id,
         series_id:    seriesId,
@@ -5444,6 +5450,18 @@ export default function App() {
   // Another episode loading ends the play those two name: a later replay
   // (Next then Previous) must neither be suppressed nor raise the earlier
   // play's row with its own stop point.
+  /** Settle the play the 80 % path logged: raise its row to the playhead
+   *  (still this play's) and release the guard. For every path that ends a
+   *  play without handleExitPlayback or Play next (media-key Next / Previous,
+   *  the queue hop, an end-screen Replay). Hoisted: the callbacks above call it. */
+  function settleAutoHistoryRow(): void {
+    const id = activeTargetRef.current?.id ?? null;
+    if (id && autoHistoryWrittenId.current === id && autoHistoryPlayedAt.current && !streamTruncatedRef.current) {
+      raiseHistoryWatched(id, autoHistoryPlayedAt.current, wtTimeRef.current, durationLiveRef.current);
+    }
+    autoHistoryWrittenId.current = null;
+    autoHistoryPlayedAt.current = null;
+  }
   // A play that ends with no exit (a Watch Party Join drops the target) still
   // settles its row first: the playhead is still this play's.
   const activeTargetId = activeTarget?.id ?? null;
@@ -5980,13 +5998,7 @@ export default function App() {
     autoAdvanceStreakRef.current = 0;
     // The first play is over: its 80 % row takes where it stopped, and the
     // replay is a play of its own (its own row, never a raise of this one).
-    const replayed = activeTargetRef.current?.id ?? null;
-    if (replayed && autoHistoryWrittenId.current === replayed
-        && autoHistoryPlayedAt.current && !streamTruncatedRef.current) {
-      raiseHistoryWatched(replayed, autoHistoryPlayedAt.current, wtTimeRef.current, durationLiveRef.current);
-    }
-    autoHistoryWrittenId.current = null;
-    autoHistoryPlayedAt.current = null;
+    settleAutoHistoryRow();
     notifyNewLoad();
     // A replay is issued from 0, so clear the "offset this load was issued
     // with" fallback that the auto-retry and the recovery modal's Reload read.
