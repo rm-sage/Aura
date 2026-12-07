@@ -35,7 +35,13 @@
 //   the user: an anime episode left at its ED is about 87 % in, so 0 of 40
 //   plays counted); 4 min covers an ED plus a preview, and on a film the 10 %
 //   wins, so the bar there is the old one. `watched_seconds` is the playhead,
-//   so a skipped opening does not lower it.
+//   so a skipped opening does not lower it. A row whose playhead sits in
+//   [79.5 %, 80.5 %) of its runtime is UNKNOWN: until 2026-12-06 the 80 %
+//   auto-complete logged a play at that moment and nothing recorded where it
+//   stopped (523 of the user's 564 plays in a year read 79.8 to 80.0 % of
+//   the runtime the row stores, so the stat said 5 %). New rows are raised to the final playhead
+//   (historyStore.ts `raiseHistoryWatched`); a real stop inside that band is
+//   rare and reads unknown rather than partial.
 // - A session is a run of plays where each starts (end minus watched time)
 //   within 30 minutes of the previous one's end.
 // ---------------------------------------------------------------------------
@@ -97,6 +103,14 @@ export function reachedEnd(secs: number, dur: number): boolean {
   if (secs >= dur * FINISHED_SHARE) return true;
   return secs >= dur * 0.5 && dur - secs <= Math.max(ENDING_ALLOWANCE_S, dur * (1 - FINISHED_SHARE));
 }
+/** A play logged by the 80 % auto-complete whose stop point was never
+ *  recorded (the rule above). `dur` must be above 0. */
+export function loggedAtMark(secs: number, dur: number): boolean {
+  const r = secs / dur;
+  return r >= LOGGED_AT_MARK_LO && r < LOGGED_AT_MARK_HI;
+}
+const LOGGED_AT_MARK_LO = 0.795;
+const LOGGED_AT_MARK_HI = 0.805;
 const SESSION_GAP_S = 30 * 60;
 export const TOP_TITLES = 8;
 
@@ -167,7 +181,7 @@ export function preparePlays(plays: readonly StatPlay[]): PreparedPlay[] {
       poster: p.poster ?? null,
       episode,
       skipped: !!p.skipped,
-      finished: p.skipped || dur <= 0 ? -1 : reachedEnd(secs, dur) ? 1 : 0,
+      finished: p.skipped || dur <= 0 || loggedAtMark(secs, dur) ? -1 : reachedEnd(secs, dur) ? 1 : 0,
     });
   }
   // Oldest first: sessions walk forward in time. Already ordered lists (the

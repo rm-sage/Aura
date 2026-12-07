@@ -149,12 +149,7 @@ impl Request {
     /// Release identity for the result cache: the filename, else the URL's
     /// final path segment (no query). None = do not cache.
     pub fn release_identity(&self) -> Option<String> {
-        if let Some(r) = self.release.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
-            return Some(r.to_string());
-        }
-        let u = url::Url::parse(self.audio_url.as_deref().unwrap_or(&self.url)).ok()?;
-        let seg = u.path_segments()?.rev().find(|s| !s.is_empty())?.to_string();
-        (!seg.is_empty()).then_some(seg)
+        release_identity_of(self.release.as_deref(), self.audio_url.as_deref().unwrap_or(&self.url))
     }
 
     fn who(&self) -> String {
@@ -165,6 +160,19 @@ impl Request {
             self.stremio_id
         )
     }
+}
+
+/// `Request::release_identity` from its parts: the filename (as the job
+/// cleans it: control characters out, 300 characters), else `url`'s final
+/// path segment.
+pub fn release_identity_of(release: Option<&str>, url: &str) -> Option<String> {
+    let release: Option<String> = release.map(|r| r.chars().filter(|c| !c.is_control()).take(300).collect());
+    if let Some(r) = release.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+        return Some(r.to_string());
+    }
+    let u = url::Url::parse(url).ok()?;
+    let seg = u.path_segments()?.rev().find(|s| !s.is_empty())?.to_string();
+    (!seg.is_empty()).then_some(seg)
 }
 
 /// Warm the theme caches for a cour BEFORE it plays: the episode Next-Up

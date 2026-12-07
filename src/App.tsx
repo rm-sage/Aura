@@ -58,7 +58,8 @@ import { graduateListSync, startListSync } from "./listSync";
 import { reconcileLibraryReleaseSignals, clearReleaseSignalStore, getReleaseSignal } from "./releaseSignalStore";
 import { syncPullAll, installSyncTriggers, startBackgroundPull, clearSyncEtags, setSyncActiveScope } from "./sync";
 import { runLegacyAudioPriorityRepair } from "./audioPriorityRepair";
-import { setHistoryScope, addHistoryEntry } from "./historyStore";
+import { setHistoryScope, addHistoryEntry, raiseHistoryWatched } from "./historyStore";
+import { setSkipRescan } from "./skipRescan";
 import { setAutoBackupScope, startAutoBackup } from "./userDataBackup";
 import NextUpCta, { NextUpTailPill, StackPresence } from "./NextUpCta";
 import { playerStackTop } from "./playerStack";
@@ -2230,6 +2231,10 @@ export default function App() {
         // Claim the guard so handleExitPlayback (and a same-play onAdvance)
         // won't re-log this episode. Reset per-load in notifyNewLoad.
         autoHistoryWrittenId.current = playedEpisodeId;
+      } else if (playedEpisodeId && autoHistoryWrittenId.current === playedEpisodeId
+          && autoHistoryPlayedAt.current && !streamTruncatedRef.current) {
+        // The 80 % path logged this play at 80 %: record where it stopped.
+        raiseHistoryWatched(playedEpisodeId, autoHistoryPlayedAt.current, watched, dur);
       }
     }
 
@@ -3544,6 +3549,7 @@ export default function App() {
           }
         }
         const libRecord = library.find((i) => i.id === detail.seriesId) ?? null;
+        const playedAt = new Date().toISOString();
         addHistoryEntry({
           id:            detail.episodeId,
           parent_id:     detail.seriesId,
@@ -3554,13 +3560,14 @@ export default function App() {
           season,
           episode,
           episode_title: at.episode_title ?? null,
-          played_at:     new Date().toISOString(),
+          played_at:     playedAt,
           duration:      dur || undefined,
           watched_seconds: watched || undefined,
           anilist_id:      at.anilist_id ?? null,
           anilist_episode: at.anilist_episode ?? null,
         });
         autoHistoryWrittenId.current = detail.episodeId;
+        autoHistoryPlayedAt.current = playedAt;
       }
       void advanceWatchedAfter(detail.seriesId, detail.episodeId, mt, addons);
     };
@@ -5426,6 +5433,11 @@ export default function App() {
    *  different timestamps). Reset per load in notifyNewLoad so a
    *  re-watch in the same session still logs a fresh row. */
   const autoHistoryWrittenId = useRef<string | null>(null);
+  /** The `played_at` of the row the 80 % path wrote for this play. That row
+   *  holds the playhead at 80 %; the exit and Play-next paths raise its
+   *  `watched_seconds` to where the play really stopped (Stats' "Watched to
+   *  the end" reads it), instead of leaving every such row at 80 %. */
+  const autoHistoryPlayedAt = useRef<string | null>(null);
 
   /** Stable, sync writer used in cleanup/pause paths so we don't capture stale
    *  state from old renders. Calls library_put best-effort.
@@ -5722,6 +5734,7 @@ export default function App() {
     // (its token) so nothing it still has in flight stamps, and cancel the
     // detect so its ffmpeg passes stop reading the stream.
     skipChainSeqRef.current += 1;
+    setSkipRescan(null);
     resetSkipMatch();
     setDetectedMediaEnd(null);
     void invoke("skip_detect", { action: { op: "cancel" } }).catch(() => {});
@@ -5812,11 +5825,16 @@ export default function App() {
           anilist_id:      activeTarget.anilist_id ?? null,
           anilist_episode: activeTarget.anilist_episode ?? null,
         });
+      } else if (playedEpisodeId && autoHistoryWrittenId.current === playedEpisodeId
+          && autoHistoryPlayedAt.current && posTrusted) {
+        // The 80 % path logged this play at 80 %: record where it stopped.
+        raiseHistoryWatched(playedEpisodeId, autoHistoryPlayedAt.current, watched, dur);
       }
       // Reset the per-play guard now the History decision for this play
       // is done, so a later re-watch of the same episode in this session
       // logs a fresh row (addHistoryEntry keys on id+played_at).
       autoHistoryWrittenId.current = null;
+      autoHistoryPlayedAt.current = null;
     }
 
     // ── Auto-remove-watched hook (the just-finished title) ──

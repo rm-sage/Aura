@@ -52,6 +52,7 @@ import {
   INTRODB_WAIT_MS, mergeChapterSkipWindows, type SkipDetectReply, type SkipDetectSnapshot,
   type SkipDetectWindow, stampThemeSongs, watchLoadDuration, withDeadline,
 } from "./skipChain";
+import { setSkipRescan } from "../skipRescan";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { type Dispatch, type RefObject, type SetStateAction } from "react";
@@ -514,6 +515,7 @@ export async function playStream(
       // previous episode's OP/ED windows onto the current one.
       skipChainSeqRef.current += 1;
       liveSkipStampRef.current = null;
+      setSkipRescan(null);
       // The previous file's theme-match verdicts may still be lingering.
       resetSkipMatch();
       const skipSeq = skipChainSeqRef.current;
@@ -964,12 +966,52 @@ export async function playStream(
             // Every exit of a detect releases a kind it left undecided (no
             // ffmpeg, a failed cancel, a superseded or failed detect): a
             // crowd window must never stay held for the rest of the load.
+            // The last detect's arguments, for the AuraSkip menu's "Scan
+            // again" (src/skipRescan.ts): only a detect that looks for a
+            // kind with the cour's MAL id is worth re-running.
+            let lastDetect: [number, boolean, boolean, boolean] | null = null;
+            const rescan = async (): Promise<boolean> => {
+              const args = lastDetect;
+              if (stale() || !args || !url) return false;
+              try {
+                await invoke("skip_detect", {
+                  action: {
+                    op: "forget", stremio_id: target.id, release: stream.filename ?? null,
+                    url, duration: args[0],
+                  },
+                });
+              } catch (e) {
+                console.warn(`[skipdetect] forget failed: ${String(e)}`);
+                return false;
+              }
+              if (stale()) return false;
+              // The stored windows go now; the fresh match publishes its own.
+              // Crowd rows of a kind it decides are held meanwhile, exactly
+              // as at the start of a load.
+              det.op = null;
+              det.ed = null;
+              layer1 = {
+                ...layer1,
+                op: args[1] && gatherFor("op") !== "off" ? "pending" : layer1.op,
+                ed: args[2] && gatherFor("ed") !== "off" ? "pending" : layer1.ed,
+              };
+              await stamp("scan again: the stored theme match was forgotten");
+              if (stale()) return false;
+              console.info(`[skipdetect] scan again ${target.media_type ?? "?"}/${target.id}`);
+              detectRun = runDetect(...args);
+              await detectRun;
+              return !stale();
+            };
             const runDetect = async (
               duration: number, wantOpIn: boolean, wantEdIn: boolean,
               /** The ending is read for the Next-Up card alone (its mode
                *  is Off): never a reason to download ffmpeg. */
               edCardOnlyIn: boolean,
             ): Promise<void> => {
+              if (opts.malId != null && autoDetect && (wantOpIn || wantEdIn) && !stale()) {
+                lastDetect = [duration, wantOpIn, wantEdIn, edCardOnlyIn];
+                setSkipRescan(rescan);
+              }
               try {
                 await runDetectInner(duration, wantOpIn, wantEdIn, edCardOnlyIn);
               } finally {

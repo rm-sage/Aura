@@ -1191,6 +1191,11 @@ function BingeFacts({ stats }: { stats: PeriodStats }) {
           <div style={{ width: `${(stats.partial / total) * 100}%`, background: accentMark(35) }} />
         </div>
       )}
+      {stats.unknown > 0 && (
+        <div className="text-white/55 text-[12px] -mt-1">
+          {NUM.format(stats.unknown)} play{stats.unknown === 1 ? "" : "s"} with no recorded stop point, left out
+        </div>
+      )}
       <Fact label="Episodes skipped" value={NUM.format(stats.summary.skips)} />
     </div>
   );

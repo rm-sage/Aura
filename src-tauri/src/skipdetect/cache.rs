@@ -169,6 +169,27 @@ fn put_entry_since<T: Serialize + DeserializeOwned>(
     true
 }
 
+/// Drop the given keys from the result cache (the AuraSkip menu's "Scan
+/// again" for the playing file). Returns how many entries went. Does not bump
+/// the clear generation: only that file's entries go, and the caller's own
+/// fresh detect is what writes the next one.
+pub fn remove_results(dir: &Path, keys: &[String]) -> usize {
+    let path = dir.join(RESULT_FILE);
+    let Ok(_g) = LOCK.lock() else { return 0 };
+    let mut map = load_map::<serde_json::Value>(&path);
+    let before = map.len();
+    for k in keys {
+        map.remove(k);
+    }
+    let removed = before - map.len();
+    if removed > 0 {
+        if let Ok(bytes) = serde_json::to_vec(&map) {
+            let _ = write_atomic(&path, &bytes);
+        }
+    }
+    removed
+}
+
 // ── theme lists ─────────────────────────────────────────────────────────────
 
 /// A cached theme list. `None` = the API answered with no usable theme.
@@ -397,6 +418,23 @@ pub fn clear_all(dir: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remove_results_drops_only_the_named_keys() {
+        let _g = clear_test_lock();
+        let dir = std::env::temp_dir().join(format!("aura-skipdetect-remove-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = result_key("tt1:1:1", "a.mkv", 1415.72);
+        let b = result_key("tt1:1:2", "b.mkv", 1415.62);
+        put_result(&dir, &a, 1u32, RESULT_TTL);
+        put_result(&dir, &b, 2u32, RESULT_TTL);
+        assert_eq!(remove_results(&dir, &[a.clone(), "missing".into()]), 1);
+        assert_eq!(get_result::<u32>(&dir, &a), None);
+        assert_eq!(get_result::<u32>(&dir, &b), Some(2));
+        assert_eq!(remove_results(&dir, &[a]), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn tmp() -> PathBuf {
         // A per-process counter as well as the clock: two tests running in

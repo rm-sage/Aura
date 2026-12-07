@@ -51,6 +51,7 @@ import type { SkipBasis, SkipHold } from "./skipWindows";
 import SkipConfidenceBadge from "./SkipConfidenceBadge";
 import Tooltip from "./Tooltip";
 import { useMenuOpenSync } from "./menuTracker";
+import { useSkipRescan } from "./skipRescan";
 
 /** Mirrors PlayerOverlay's AuraSkipWindow shape so this module can be
  *  imported without a circular dep. Local copy is intentional. */
@@ -332,6 +333,23 @@ export default function AniSkipMenu({
       // state next time the panel opens.
     }
   }, []);
+
+  // ── Scan again (the stored theme match of this file) ───────────────
+  const rescan = useSkipRescan();
+  const [rescanning, setRescanning] = useState(false);
+  const handleRescan = useCallback(async () => {
+    if (!rescan || rescanning) return;
+    setRescanning(true);
+    showFlash("Scanning this episode again");
+    try {
+      const ok = await rescan();
+      showFlash(ok ? "Scan finished" : "Scan stopped (the stream changed)");
+    } catch {
+      showFlash("Scan failed");
+    } finally {
+      setRescanning(false);
+    }
+  }, [rescan, rescanning]);
 
   // ── Submit form ───────────────────────────────────────────────────
   const [formType, setFormType] = useState<SkipType>("op");
@@ -717,6 +735,26 @@ export default function AniSkipMenu({
             );
           })}
 
+          {/* ── Scan again ───────────────────────────────────────── */}
+          {rescan && (
+            <div className="flex items-center gap-3 px-3 pt-1.5 pb-2">
+              <p className="min-w-0 flex-1 text-white/60 text-[12px] leading-relaxed">
+                Theme match times are kept for this file for 30 days. Scan again
+                to forget them and check this episode now.
+              </p>
+              <button
+                type="button"
+                onClick={handleRescan}
+                disabled={rescanning}
+                aria-busy={rescanning}
+                className="aura-glass-flat shrink-0 h-8 px-3 rounded-lg text-[13px] font-semibold
+                           text-white/90 disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {rescanning ? "Scanning…" : "Scan again"}
+              </button>
+            </div>
+          )}
+
           {/* ── Skip behaviour ───────────────────────────────────── */}
           <div className="mt-2 pt-2 border-t border-white/8">
             <SectionLabel>Skip behaviour</SectionLabel>
@@ -826,7 +864,8 @@ export default function AniSkipMenu({
           </div>
         </div>
 
-        <div className={`px-5 py-2.5 border-t border-white/8 text-[12px]
+        <div aria-live="polite"
+             className={`px-5 py-2.5 border-t border-white/8 text-[12px]
                          ${flash ? "text-ln-accent" : "text-white/60"}`}>
           {flash ?? "Esc to close"}
         </div>

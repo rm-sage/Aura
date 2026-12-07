@@ -175,6 +175,20 @@ pub enum SkipDetectAction {
     /// AniSkip, its submit, the theme match and the pre-scan all name the
     /// episode's own cour. Exact Fribb ids only, never a search.
     Cour(CourRequest),
+    /// Forget the stored result for one file (the AuraSkip menu's "Scan
+    /// again"): `{op: "forget", stremio_id, release?, url, duration}`, the
+    /// same identity a Detect of that file keys by (both duration buckets a
+    /// lookup may read). The caller then runs a fresh Detect.
+    Forget(ForgetRequest),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ForgetRequest {
+    pub stremio_id: String,
+    #[serde(default)]
+    pub release: Option<String>,
+    pub url: String,
+    pub duration: f64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -208,6 +222,8 @@ pub enum SkipDetectReply {
     Prescan { outcome: job::PrescanOutcome, note: Option<String> },
     /// `{result: "prescan_cancelled", was_running}`.
     PrescanCancelled { was_running: bool },
+    /// `{result: "forgotten", removed}`: how many stored results went.
+    Forgotten { removed: usize },
     /// `{result: "cour", split, mal_id, episode}` (`aniskip::SkipCourAnswer`):
     /// `split` false = Fribb does not split the season (the caller's own
     /// cascade applies); `split` true with a null `mal_id` = no answer, and no
@@ -246,7 +262,31 @@ pub async fn skip_detect(app: AppHandle, action: SkipDetectAction) -> Result<Ski
             Ok(SkipDetectReply::PrescanCancelled { was_running })
         }
         SkipDetectAction::Cour(req) => Ok(cour(req).await),
+        SkipDetectAction::Forget(req) => forget(app, req).await,
     }
+}
+
+async fn forget(app: AppHandle, req: ForgetRequest) -> Result<SkipDetectReply, String> {
+    let id: String = req.stremio_id.chars().filter(|c| !c.is_control()).take(160).collect();
+    if id.is_empty() || !(req.duration > 0.0) || !req.duration.is_finite() {
+        return Err("forget: missing stremio id or duration".into());
+    }
+    let Some(release) = job::release_identity_of(req.release.as_deref(), &req.url) else {
+        return Ok(SkipDetectReply::Forgotten { removed: 0 });
+    };
+    let mut keys = vec![cache::result_key(&id, &release, req.duration)];
+    if let Some(nd) = cache::neighbour_duration(req.duration) {
+        keys.push(cache::result_key(&id, &release, nd));
+    }
+    let Some(dir) = data_dir(&app) else { return Ok(SkipDetectReply::Forgotten { removed: 0 }) };
+    let removed = tauri::async_runtime::spawn_blocking(move || cache::remove_results(&dir, &keys))
+        .await
+        .unwrap_or(0);
+    // The pre-scan record names files, not results: forgetting it is cheap and
+    // keeps "already pre-scanned" from answering for an entry that is gone.
+    forget_prescanned();
+    crate::devlog!(info, "skipdetect", "forget {id}: {removed} stored result(s) removed (scan again)");
+    Ok(SkipDetectReply::Forgotten { removed })
 }
 
 async fn cour(req: CourRequest) -> SkipDetectReply {

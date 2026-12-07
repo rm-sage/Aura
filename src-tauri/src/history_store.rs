@@ -691,6 +691,30 @@ impl MergePlan {
 /// row's fate, a second moves the rows out), so they cost a few words per row
 /// whatever the keys hold: copying them was a second full copy of every key a
 /// cloud copy carried, outside the decode budget.
+/// The local copy of a shared row is the one to keep: it differs from the
+/// server's only by a LARGER `watched_seconds` (a play logged at 80 % and
+/// raised to where it stopped). Any other difference is still the server's.
+fn local_watched_ahead(local: &Value, server: &Value) -> bool {
+    let (Some(l), Some(s)) = (local.as_object(), server.as_object()) else { return false };
+    let lw = l.get("watched_seconds").and_then(Value::as_f64);
+    let sw = s.get("watched_seconds").and_then(Value::as_f64);
+    let ahead = match (lw, sw) {
+        (Some(a), Some(b)) => a > b,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    if !ahead {
+        return false;
+    }
+    // Every other field equal (a raise may also fill a missing duration).
+    let others_equal = |a: &serde_json::Map<String, Value>, b: &serde_json::Map<String, Value>| {
+        a.iter().all(|(k, v)| {
+            k == "watched_seconds" || (k == "duration" && !b.contains_key(k)) || b.get(k) == Some(v)
+        })
+    };
+    others_equal(l, s) && s.iter().all(|(k, v)| k == "watched_seconds" || l.get(k) == Some(v))
+}
+
 pub(crate) fn plan_cloud_merge(rows: &[Value], server: Vec<Value>) -> MergePlan {
     enum Fate {
         Skip,
@@ -713,6 +737,11 @@ pub(crate) fn plan_cloud_merge(rows: &[Value], server: Vec<Value>) -> MergePlan 
                     return Fate::Skip; // first server occurrence wins, as before
                 }
                 match index.get(&k) {
+                    // A row whose play was logged at the 80 % mark has its
+                    // `watched_seconds` raised to the final playhead later
+                    // (historyStore.ts `raiseHistoryWatched`); the larger
+                    // value is the newer one, so an older copy never wins.
+                    Some(&i) if rows[i] != *s && local_watched_ahead(&rows[i], s) => Fate::Skip,
                     Some(&i) if rows[i] != *s => Fate::Replace(i),
                     Some(_) => Fate::Skip,
                     None => Fate::Add,
@@ -4165,6 +4194,29 @@ mod tests {
         // Same server again: nothing changes.
         let delta = apply_cloud_merge(&mut rows.clone(), rows.clone());
         assert!(delta.added.is_empty() && delta.replaced.is_empty());
+    }
+
+    #[test]
+    fn cloud_merge_keeps_a_raised_watched_time() {
+        // Logged at 80 % (1138 s), raised locally to the final playhead.
+        let raised = json!({"id":"e","played_at":"t","duration":1423.0,"watched_seconds":1370.5});
+        let mut rows = vec![raised.clone()];
+        let delta = apply_cloud_merge(&mut rows, vec![
+            json!({"id":"e","played_at":"t","duration":1423.0,"watched_seconds":1138.0}),
+        ]);
+        assert!(delta.replaced.is_empty());
+        assert_eq!(rows, vec![raised.clone()]);
+        // A larger server value still wins, and so does any other edit.
+        let mut rows = vec![raised.clone()];
+        let delta = apply_cloud_merge(&mut rows, vec![
+            json!({"id":"e","played_at":"t","duration":1423.0,"watched_seconds":1400.0}),
+        ]);
+        assert_eq!(delta.replaced.len(), 1);
+        let mut rows = vec![raised];
+        let delta = apply_cloud_merge(&mut rows, vec![
+            json!({"id":"e","played_at":"t","duration":1423.0,"watched_seconds":1138.0,"poster":"p"}),
+        ]);
+        assert_eq!(delta.replaced.len(), 1);
     }
 
     #[test]

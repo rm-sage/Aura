@@ -72,7 +72,7 @@ const LOCAL_STORAGE_CATALOGUE: { prefix: string; label: string; description: str
   {
     prefix:      "aura:aniskip-cache:v1",
     label:       "AniSkip times",
-    description: "Opening and ending times from AniSkip, kept 3 days. Clear it to pick up a fresh correction now.",
+    description: "Opening and ending times from AniSkip, kept 3 days. Clear it to pick up a fresh correction now. Times Aura found itself (theme match) are in the skip detection cache; to redo one episode, use Scan again in the player's AuraSkip menu.",
   },
   {
     prefix:      "aura:scrobbled:",

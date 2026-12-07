@@ -568,6 +568,26 @@ export function addHistoryEntry(entry: HistoryEntry): void {
   mutate({ op: "append", entries: [entry] });
 }
 
+/** Raise one row's `watched_seconds` to where the play really stopped. The
+ *  80 % auto-complete logs a play while it is still running, so its row holds
+ *  the playhead at 80 %; the exit and Play-next paths call this with the final
+ *  playhead. Only ever raises (capped at the row's runtime), and re-appends the
+ *  row under the same (id, played_at), which both sides replace in place. The
+ *  cloud merge keeps the larger value of a shared row (history_store.rs
+ *  `plan_cloud_merge`), so an older cloud copy cannot put the 80 % back. */
+export function raiseHistoryWatched(id: string, playedAt: string, watched: number, duration?: number): void {
+  if (!id || !playedAt || !Number.isFinite(watched) || watched <= 0) return;
+  ensureStarted();
+  const row = _entries.find((e) => e.id === id && e.played_at === playedAt);
+  if (!row) return;
+  const dur = typeof row.duration === "number" && row.duration > 0
+    ? row.duration
+    : (typeof duration === "number" && duration > 0 ? duration : undefined);
+  const next = dur ? Math.min(watched, dur) : watched;
+  if (typeof row.watched_seconds === "number" && next <= row.watched_seconds + 1) return;
+  mutate({ op: "append", entries: [{ ...row, watched_seconds: next, ...(dur && !row.duration ? { duration: dur } : {}) }] });
+}
+
 /** Many entries, ONE Rust call and ONE change event (marking a 60-episode
  *  arc skipped used to be 60 full serialises and 60 re-renders). */
 export function addHistoryEntries(entries: HistoryEntry[]): void {
