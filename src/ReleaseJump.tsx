@@ -22,7 +22,7 @@
 // `openRef` before closing itself (its window capture listener was registered
 // first, so it always runs first), and the menu closes on that same key.
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { jumpToHeading } from "./releaseNotesRender";
 import { reducedMotionActive } from "./glassStyle";
@@ -101,14 +101,17 @@ export function ReleaseJumpMenu({ items, openRef }: {
   const menuRef = useRef<HTMLDivElement>(null);
   const droplet = useListDroplet();
   // Where the portalled menu sits: under the trigger, right-aligned to it.
+  // Measured in the SAME handler that opens it, so the menu mounts in the
+  // commit that sets `open` and the focus effect below finds its first item
+  // (a layout effect setting it a commit later left focus on the trigger).
   const [pos, setPos] = useState<{ top: number; right: number } | null>(null);
-  useLayoutEffect(() => {
-    if (!open) { setPos(null); return; }
-    const r = triggerRef.current?.getBoundingClientRect();
-    if (r) setPos({ top: Math.round(r.bottom + 6), right: Math.round(window.innerWidth - r.right) });
-  }, [open]);
 
   const setOpenBoth = useCallback((v: boolean) => {
+    if (v) {
+      const r = triggerRef.current?.getBoundingClientRect();
+      if (!r) return;
+      setPos({ top: Math.round(r.bottom + 6), right: Math.round(window.innerWidth - r.right) });
+    }
     openRef.current = v;
     setOpen(v);
   }, [openRef]);
@@ -145,7 +148,15 @@ export function ReleaseJumpMenu({ items, openRef }: {
         close(true);
         return;
       }
-      if (e.key === "Tab") { close(false); return; }
+      // Tab leaves the menu back to its trigger: the menu is portalled to the
+      // end of <body>, so letting Tab run on from it would walk out of the
+      // dialog onto the page behind.
+      if (e.key === "Tab") {
+        e.preventDefault();
+        e.stopPropagation();
+        close(true);
+        return;
+      }
       const rows = Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>("[role='menuitem']") ?? []);
       if (rows.length === 0) return;
       const at = rows.indexOf(document.activeElement as HTMLButtonElement);

@@ -194,18 +194,23 @@ export default function DetailHud({
 
   // The panel GROWS to fit the Overview, so a Details list a little too long
   // for the base height shows whole instead of behind a scrollbar (the user's
-  // call, 2026-12-06). The height is the Overview's, measured while it shows,
-  // and every tab keeps it: a tab switch still never moves the layout (why the
-  // panel was fixed to begin with), and the long tabs (Cast, Staff) scroll in
-  // it as before. Never under the old fixed height, never over PANEL_CEIL, and
+  // call, 2026-12-06). The height is the Overview's, and every tab keeps it: a
+  // tab switch never moves the layout (why the panel was fixed to begin with),
+  // and the long tabs (Cast, Staff) scroll in it as before. So the Overview
+  // stays MOUNTED on every tab (in a zero-height, hidden box) and is measured
+  // all along: facts that land or a resize while Cast shows are sized then,
+  // never on the switch back. Within one width it only GROWS (per title): the
+  // synopsis swaps for each picked episode's, and a panel following every swap
+  // moved the logo and Play buttons on each episode click. A new width (a
+  // window resize re-wraps everything) takes the measured height as is. Never under the old fixed height, never over PANEL_CEIL, and
   // the page column caps it again: the identity block above is `shrink-0` and
   // this panel shrinks first (overflow-hidden, `min-h-0` up the chain), so the
   // logo can never be pushed off the top.
   const overviewRef = useRef<HTMLDivElement | null>(null);
   const [fitH, setFitH] = useState(0);
-  useEffect(() => { setFitH(0); }, [resetKey]);
+  const fitWRef = useRef(0);
+  useEffect(() => { setFitH(0); fitWRef.current = 0; }, [resetKey]);
   useEffect(() => {
-    if (tab !== "overview") return;
     const el = overviewRef.current;
     const scroller = scrollRef.current;
     if (!el || !scroller || typeof ResizeObserver === "undefined") return;
@@ -217,13 +222,19 @@ export default function DetailHud({
       const panel = scroller.parentElement;
       const border = panel ? panel.offsetHeight - panel.clientHeight : 0;
       const h = Math.ceil(el.offsetHeight + pad + border);
-      setFitH((prev) => (Math.abs(prev - h) > 1 ? h : prev));
+      const w = el.offsetWidth;
+      const newWidth = w !== fitWRef.current;
+      fitWRef.current = w;
+      setFitH((prev) => {
+        if (newWidth) return Math.abs(prev - h) > 1 ? h : prev;
+        return h > prev + 1 ? h : prev;
+      });
     };
     measure();
     const ro = new ResizeObserver(measure);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [tab, resetKey]);
+  }, [resetKey]);
 
   return (
     // WIDTH IS CAPPED, and this is the fix for the panel reading as dead
@@ -305,7 +316,16 @@ export default function DetailHud({
           scrollbarColor: "rgba(255,255,255,0.12) transparent",
         }}
       >
-        {tab === "overview" && <div ref={overviewRef}>{overview}</div>}
+        {/* Mounted on every tab (see fitH): off the Overview tab it sits in a
+            zero-height, hidden box, so it is measured but takes no space,
+            no focus and no scroll height. */}
+        <div
+          aria-hidden={tab !== "overview" || undefined}
+          inert={tab !== "overview" || undefined}
+          style={tab === "overview" ? undefined : { height: 0, overflow: "hidden", visibility: "hidden" }}
+        >
+          <div ref={overviewRef}>{overview}</div>
+        </div>
         {/* Anime get the MAL character grid, whose tiles carry both the
             character's art and the actor's. Everything else gets the same
             grid with one face per tile (PersonGrid, assembled in DetailView),
