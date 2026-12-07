@@ -212,7 +212,11 @@ export default function DetailHud({
     const measure = () => {
       const cs = getComputedStyle(scroller);
       const pad = parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom);
-      const h = Math.ceil(el.offsetHeight + pad);
+      // The panel's own border too (border-box height): without it a grown
+      // panel came out 2 px short and still showed the scrollbar.
+      const panel = scroller.parentElement;
+      const border = panel ? panel.offsetHeight - panel.clientHeight : 0;
+      const h = Math.ceil(el.offsetHeight + pad + border);
       setFitH((prev) => (Math.abs(prev - h) > 1 ? h : prev));
     };
     measure();

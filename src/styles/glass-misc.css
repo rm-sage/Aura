@@ -329,8 +329,12 @@ html[data-glass="liquid"] .aura-glass-flat.is-primary.aura-primary-strong {
 html[data-glass="liquid"] .aura-glass-tone-success { --lg-ring: inset 0 0 0 1px rgb(110 231 183 / 0.22); }
 html[data-glass="liquid"] .aura-glass-tone-accent { --lg-ring: inset 0 0 0 1px rgb(var(--ln-accent-rgb) / 0.22); }
 
-/* Changelog "Back to top" (ReleaseJump.tsx BackToTop): a floating control
-   over the notes, faded in once they are scrolled down. Opacity only (never a
+/* Changelog "Back to top" (ReleaseJump.tsx BackToTop): a FLAT control over
+   the notes (it sits inside the glass dialog card, a Backdrop Root, so no
+   backdrop pass of its own), faded in once they are scrolled down. The flat
+   face is near clear, and notes text scrolls under it, so it takes a dense
+   face of its own in both materials (the hooks, never a bg utility; the
+   selector outranks the Liquid flat recipe). Opacity only (never a
    translate: a text-bearing glass element resamples soft while it moves).
    Hidden it is inert and at opacity 0, so the cursor light skips it. */
 .aura-back-to-top {
@@ -341,4 +345,8 @@ html[data-glass="liquid"] .aura-glass-tone-accent { --lg-ring: inset 0 0 0 1px r
 .aura-back-to-top.is-shown {
   opacity: 1;
   pointer-events: auto;
+}
+html[data-glass] .aura-back-to-top.aura-glass-flat {
+  --lg-face: linear-gradient(rgb(24 26 33 / 0.94), rgb(18 20 26 / 0.96));
+  --lg-drop: 0 1px 2px rgb(0 0 0 / 0.30), 0 8px 22px -8px rgb(0 0 0 / 0.55);
 }

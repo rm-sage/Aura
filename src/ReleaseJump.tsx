@@ -11,12 +11,19 @@
 //     several versions or showing earlier ones). Picking one scrolls the notes
 //     to that version's heading and moves focus there.
 //
+// Glass: both sit over a glass dialog card, so neither may take a backdrop
+// pass of its own (frontend-ui.md "Backdrop roots: the dialog trap": the card
+// is a Backdrop Root). Back to top is a FLAT control with a dense face of its
+// own (glass-misc.css), and the menu is PORTALLED to <body> (fixed, placed
+// from the trigger's rect) so its menu glass samples the real page.
+//
 // Both scroll only the notes' own scroller (jumpToHeading), never the page
 // behind the dialog. The menu's Escape is owned by the dialog: it checks
 // `openRef` before closing itself (its window capture listener was registered
 // first, so it always runs first), and the menu closes on that same key.
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { jumpToHeading } from "./releaseNotesRender";
 import { reducedMotionActive } from "./glassStyle";
 import { useListDroplet } from "./glassListDroplet";
@@ -62,7 +69,7 @@ export function BackToTop({ scrollerRef }: { scrollerRef: React.RefObject<HTMLEl
       inert={!shown}
       aria-hidden={!shown || undefined}
       tabIndex={shown ? 0 : -1}
-      className={`aura-float-glass aura-glass-control aura-back-to-top absolute bottom-4 right-5 z-10
+      className={`aura-glass-flat aura-back-to-top absolute bottom-4 right-5 z-10
                   flex items-center gap-1.5 h-8 pl-2.5 pr-3.5 rounded-full
                   text-[11.5px] font-medium text-white/85 hover:text-white
                   ${shown ? "is-shown" : ""}`}
@@ -93,6 +100,13 @@ export function ReleaseJumpMenu({ items, openRef }: {
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const droplet = useListDroplet();
+  // Where the portalled menu sits: under the trigger, right-aligned to it.
+  const [pos, setPos] = useState<{ top: number; right: number } | null>(null);
+  useLayoutEffect(() => {
+    if (!open) { setPos(null); return; }
+    const r = triggerRef.current?.getBoundingClientRect();
+    if (r) setPos({ top: Math.round(r.bottom + 6), right: Math.round(window.innerWidth - r.right) });
+  }, [open]);
 
   const setOpenBoth = useCallback((v: boolean) => {
     openRef.current = v;
@@ -146,11 +160,15 @@ export function ReleaseJumpMenu({ items, openRef }: {
       rows[next].focus();
       rows[next].scrollIntoView({ block: "nearest" });
     };
+    // The menu is fixed to where the trigger was: a resize closes it.
+    const onResize = () => close(false);
     window.addEventListener("mousedown", onDown);
     window.addEventListener("keydown", onKey, true);
+    window.addEventListener("resize", onResize);
     return () => {
       window.removeEventListener("mousedown", onDown);
       window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("resize", onResize);
     };
   }, [open, close, droplet.hide]);
 
@@ -166,14 +184,16 @@ export function ReleaseJumpMenu({ items, openRef }: {
       >
         Jump to version
       </button>
-      {open && (
+      {open && pos && createPortal(
         <div
           ref={menuRef}
           role="menu"
           aria-label="Jump to version"
-          className="aura-float-glass aura-glass-pop-in absolute right-0 top-full mt-1.5 z-40
+          // Above the dialogs (z-[60]), under the screenshot viewer (z-[300]).
+          className="aura-float-glass aura-glass-pop-in fixed z-[70]
                      min-w-[220px] max-h-[min(50vh,360px)] overflow-y-auto rounded-lg py-1"
-          style={{ scrollbarWidth: "thin", scrollbarColor: "rgba(255,255,255,0.08) transparent",
+          style={{ top: pos.top, right: pos.right,
+                   scrollbarWidth: "thin", scrollbarColor: "rgba(255,255,255,0.08) transparent",
                    "--lg-origin": "top right" } as React.CSSProperties}
           {...droplet.listProps}
         >
@@ -192,14 +212,15 @@ export function ReleaseJumpMenu({ items, openRef }: {
             >
               <span className="font-medium">Aura {it.version}</span>
               {it.badge && (
-                <span className="text-[9px] font-bold uppercase tracking-wider text-ln-accent-mark-text">{it.badge}</span>
+                <span className="text-[9px] font-bold uppercase tracking-wider text-[color:var(--ln-accent-mark-text)]">{it.badge}</span>
               )}
               {formatReleaseDate(it.date ?? "") && (
                 <span className="ml-auto pl-3 text-white/55 text-[11px] font-mono">{formatReleaseDate(it.date ?? "")}</span>
               )}
             </button>
           ))}
-        </div>
+        </div>,
+        document.body,
       )}
     </div>
   );

@@ -280,7 +280,7 @@ function renderInline(text: string, ctx?: InlineCtx, keyBase = ""): ReactNode[] 
             key={key}
             type="button"
             onClick={() => jumpToHeading(domId)}
-            className="text-ln-accent-mark-text underline decoration-ln-accent/40 underline-offset-2 hover:decoration-ln-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ln-accent/60 rounded-sm"
+            className="text-[color:var(--ln-accent-mark-text)] underline decoration-ln-accent/40 underline-offset-2 hover:decoration-ln-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ln-accent/60 rounded-sm"
           >
             {label}
           </button>
