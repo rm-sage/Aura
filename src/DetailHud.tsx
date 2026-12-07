@@ -314,6 +314,11 @@ export default function DetailHud({
         style={{
           scrollbarWidth: "thin",
           scrollbarColor: "rgba(255,255,255,0.12) transparent",
+          // The content width never changes with the scrollbar: the hidden
+          // Overview is measured on every tab, and a classic scrollbar
+          // appearing for Cast or Staff re-wrapped it, so the fitted height
+          // (and the layout) moved on the switch.
+          scrollbarGutter: "stable",
         }}
       >
         {/* Mounted on every tab (see fitH): off the Overview tab it sits in a

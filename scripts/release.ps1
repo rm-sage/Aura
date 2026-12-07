@@ -235,6 +235,15 @@ function Get-ReleaseNotes {
         # Drop trailing Co-Authored-By trailers — these are git
         # bookkeeping, not release notes.
         $body = ($body -split "\r?\nCo-Authored-By:", 2)[0].TrimEnd()
+        # GitHub-only anchors out. The notes carry an `<a id="slug"></a>`
+        # line before each `##` (and `#user-content-slug` TOC links) so the
+        # contents list jumps on GitHub, but every Aura before 2.5.1 renders
+        # that line as raw text and cannot resolve the prefixed links. The
+        # manifest is read by the INSTALLED (older) client, so it gets the
+        # plain form: anchor lines dropped, links back to `#slug`, which old
+        # and new renderers both resolve against the heading.
+        $body = [regex]::Replace($body, '(?m)^[ \t]*<a\s+(?:id|name)\s*=\s*"[^"<>]+"\s*>\s*</a>[ \t]*\r?\n(?:[ \t]*\r?\n)?', '')
+        $body = $body -replace '\]\(#user-content-', '](#'
         # Generous cap so the whole changelog shows in the scrollable
         # updater dialog. Only a pathologically long tag body is trimmed.
         if ($body.Length -gt 8000) {

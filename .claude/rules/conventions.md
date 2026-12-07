@@ -228,6 +228,12 @@ paths:
   Heading ids are scoped per notes body; a link to a heading that is not there (another release, cut by
   truncation) and every non-anchor link render as plain text, so a release body can never make the app open a URL.
   The tag body counts toward the 8000-char cap with PowerShell's CRLF join (+1 per line), anchors included.
+  OLD CLIENTS: every Aura before 2.5.1 renders an anchor line as raw text and cannot resolve a `#user-content-`
+  link. `latest.json` is read by the INSTALLED client, so `scripts/release.ps1` `Get-ReleaseNotes` strips the anchor
+  lines and rewrites the links to `#section` before it writes `notes` (the plain form both renderers resolve);
+  the 8000 cap is checked after that. GitHub release bodies keep the anchors (GitHub needs them), so a pre-2.5.1
+  client's Settings changelog shows them as text until it updates (accepted). Never put the anchor form into the
+  manifest by another route.
 - Both changelog surfaces (Settings > Changelog, the update popup) carry `ReleaseJump.tsx`: a "Back to top"
   control once the notes are scrolled past 240 px, and "Jump to version" when two or more versions are shown
   (each version heading is focusable and carries its own id). The jump menu owns Escape while open: the dialog's
