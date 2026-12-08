@@ -19,6 +19,18 @@ import {
   type ScrobbleAuthSummary,
   type ScrobbleService,
 } from "./scrobbleConn";
+import FreshnessRing from "./FreshnessRing";
+import {
+  checkListNow,
+  listCheckForcedAt,
+  useFreshnessConsumer,
+  useListFreshness,
+  type ListFreshness,
+} from "./listFreshness";
+import { CLICK_THROTTLE_MS } from "./freshnessRules";
+import { useListSyncStatus, type ListSyncHoldReason, type ListSyncStatus } from "./listSync";
+import { useListImportLastRun } from "./listImport";
+import { formatAgo, formatCheckCountdown } from "./freshTime";
 
 // ---------------------------------------------------------------------------
 // ScrobbleAuthRow - one row in the Scrobbling section (AniList, Simkl), also
@@ -102,12 +114,165 @@ function expiryTickMs(diffMs: number): number {
   return 60_000;                       // hours or coarser
 }
 
+// ---------------------------------------------------------------------------
+// Freshness well (Settings only, `showFreshness`): under a connected account,
+// what Aura last read from the list (with the countdown ring), Queue sync's
+// last pass and anything waiting or held back, and the last import. Content,
+// not glass. Registers as a freshness consumer while mounted, so the scheduler
+// re-checks the list while this is shown. The only per-second work is the
+// `Ticker` children, mounted only while the well is in view and paused while
+// the window is hidden; at rest nothing repaints (the ring drains in CSS).
+// ---------------------------------------------------------------------------
+
+const FRESHNESS_COPY =
+  "Changes made on AniList or Simkl can take a few minutes to reach Aura. Aura re-checks both every 5 minutes while you are looking at them, and again when you come back to Aura.";
+
+/** Extra search keywords for the row while the well is shown. */
+const FRESHNESS_KEYWORDS = " Freshness, last checked, refresh.";
+
+const HOLD_COPY: Record<ListSyncHoldReason, string> = {
+  rate_limited: "rate limited",
+  quota: "daily limit reached",
+  failed: "failed",
+};
+
+/** "Dec 3", with the year only when it is not the current year. */
+function formatImportDate(at: number): string {
+  const d = new Date(at);
+  const sameYear = d.getFullYear() === new Date().getFullYear();
+  return d.toLocaleDateString(undefined, sameYear
+    ? { month: "short", day: "numeric" }
+    : { month: "short", day: "numeric", year: "numeric" });
+}
+
+/** Renders `render(now)`, re-rendering once a second while the window is
+ *  visible. Mount it only while its text is on screen. */
+function Ticker({ render }: { render: (now: number) => string }) {
+  const [now, setNow] = useState(() => Date.now());
+  useIdleGatedInterval(() => setNow(Date.now()), 1000, { runOnResume: true });
+  return <>{render(now)}</>;
+}
+
+function listLine(service: ScrobbleService, f: ListFreshness, now: number): string {
+  const label = SCROBBLE_LABELS[service];
+  if (f.busy) return f.readAt > 0 ? `read ${formatAgo(now - f.readAt)} · checking now` : "checking now";
+  if (f.failed) return `couldn't reach ${label} · next try in ${formatCheckCountdown(f.nextAt - now)}`;
+  const read = f.readAt > 0 ? `read ${formatAgo(now - f.readAt)}` : "not read yet";
+  return `${read} · next check in ${formatCheckCountdown(f.nextAt - now)}`;
+}
+
+function queueLine(s: ListSyncStatus, now: number): string {
+  if (!s.enabled) return "off";
+  const head = s.lastRunAt === 0
+    ? "never ran"
+    : `last ran ${formatAgo(now - s.lastRunAt)} · ${s.waiting > 0 ? `${s.waiting} waiting` : "nothing waiting"}`;
+  // An expired hold keeps its reason until the next pass: past its time it
+  // is no hold.
+  if (s.holdReason && s.holdUntil > now) {
+    return `${head} (${HOLD_COPY[s.holdReason]}, retrying in ${formatCheckCountdown(s.holdUntil - now)})`;
+  }
+  return head;
+}
+
+function FreshnessWell({ service }: { service: ScrobbleService }) {
+  useFreshnessConsumer(service, true);
+  const f = useListFreshness(service);
+  const sync = useListSyncStatus(service);
+  const lastImport = useListImportLastRun(service);
+
+  // Tick only while the well is on screen (the Settings page scrolls).
+  const ref = useRef<HTMLDivElement | null>(null);
+  const [inView, setInView] = useState(false);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || typeof IntersectionObserver === "undefined") {
+      setInView(true);
+      return;
+    }
+    const io = new IntersectionObserver((entries) => {
+      for (const e of entries) setInView(e.isIntersecting);
+    });
+    io.observe(el);
+    return () => io.disconnect();
+  }, []);
+
+  // "Check now" stays disabled for the click throttle. The forced time is
+  // module state, read on each render (every check start and landing emits).
+  const [, bump] = useState(0);
+  const forcedAt = listCheckForcedAt(service);
+  const throttleLeft = forcedAt > 0 ? forcedAt + CLICK_THROTTLE_MS - Date.now() : 0;
+  const throttled = throttleLeft > 0;
+  useEffect(() => {
+    if (!throttled) return;
+    const id = window.setTimeout(() => bump((n) => n + 1), throttleLeft + 50);
+    return () => window.clearTimeout(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [forcedAt, throttled]);
+  const onCheckNow = () => {
+    checkListNow(service);
+    bump((n) => n + 1);
+  };
+
+  const live = (render: (now: number) => string) =>
+    inView ? <Ticker render={render} /> : render(Date.now());
+
+  const rowCls = "aura-content-row grid grid-cols-[30px_5.5rem_minmax(0,1fr)_auto] items-center gap-x-2 px-2 py-1.5 text-xs";
+  const keyCls = "text-white/55";
+  const valCls = "text-white/85 tabular-nums min-w-0";
+
+  return (
+    <div ref={ref} className="space-y-1.5">
+      <div className="aura-content-group">
+        <div className={rowCls}>
+          <FreshnessRing service={service} size="row" />
+          <span className={keyCls}>Your list</span>
+          <span className={f.failed && !f.busy ? "text-amber-200/90 tabular-nums min-w-0" : valCls}>
+            {live((now) => listLine(service, f, now))}
+          </span>
+          <button
+            type="button"
+            onClick={onCheckNow}
+            disabled={f.busy || throttled}
+            className="aura-glass-flat aura-glass-press px-3 py-1 rounded-lg
+                       text-white/75 text-[11px] font-medium tracking-wide
+                       hover:text-white disabled:opacity-50"
+          >
+            Check now
+          </button>
+        </div>
+        <div className={rowCls}>
+          <span aria-hidden />
+          <span className={keyCls}>Queue sync</span>
+          <span className={`${valCls} col-span-2`}>
+            {sync.enabled && (sync.lastRunAt > 0 || sync.holdUntil > 0)
+              ? live((now) => queueLine(sync, now))
+              : queueLine(sync, Date.now())}
+          </span>
+        </div>
+        <div className={rowCls}>
+          <span aria-hidden />
+          <span className={keyCls}>Import</span>
+          <span className={`${valCls} col-span-2`}>
+            {lastImport
+              ? `last run ${formatImportDate(lastImport.at)} · ${lastImport.added} added`
+              : "never run"}
+          </span>
+        </div>
+      </div>
+      <p className="text-white/55 text-[11px] leading-snug">{FRESHNESS_COPY}</p>
+    </div>
+  );
+}
+
 export default function ScrobbleAuthRow({
-  service, authKey, description,
+  service, authKey, description, showFreshness = false,
 }: {
   service: ScrobbleService;
   authKey: string | null;
   description: string;
+  /** Settings only: the list freshness / Queue sync / import well under a
+   *  connected account. Off in onboarding. */
+  showFreshness?: boolean;
 }) {
   const scope = authKey ? authKey.slice(0, 12) : "guest";
   const label = SCROBBLE_LABELS[service];
@@ -319,7 +484,7 @@ export default function ScrobbleAuthRow({
       className="space-y-2"
       data-settings-row=""
       data-settings-label={label}
-      data-settings-description={description}
+      data-settings-description={showFreshness ? description + FRESHNESS_KEYWORDS : description}
     >
       <div className="flex items-start justify-between gap-3">
         <div className="flex-1 min-w-0">
@@ -465,6 +630,9 @@ export default function ScrobbleAuthRow({
         <p className="text-amber-400/80 text-xs">
           {STALE_COPY[service]}
         </p>
+      )}
+      {showFreshness && connected && !status?.expired && !pending && (
+        <FreshnessWell service={service} />
       )}
     </div>
   );

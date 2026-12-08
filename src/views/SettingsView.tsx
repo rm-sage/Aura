@@ -5019,6 +5019,7 @@ export default function SettingsView({ addons, session }: Props) {
                 service="anilist"
                 authKey={session?.auth_key ?? null}
                 description={SCROBBLE_ROW_DESCRIPTIONS.anilist}
+                showFreshness
               />
               <AttachedSettings>
                 <SettingToggle
@@ -5050,6 +5051,7 @@ export default function SettingsView({ addons, session }: Props) {
                 service="simkl"
                 authKey={session?.auth_key ?? null}
                 description={SCROBBLE_ROW_DESCRIPTIONS.simkl}
+                showFreshness
               />
               <AttachedSettings>
                 <SettingToggle

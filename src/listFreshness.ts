@@ -254,6 +254,13 @@ export function checkListNow(service: ListService): void {
   arm();
 }
 
+/** When the user last forced a read of `service` (0: never, or reset since).
+ *  Settings' "Check now" stays disabled for CLICK_THROTTLE_MS after it. */
+export function listCheckForcedAt(service: ListService): number {
+  syncScope(service);
+  return states[service].lastForcedAt;
+}
+
 // ---------------------------------------------------------------------------
 // The timer and the window-return trigger
 // ---------------------------------------------------------------------------
