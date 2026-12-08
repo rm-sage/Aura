@@ -31,6 +31,18 @@ export function dueOnReturn(readAt: number, now: number): boolean {
   return now - readAt > RETURN_STALE_MS;
 }
 
+/** Whether coming back to the window checks now: the read is `dueOnReturn`
+ *  AND no failure (or stalled check, one that landed with no newer read) newer
+ *  than the read is still inside its `FAIL_RETRY_MS` window. So a return while
+ *  failing (visible, then focus as a separate event, or any alt-tab) never
+ *  bypasses the retry rule. */
+export function returnCheckAllowed(readAt: number, failedAt: number, stallAt: number, now: number): boolean {
+  if (!dueOnReturn(readAt, now)) return false;
+  if (failedAt > readAt && now < failedAt + FAIL_RETRY_MS) return false;
+  if (stallAt > readAt && now < stallAt + FAIL_RETRY_MS) return false;
+  return true;
+}
+
 /** Whether a user click may force a read now. */
 export function clickAllowed(lastForcedAt: number, now: number): boolean {
   return now - lastForcedAt >= CLICK_THROTTLE_MS;

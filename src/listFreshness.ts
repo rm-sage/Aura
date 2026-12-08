@@ -22,7 +22,8 @@
 //   - One setTimeout, to the earliest `nextCheckAt` across services that have
 //     consumers. None while the window is hidden.
 //   - Back to the window (visible again or focused): each service whose last
-//     read is `dueOnReturn` checks ONCE, then the timer re-arms from the new
+//     read is `dueOnReturn` and is not inside a failure / stall retry window
+//     (`returnCheckAllowed`) checks ONCE, then the timer re-arms from the new
 //     read (no catch-up burst for ticks missed while away).
 //   - A service runs only when connected and not on the guest scope. A scope or
 //     connection change (or an `aura:scrobble-auth-changed` naming it) resets
@@ -42,8 +43,8 @@ import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
 import {
   RECHECK_MS,
   clickAllowed,
-  dueOnReturn,
   nextCheckAt,
+  returnCheckAllowed,
 } from "./freshnessRules";
 import {
   anilistMediaReadAt,
@@ -326,7 +327,8 @@ function onVisibility(): void {
       const st = states[s];
       syncScope(s);
       if (st.consumers === 0 || st.inFlight || !runnable(s)) continue;
-      if (dueOnReturn(storeFreshness(s).readAt, now)) runCheck(s, false);
+      const f = storeFreshness(s);
+      if (returnCheckAllowed(f.readAt, f.failedAt, st.stallAt, now)) runCheck(s, false);
     }
   }
   arm();
