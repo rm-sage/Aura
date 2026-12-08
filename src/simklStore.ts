@@ -305,6 +305,14 @@ const seasonsInFlight = new Set<string>();
  *  may hold the pre-check snapshot, so it is stored stale (ts 0), never fresh. */
 let seasonsEpoch = 0;
 const inFlight = new Map<string, Promise<void>>();
+/** Rating writes by cache key (`rateSimklTitle`): a status read that overlaps
+ *  one may carry the rating from before it (Rust patches its snapshot only
+ *  once Simkl answers the POST, and a forced read can reach the snapshot
+ *  first), so it never lands over the write. `seq` is when the write ended
+ *  (`ratingSeq` then), 0 while it is out. Bounded by CACHE_CAP. */
+interface RatingWrite { rating: number; seq: number; ok: boolean }
+const ratingWrites = new Map<string, RatingWrite>();
+let ratingSeq = 0;
 let gen = 0;
 let version = 0;
 const listeners = new Set<() => void>();
@@ -318,6 +326,7 @@ function drop(): void {
   gen += 1;
   cache.clear();
   inFlight.clear();
+  ratingWrites.clear();
   seasonsCache.clear();
   seasonsInFlight.clear();
   notReadySince = 0;
@@ -422,6 +431,7 @@ function load(
   const running = inFlight.get(key);
   if (running) return running;
   const myGen = gen;
+  const startSeq = ratingSeq;
   const p = (async () => {
     let next: Cached;
     try {
@@ -469,6 +479,16 @@ function load(
     }
     if (myGen !== gen) return;
     inFlight.delete(key);
+    // A rating write for this key that was out during the read (still out,
+    // or ended after the read began): the answer may predate it. It keeps the
+    // written rating while the write is out or after it saved, and is stored
+    // stale once the write has ended, so the row re-reads the patched
+    // snapshot (a write still out marks it stale itself when it ends).
+    const w = ratingWrites.get(key);
+    if (w && (w.seq === 0 || w.seq > startSeq) && next.state !== "error") {
+      if (next.row && (w.seq === 0 || w.ok)) next = { ...next, row: { ...next.row, rating: w.rating } };
+      if (w.seq !== 0) next = { ...next, ts: 0 };
+    }
     // A key that was waiting on the map and now has its answer: the map has
     // loaded, so the next wait (if any) starts on the fast retry again.
     if (!next.notReady && cache.get(key)?.notReady) notReadySince = 0;
@@ -659,18 +679,34 @@ export async function rateSimklTitle(
     put(key, { ...before, row: { ...before.row, rating } });
     emit();
   }
+  const myGen = gen;
+  const mine: RatingWrite = { rating, seq: 0, ok: false };
+  ratingWrites.delete(key);
+  ratingWrites.set(key, mine);
+  while (ratingWrites.size > CACHE_CAP) {
+    const oldest = ratingWrites.keys().next().value;
+    if (oldest === undefined) break;
+    ratingWrites.delete(oldest);
+  }
   // `force`: the row already compared against its freshly read rating, so the
   // 10 min sent-dedupe (keyed per item ref, blind to the AniList mirror's
   // imdb / anilist key and to simkl.com edits) must not swallow this write.
   const ok = await setSimklRating(target, rating, { title, force: true });
-  if (!ok && before) {
-    const now = cache.get(key);
+  if (myGen !== gen) return ok;
+  ratingSeq += 1;
+  mine.seq = ratingSeq;
+  mine.ok = ok;
+  const now = cache.get(key);
+  if (!ok && before?.row && now && now.row && now.row.rating === rating) {
     // Roll back only what this write changed (a drop in between wins).
-    if (now && now.row && now.row.rating === rating) {
-      put(key, before);
-      emit();
-    }
+    put(key, { ...now, row: { ...now.row, rating: before.row.rating } });
   }
+  // Stale either way: a status read that overlapped the write may have
+  // stored the rating from before it, so the row re-reads Rust's snapshot
+  // (patched by now) instead of holding that answer for its TTL.
+  const cur = cache.get(key);
+  if (cur) put(key, { ...cur, ts: 0 });
+  emit();
   return ok;
 }
 

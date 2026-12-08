@@ -40,7 +40,8 @@
 //     true)` for every held id. Simkl check: `forceSimklCheck()`.
 //   - A check is judged by what happened DURING it: one that lands with no
 //     newer read and no failure recorded since it started (nothing to read,
-//     or Rust's 30 s Simkl floor answering from the snapshot) is scheduled as
+//     or Rust's 30 s Simkl floor answering from a snapshot it checked inside
+//     the floor; after a failed attempt that floor answers `failed`) is scheduled as
 //     a failure at the time it landed, never earlier than the rule's own due
 //     time, so it cannot loop. An older failure still standing does not count
 //     as this check's: its retry time is the one that just fired.

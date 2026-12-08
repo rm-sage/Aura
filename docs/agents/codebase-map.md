@@ -114,9 +114,15 @@
   `formatShortWait`, `ringProgress`),
   `src/FreshnessRing.tsx` + `src/styles/freshness-ring.css`, `src/reducedMotion.ts`. Stores expose read times
   (`anilistSnapshotFreshness`, `simklFreshness`, `forceSimklCheck`: a failed forced Simkl re-read keeps the row
-  shown; a row Rust picked as the latest of several cours carries `latestCour` and the AniList score mirror never
-  writes to it); `useListSyncStatus` (listSync) and
-  `useListImportLastRun` (listImport, `aura:list-import-last:v1:<scope>`) feed the Settings well.
+  shown; a forced read inside Rust's 30 s floor after ANY caller's failed activities call answers `failed`, never
+  the old rows as a success; the status reply's `checkedAtMs` is read under the same snapshot lock as its rows;
+  a status read that overlapped a `rateSimklTitle` write never lands over it (`ratingWrites`) and the row re-reads
+  once the write ends; a row Rust picked as the latest of several cours carries `latestCour` and the AniList score
+  mirror never writes to it: a title-level anime read (no season, `{ imdb }` only, the hover card) of a title
+  Fribb splits into cours takes the latest cour over every cour row, `title_latest_cour`, since the IMDb id sits
+  on season 1's row only); `useListSyncStatus` (listSync) and
+  `useListImportLastRun` (listImport, `aura:list-import-last:v1:<scope>`) feed the Settings well (never shown on
+  the guest scope, which reads no list).
 - **Subtitles + media**: `subtitles.rs` (OpenSubtitles v1: search incl. moviehash, download,
   add-to-mpv), `subsync.rs` (Live Sync cue lists: SRT / WebVTT / ASS parsing for external tracks,
   WINDOWED ffmpeg extraction for embedded ones), `media_controls.rs` (SMTC via souvlaki),

@@ -113,7 +113,8 @@ function expiryTickMs(diffMs: number): number {
 }
 
 // ---------------------------------------------------------------------------
-// Freshness well (Settings only, `showFreshness`): under a connected account,
+// Freshness well (Settings only, `showFreshness`; never on the guest scope,
+// which reads no list): under a connected account,
 // what Aura last read from the list (with the countdown ring), Queue sync's
 // last pass and anything waiting or held back, and the last import. Content,
 // not glass. Registers as a freshness consumer while mounted, so the scheduler
@@ -282,6 +283,10 @@ export default function ScrobbleAuthRow({
   showFreshness?: boolean;
 }) {
   const scope = authKey ? authKey.slice(0, 12) : "guest";
+  // No list is read on the guest scope (every list surface and the freshness
+  // scheduler need a Stremio account), so a guest-connected service shows no
+  // well: its countdown would sit at 0 and "Check now" would do nothing.
+  const freshness = showFreshness && scope !== "guest";
   const label = SCROBBLE_LABELS[service];
 
   const [status, setStatus] = useState<ScrobbleAuthSummary | null>(null);
@@ -491,7 +496,7 @@ export default function ScrobbleAuthRow({
       className="space-y-2"
       data-settings-row=""
       data-settings-label={label}
-      data-settings-description={showFreshness ? description + FRESHNESS_KEYWORDS : description}
+      data-settings-description={freshness ? description + FRESHNESS_KEYWORDS : description}
     >
       <div className="flex items-start justify-between gap-3">
         <div className="flex-1 min-w-0">
@@ -638,7 +643,7 @@ export default function ScrobbleAuthRow({
           {STALE_COPY[service]}
         </p>
       )}
-      {showFreshness && connected && !status?.expired && !pending && (
+      {freshness && connected && !status?.expired && !pending && (
         <FreshnessWell service={service} />
       )}
     </div>

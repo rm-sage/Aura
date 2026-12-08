@@ -2659,7 +2659,9 @@ px down. The light bridge stays at the row's middle (`rowMidY`).
   animation's clock starts at its first rendered frame, and it restarts after busy (`animation: none`) or a
   display:none ancestor, so the arc's `animationstart` seeks it to the true elapsed time (`syncDrain`; checked in a
   real browser for all three cases). The manual gap counts from the latest read, failed or stalled check, or manual
-  check (a failure counts so a click never lands in Rust's forced Simkl floor). A click inside it reads nothing:
+  check (a failure counts so a click never lands in Rust's forced Simkl floor; a failure the frontend never saw,
+  another caller's activities call, is answered `failed` by that floor rather than as a check that found nothing).
+  The Settings well is not mounted on the guest scope (no list is read there). A click inside it reads nothing:
   the ring nudges sideways (`is-nudge-1` / `-2`, translate only, off under reduced motion), the tip's last line
   ("You can check again in 18s", shown before the click too) holds the warn tone for 1.6 s, and a polite live
   region announces the wait (the nudge ends with the gate, or on a click that goes through); Settings' "Check now"

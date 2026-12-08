@@ -197,6 +197,10 @@ codebase notes (`ServiceStatusChip`, `SettingsView`, `NotificationsPanel`,
   lands inside Rust's forced Simkl floor, which counts from the last attempt). A gated click shows it: the
   ring nudges and the tooltip's last line says when a check is possible; Settings' button is unavailable
   (aria-disabled, so it keeps keyboard focus) and counts down. Rust's forced Simkl floor is the same 30 s.
+  Inside it, after a failed activities call by ANY caller (Queue sync, an add, the seasons read, whose
+  failures the frontend never sees), a forced read answers `failed` rather than the old rows, so the ring
+  turns amber instead of showing a check mark for a check that never ran.
+- The Settings well is not shown on the guest scope: no list is read there, so its countdown would sit at 0.
 - A failed check keeps what is shown (AniList's snapshot, the Simkl rows) and only turns the ring amber;
   the 2 min retry is the next try. A check that reads nothing new and records no failure of its own waits
   the 2 min from when it landed (never a tight loop). A stamp ahead of the present (the clock stepped back)

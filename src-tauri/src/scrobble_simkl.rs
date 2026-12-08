@@ -166,8 +166,9 @@ const READ_TIMEOUT: Duration = Duration::from_secs(20);
 const ACTIVITIES_MIN_GAP: Duration = Duration::from_secs(5 * 60);
 /// The floor of a FORCED status read (the list freshness scheduler, a ring
 /// click): inside it the snapshot answers without asking activities, so a
-/// burst of forced checks costs one call. The same 30 s as the frontend's
-/// manual gap (`MANUAL_GAP_MS`, freshnessRules.ts).
+/// burst of forced checks costs one call (after a failed attempt the floor
+/// answers `failed` instead: `within_attempt_floor`). The same 30 s as the
+/// frontend's manual gap (`MANUAL_GAP_MS`, freshnessRules.ts).
 const FORCED_MIN_GAP: Duration = Duration::from_secs(30);
 /// The `/sync/activities` requests sent today: `(local day number, count)`,
 /// each retry included. Counted only (logged under `simkl`), never capped. In
@@ -234,12 +235,15 @@ fn forget_activities_attempt(scope: &str) {
     ACTIVITIES_ATTEMPTS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(s, _)| s != scope);
 }
 
-/// A FORCED read (`max_age` is `FORCED_MIN_GAP`) answers without a new
-/// activities call only while the last attempt FAILED inside the floor: the
-/// attempt is newer than the snapshot's last successful check (`since_checked`,
-/// None with no snapshot). A stale snapshot (a write it could not patch)
-/// always asks, and so does a read after a successful check. Other reads keep
-/// their own gap.
+/// A FORCED read (`max_age` is `FORCED_MIN_GAP`) sends no new activities call
+/// while the last attempt FAILED inside the floor: the attempt is newer than
+/// the snapshot's last successful check (`since_checked`, None with no
+/// snapshot). Such a read answers `failed`, never the old rows as a success:
+/// the attempt may have been another caller's (planSync, an add, the seasons
+/// read), whose failure the frontend never saw, and a forced read answered
+/// from the snapshot would look like a check that found nothing new. A stale
+/// snapshot (a write it could not patch) always asks, and so does a read after
+/// a successful check. Other reads keep their own gap.
 fn within_attempt_floor(
     max_age: Duration,
     stale: bool,
@@ -2354,12 +2358,6 @@ fn snapshots() -> &'static tokio::sync::Mutex<Vec<ListSnapshot>> {
     SNAPSHOTS.get_or_init(|| tokio::sync::Mutex::new(Vec::new()))
 }
 
-/// When `scope`'s snapshot last checked activities (ms since the epoch), 0
-/// when there is none.
-async fn snapshot_checked_ms(scope: &str) -> u64 {
-    snapshots().lock().await.iter().find(|s| s.scope == scope).map_or(0, |s| s.checked_wall_ms)
-}
-
 /// Serialises Simkl list writes that decide on the snapshot (the Detail
 /// "Add to Simkl" and planSync's write chunks), like AniList's
 /// `list_write_lock`. A writer holds it from its snapshot re-check through
@@ -2558,6 +2556,20 @@ async fn list_snapshot(
     token: &mut ScrobbleAuthToken,
     max_age: Duration,
 ) -> Result<Arc<Vec<SimklItem>>, ListFail> {
+    list_snapshot_stamped(client_id, scope, account, token, max_age).await.map(|(items, _)| items)
+}
+
+/// `list_snapshot` plus the wall-clock ms (`checked_wall_ms`) of the snapshot
+/// whose rows it returns, read under the SAME lock hold: a second lock for the
+/// stamp could read a newer snapshot another caller saved in between, pairing
+/// old rows with a newer read time (the status reply's `checkedAtMs`).
+async fn list_snapshot_stamped(
+    client_id: &str,
+    scope: &str,
+    account: &str,
+    token: &mut ScrobbleAuthToken,
+    max_age: Duration,
+) -> Result<(Arc<Vec<SimklItem>>, u64), ListFail> {
     // Held across the reads: one snapshot fetch at a time, and two callers
     // never both pull the library.
     let mut g = snapshots().lock().await;
@@ -2576,7 +2588,7 @@ async fn refresh_snapshot(
     account: &str,
     token: &mut ScrobbleAuthToken,
     max_age: Duration,
-) -> Result<Arc<Vec<SimklItem>>, ListFail> {
+) -> Result<(Arc<Vec<SimklItem>>, u64), ListFail> {
     // Another account's rows are never served for this scope, and the old
     // account's failed attempt never floors the new one.
     let before = g.len();
@@ -2587,22 +2599,20 @@ async fn refresh_snapshot(
     let cached = g
         .iter()
         .find(|s| s.scope == scope)
-        .map(|s| (s.activities.clone(), s.items.clone(), s.stale, s.checked));
-    if let Some((_, items, false, checked)) = &cached {
+        .map(|s| (s.activities.clone(), s.items.clone(), s.stale, s.checked, s.checked_wall_ms));
+    if let Some((_, items, false, checked, wall)) = &cached {
         if checked.elapsed() < max_age {
-            return Ok(items.clone());
+            return Ok((items.clone(), *wall));
         }
     }
-    // A forced read right after a FAILED attempt answers from the old
-    // snapshot, or fails the same way when there is none. A stale snapshot
-    // or one checked since that attempt is not floored.
+    // A forced read right after a FAILED attempt (any caller's) fails the
+    // same way without asking again: answering the old rows would report a
+    // check that never happened. A stale snapshot or one checked since that
+    // attempt is not floored.
     let stale = cached.as_ref().is_some_and(|c| c.2);
     let since_checked = cached.as_ref().map(|c| c.3.elapsed());
     if within_attempt_floor(max_age, stale, since_activities_attempt(scope), since_checked) {
-        return match cached {
-            Some((_, items, _, _)) => Ok(items),
-            None => Err(ListFail::Failed),
-        };
+        return Err(ListFail::Failed);
     }
     note_activities_attempt(scope);
     // Read the activities BEFORE the pulls they anchor (a change made while
@@ -2615,16 +2625,17 @@ async fn refresh_snapshot(
     };
     let new_all = acts.get("all").and_then(id_text);
     let items = match cached {
-        Some((old_acts, items, _, _)) => {
+        Some((old_acts, items, _, _, _)) => {
             // A null `all` (a fresh account) matching a null is "unchanged".
             let old_all = old_acts.get("all").and_then(id_text);
             if old_all == new_all {
+                let now_ms = wall_ms();
                 if let Some(s) = g.iter_mut().find(|s| s.scope == scope) {
                     s.checked = Instant::now();
-                    s.checked_wall_ms = wall_ms();
+                    s.checked_wall_ms = now_ms;
                     s.stale = false;
                 }
-                return Ok(items);
+                return Ok((items, now_ms));
             }
             match (old_all, &new_all) {
                 (Some(from), Some(_)) => apply_delta(client_id, scope, token, &old_acts, &acts, &from, &items).await?,
@@ -2636,6 +2647,7 @@ async fn refresh_snapshot(
     // Saved only now, after every read succeeded: a failed one keeps the old
     // activities, so the next check asks for the same delta again.
     let items = Arc::new(items);
+    let now_ms = wall_ms();
     g.retain(|s| s.scope != scope);
     g.push(ListSnapshot {
         scope: scope.to_string(),
@@ -2643,13 +2655,13 @@ async fn refresh_snapshot(
         activities: acts,
         items: items.clone(),
         checked: Instant::now(),
-        checked_wall_ms: wall_ms(),
+        checked_wall_ms: now_ms,
         stale: false,
     });
     while g.len() > SNAPSHOT_SCOPES {
         g.remove(0);
     }
-    Ok(items)
+    Ok((items, now_ms))
 }
 
 // ── Catalog lookups (`/search/id`) ──
@@ -3149,9 +3161,53 @@ fn season_scope(
 fn status_results(items: &[SimklItem], queries: &[SimklStatusQuery], detail: bool, client_id: &str) -> Value {
     // Read once per call: the map does not know any title until it loads.
     let map_loaded = !detail || crate::anime_id_map::entry_count() > 0;
-    status_results_with(items, queries, detail, map_loaded, client_id, crate::anilist_list::season_cour_ids)
+    status_results_full(items, queries, detail, map_loaded, client_id, crate::anilist_list::season_cour_ids, title_cour_ids)
 }
 
+/// The AniList / MAL ids of every main-run cour Fribb lists for an IMDb id
+/// (empty when the map is not loaded or does not know it).
+fn title_cour_ids(imdb: &str) -> Vec<(Option<u64>, Option<u64>)> {
+    crate::anime_id_map::rows_for_imdb(imdb)
+        .into_iter()
+        .filter(|r| r.is_main && (r.anilist_id.is_some() || r.mal_id.is_some()))
+        .map(|r| (r.anilist_id, r.mal_id))
+        .collect()
+}
+
+/// The ids that name one cour of an anime (not the whole title).
+const COUR_ID_KEYS: &[&str] = &["anilist", "mal", "anidb", "kitsu"];
+
+/// A title-level anime read (detail, no season, ids naming no cour of their
+/// own: the hover card's `{ imdb }`) of a title Fribb splits into several
+/// cours: the latest cour the user has a row for, among the rows the title's
+/// ids name AND the rows of each of its cours. The IMDb id usually sits on
+/// ONE cour's row (season 1's), so a unique match on it is not the title's
+/// answer, and a later cour listed without it is still the title's. None for
+/// any other read, or when no cour row is listed.
+fn title_latest_cour<'a>(
+    items: &'a [SimklItem],
+    q: &SimklStatusQuery,
+    ids: &Map<String, Value>,
+    cours: &[(Option<u64>, Option<u64>)],
+) -> Option<&'a SimklItem> {
+    if cours.len() < 2 {
+        return None;
+    }
+    let mut rows: Vec<usize> = match_groups(items, ids, q.kind.as_deref(), true).into_iter().flatten().collect();
+    for (n, item) in items.iter().enumerate() {
+        let has = |key: &str, id: Option<u64>| id.is_some_and(|id| item.ids.get(key).is_some_and(|v| *v == id.to_string()));
+        if cours.iter().any(|(a, m)| has("anilist", *a) || has("mal", *m)) {
+            rows.push(n);
+        }
+    }
+    rows.retain(|&n| items[n].kind == "anime");
+    rows.sort_unstable();
+    rows.dedup();
+    pick_latest_cour(items, &rows)
+}
+
+/// `status_results_full` with no title cours known (the tests' entry).
+#[cfg(test)]
 fn status_results_with(
     items: &[SimklItem],
     queries: &[SimklStatusQuery],
@@ -3160,19 +3216,45 @@ fn status_results_with(
     client_id: &str,
     cour: impl Fn(&str, u32, Option<u32>) -> (crate::anilist_list::SeasonCour, Option<Vec<crate::anilist_list::CourPart>>),
 ) -> Value {
+    status_results_full(items, queries, detail, map_loaded, client_id, cour, |_: &str| Vec::new())
+}
+
+fn status_results_full(
+    items: &[SimklItem],
+    queries: &[SimklStatusQuery],
+    detail: bool,
+    map_loaded: bool,
+    client_id: &str,
+    cour: impl Fn(&str, u32, Option<u32>) -> (crate::anilist_list::SeasonCour, Option<Vec<crate::anilist_list::CourPart>>),
+    title_cours: impl Fn(&str) -> Vec<(Option<u64>, Option<u64>)>,
+) -> Value {
     let results: Vec<Value> = queries
         .iter()
         .map(|q| {
             let scope = if detail { season_scope(q, map_loaded, &cour) } else { None };
             let ids = scope.as_ref().map_or(&q.ids, |s| &s.ids);
-            let hit = if ids.is_empty() { None } else { find_list_item(items, ids, q.kind.as_deref()) };
+            let is_anime = q.kind.as_deref() == Some("anime");
+            // A title-level read of a multi-cour anime: the latest cour of the
+            // whole title (`title_latest_cour`), never the one row its IMDb id
+            // happens to sit on.
+            let title_cour = if detail && is_anime && scope.is_none() && q.season.is_none() {
+                let q_ids = normalize_ids(&q.ids);
+                if COUR_ID_KEYS.iter().any(|k| q_ids.contains_key(*k)) {
+                    None
+                } else {
+                    q_ids.get("imdb").filter(|v| is_imdb(v)).and_then(|imdb| title_latest_cour(items, q, ids, &title_cours(imdb)))
+                }
+            } else {
+                None
+            };
+            let hit = if title_cour.is_some() || ids.is_empty() { None } else { find_list_item(items, ids, q.kind.as_deref()) };
             // An anime with no season whose ids each name several cours: the
             // latest cour, where the answer was otherwise "no row". For DISPLAY:
             // the row says so (`latestCour`), and the AniList score mirror
             // never writes to such a row (it is a guess, not this title's own).
-            let latest_cour = if hit.is_some() || ids.is_empty() || scope.is_some() || q.season.is_some()
-                || q.kind.as_deref() != Some("anime")
-            {
+            let latest_cour = if title_cour.is_some() {
+                title_cour
+            } else if hit.is_some() || ids.is_empty() || scope.is_some() || q.season.is_some() || !is_anime {
                 None
             } else {
                 match_groups(items, ids, q.kind.as_deref(), true).into_iter().next().and_then(|group| {
@@ -4393,11 +4475,11 @@ pub async fn simkl_list(scope: String, action: SimklAction) -> Result<Value, Str
     match action {
         SimklAction::Status { items: queries, detail, force } => {
             let max_age = if force { FORCED_MIN_GAP } else { ACTIVITIES_MIN_GAP };
-            let items = list_snapshot(client_id, &scope, &account, &mut token, max_age)
+            // The stamp of the snapshot these rows come from (one lock hold).
+            let (items, checked) = list_snapshot_stamped(client_id, &scope, &account, &mut token, max_age)
                 .await
                 .map_err(|f| f.code())?;
             let mut reply = status_results(&items, &queries, detail, client_id);
-            let checked = snapshot_checked_ms(&scope).await;
             if let Some(obj) = reply.as_object_mut() {
                 obj.insert("checkedAtMs".to_string(), json!(checked));
             }
@@ -5706,5 +5788,63 @@ mod tests {
             (crate::anilist_list::SeasonCour::Unknown, None)
         });
         assert!(r["results"][0].get("status").is_none());
+    }
+
+    #[test]
+    fn title_read_takes_latest_cour_when_imdb_sits_on_one_row() {
+        // Three cours; the IMDb id is on season 1's row only (Simkl's usual
+        // shape). S1 completed, S3 watching.
+        let items = parse_all_items(
+            r#"{ "anime": [
+                {"status":"completed","show":{"ids":{"simkl":1,"anilist":"100","mal":"10","imdb":"tt1234567"}}},
+                {"status":"watching","show":{"ids":{"simkl":3,"anilist":"300","mal":"30"}}},
+                {"status":"completed","show":{"ids":{"simkl":9,"anilist":"900"}}}
+            ] }"#,
+        )
+        .unwrap();
+        let unknown = |_: &str, _: u32, _: Option<u32>| (crate::anilist_list::SeasonCour::Unknown, None);
+        let cours = |imdb: &str| {
+            if imdb == "tt1234567" {
+                vec![(Some(100), Some(10)), (Some(200), Some(20)), (Some(300), Some(30))]
+            } else {
+                Vec::new()
+            }
+        };
+        let q = || SimklStatusQuery {
+            key: "t".into(),
+            kind: Some("anime".into()),
+            ids: ids(&[("imdb", json!("tt1234567"))]),
+            season: None,
+            episode: None,
+        };
+        let r = status_results_full(&items, &[q()], true, true, "cid", unknown, cours);
+        let row = &r["results"][0];
+        assert_eq!((row["status"].clone(), row["simkl"].clone()), (json!("watching"), json!("3")));
+        assert_eq!(row["latestCour"], json!(true));
+        // Only a later cour listed (no row carries the IMDb id): still shown.
+        let later = parse_all_items(
+            r#"{ "anime": [
+                {"status":"plantowatch","show":{"ids":{"simkl":3,"mal":"30"}}}
+            ] }"#,
+        )
+        .unwrap();
+        let r = status_results_full(&later, &[q()], true, true, "cid", unknown, cours);
+        assert_eq!((r["results"][0]["status"].clone(), r["results"][0]["simkl"].clone()), (json!("plantowatch"), json!("3")));
+        // The map not loaded (no cours known): the old unique IMDb match.
+        let r = status_results_full(&items, &[q()], true, true, "cid", unknown, |_: &str| Vec::new());
+        assert_eq!((r["results"][0]["simkl"].clone(), r["results"][0].get("latestCour")), (json!("1"), None));
+        // One cour in the map: the unique match, unmarked.
+        let r = status_results_full(&items, &[q()], true, true, "cid", unknown, |_: &str| vec![(Some(100), Some(10))]);
+        assert_eq!((r["results"][0]["simkl"].clone(), r["results"][0].get("latestCour")), (json!("1"), None));
+        // A query naming its cour (the score mirror's exact AniList id) is that row.
+        let exact = SimklStatusQuery { ids: ids(&[("imdb", json!("tt1234567")), ("anilist", json!("100"))]), ..q() };
+        let r = status_results_full(&items, &[exact], true, true, "cid", unknown, cours);
+        assert_eq!((r["results"][0]["simkl"].clone(), r["results"][0].get("latestCour")), (json!("1"), None));
+        // Not a detail read, a season read or a show: untouched.
+        let r = status_results_full(&items, &[q()], false, true, "cid", unknown, cours);
+        assert_eq!(r["results"][0]["status"], json!("completed"));
+        let show = SimklStatusQuery { kind: Some("show".into()), ..q() };
+        let r = status_results_full(&items, &[show], true, true, "cid", unknown, cours);
+        assert_eq!(r["results"][0]["simkl"], json!("1"));
     }
 }
