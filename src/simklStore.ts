@@ -82,6 +82,7 @@ import {
   type SimklKind,
 } from "./anilistStore";
 import { showAppToast } from "./AppToast";
+import { pastStamp } from "./freshnessRules";
 
 /** Simkl's list statuses (`/sync/all-items` `status`). */
 export type SimklStatus = "watching" | "plantowatch" | "completed" | "hold" | "dropped";
@@ -98,6 +99,10 @@ export interface SimklRow {
   total: number | null;
   /** The row's simkl.com page (Rust `simkl_page_url`), else null. */
   url: string | null;
+  /** Rust picked this row as the latest of several cours the ids name (an
+   *  anime read with no season): fine to show, never a write target for the
+   *  AniList score mirror (it is a guess, not this title's own row). */
+  latestCour?: boolean;
 }
 
 export interface SimklTitleState {
@@ -230,6 +235,12 @@ function holdKey(key: string, scope: string, ref: SimklItemRef, season: { curren
     if (now.count > 1) mountedKeys.set(key, { ...now, count: now.count - 1 });
     else mountedKeys.delete(key);
   };
+}
+
+/** Record a reply's `checkedAtMs`. Grows only, except that a stamp ahead of
+ *  the present (taken before the clock stepped back) never pins it. */
+function noteCheckedAt(readAt: number): void {
+  if (readAt > lastCheckedAt || pastStamp(lastCheckedAt, Date.now()) === 0) lastCheckedAt = readAt;
 }
 
 /** A reply's `checkedAtMs`, 0 when absent or not a plausible ms epoch. */
@@ -391,6 +402,7 @@ function parseRow(r: Record<string, unknown>): SimklRow | null {
   return {
     status: r.status, rating, simkl, itemKind,
     watched: countOrNull(r.watched), total: countOrNull(r.total), url: simklUrlOrNull(r.url),
+    ...(r.latestCour === true ? { latestCour: true } : {}),
   };
 }
 
@@ -425,7 +437,7 @@ function load(
         action: { kind: "status", detail: true, items: [item], ...(force ? { force: true } : {}) },
       });
       const readAt = checkedAtOf(res);
-      if (myGen === gen && readAt > lastCheckedAt) lastCheckedAt = readAt;
+      if (myGen === gen) noteCheckedAt(readAt);
       const first = Array.isArray(res?.results) ? res.results[0] : null;
       const rec = first && typeof first === "object" ? first as Record<string, unknown> : null;
       const row = rec ? parseRow(rec) : null;
@@ -445,7 +457,15 @@ function load(
       const code = typeof e === "string" ? e : e instanceof Error ? e.message : String(e);
       console.debug("[simkl] title read failed:", code.trim());
       if (myGen === gen) lastFailAt = Date.now();
-      next = { state: "error", row: null, parts: null, unresolved: false, ts: Date.now(), readAt: 0 };
+      // A forced re-read (the freshness check) that fails keeps the answer
+      // already shown, fresh for the answer TTL (the scheduler retries it, so
+      // the 30 s error expiry must not re-ask Simkl meanwhile); only the
+      // failure is recorded (the ring turns amber). anilistStore's rule: a
+      // failed refetch keeps the previous snapshot.
+      const prev = force ? cache.get(key) : undefined;
+      next = prev && prev.state !== "error" && !prev.notReady
+        ? { ...prev, ts: Date.now() }
+        : { state: "error", row: null, parts: null, unresolved: false, ts: Date.now(), readAt: 0 };
     }
     if (myGen !== gen) return;
     inFlight.delete(key);
@@ -670,10 +690,15 @@ export function simklFreshness(): { readAt: number; failedAt: number } {
   ensureInstalled();
   const conn = getScrobbleConnections();
   if (!conn.simkl || conn.scope === "guest") return { readAt: 0, failedAt: 0 };
-  let readAt = lastCheckedAt;
+  // A stamp ahead of the present (the clock stepped back since) is skipped.
+  const now = Date.now();
+  let readAt = pastStamp(lastCheckedAt, now);
   const prefix = `${conn.scope}|`;
-  for (const [k, v] of cache) if (v.readAt > readAt && k.startsWith(prefix)) readAt = v.readAt;
-  return { readAt, failedAt: lastFailAt > readAt ? lastFailAt : 0 };
+  for (const [k, v] of cache) {
+    if (v.readAt > readAt && k.startsWith(prefix) && pastStamp(v.readAt, now) > 0) readAt = v.readAt;
+  }
+  const failAt = pastStamp(lastFailAt, now);
+  return { readAt, failedAt: failAt > readAt ? failAt : 0 };
 }
 
 /** Key of the forced call sent with no items (no row on screen). Cannot
@@ -698,17 +723,21 @@ export function forceSimklCheck(): Promise<void> {
     reads.push(load(scope, m.ref, key, m.season.current, true));
   }
   if (reads.length === 0) reads.push(bareForce(scope));
+  const readBefore = simklFreshness().readAt;
   // After the loads are registered, so a row's effect (re-run by this emit)
   // joins the forced read instead of starting its own.
   emit();
   const myGen = gen;
   // A show's per-season counts (Detail EP) have their own cache, marked stale
-  // only once the forced reads settle (either way): a seasons read sent now
-  // could reach Rust's snapshot before the forced one and get the old rows.
-  // Bumping the epoch stores any seasons read still out as stale too.
+  // only once the forced reads settle with a NEWER read: a seasons read sent
+  // now could reach Rust's snapshot before the forced one and get the old
+  // rows. Bumping the epoch stores any seasons read still out as stale too.
+  // A check that failed (or was answered from the snapshot) moved nothing,
+  // and a seasons read then would only ask Simkl again at once.
   const settled = Promise.all(reads.map((r) => r.catch(() => undefined)));
   return settled.then(() => {
     if (myGen !== gen) return;
+    if (simklFreshness().readAt <= readBefore) return;
     seasonsEpoch += 1;
     for (const [k, v] of seasonsCache) seasonsCache.set(k, { ...v, ts: 0 });
     emit();
@@ -727,8 +756,7 @@ function bareForce(scope: string): Promise<void> {
         action: { kind: "status", detail: true, items: [], force: true },
       });
       if (myGen !== gen) return;
-      const readAt = checkedAtOf(res);
-      if (readAt > lastCheckedAt) lastCheckedAt = readAt;
+      noteCheckedAt(checkedAtOf(res));
     } catch (e) {
       const code = typeof e === "string" ? e : e instanceof Error ? e.message : String(e);
       console.debug("[simkl] forced check failed:", code.trim());

@@ -709,8 +709,9 @@ export function useAnilistDetailEntry({
   // one for that reason). The Simkl row's own read, with the same ref and
   // season scope it builds for this title (so the store shares the one read),
   // names the row; the mirror rates it by that row's OWN Simkl id and kind.
-  // No listed row (or still loading, or a held answer for another scope): the
-  // score stays on AniList alone.
+  // No listed row (or still loading, or a held answer for another scope, or a
+  // row Rust only guessed as the latest of several cours): the score stays on
+  // AniList alone.
   const mirrorRef = useMemo<SimklItemRef | null>(() => {
     if (waiting || !conn.simkl || !mirrorsWhole) return null;
     const base = simklItemFor(metaId, isMovie ? "movie" : "anime");
@@ -725,7 +726,7 @@ export function useAnilistDetailEntry({
   );
   const mirrorRead = useSimklTitle(mirrorRef, waiting, mirrorScope);
   const mirrorRow = mirrorRef && !mirrorRead.pending && mirrorRead.state === "ready" ? mirrorRead.row : null;
-  const mirrorSimkl = mirrorRow?.status ? mirrorRow.simkl : null;
+  const mirrorSimkl = mirrorRow?.status && !mirrorRow.latestCour ? mirrorRow.simkl : null;
   const mirrorKind = mirrorRow?.itemKind ?? mirrorRef?.kind ?? null;
   const simklItem = useMemo<SimklItemRef | null>(
     () => (mirrorSimkl && mirrorKind

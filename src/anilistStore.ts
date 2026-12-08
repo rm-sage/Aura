@@ -85,6 +85,7 @@ import {
   type ScoreFormat,
 } from "./anilistScore";
 import { isAnimeMeta } from "./aiometadata";
+import { pastStamp } from "./freshnessRules";
 import type { MetaDetail } from "./types";
 
 export {
@@ -641,10 +642,13 @@ function parseSnapshot(raw: unknown, scope: string): AnilistSnapshot | null {
 
 /** When the list snapshot was last read (`fetchedAt`, wall clock, kept
  *  through an invalidation) and when a read last failed, 0 when the last
- *  read since succeeded or there is none. Both 0 after an account drop. */
+ *  read since succeeded or there is none. Both 0 after an account drop. A
+ *  stamp ahead of the present (the clock stepped back) reads 0 (`pastStamp`). */
 export function anilistSnapshotFreshness(): { readAt: number; failedAt: number } {
-  const readAt = snapshot?.fetchedAt ?? 0;
-  return { readAt, failedAt: lastSnapshotFailAt > readAt ? lastSnapshotFailAt : 0 };
+  const now = Date.now();
+  const readAt = pastStamp(snapshot?.fetchedAt ?? 0, now);
+  const failAt = pastStamp(lastSnapshotFailAt, now);
+  return { readAt, failedAt: failAt > readAt ? failAt : 0 };
 }
 
 /** The cached snapshot, fetched when missing or older than 10 min (or when

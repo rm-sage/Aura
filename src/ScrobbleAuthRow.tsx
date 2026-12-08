@@ -28,7 +28,7 @@ import {
 } from "./listFreshness";
 import { useListSyncStatus, type ListSyncHoldReason, type ListSyncStatus } from "./listSync";
 import { useListImportLastRun } from "./listImport";
-import { formatAgo, formatCheckCountdown, formatShortWait } from "./freshTime";
+import { formatAgo, formatCheckCountdown, formatReadAgo, formatShortWait } from "./freshTime";
 
 // ---------------------------------------------------------------------------
 // ScrobbleAuthRow - one row in the Scrobbling section (AniList, Simkl), also
@@ -153,9 +153,9 @@ function Ticker({ render }: { render: (now: number) => string }) {
 
 function listLine(service: ScrobbleService, f: ListFreshness, now: number): string {
   const label = SCROBBLE_LABELS[service];
-  if (f.busy) return f.readAt > 0 ? `read ${formatAgo(now - f.readAt)} · checking now` : "checking now";
+  if (f.busy) return f.readAt > 0 ? `read ${formatReadAgo(now - f.readAt)} · checking now` : "checking now";
   if (f.failed) return `couldn't reach ${label} · next try in ${formatCheckCountdown(f.nextAt - now)}`;
-  const read = f.readAt > 0 ? `read ${formatAgo(now - f.readAt)}` : "not read yet";
+  const read = f.readAt > 0 ? `read ${formatReadAgo(now - f.readAt)}` : "not read yet";
   return `${read} · next check in ${formatCheckCountdown(f.nextAt - now)}`;
 }
 
@@ -194,7 +194,7 @@ function FreshnessWell({ service }: { service: ScrobbleService }) {
   }, []);
   useFreshnessConsumer(service, inView);
 
-  // "Check now" is disabled inside the 30 s manual gap (after the latest read,
+  // "Check now" is unavailable inside the 30 s manual gap (after the latest read,
   // failed or stalled check, or manual check) and says how long is left. One re-render when the gap
   // ends; the seconds tick only while the well is in view.
   const [, bump] = useState(0);
@@ -206,7 +206,12 @@ function FreshnessWell({ service }: { service: ScrobbleService }) {
     return () => window.clearTimeout(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [f.manualAt, gated]);
+  // Never natively disabled: a focused button that turns disabled drops
+  // focus to the body (ListImportRow's rule). aria-disabled and a guarded
+  // click instead, so keyboard focus stays and the countdown stays reachable.
+  const unavailable = f.busy || gated;
   const onCheckNow = () => {
+    if (unavailable) return;
     checkListNow(service);
   };
 
@@ -229,11 +234,11 @@ function FreshnessWell({ service }: { service: ScrobbleService }) {
           <button
             type="button"
             onClick={onCheckNow}
-            disabled={f.busy || gated}
-            className="aura-glass-flat aura-glass-press px-3 py-1 rounded-lg min-w-[6.5rem]
-                       text-center tabular-nums
-                       text-white/75 text-[11px] font-medium tracking-wide
-                       hover:text-white disabled:text-white/60 disabled:cursor-default"
+            aria-disabled={unavailable || undefined}
+            aria-busy={f.busy || undefined}
+            className={`aura-glass-flat aura-glass-press px-3 py-1 rounded-lg min-w-[6.5rem]
+                       text-center tabular-nums text-[11px] font-medium tracking-wide
+                       ${unavailable ? "text-white/60 cursor-default" : "text-white/75 hover:text-white"}`}
           >
             {f.busy
               ? "Checking"

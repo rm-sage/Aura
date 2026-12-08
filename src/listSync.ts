@@ -1019,6 +1019,8 @@ async function passSimkl(
   type AddItem = { key: string; kind: SimklKind; title?: string; year?: number; ids: Record<string, string | number> };
   const adds: AddItem[] = [];
   const tally: BackoffTally = { n: 0, until: 0 };
+  /** Queued tt / tmdb ids held back for want of cached meta: still waiting. */
+  let noMeta = 0;
   for (const id of planned) {
     const r = recs[id];
     if (r && !(r.miss === true && now - r.t > MISS_RETRY_MS)) continue;
@@ -1028,9 +1030,11 @@ async function passSimkl(
     if (!item) {
       // A tt or tmdb id with no cached meta waits for a later pass (no meta
       // fetch from here): neither says movie or show, so simklItemFor answers
-      // null until the meta is cached. Only an id Simkl cannot take at all
-      // (no recognised id) is recorded as a miss.
-      if (!/^(tt\d+|tmdb:\d+)/i.test(id.trim())) recs[id] = { t: now, miss: true };
+      // null until the meta is cached. It counts as waiting, so the status
+      // never says "nothing waiting" over it. Only an id Simkl cannot take at
+      // all (no recognised id) is recorded as a miss.
+      if (/^(tt\d+|tmdb:\d+)/i.test(id.trim())) noMeta += 1;
+      else recs[id] = { t: now, miss: true };
       continue;
     }
     const year = detail?.release_info ? Number.parseInt(detail.release_info, 10) : NaN;
@@ -1139,7 +1143,7 @@ async function passSimkl(
     const settled = settleBatch("simkl", parsed, [...addBatch.map((a) => a.key), ...remove.map((r) => r.key)]);
     if (settled.stop) { unsent += settled.failed; break; }
   }
-  return { waiting: adds.length + removeIds.length + unsent + tally.n, backoffUntil: tally.until };
+  return { waiting: adds.length + removeIds.length + unsent + tally.n + noMeta, backoffUntil: tally.until };
 }
 
 // ---------------------------------------------------------------------------

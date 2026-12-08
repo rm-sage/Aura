@@ -38,9 +38,15 @@
 //   - One check in flight per service; any other trigger joins it.
 //   - AniList check: `ensureAnilistSnapshot(true)`, then `ensureAnilistMedia(id,
 //     true)` for every held id. Simkl check: `forceSimklCheck()`.
-//   - A check that lands with no newer read and no recorded failure (nothing
-//     to read, or Rust's 30 s Simkl floor) is scheduled as a failure, never
-//     earlier than the rule's own due time, so it cannot loop.
+//   - A check is judged by what happened DURING it: one that lands with no
+//     newer read and no failure recorded since it started (nothing to read,
+//     or Rust's 30 s Simkl floor answering from the snapshot) is scheduled as
+//     a failure at the time it landed, never earlier than the rule's own due
+//     time, so it cannot loop. An older failure still standing does not count
+//     as this check's: its retry time is the one that just fired.
+//   - Every stamp is wall clock. One ahead of the present (the clock stepped
+//     back since it was taken) counts as unknown (`pastStamp`), so a step can
+//     never hold the next check or the manual gate off for its length.
 //
 // Bounded: two fixed per-service entries, counters for consumers, one timer,
 // one justRead timer per service.
@@ -51,6 +57,7 @@ import {
   RECHECK_MS,
   manualAllowedAt,
   nextCheckAt,
+  pastStamp,
   spanStartAt,
 } from "./freshnessRules";
 import {
@@ -201,7 +208,7 @@ function schedule(service: ListService): { due: number; from: number } {
   const f = storeFreshness(service);
   const due = nextCheckAt(f);
   const from = spanStartAt(f);
-  const stall = states[service].stallAt;
+  const stall = pastStamp(states[service].stallAt, Date.now());
   if (stall <= f.readAt) return { due, from };
   const stalled = { readAt: f.readAt, failedAt: stall };
   const stallDue = nextCheckAt(stalled);
@@ -232,6 +239,7 @@ function runCheck(service: ListService, user: boolean): void {
   }
   const gen = st.gen;
   const before = storeFreshness(service).readAt;
+  const startedAt = Date.now();
   st.userWaiting = user;
   const work = service === "anilist" ? checkAnilist() : forceSimklCheck();
   st.inFlight = work
@@ -240,9 +248,12 @@ function runCheck(service: ListService, user: boolean): void {
       if (gen !== st.gen) return;
       st.inFlight = null;
       const f = storeFreshness(service);
-      const failed = f.failedAt > f.readAt;
-      st.stallAt = f.readAt <= before && !failed ? Date.now() : 0;
-      if (st.userWaiting && !failed) {
+      // THIS check's outcome: a failure recorded since it started, a newer
+      // read, or neither (a stall). A failure from before it is not its own.
+      const failed = f.failedAt >= startedAt && f.failedAt > f.readAt;
+      const moved = f.readAt !== before;
+      st.stallAt = !moved && !failed ? Date.now() : 0;
+      if (st.userWaiting && !(f.failedAt > f.readAt)) {
         st.justRead = true;
         if (st.justReadTimer) clearTimeout(st.justReadTimer);
         st.justReadTimer = setTimeout(() => {
@@ -266,7 +277,12 @@ export type ManualCheckResult = "started" | "joined" | "gated" | "off";
 function manualAt(service: ListService): number {
   const f = storeFreshness(service);
   const st = states[service];
-  return manualAllowedAt(f.readAt, Math.max(f.failedAt, st.stallAt), st.lastForcedAt);
+  const now = Date.now();
+  return manualAllowedAt(
+    f.readAt,
+    Math.max(f.failedAt, pastStamp(st.stallAt, now)),
+    pastStamp(st.lastForcedAt, now),
+  );
 }
 
 /** A user's forced read. While a check is out it joins that one ("joined":
@@ -327,8 +343,9 @@ function arm(): void {
   }
   if (timer && timerAt === due) return;
   clearTimer();
-  // Clamped so a clock step (a read time from another machine's clock) can
-  // never park the timer for longer than one period; an early fire re-arms.
+  // Clamped as a backstop: the due time is never more than one period out
+  // (stamps ahead of the present are dropped, `pastStamp`); an early fire
+  // re-arms.
   const delay = Math.min(Math.max(0, due - Date.now()), RECHECK_MS);
   timerAt = due;
   timer = setTimeout(onTimer, delay);

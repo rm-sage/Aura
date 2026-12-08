@@ -22,6 +22,17 @@ export function formatAgo(diffMs: number): string {
   return `${yr}y ago`;
 }
 
+/** A list read's age for the freshness surfaces (the ring's tip, Settings'
+ *  list line): whole minutes rounded DOWN, so the age never reaches the
+ *  5 min cadence while the countdown beside it still has time left ("read
+ *  5 min ago" next to "next check in 0m 20s" read as an overdue check).
+ *  An hour or more falls back to `formatAgo`. */
+export function formatReadAgo(diffMs: number): string {
+  if (diffMs < 60_000) return "just now";
+  const min = Math.floor(diffMs / 60_000);
+  return min < 60 ? `${min} min ago` : formatAgo(diffMs);
+}
+
 /** Time until the next re-check as m:ss ("4m 05s"). Rounds UP to whole
  *  seconds and floors at 0. Hours never occur at a 5 min cadence, but a
  *  value of an hour or more still reads sanely ("1h 05m"). */

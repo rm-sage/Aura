@@ -109,10 +109,13 @@
   List freshness (AniList + Simkl): `src/listFreshness.ts` (the one module-level scheduler: consumer refcount,
   5 min timer, no check on a window return, a 30 s manual gap; `useFreshnessConsumer`, `useListFreshness`,
   `checkListNow` returning `"gated"` inside the gap), `src/freshnessRules.ts` (import-free rules: `RECHECK_MS`,
-  `MANUAL_GAP_MS`, `FAIL_RETRY_MS`, `nextCheckAt`, `spanStartAt`, `manualAllowedAt`), `src/freshTime.ts` (import-free
-  `formatAgo`, `formatCheckCountdown`, `formatShortWait`, `ringProgress`),
+  `MANUAL_GAP_MS`, `FAIL_RETRY_MS`, `nextCheckAt`, `spanStartAt`, `manualAllowedAt`, `pastStamp` for a stamp ahead
+  of a stepped-back clock), `src/freshTime.ts` (import-free `formatAgo`, `formatReadAgo`, `formatCheckCountdown`,
+  `formatShortWait`, `ringProgress`),
   `src/FreshnessRing.tsx` + `src/styles/freshness-ring.css`, `src/reducedMotion.ts`. Stores expose read times
-  (`anilistSnapshotFreshness`, `simklFreshness`, `forceSimklCheck`); `useListSyncStatus` (listSync) and
+  (`anilistSnapshotFreshness`, `simklFreshness`, `forceSimklCheck`: a failed forced Simkl re-read keeps the row
+  shown; a row Rust picked as the latest of several cours carries `latestCour` and the AniList score mirror never
+  writes to it); `useListSyncStatus` (listSync) and
   `useListImportLastRun` (listImport, `aura:list-import-last:v1:<scope>`) feed the Settings well.
 - **Subtitles + media**: `subtitles.rs` (OpenSubtitles v1: search incl. moviehash, download,
   add-to-mpv), `subsync.rs` (Live Sync cue lists: SRT / WebVTT / ASS parsing for external tracks,

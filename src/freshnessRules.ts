@@ -14,8 +14,9 @@
 /** A re-check every 5 min while a surface showing the list is mounted. */
 export const RECHECK_MS = 300_000;
 /** A manual check (the ring, "Check now") is allowed this long after the
- *  later of the last read and the last manual check, per service. Rust's
- *  forced Simkl floor (`FORCED_MIN_GAP`) is the same 30 s. */
+ *  later of the last read, the last failed or stalled check and the last
+ *  manual check, per service (see `manualAllowedAt`). Rust's forced Simkl
+ *  floor (`FORCED_MIN_GAP`) is the same 30 s. */
 export const MANUAL_GAP_MS = 30_000;
 /** A failed read is tried again after this. */
 export const FAIL_RETRY_MS = 120_000;
@@ -44,4 +45,18 @@ export function spanStartAt(s: { readAt: number; failedAt: number }): number {
 export function manualAllowedAt(readAt: number, failedAt: number, lastManualAt: number): number {
   const from = Math.max(readAt, failedAt, lastManualAt);
   return from > 0 ? from + MANUAL_GAP_MS : 0;
+}
+
+/** How far past `now` a stamp may sit before it counts as from a clock that
+ *  has since stepped back (Rust's wall stamps are taken before the reply
+ *  reaches the webview, so a real one is never ahead of it). */
+export const CLOCK_SLACK_MS = 5_000;
+
+/** `stamp` as a time in the past, or 0 ("unknown") when it lies ahead of
+ *  `now`: every freshness stamp is wall clock, and after a backward clock step
+ *  a stamp from before the step would hold the next check (and the manual
+ *  gate) off for as long as the step. Dropping it makes the next check due
+ *  at once, and that read's stamp is on the corrected clock. */
+export function pastStamp(stamp: number, now: number): number {
+  return stamp > now + CLOCK_SLACK_MS ? 0 : stamp;
 }

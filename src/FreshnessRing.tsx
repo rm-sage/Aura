@@ -32,7 +32,7 @@
 import { useEffect, useMemo, useRef, useState, type AnimationEvent, type CSSProperties, type MouseEvent } from "react";
 import Tooltip from "./Tooltip";
 import { checkListNow, useListFreshness, type ListFreshness, type ListService } from "./listFreshness";
-import { formatAgo, formatCheckCountdown, formatShortWait } from "./freshTime";
+import { formatCheckCountdown, formatReadAgo, formatShortWait } from "./freshTime";
 import { motionReduced } from "./reducedMotion";
 
 const SERVICE_LABEL: Record<ListService, string> = {
@@ -43,7 +43,7 @@ const SERVICE_LABEL: Record<ListService, string> = {
 /** The three tip lines at `now` (also the button's accessible name). */
 function tipLines(service: ListService, f: ListFreshness, now: number): [string, string, string] {
   const label = SERVICE_LABEL[service];
-  const read = f.readAt > 0 ? `read ${formatAgo(now - f.readAt)}` : "not read yet";
+  const read = f.readAt > 0 ? `read ${formatReadAgo(now - f.readAt)}` : "not read yet";
   let next: string;
   if (f.busy) next = "Checking now";
   else if (f.failed) next = `Couldn't reach ${label}. Next try in ${formatCheckCountdown(f.nextAt - now)}`;
@@ -149,15 +149,22 @@ export default function FreshnessRing(props: {
   // While the gap is open the tip's last line reads "You can check again in";
   // when it ends the line shortens, so the ring re-renders once then (a new
   // `content`) and the open tip re-measures and stays centred.
+  // The nudge belongs to the gate: it ends with it.
   const [, bumpGate] = useState(0);
   const gateLeft = f.busy ? 0 : f.manualAt - Date.now();
   useEffect(() => {
     if (gateLeft <= 0) return;
-    const id = window.setTimeout(() => bumpGate((n) => n + 1), gateLeft + 30);
+    const id = window.setTimeout(() => {
+      setNudge(0);
+      bumpGate((n) => n + 1);
+    }, gateLeft + 30);
     return () => window.clearTimeout(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [f.manualAt, f.busy]);
 
+  // Only while the gate is really open: a backstop for any render between the
+  // gate ending and the timer above.
+  const nudged = nudge > 0 && !f.busy && f.manualAt > Date.now();
   const state = f.busy ? "is-busy" : f.justRead ? "is-done" : f.failed ? "is-warn" : "";
   // The attribute covers Settings' choice; motionReduced() also reads the OS
   // preference when the attribute is absent.
@@ -182,15 +189,17 @@ export default function FreshnessRing(props: {
   const onClick = (e: MouseEvent<HTMLButtonElement>) => {
     // A ring can sit inside a clickable row or card: the click is the ring's.
     e.stopPropagation();
-    // A gated click re-keys the nudge (a second click restarts it).
+    // A gated click re-keys the nudge (a second click restarts it); any other
+    // click went through (or joined a check), so the nudge ends.
     if (checkListNow(service) === "gated") setNudge((n) => (n % 2) + 1);
+    else setNudge(0);
     freshenLabel();
   };
 
   return (
     <Tooltip
       text={`${SERVICE_LABEL[service]} freshness`}
-      content={<RingTip service={service} f={f} nudged={nudge > 0} />}
+      content={<RingTip service={service} f={f} nudged={nudged} />}
       pos="top"
       className={className}
     >
@@ -221,7 +230,7 @@ export default function FreshnessRing(props: {
         </span>
       </button>
       <span className="sr-only" aria-live="polite">
-        {nudge > 0 ? `${SERVICE_LABEL[service]}: you can check again in ${formatShortWait(f.manualAt - Date.now())}` : ""}
+        {nudged ? `${SERVICE_LABEL[service]}: you can check again in ${formatShortWait(f.manualAt - Date.now())}` : ""}
       </span>
     </Tooltip>
   );

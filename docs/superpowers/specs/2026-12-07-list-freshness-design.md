@@ -193,9 +193,14 @@ codebase notes (`ServiceStatusChip`, `SettingsView`, `NotificationsPanel`,
   manual checks are the only triggers; a check that fell due while the window was hidden runs when it
   shows again.
 - Manual checks (ring, "Check now") are gated to one per 30 s per service, counted from the later of the
-  last read and the last manual check. A gated click shows it: the ring nudges and the tooltip's last line
-  says when a check is possible; Settings' button is disabled and counts down. Rust's forced Simkl floor
-  is the same 30 s.
+  last read, the last failed or stalled check, and the last manual check (a failure counts so a click never
+  lands inside Rust's forced Simkl floor, which counts from the last attempt). A gated click shows it: the
+  ring nudges and the tooltip's last line says when a check is possible; Settings' button is unavailable
+  (aria-disabled, so it keeps keyboard focus) and counts down. Rust's forced Simkl floor is the same 30 s.
+- A failed check keeps what is shown (AniList's snapshot, the Simkl rows) and only turns the ring amber;
+  the 2 min retry is the next try. A check that reads nothing new and records no failure of its own waits
+  the 2 min from when it landed (never a tight loop). A stamp ahead of the present (the clock stepped back)
+  counts as unknown, so a check is due at once rather than held off for the length of the step.
 - The ring and the countdown use ONE read time per service (the list read): the Detail media read is no
   longer mixed in, since it restarted the ring with a shorter span than the countdown. The drain is no
   longer paused while scrolling (it fell behind the countdown).

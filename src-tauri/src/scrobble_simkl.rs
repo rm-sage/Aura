@@ -169,8 +169,10 @@ const ACTIVITIES_MIN_GAP: Duration = Duration::from_secs(5 * 60);
 /// burst of forced checks costs one call. The same 30 s as the frontend's
 /// manual gap (`MANUAL_GAP_MS`, freshnessRules.ts).
 const FORCED_MIN_GAP: Duration = Duration::from_secs(30);
-/// The `/sync/activities` calls made today: `(local day number, count)`.
-/// Counted only (logged under `simkl`), never capped.
+/// The `/sync/activities` requests sent today: `(local day number, count)`,
+/// each retry included. Counted only (logged under `simkl`), never capped. In
+/// memory only: a restart starts the count again, and other apps share the
+/// account's budget, so it is a lower bound on the day's use.
 static ACTIVITIES_DAY: std::sync::Mutex<(i64, u32)> = std::sync::Mutex::new((0, 0));
 /// The count that earns one warn line a day (the free tier allows about 500
 /// calls a day across every app).
@@ -1195,6 +1197,11 @@ impl Call<'_> {
 }
 
 async fn send_call(client_id: &str, access_token: &str, call: Call<'_>, timeout: Duration) -> Write {
+    // Every request that goes out is counted, a Busy retry and the call
+    // after a 401 refresh included.
+    if call.path() == ACTIVITIES_PATH {
+        count_activities_call();
+    }
     let sent = match call {
         Call::Post(path, body) => {
             let rb = request(http(), reqwest::Method::POST, path, client_id)
@@ -2599,8 +2606,8 @@ async fn refresh_snapshot(
     }
     note_activities_attempt(scope);
     // Read the activities BEFORE the pulls they anchor (a change made while
-    // the rows download then moves `all` past what is saved).
-    count_activities_call();
+    // the rows download then moves `all` past what is saved). Counted per
+    // request sent (`send_call`).
     let raw = get_raw(client_id, scope, token, ACTIVITIES_PATH, &[]).await?;
     let Some(acts) = serde_json::from_str::<Value>(&raw).ok().filter(Value::is_object) else {
         crate::devlog!(warn, "scrobble", "Simkl {ACTIVITIES_PATH}: unreadable body ({} bytes)", raw.len());
@@ -3160,15 +3167,21 @@ fn status_results_with(
             let ids = scope.as_ref().map_or(&q.ids, |s| &s.ids);
             let hit = if ids.is_empty() { None } else { find_list_item(items, ids, q.kind.as_deref()) };
             // An anime with no season whose ids each name several cours: the
-            // latest cour, where the answer was otherwise "no row".
-            let hit = hit.or_else(|| {
-                if ids.is_empty() || scope.is_some() || q.season.is_some() || q.kind.as_deref() != Some("anime") {
-                    return None;
-                }
-                let group = match_groups(items, ids, q.kind.as_deref(), true).into_iter().next()?;
-                let rows: Vec<usize> = group.into_iter().filter(|&n| items[n].kind == "anime").collect();
-                pick_latest_cour(items, &rows)
-            });
+            // latest cour, where the answer was otherwise "no row". For DISPLAY:
+            // the row says so (`latestCour`), and the AniList score mirror
+            // never writes to such a row (it is a guess, not this title's own).
+            let latest_cour = if hit.is_some() || ids.is_empty() || scope.is_some() || q.season.is_some()
+                || q.kind.as_deref() != Some("anime")
+            {
+                None
+            } else {
+                match_groups(items, ids, q.kind.as_deref(), true).into_iter().next().and_then(|group| {
+                    let rows: Vec<usize> = group.into_iter().filter(|&n| items[n].kind == "anime").collect();
+                    pick_latest_cour(items, &rows)
+                })
+            };
+            let is_latest_cour = latest_cour.is_some();
+            let hit = hit.or(latest_cour);
             let mut row = match hit {
                 Some(hit) if detail => json!({
                     "key": q.key,
@@ -3191,6 +3204,11 @@ fn status_results_with(
                 }
                 None => json!({ "key": q.key }),
             };
+            if is_latest_cour && detail {
+                if let Some(obj) = row.as_object_mut() {
+                    obj.insert("latestCour".to_string(), json!(true));
+                }
+            }
             if let (Some(scope), Some(obj)) = (scope, row.as_object_mut()) {
                 if scope.unresolved {
                     obj.insert("unresolved".to_string(), json!(true));
@@ -5664,6 +5682,14 @@ mod tests {
             (crate::anilist_list::SeasonCour::Unknown, None)
         });
         assert_eq!((r["results"][0]["status"].clone(), r["results"][0]["simkl"].clone()), (json!("watching"), json!("2")));
+        // Marked as a guess, so the AniList score mirror never writes to it.
+        assert_eq!(r["results"][0]["latestCour"], json!(true));
+        // A query whose ids name one row is that row, unmarked.
+        let one = SimklStatusQuery { ids: ids(&[("anilist", json!("100"))]), ..q(None) };
+        let r = status_results_with(&items, &[one], true, true, "cid", |_: &str, _: u32, _: Option<u32>| {
+            (crate::anilist_list::SeasonCour::Unknown, None)
+        });
+        assert_eq!((r["results"][0]["simkl"].clone(), r["results"][0].get("latestCour")), (json!("1"), None));
         let plain = status_results_with(&items, &[q(None)], false, true, "cid", |_: &str, _: u32, _: Option<u32>| {
             (crate::anilist_list::SeasonCour::Unknown, None)
         });

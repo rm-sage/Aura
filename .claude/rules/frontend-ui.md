@@ -2662,7 +2662,10 @@ px down. The light bridge stays at the row's middle (`rowMidY`).
   check (a failure counts so a click never lands in Rust's forced Simkl floor). A click inside it reads nothing:
   the ring nudges sideways (`is-nudge-1` / `-2`, translate only, off under reduced motion), the tip's last line
   ("You can check again in 18s", shown before the click too) holds the warn tone for 1.6 s, and a polite live
-  region announces the wait; Settings' "Check now" is disabled with "Check in 18s". Busy is an accent spinner, done a check then a refill on `--aura-spring-bouncy`
+  region announces the wait (the nudge ends with the gate, or on a click that goes through); Settings' "Check now"
+  reads "Check in 18s" and is `aria-disabled`, never natively disabled (a focused button that turns disabled drops
+  focus to the body). The read age on the tip and in Settings is `formatReadAgo` (whole minutes rounded DOWN, so it
+  never reads "5 min ago" beside a countdown that still runs). Busy is an accent spinner, done a check then a refill on `--aura-spring-bouncy`
   (transform only), a failed read draws the arc in `rgb(var(--aura-warn-rgb))`. The tooltip ticks once a second
   only while open (`RingTip`). Reduced motion comes from `src/reducedMotion.ts`.
   SPLIT SEASONS (2026-12-04). A season Fribb splits into parts (Slime S2: Part 1 and Part 2, each its own
