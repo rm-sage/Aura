@@ -69,6 +69,7 @@ import { getScrobbleConnections, subscribeScrobbleConnections } from "./scrobble
 import { showAppToast } from "./AppToast";
 import { markAnimeIds as markAnimeIdsBulk } from "./aiometadata";
 import { seedListSyncExists } from "./listSync";
+import { safeSetItem } from "./storageQuota";
 
 export type ListImportService = "anilist" | "simkl";
 
@@ -251,6 +252,101 @@ export function useListImport(service: ListImportService): ListImportState {
 export function useListImportOffer(service: ListImportService): ListImportOffer | null {
   const get = () => offers[service];
   return useSyncExternalStore(subscribe, get, get);
+}
+
+// ---------------------------------------------------------------------------
+// Last run (persisted per account scope, read by Settings)
+// ---------------------------------------------------------------------------
+
+export interface ListImportLastRun {
+  /** When the run finished (epoch ms). */
+  at: number;
+  /** Titles it added (Library + Queue); 0 for "nothing to import". */
+  added: number;
+}
+
+type LastRuns = Partial<Record<ListImportService, ListImportLastRun>>;
+
+const LAST_RUN_PREFIX = "aura:list-import-last:v1:";
+const LAST_RUN_SCOPES_KEY = "aura:list-import-scopes:v1";
+/** Only the newest scopes keep a stamp (a sign-in rotates the scope). */
+const LAST_RUN_MAX_SCOPES = 2;
+
+/** The stamps of one scope, read once and kept until the scope moves or a
+ *  run lands. Objects are replaced only on a change (stable identity). */
+let lastRunCache: { scope: string; runs: LastRuns } | null = null;
+
+function readLastRunEntry(v: unknown): ListImportLastRun | undefined {
+  if (typeof v !== "object" || v === null) return undefined;
+  const o = v as Record<string, unknown>;
+  if (typeof o.at !== "number" || !Number.isFinite(o.at) || o.at <= 0) return undefined;
+  const added = typeof o.added === "number" && Number.isFinite(o.added) && o.added >= 0 ? Math.floor(o.added) : 0;
+  return { at: o.at, added };
+}
+
+function loadLastRuns(scope: string): LastRuns {
+  const runs: LastRuns = {};
+  try {
+    const parsed: unknown = JSON.parse(localStorage.getItem(LAST_RUN_PREFIX + scope) ?? "null");
+    if (typeof parsed === "object" && parsed !== null) {
+      for (const s of SERVICES) {
+        const e = readLastRunEntry((parsed as Record<string, unknown>)[s]);
+        if (e) runs[s] = e;
+      }
+    }
+  } catch { /* unreadable: no stamp */ }
+  return runs;
+}
+
+/** Keep the stamps of the newest LAST_RUN_MAX_SCOPES scopes only. */
+function touchLastRunScope(scope: string): void {
+  let recent: string[] = [];
+  try {
+    const parsed: unknown = JSON.parse(localStorage.getItem(LAST_RUN_SCOPES_KEY) ?? "[]");
+    if (Array.isArray(parsed)) recent = parsed.filter((s): s is string => typeof s === "string");
+  } catch { /* unreadable: rebuilt from this scope */ }
+  recent = [scope, ...recent.filter((s) => s !== scope)].slice(0, LAST_RUN_MAX_SCOPES);
+  safeSetItem(LAST_RUN_SCOPES_KEY, JSON.stringify(recent));
+  const keep = new Set(recent.map((s) => LAST_RUN_PREFIX + s));
+  try {
+    const drop: string[] = [];
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(LAST_RUN_PREFIX) && !keep.has(k)) drop.push(k);
+    }
+    for (const k of drop) localStorage.removeItem(k);
+  } catch { /* storage unavailable: nothing to drop */ }
+}
+
+/** A run finished (a cancel is not a run): stamp it for `scope`. */
+function stampLastRun(service: ListImportService, scope: string, added: number): void {
+  if (!scope || scope === "guest") return;
+  const runs: LastRuns = { ...loadLastRuns(scope), [service]: { at: Date.now(), added } };
+  touchLastRunScope(scope);
+  safeSetItem(LAST_RUN_PREFIX + scope, JSON.stringify(runs));
+  lastRunCache = { scope, runs };
+  emit();
+}
+
+function getLastRun(service: ListImportService): ListImportLastRun | null {
+  const scope = getScrobbleConnections().scope;
+  if (!scope || scope === "guest") return null;
+  if (!lastRunCache || lastRunCache.scope !== scope) lastRunCache = { scope, runs: loadLastRuns(scope) };
+  return lastRunCache.runs[service] ?? null;
+}
+
+function subscribeLastRun(cb: () => void): () => void {
+  const off = subscribe(cb);
+  // The stamp shown follows the current account scope.
+  const offConn = subscribeScrobbleConnections(cb);
+  return () => { off(); offConn(); };
+}
+
+/** When the last import of `service` ran under the current account, and how
+ *  many titles it added. null with none, or as a guest. */
+export function useListImportLastRun(service: ListImportService): ListImportLastRun | null {
+  const get = () => getLastRun(service);
+  return useSyncExternalStore(subscribeLastRun, get, get);
 }
 
 /** Answer the pending question (`null` cancels). No question: a no-op. */
@@ -806,6 +902,7 @@ async function runInner(service: ListImportService): Promise<void> {
         : `Your ${name} lists have nothing to import`,
     );
     set(service, { phase: "done", counts, unmatched: unmatchedTitles, scope: conn.scope });
+    stampLastRun(service, conn.scope, 0);
     return;
   }
 
@@ -991,4 +1088,5 @@ async function runInner(service: ListImportService): Promise<void> {
     ...(libraryFailed ? { libraryFailed } : {}),
     scope: conn.scope,
   });
+  stampLastRun(service, conn.scope, done.library + done.queue);
 }

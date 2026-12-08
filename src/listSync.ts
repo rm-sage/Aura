@@ -91,6 +91,7 @@
 // two most recently used scopes keep a record (`aura:list-sync-scopes:v1`).
 // ---------------------------------------------------------------------------
 
+import { useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { LibraryItem } from "./types";
 import {
@@ -293,6 +294,95 @@ const holdUntil: Record<Service, number> = { anilist: 0, simkl: 0 };
 const stopped: Record<Service, boolean> = { anilist: false, simkl: false };
 /** id -> first pass that saw it out of the Queue (per scope, in memory). */
 const missingSince = new Map<string, number>();
+
+// ---------------------------------------------------------------------------
+// Status (read by Settings through useListSyncStatus)
+// ---------------------------------------------------------------------------
+
+export type ListSyncHoldReason = "rate_limited" | "quota" | "failed";
+
+export interface ListSyncStatus {
+  /** Connected, its Queue sync switch on, and signed in to Stremio. */
+  enabled: boolean;
+  /** When this service's last pass ended (0: none since start-up / sign-in). */
+  lastRunAt: number;
+  /** Adds and removals the last pass left unsent (held back or failed). */
+  waiting: number;
+  /** The retry-at of a hold (0, or in the past: no hold). */
+  holdUntil: number;
+  /** Why the hold was set (null with no hold). */
+  holdReason: ListSyncHoldReason | null;
+}
+
+const holdReason: Record<Service, ListSyncHoldReason | null> = { anilist: null, simkl: null };
+const lastRunAt: Record<Service, number> = { anilist: 0, simkl: 0 };
+const waiting: Record<Service, number> = { anilist: 0, simkl: 0 };
+const statusCache: Record<Service, ListSyncStatus | null> = { anilist: null, simkl: null };
+const statusListeners = new Set<() => void>();
+
+function emitStatus(): void {
+  for (const l of statusListeners) l();
+}
+
+function setHold(service: Service, until: number, reason: ListSyncHoldReason): void {
+  holdUntil[service] = until;
+  holdReason[service] = reason;
+  emitStatus();
+}
+
+function clearHold(service: Service): void {
+  holdUntil[service] = 0;
+  holdReason[service] = null;
+}
+
+function readStatus(service: Service): ListSyncStatus {
+  const c = getScrobbleConnections();
+  const enabled = c.scope !== "guest"
+    && (service === "anilist" ? c.anilist && c.anilistQueueSync : c.simkl && c.simklQueueSync);
+  const next: ListSyncStatus = {
+    enabled,
+    lastRunAt: lastRunAt[service],
+    waiting: waiting[service],
+    holdUntil: holdUntil[service],
+    holdReason: holdReason[service],
+  };
+  const prev = statusCache[service];
+  if (
+    prev && prev.enabled === next.enabled && prev.lastRunAt === next.lastRunAt
+    && prev.waiting === next.waiting && prev.holdUntil === next.holdUntil
+    && prev.holdReason === next.holdReason
+  ) {
+    return prev;
+  }
+  statusCache[service] = next;
+  return next;
+}
+
+function subscribeStatus(cb: () => void): () => void {
+  statusListeners.add(cb);
+  // `enabled` follows the connection even while no pass runs.
+  const offConn = subscribeScrobbleConnections(cb);
+  return () => {
+    statusListeners.delete(cb);
+    offConn();
+  };
+}
+
+/** Queue sync status for one service: one cached object per service,
+ *  replaced only when a field changes. */
+export function useListSyncStatus(service: "anilist" | "simkl"): ListSyncStatus {
+  return useSyncExternalStore(subscribeStatus, () => readStatus(service));
+}
+
+/** The status fields a scope change or a stop forgets. */
+function resetStatus(): void {
+  for (const s of ["anilist", "simkl"] as Service[]) {
+    lastRunAt[s] = 0;
+    waiting[s] = 0;
+    clearHold(s);
+  }
+  emitStatus();
+}
 /** `${service}:${id}` -> consecutive "failed" rows and when it may be asked
  *  again (per scope, in memory, capped at FAILED_BACKOFF_CAP). */
 const failBackoff = new Map<string, { n: number; until: number }>();
@@ -659,10 +749,10 @@ function errCode(e: unknown): string {
 
 /** What an error means for the rest of this service's pass. */
 function handleError(service: Service, code: string): void {
-  if (code === "rate_limited") holdUntil[service] = Date.now() + RATE_LIMIT_RETRY_MS;
-  else if (code === "quota") holdUntil[service] = Date.now() + QUOTA_RETRY_MS;
+  if (code === "rate_limited") setHold(service, Date.now() + RATE_LIMIT_RETRY_MS, "rate_limited");
+  else if (code === "quota") setHold(service, Date.now() + QUOTA_RETRY_MS, "quota");
   else if (code === "signed_out" || code === "not_connected" || code === "not_configured") stopped[service] = true;
-  else holdUntil[service] = Date.now() + FAILED_RETRY_MS;
+  else setHold(service, Date.now() + FAILED_RETRY_MS, "failed");
   console.debug(`[list-sync] ${service} stopped: ${code}`);
 }
 
@@ -711,7 +801,11 @@ function parseResults(res: unknown): ParsedResults {
 /** After a batch: what its flags and failed rows mean for the service.
  *  Returns true when the pass should stop for this service. Failed rows are
  *  never recorded, so the retry asks again; the hold makes sure one comes. */
-function settleBatch(service: Service, parsed: ParsedResults, sent: string[]): boolean {
+function settleBatch(
+  service: Service,
+  parsed: ParsedResults,
+  sent: string[],
+): { stop: boolean; failed: number } {
   const failed = new Set<string>();
   const answered = new Set<string>();
   for (const row of parsed.rows) {
@@ -721,23 +815,31 @@ function settleBatch(service: Service, parsed: ParsedResults, sent: string[]): b
   // A row the reply left out was not done either.
   for (const id of sent) if (!answered.has(id)) failed.add(id);
   for (const id of answered) noteAnswered(service, id);
-  if (parsed.quota) { handleError(service, "quota"); return true; }
-  if (parsed.rateLimited) { handleError(service, "rate_limited"); return true; }
+  if (parsed.quota) { handleError(service, "quota"); return { stop: true, failed: failed.size }; }
+  if (parsed.rateLimited) { handleError(service, "rate_limited"); return { stop: true, failed: failed.size }; }
   if (failed.size > 0) {
     for (const id of failed) noteFailed(service, id);
-    holdUntil[service] = Math.max(holdUntil[service], Date.now() + FAILED_RETRY_MS);
+    const until = Date.now() + FAILED_RETRY_MS;
+    // A longer hold already set keeps its own reason.
+    if (until > holdUntil[service]) setHold(service, until, "failed");
     console.debug(`[list-sync] ${service}: ${failed.size} row(s) failed, retry later`);
-    return true;
+    return { stop: true, failed: failed.size };
   }
-  return false;
+  return { stop: false, failed: 0 };
 }
 
 // ---------------------------------------------------------------------------
 // AniList
 // ---------------------------------------------------------------------------
 
-/** Returns whether any entry was created or deleted. */
-async function passAnilist(scope: string, rec: SyncRecord, planned: string[], gen: number): Promise<boolean> {
+/** Returns whether any entry was created or deleted, and how many adds and
+ *  removals were left unsent (held back, refused or failed). */
+async function passAnilist(
+  scope: string,
+  rec: SyncRecord,
+  planned: string[],
+  gen: number,
+): Promise<{ changed: boolean; waiting: number }> {
   const recs = rec.anilist;
   const plannedSet = new Set(planned);
   const now = Date.now();
@@ -759,6 +861,8 @@ async function passAnilist(scope: string, rec: SyncRecord, planned: string[], ge
   // while records exist with no account known (an import's seeds).
   let probe = anilistProbedSeq < anilistProbeSeq
     || (rec.aa === undefined && Object.keys(recs).length > 0);
+  /** Rows of a batch that went out but were not done. */
+  let unsent = 0;
 
   while (adds.length > 0 || removeIds.length > 0 || probe) {
     if (gen !== resetGen) break;
@@ -810,6 +914,7 @@ async function passAnilist(scope: string, rec: SyncRecord, planned: string[], ge
       res = await invoke("anilist_list", { scope, action: { kind: "planSync", add, remove } });
     } catch (e) {
       handleError("anilist", errCode(e));
+      unsent += addBatch.length + removeBatch.length;
       break;
     }
     if (gen !== resetGen) break;
@@ -863,16 +968,19 @@ async function passAnilist(scope: string, rec: SyncRecord, planned: string[], ge
       }
     }
     persist(scope, rec, gen);
-    if (settleBatch("anilist", parsed, [...addBatch, ...removeBatch])) break;
+    const settled = settleBatch("anilist", parsed, [...addBatch, ...removeBatch]);
+    if (settled.stop) { unsent += settled.failed; break; }
   }
-  return changed;
+  return { changed, waiting: adds.length + removeIds.length + unsent };
 }
 
 // ---------------------------------------------------------------------------
 // Simkl
 // ---------------------------------------------------------------------------
 
-async function passSimkl(scope: string, rec: SyncRecord, planned: string[], gen: number): Promise<void> {
+/** Returns how many adds and removals were left unsent (held back, refused
+ *  or failed). */
+async function passSimkl(scope: string, rec: SyncRecord, planned: string[], gen: number): Promise<number> {
   const recs = rec.simkl;
   const plannedSet = new Set(planned);
   const now = Date.now();
@@ -907,6 +1015,8 @@ async function passSimkl(scope: string, rec: SyncRecord, planned: string[], gen:
   const removeIds = splitRemovals("simkl", recs, plannedSet, (r) => !!r.s);
   if (Object.keys(recs).length === 0) simklProbe = false;
   let probe = simklProbe;
+  /** Rows of a batch that went out but were not done. */
+  let unsent = 0;
 
   while (adds.length > 0 || removeIds.length > 0 || probe) {
     if (gen !== resetGen) break;
@@ -945,6 +1055,7 @@ async function passSimkl(scope: string, rec: SyncRecord, planned: string[], gen:
       });
     } catch (e) {
       handleError("simkl", errCode(e));
+      unsent += addBatch.length + remove.length;
       break;
     }
     if (gen !== resetGen) break;
@@ -992,13 +1103,24 @@ async function passSimkl(scope: string, rec: SyncRecord, planned: string[], gen:
       }
     }
     persist(scope, rec, gen);
-    if (settleBatch("simkl", parsed, [...addBatch.map((a) => a.key), ...remove.map((r) => r.key)])) break;
+    const settled = settleBatch("simkl", parsed, [...addBatch.map((a) => a.key), ...remove.map((r) => r.key)]);
+    if (settled.stop) { unsent += settled.failed; break; }
   }
+  return adds.length + removeIds.length + unsent;
 }
 
 // ---------------------------------------------------------------------------
 // The pass
 // ---------------------------------------------------------------------------
+
+/** Stamp a finished service pass for the status, unless the scope moved
+ *  while it ran (its numbers are another account's). */
+function noteRun(service: Service, scope: string, left: number): void {
+  if (activeScope() !== scope) return;
+  lastRunAt[service] = Date.now();
+  waiting[service] = left;
+  emitStatus();
+}
 
 async function runPass(): Promise<void> {
   if (!started || running) return;
@@ -1042,13 +1164,17 @@ async function runPass(): Promise<void> {
       }
     }
     if (useAnilist) {
-      const changed = await passAnilist(scope, rec, planned, gen);
-      if (changed) invalidateAnilistSnapshot();
+      // The hold (if any) has run out: its reason goes with it.
+      clearHold("anilist");
+      const res = await passAnilist(scope, rec, planned, gen);
+      if (res.changed) invalidateAnilistSnapshot();
+      noteRun("anilist", scope, res.waiting);
     }
     // The account may have switched, or Simkl been disconnected or its Queue
     // sync switched off, while AniList answered.
     if (useSimkl && stillSyncing("simkl", scope)) {
-      await passSimkl(scope, rec, planned, gen);
+      clearHold("simkl");
+      noteRun("simkl", scope, await passSimkl(scope, rec, planned, gen));
     }
     if (gen === resetGen) {
       // Drop stale missing marks (ids no longer recorded anywhere) and
@@ -1100,12 +1226,15 @@ function onConnChange(): void {
     anilistProbeSeq += 1;
     if (hadKey && !scopeChanged && prev[1] !== "true") anilistReconnectSeq = anilistProbeSeq;
   }
-  if (anilistChanged) { stopped.anilist = false; holdUntil.anilist = 0; }
-  if (simklChanged) { stopped.simkl = false; holdUntil.simkl = 0; }
+  if (anilistChanged) { stopped.anilist = false; clearHold("anilist"); }
+  if (simklChanged) { stopped.simkl = false; clearHold("simkl"); }
   if (scopeChanged) {
     missingSince.clear();
     failBackoff.clear();
     touchScope(c.scope);
+    resetStatus();
+  } else if (anilistChanged || simklChanged) {
+    emitStatus();
   }
   // A service whose Queue sync is off stops managing its list: what Aura
   // created there reads as "exists" from now on.
@@ -1255,5 +1384,6 @@ export function startListSync(options: ListSyncOptions = {}): () => void {
     anilistProbeSeq = 0;
     anilistReconnectSeq = 0;
     anilistProbedSeq = 0;
+    resetStatus();
   };
 }
