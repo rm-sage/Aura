@@ -41,7 +41,8 @@ Plus: "add a Simkl status row to the hover card as well."
 
 ## Anti-goals (a failure even if it works)
 
-- Burning Simkl's free quota (about 500 calls a day): Simkl is never polled on a timer.
+- Spending Simkl's free quota (about 500 calls a day) without the user being able to see it: the
+  daily call count is logged (see the schedule) so the 5 min timer can be scaled down later.
 - Anything that repaints every second at rest. The countdown ticks only while its tooltip is open.
 - A re-check storm: focus flapping, several hover cards and a Detail page must not each fire their
   own request.
@@ -67,30 +68,36 @@ Settings: the mocked well was approved as is.
 
 ## Decided behaviour
 
-### Re-check schedule
+### Re-check schedule (one rule set for both services)
 
-| Trigger | AniList | Simkl |
-|---|---|---|
-| Window regains focus or becomes visible (only while a consumer is mounted) | yes, if the last read is older than 60 s | yes, FORCED (skips the 5 min activities gap), if the last check is older than 3 min |
-| Timer while a page showing list data is visible | every 5 min | never |
-| Click on a ring / "Check now" | yes, throttled to one per 15 s per service | yes, throttled to one per 30 s, and bypasses the Rust 5 min activities gap |
-| Existing triggers (own writes, `anilist-list-changed`, auth change) | unchanged | unchanged |
+The user's call: AniList and Simkl follow the SAME rules everywhere (on return, on the timer, on
+click, on the hover card). No per-service exceptions.
+
+| Trigger | AniList and Simkl alike |
+|---|---|
+| Window regains focus or becomes visible (only while a consumer is mounted) | re-check if the last read is older than 60 s |
+| Timer while a page showing list data is visible | every 5 min |
+| Click on a ring / "Check now" | re-check now, throttled to one per 15 s per service |
+| Existing triggers (own writes, `anilist-list-changed`, auth change) | unchanged |
 
 - "A page showing list data" means at least one mounted consumer (Detail AniList/Simkl rows, an open
   hover card, the Settings rows). Consumers register through a refcount in the store; the timer runs
   only while the count is above zero, through `useIdleGatedInterval` so it pauses while the window
   is hidden or idle (the house pattern, `src/useIdleGate.ts`).
-- One in-flight read per service at a time; every trigger joins it.
-- (Designer's call) Simkl quota guard: forced checks (focus and click together) are floored in Rust
-  at one per 60 s and capped at 150 per local day; past the cap a forced check falls back to the
-  normal 5 min gate silently, and the ring tooltip says "Next check when you come back to Aura" as
-  usual. Without `force` on focus the Rust snapshot would answer for up to 5 min and the return
-  re-check would do nothing, which is why focus forces.
+- One in-flight read per service at a time; every trigger joins it. One shared scheduler drives
+  both services, so the two rings count down in step after a return.
+- Simkl: every one of these re-checks passes a `force` flag that skips the Rust 5 min
+  `ACTIVITIES_MIN_GAP`; otherwise the Rust snapshot would answer and the re-check would do nothing.
+  Rust keeps a 15 s floor on forced checks as a backstop against a stuck UI.
+- Simkl quota (about 500 calls a day): the user accepts the 5 min timer and will scale it down or
+  turn it off later if the limit is hit. To make that visible, Rust counts `/sync/activities` calls
+  per local day and logs the running total under `[simkl]` (devlog), with one warning line when it
+  passes 400. No automatic cap.
 - (Designer's call) What an AniList check re-reads: the list snapshot always, plus, on a Detail
   page, that one title's media read (`ensureAnilistMedia(id, true)`), so the ring's "read just now"
   is true for every field the row shows. One extra request per 5 min per open Detail page, well
-  inside the 700 ms pacer.
-- The Simkl "next check" is therefore "when you come back to Aura" (shown as such), not a time.
+  inside the 700 ms pacer. A Simkl check re-reads activities and, when they moved, the snapshot,
+  which already carries everything the Simkl row shows.
 
 ### What "read" means
 
@@ -110,8 +117,8 @@ Settings: the mocked well was approved as is.
   pause list.
 - States: `fresh` (counting down), `busy` (accent spinner, 0.9 s per turn), `done` (check mark
   springs in for about 700 ms, then the ring refills on `--aura-spring-bouncy`), `warn` (amber arc
-  after a failed read; tooltip says it failed and when it retries), `idle` (Simkl: full dim ring,
-  no countdown). Springs drive transform only, never opacity.
+  after a failed read; tooltip says it failed and when it retries). Both services use the same
+  states; there is no Simkl-only idle ring. Springs drive transform only, never opacity.
 - Tooltip through `Tooltip.tsx` (glass tip): "AniList · read 2 min ago / Next check in 3m 37s /
   Click to check now". The countdown is m:ss (`4m 05s`, `0m 42s`), ticks once a second ONLY while
   the tooltip is open; the read age stays coarse ("just now", "N min ago", then hours).
@@ -136,21 +143,25 @@ Settings: the mocked well was approved as is.
   - (Designer's call) Multi-cour anime, where Simkl keeps one row per cour and a title-level read
     is ambiguous: show the row of the latest cour the user has an entry on, and its EP count is
     that cour's. Never hide the line just because the title has several cours.
-  - (Designer's call) The card's show gate does NOT wait for Simkl. The Simkl line (and, on a
-    non-anime card, the whole block) grows in when its read lands: height on
-    `--aura-spring-snappy`, content fades after. A cached read is there at first paint, so most
-    cards never animate.
+  - Hover card parity (user's call): the Simkl line follows the AniList line's existing rules
+    exactly. It counts toward the card's show gate the same way (the card waits for it within the
+    same grace window as the AniList read and the ratings, `graceOver` in `CatalogHoverCard.tsx`);
+    a read that lands after the grace grows the line in (height on `--aura-spring-snappy`, content
+    fades after), and the AniList line, when late, now does the same. A brief re-read of the same
+    title keeps the previous line instead of blinking it out, as the AniList line does today. Both
+    read only cached state on hover (no request per hover); the shared scheduler refreshes them.
+    The one difference left is data, not rules: AniList only lists anime, so its line stays on
+    anime cards.
 - **Settings** (`ScrobbleAuthRow.tsx`), per connected service, a sunken well:
-  - "Your list: read 2 min ago · next check in 3m 37s" with the ring (Simkl: "next check when you
-    come back to Aura").
+  - "Your list: read 2 min ago · next check in 3m 37s" with the ring (same for both services).
   - "Queue sync: last ran 12 min ago · nothing waiting" or "2 waiting (rate limited, retrying in
     1m 42s)", from a new `useListSyncStatus(service)` exported by `listSync.ts`.
   - "Import: last run Dec 3 · 41 added" or "never run", from a persisted last-run stamp in
     `listImport.ts` (per scope, tiny, bounded).
   - A "Check now" button doing the same as the ring.
 - **#3 copy** in the same well, one line: "Changes made on AniList or Simkl can take a few minutes
-  to reach Aura. AniList is re-checked every 5 minutes while you are looking at it; Simkl when you
-  come back to Aura, to stay inside its daily limit."
+  to reach Aura. Aura re-checks both every 5 minutes while you are looking at them, and again
+  when you come back to Aura."
 
 ### Shared formatting
 
