@@ -29,7 +29,7 @@
 // on its own.
 // ---------------------------------------------------------------------------
 
-import { useEffect, useMemo, useState, type CSSProperties, type MouseEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type AnimationEvent, type CSSProperties, type MouseEvent } from "react";
 import Tooltip from "./Tooltip";
 import { checkListNow, useListFreshness, type ListFreshness, type ListService } from "./listFreshness";
 import { formatAgo, formatCheckCountdown, formatShortWait } from "./freshTime";
@@ -84,8 +84,10 @@ function RingTip({ service, f, nudged }: { service: ListService; f: ListFreshnes
   );
 }
 
-/** How long the gated nudge runs (the CSS keyframe's length). */
-const NUDGE_MS = 340;
+/** How long a gated click stays lit (the tip line's warn tint; the shake
+ *  itself is a 340 ms keyframe inside it). Long enough to be seen without the
+ *  shake, under reduced motion. */
+const NUDGE_HOLD_MS = 1600;
 
 export default function FreshnessRing(props: {
   service: ListService;
@@ -97,6 +99,7 @@ export default function FreshnessRing(props: {
 
   // The drain's timing, fixed per span: the render that sees a new span takes
   // "now" once, and the animation runs on from there with no further render.
+  // That first delay is only a starting guess: see `syncDrain`.
   const draining = f.spanFrom > 0 && f.nextAt > f.spanFrom;
   const drain = useMemo(() => {
     if (!draining) return null;
@@ -108,14 +111,48 @@ export default function FreshnessRing(props: {
     };
   }, [draining, f.spanFrom, f.nextAt]);
 
+  // A CSS animation's clock starts when it STARTS, not when its delay was
+  // worked out: a drain restarted after busy (`animation: none` while
+  // checking), shown again after a display:none ancestor (the app body during
+  // playback), or first rendered after the window was hidden would run behind
+  // the countdown by that gap. Every (re)start fires animationstart, so the
+  // drain is seeked to the true elapsed time there. One seek per start.
+  const spanFromRef = useRef(f.spanFrom);
+  spanFromRef.current = f.spanFrom;
+  const syncDrain = (e: AnimationEvent<SVGCircleElement>) => {
+    if (e.animationName !== "aura-fresh-drain") return;
+    const from = spanFromRef.current;
+    if (from <= 0) return;
+    for (const a of e.currentTarget.getAnimations()) {
+      if ((a as CSSAnimation).animationName !== "aura-fresh-drain") continue;
+      // currentTime counts from the start of the (negative) delay: active
+      // time = currentTime - delay, so the target is elapsed + delay.
+      const delay = a.effect?.getTiming().delay;
+      a.currentTime = Date.now() - from + (typeof delay === "number" ? delay : 0);
+    }
+  };
+
   // A click inside the manual gap: a short sideways nudge (none under reduced
-  // motion) and the tip's last line lit, so the click visibly registered.
+  // motion), the tip's last line lit, and the wait announced to assistive
+  // tech, so the click visibly (and audibly) registered.
   const [nudge, setNudge] = useState(0);
   useEffect(() => {
     if (nudge === 0) return;
-    const id = window.setTimeout(() => setNudge(0), NUDGE_MS);
+    const id = window.setTimeout(() => setNudge(0), NUDGE_HOLD_MS);
     return () => window.clearTimeout(id);
   }, [nudge]);
+
+  // While the gap is open the tip's last line reads "You can check again in";
+  // when it ends the line shortens, so the ring re-renders once then (a new
+  // `content`) and the open tip re-measures and stays centred.
+  const [, bumpGate] = useState(0);
+  const gateLeft = f.busy ? 0 : f.manualAt - Date.now();
+  useEffect(() => {
+    if (gateLeft <= 0) return;
+    const id = window.setTimeout(() => bumpGate((n) => n + 1), gateLeft + 30);
+    return () => window.clearTimeout(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [f.manualAt, f.busy]);
 
   const state = f.busy ? "is-busy" : f.justRead ? "is-done" : f.failed ? "is-warn" : "";
   // The attribute covers Settings' choice; motionReduced() also reads the OS
@@ -162,6 +199,7 @@ export default function FreshnessRing(props: {
           <circle className="aura-fresh-track" cx="8" cy="8" r="7" />
           <circle
             key={drain?.key ?? "still"}
+            onAnimationStart={syncDrain}
             className="aura-fresh-arc"
             cx="8"
             cy="8"
@@ -178,6 +216,9 @@ export default function FreshnessRing(props: {
           </svg>
         </span>
       </button>
+      <span className="sr-only" aria-live="polite">
+        {nudge > 0 ? `${SERVICE_LABEL[service]}: you can check again in ${formatShortWait(f.manualAt - Date.now())}` : ""}
+      </span>
     </Tooltip>
   );
 }

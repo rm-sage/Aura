@@ -37,9 +37,11 @@ export function spanStartAt(s: { readAt: number; failedAt: number }): number {
 }
 
 /** When a manual check is next allowed (ms epoch; at or before `now` means
- *  now): `MANUAL_GAP_MS` after the later of the last successful read and the
- *  last manual check. */
-export function manualAllowedAt(readAt: number, lastManualAt: number): number {
-  const from = Math.max(readAt, lastManualAt);
+ *  now): `MANUAL_GAP_MS` after the latest check of any kind, i.e. the later
+ *  of the last successful read, the last failed (or stalled) check and the
+ *  last manual check. A failure counts so a click never lands inside Rust's
+ *  forced Simkl floor, which counts from the last attempt. */
+export function manualAllowedAt(readAt: number, failedAt: number, lastManualAt: number): number {
+  const from = Math.max(readAt, failedAt, lastManualAt);
   return from > 0 ? from + MANUAL_GAP_MS : 0;
 }

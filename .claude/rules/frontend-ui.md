@@ -2655,10 +2655,14 @@ px down. The light bridge stays at the row's middle (`rowMidY`).
   countdown, the 2026-12-08 mismatch). The drain is a `steps(44)` KEYFRAME animation with an inline duration and a
   negative delay, never a transition (a 5 min transition would repaint every frame), and it is deliberately NOT in
   the `data-aura-scrolling` pause list: a paused animation resumes where it stopped, so each scroll left the ring
-  behind the countdown; one 16 px step every ~6.8 s costs nothing. A click inside the manual gap reads nothing: the
-  ring nudges sideways (`is-nudge-1` / `-2`, translate only, off under reduced motion) and the tip's last line
-  ("You can check again in 18s", shown before the click too) lights in the warn tone; Settings' "Check now" is
-  disabled with "Check in 18s". Busy is an accent spinner, done a check then a refill on `--aura-spring-bouncy`
+  behind the countdown; one 16 px step every ~6.8 s costs nothing. The negative delay is only a first guess: a CSS
+  animation's clock starts at its first rendered frame, and it restarts after busy (`animation: none`) or a
+  display:none ancestor, so the arc's `animationstart` seeks it to the true elapsed time (`syncDrain`; checked in a
+  real browser for all three cases). The manual gap counts from the latest read, failed or stalled check, or manual
+  check (a failure counts so a click never lands in Rust's forced Simkl floor). A click inside it reads nothing:
+  the ring nudges sideways (`is-nudge-1` / `-2`, translate only, off under reduced motion), the tip's last line
+  ("You can check again in 18s", shown before the click too) holds the warn tone for 1.6 s, and a polite live
+  region announces the wait; Settings' "Check now" is disabled with "Check in 18s". Busy is an accent spinner, done a check then a refill on `--aura-spring-bouncy`
   (transform only), a failed read draws the arc in `rgb(var(--aura-warn-rgb))`. The tooltip ticks once a second
   only while open (`RingTip`). Reduced motion comes from `src/reducedMotion.ts`.
   SPLIT SEASONS (2026-12-04). A season Fribb splits into parts (Slime S2: Part 1 and Part 2, each its own

@@ -18,8 +18,8 @@
 //       the ring drains in CSS)
 //   checkListNow(service) -> "started" | "joined" | "gated" | "off"
 //       a user's forced read (the ring, "Check now"); "gated" inside the
-//       manual gap (MANUAL_GAP_MS after the later of the last read and the
-//       last manual check), so the caller can show it.
+//       manual gap (MANUAL_GAP_MS after the latest read, failed or stalled
+//       check, or manual check), so the caller can show it.
 //
 // Rules
 //   - One setTimeout, to the earliest `nextCheckAt` across services that have
@@ -264,7 +264,9 @@ export type ManualCheckResult = "started" | "joined" | "gated" | "off";
 /** When a manual check of `service` is next allowed (ms epoch; at or before
  *  now: now). */
 function manualAt(service: ListService): number {
-  return manualAllowedAt(storeFreshness(service).readAt, states[service].lastForcedAt);
+  const f = storeFreshness(service);
+  const st = states[service];
+  return manualAllowedAt(f.readAt, Math.max(f.failedAt, st.stallAt), st.lastForcedAt);
 }
 
 /** A user's forced read. While a check is out it joins that one ("joined":

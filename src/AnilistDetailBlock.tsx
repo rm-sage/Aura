@@ -871,8 +871,8 @@ export function useAnilistDetailEntry({
     seasonPart: sp,
     partPending,
     services: simklItem ? ["AniList", "Simkl"] : ["AniList"],
-    /** The matched AniList media id (null until matched): the freshness
-     *  ring's read time includes this title's media read. */
+    /** The matched AniList media id (null until matched). The freshness
+     *  ring does NOT take it: it counts from the list read alone. */
     anilistId,
   };
 }
