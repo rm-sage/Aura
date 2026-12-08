@@ -685,6 +685,9 @@ export function forceSimklCheck(): Promise<void> {
   if (!conn.simkl || conn.scope === "guest") return Promise.resolve();
   const scope = conn.scope;
   for (const [k, v] of cache) cache.set(k, { ...v, ts: 0 });
+  // A show's per-season counts (Detail EP) have their own cache; the mounted
+  // hook sees the stale mark on this emit and re-reads.
+  for (const [k, v] of seasonsCache) seasonsCache.set(k, { ...v, ts: 0 });
   const reads: Promise<void>[] = [];
   for (const [key, m] of mountedKeys) {
     if (m.scope !== scope) continue;

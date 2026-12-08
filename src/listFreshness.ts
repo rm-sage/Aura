@@ -423,7 +423,9 @@ function compute(service: ListService, mediaId: number | null): ListFreshness | 
     readAt,
     nextAt: schedDue(service),
     busy: st.inFlight !== null,
-    failed: f.failedAt > readAt,
+    // Against the SNAPSHOT read time only, so Detail (with a media read) and
+    // Settings agree on a failed snapshot.
+    failed: f.failedAt > f.readAt,
     justRead: st.justRead,
   };
 }

@@ -1088,5 +1088,9 @@ async function runInner(service: ListImportService): Promise<void> {
     ...(libraryFailed ? { libraryFailed } : {}),
     scope: conn.scope,
   });
-  stampLastRun(service, conn.scope, done.library + done.queue);
+  // A run that added nothing because every write failed is not a run to show
+  // as "last run, 0 added".
+  if (done.library + done.queue > 0 || !libraryFailed) {
+    stampLastRun(service, conn.scope, done.library + done.queue);
+  }
 }

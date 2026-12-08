@@ -600,7 +600,7 @@ function AnilistHoverLine({ line }: { line: AnilistLine }) {
           </span>
         )}
       </span>
-      <FreshnessRing service="anilist" anilistMediaId={line.mediaId} size="line" className="aura-al-ring" />
+      <FreshnessRing service="anilist" size="line" className="aura-al-ring" />
     </p>
   );
 }

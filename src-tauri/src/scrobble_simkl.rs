@@ -204,6 +204,34 @@ fn count_activities_call() {
     }
 }
 
+/// When each scope last ASKED activities (success or failure), so a forced
+/// read floors against the last attempt: after a failed call the snapshot's
+/// own `checked` time is unchanged, and N serialised forced reads would each
+/// call again. Bounded by `ATTEMPT_SCOPES`.
+static ACTIVITIES_ATTEMPTS: std::sync::Mutex<Vec<(String, Instant)>> = std::sync::Mutex::new(Vec::new());
+const ATTEMPT_SCOPES: usize = 8;
+
+fn note_activities_attempt(scope: &str) {
+    let mut g = ACTIVITIES_ATTEMPTS.lock().unwrap_or_else(|e| e.into_inner());
+    g.retain(|(s, _)| s != scope);
+    g.push((scope.to_string(), Instant::now()));
+    while g.len() > ATTEMPT_SCOPES {
+        g.remove(0);
+    }
+}
+
+fn since_activities_attempt(scope: &str) -> Option<Duration> {
+    let g = ACTIVITIES_ATTEMPTS.lock().unwrap_or_else(|e| e.into_inner());
+    g.iter().find(|(s, _)| s == scope).map(|(_, at)| at.elapsed())
+}
+
+/// A FORCED read (`max_age` is `FORCED_MIN_GAP`) answers without a new
+/// activities call while the last attempt is inside the floor. Other reads
+/// keep their own gap.
+fn within_attempt_floor(max_age: Duration, since_attempt: Option<Duration>) -> bool {
+    max_age == FORCED_MIN_GAP && matches!(since_attempt, Some(d) if d < FORCED_MIN_GAP)
+}
+
 /// Wall-clock milliseconds since the epoch.
 fn wall_ms() -> u64 {
     std::time::SystemTime::now()
@@ -2534,6 +2562,15 @@ async fn refresh_snapshot(
             return Ok(items.clone());
         }
     }
+    // A forced read right after a failed (or any) attempt answers from the
+    // old snapshot, or fails the same way when there is none.
+    if within_attempt_floor(max_age, since_activities_attempt(scope)) {
+        return match cached {
+            Some((_, items, _, _)) => Ok(items),
+            None => Err(ListFail::Failed),
+        };
+    }
+    note_activities_attempt(scope);
     // Read the activities BEFORE the pulls they anchor (a change made while
     // the rows download then moves `all` past what is saved).
     count_activities_call();
@@ -5525,6 +5562,17 @@ mod tests {
         let a: SimklAction = serde_json::from_value(json!({ "kind": "status", "items": [] })).unwrap();
         assert!(matches!(a, SimklAction::Status { force: false, .. }));
         assert_eq!(FORCED_MIN_GAP, Duration::from_secs(15));
+    }
+
+    #[test]
+    fn forced_read_floors_against_the_last_attempt() {
+        let s = Duration::from_secs;
+        assert!(within_attempt_floor(FORCED_MIN_GAP, Some(s(1))));
+        assert!(!within_attempt_floor(FORCED_MIN_GAP, Some(s(15))));
+        assert!(!within_attempt_floor(FORCED_MIN_GAP, None));
+        // An unforced or write-path read keeps its own gap.
+        assert!(!within_attempt_floor(ACTIVITIES_MIN_GAP, Some(s(1))));
+        assert!(!within_attempt_floor(WRITE_FRESH, Some(s(1))));
     }
 
     #[test]

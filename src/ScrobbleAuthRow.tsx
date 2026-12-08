@@ -175,7 +175,6 @@ function queueLine(s: ListSyncStatus, now: number): string {
 }
 
 function FreshnessWell({ service }: { service: ScrobbleService }) {
-  useFreshnessConsumer(service, true);
   const f = useListFreshness(service);
   const sync = useListSyncStatus(service);
   const lastImport = useListImportLastRun(service);
@@ -195,6 +194,7 @@ function FreshnessWell({ service }: { service: ScrobbleService }) {
     io.observe(el);
     return () => io.disconnect();
   }, []);
+  useFreshnessConsumer(service, inView);
 
   // "Check now" stays disabled for the click throttle. The forced time is
   // module state, read on each render (every check start and landing emits).

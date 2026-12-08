@@ -32,7 +32,7 @@
 .aura-fresh-ring.is-line { width: 22px; height: 22px; }
 .aura-fresh-ring:hover { background-color: rgb(255 255 255 / 0.08); }
 .aura-fresh-ring:focus-visible {
-  outline: 1px solid rgb(255 255 255 / 0.45);
+  outline: 2px solid color-mix(in srgb, var(--ln-accent-mark) 75%, transparent);
   outline-offset: 1px;
 }
 
