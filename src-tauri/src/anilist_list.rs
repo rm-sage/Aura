@@ -186,6 +186,10 @@ const E_NOT_CONNECTED: &str = "not_connected";
 const E_SIGNED_OUT: &str = "signed_out";
 const E_RATE_LIMITED: &str = "rate_limited";
 const E_FAILED: &str = "failed";
+/// A media read AniList answered with no such title (a stale or deleted id from
+/// an id map): an answer about that title, never an outage, so the frontend does
+/// not count it as the service failing.
+const E_NOT_FOUND: &str = "not_found";
 /// A favourite toggle whose outcome AniList has not confirmed (it may have
 /// landed), or a toggle refused while that is so: never a guess.
 const E_UNCONFIRMED: &str = "unconfirmed";
@@ -229,6 +233,16 @@ fn err_code(e: AnilistError, token: &str, scope: &str, what: &str) -> String {
             E_FAILED.to_string()
         }
     }
+}
+
+/// `err_code` for the media read: a NotFound (AniList's 404 or a null Media) is
+/// its own code, every other error maps as `err_code` maps it.
+fn media_err_code(e: AnilistError, token: &str, scope: &str) -> String {
+    if matches!(e, AnilistError::NotFound) {
+        crate::devlog!(warn, LOG, "media: AniList has no such title");
+        return E_NOT_FOUND.to_string();
+    }
+    err_code(e, token, scope, "media")
 }
 
 /// What a 401 did to the stored grant.
@@ -1478,9 +1492,9 @@ async fn action_snapshot(token: &str, scope: &str) -> Result<Value, String> {
 async fn action_media(token: &str, scope: &str, anilist_id: u64) -> Result<Value, String> {
     let resp: MediaResp<DetailMedia> = al::graphql_post(token, MEDIA_DETAIL_QUERY, json!({ "id": anilist_id }))
         .await
-        .map_err(|e| err_code(e, token, scope, "media"))?;
+        .map_err(|e| media_err_code(e, token, scope))?;
     let Some(m) = resp.media else {
-        return Err(err_code(AnilistError::NotFound, token, scope, "media"));
+        return Err(media_err_code(AnilistError::NotFound, token, scope));
     };
     let title = m
         .title
@@ -2731,6 +2745,13 @@ mod tests {
     }
 
     use FavMark::{Known, Unknown};
+
+    #[test]
+    fn a_media_read_of_no_such_title_is_not_found_not_failed() {
+        // A stale mapped id: AniList answered, so it must not read as an outage.
+        assert_eq!(media_err_code(AnilistError::NotFound, "", "s"), E_NOT_FOUND);
+        assert_eq!(media_err_code(AnilistError::RateLimited, "", "s"), E_RATE_LIMITED);
+    }
 
     #[test]
     fn a_toggle_starts_from_a_confirmed_result_over_a_lagging_read() {

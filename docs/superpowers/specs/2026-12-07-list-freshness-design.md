@@ -228,7 +228,12 @@ codebase notes (`ServiceStatusChip`, `SettingsView`, `NotificationsPanel`,
 - An AniList check whose list read landed but whose forced media read of a title on screen failed is a
   failed check (amber, the 2 min retry): the Detail row shows that media read, so it would otherwise keep old
   values under a ring that says "read just now". The failure stands until that title reads again or leaves
-  the screen.
+  the screen; a later list read does not end it (it counts as still failing at that read, and the 2 min
+  retry runs from there). AniList answering that it has no such title (a stale or deleted mapped id, Rust's
+  `not_found`) is an answer, not an outage, and never counts.
+- With no last-run stamp on this device, Settings' Import line reads "none recorded on this device", never
+  "never run": the stamp is new in this version and device-local, so an import from an earlier version or
+  another device has none.
 - The ring's accessible name is not rewritten while the ring has focus (nor moved by a re-render that changes
   nothing it says), and Settings' "Check now" keeps an
   accessible name that changes only with its state (the "Check in Ns" countdown is visual only): a focused

@@ -2685,7 +2685,9 @@ px down. The light bridge stays at the row's middle (`rowMidY`).
   rows the ring is KEYED and LAST in every branch, so a check that changes the row's branch (Not on list to
   listed, Unavailable to a row) keeps the one node, its focus and its open tip. An AniList check counts a
   failed forced media read of a title on screen as its failure (`forcedMediaFailAt`, folded into
-  `anilistSnapshotFreshness`): the Detail row shows that read, so the list read alone never reads fresh. A consumer is registered only by a surface that DRAWS
+  `anilistSnapshotFreshness`) until a read of THAT id lands or it leaves the screen, even past a later list
+  read: the Detail row shows that read, so the list read alone never reads fresh. A media read AniList answers
+  with no such title (Rust's `not_found`, a stale mapped id) is not counted. A consumer is registered only by a surface that DRAWS
   that service's line: the hover card arms AniList only on an anime card and Simkl only with a Simkl ref (a movie
   hover once pulled the AniList snapshot every 5 min with no AniList ring on screen). Reduced motion comes from
   `src/reducedMotion.ts`.

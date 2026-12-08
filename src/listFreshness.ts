@@ -15,7 +15,7 @@
 //   useListFreshness(service)
 //       -> { readAt, spanFrom, nextAt, manualAt, busy, failed, justRead }
 //       (a STABLE object while nothing changed; never re-renders per second:
-//       the ring drains in CSS)
+//       the ring paints its own drain steps with timers, see FreshnessRing.tsx)
 //   checkListNow(service) -> "started" | "joined" | "gated" | "off"
 //       a user's forced read (the ring, "Check now"); "gated" inside the
 //       manual gap (MANUAL_GAP_MS after the latest read, failed or stalled
@@ -39,8 +39,10 @@
 //   - AniList check: `ensureAnilistSnapshot(true)`, then `ensureAnilistMedia(id,
 //     true)` for every held id. Simkl check: `forceSimklCheck()`. A held
 //     id's failed forced media read counts as the AniList failure (folded into
-//     `anilistSnapshotFreshness`): the Detail row shows that read, so a list
-//     read alone must not read as fresh.
+//     `anilistSnapshotFreshness`) until a read of that id lands or it leaves
+//     the screen, even past a later list read: the Detail row shows that read,
+//     so a list read alone must not read as fresh. AniList answering that it
+//     has no such title ("not_found") is not a failure.
 //   - A check is judged by what happened DURING it: one that lands with no
 //     newer read and no failure recorded since it started (nothing to read,
 //     or Rust's 30 s Simkl floor answering from a snapshot it checked inside

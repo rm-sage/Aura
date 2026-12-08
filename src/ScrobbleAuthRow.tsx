@@ -120,7 +120,8 @@ function expiryTickMs(diffMs: number): number {
 // not glass. Registers as a freshness consumer while mounted, so the scheduler
 // re-checks the list while this is shown. The only per-second work is the
 // `Ticker` children, mounted only while the well is in view and paused while
-// the window is hidden; at rest nothing repaints (the ring drains in CSS).
+// the window is hidden; at rest only the ring repaints, one drain step about
+// every 6.8 s, set by a timer in FreshnessRing.tsx (never a CSS animation).
 // ---------------------------------------------------------------------------
 
 const FRESHNESS_COPY =
@@ -278,7 +279,7 @@ function FreshnessWell({ service, account }: { service: ScrobbleService; account
           <span className={`${valCls} col-span-2`}>
             {lastImport
               ? `last run ${formatImportDate(lastImport.at)} · ${lastImport.added} added`
-              : "never run"}
+              : "none recorded on this device"}
           </span>
         </div>
       </div>

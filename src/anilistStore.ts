@@ -214,7 +214,7 @@ export type StatusIfNew = "COMPLETED" | "CURRENT" | "PLANNING";
 /** Error strings `anilist_list` returns. */
 export type AnilistListError =
   | "not_connected" | "signed_out" | "rate_limited" | "failed" | "blocked" | "too_many"
-  | "not_ready" | "quota" | "unconfirmed";
+  | "not_ready" | "quota" | "unconfirmed" | "not_found";
 
 function errCode(e: unknown): string {
   const s = typeof e === "string" ? e : e instanceof Error ? e.message : String(e);
@@ -643,20 +643,28 @@ function parseSnapshot(raw: unknown, scope: string): AnilistSnapshot | null {
 
 /** When the list snapshot was last read (`fetchedAt`, wall clock, kept
  *  through an invalidation) and when a read last failed, 0 when the last
- *  read since succeeded or there is none. Both 0 after an account drop. A
+ *  read since succeeded or there is none (a held title's failed forced media
+ *  read stands past a later list read: see below). Both 0 after an account
+ *  drop. A
  *  stamp ahead of the present (the clock stepped back) reads 0 (`pastStamp`). */
 export function anilistSnapshotFreshness(): { readAt: number; failedAt: number } {
   const now = Date.now();
   const readAt = pastStamp(snapshot?.fetchedAt ?? 0, now);
+  const listFail = pastStamp(lastSnapshotFailAt, now);
+  let failedAt = listFail > readAt ? listFail : 0;
   // A forced media read of a title on screen that failed counts too: the
-  // Detail row shows that read's entry, so a list read that landed while it
-  // failed must not read as "just read" (the row would keep its old copy).
-  let failAt = pastStamp(lastSnapshotFailAt, now);
+  // Detail row shows that read's entry, so a list read must not read as "just
+  // read" while it stands (the row would keep its old copy). It stands until
+  // a read of THAT id lands or the id leaves the screen, so a list read that
+  // landed after it does not end it: it then counts as still failing at that
+  // read, and the 2 min retry runs from there.
+  let mediaFail = 0;
   for (const id of mountedMedia.keys()) {
     const at = pastStamp(forcedMediaFailAt.get(id) ?? 0, now);
-    if (at > failAt) failAt = at;
+    if (at > mediaFail) mediaFail = at;
   }
-  return { readAt, failedAt: failAt > readAt ? failAt : 0 };
+  if (mediaFail > 0) failedAt = Math.max(failedAt, mediaFail, readAt + 1);
+  return { readAt, failedAt };
 }
 
 /** The cached snapshot, fetched when missing or older than 10 min (or when
@@ -1366,8 +1374,10 @@ const mediaInFlight = new Map<number, Promise<AnilistMedia | null>>();
 const mediaFailAt = new Map<number, number>();
 /** When a FORCED media read of an id last failed (a check's or an
  *  invalidation's re-read: the shown copy is now known to be behind), until a
- *  read of that id lands. Folded into `anilistSnapshotFreshness` for the ids on
- *  screen. Bounded like `mediaFailAt`. */
+ *  read of that id lands (a list read does not end it). Folded into
+ *  `anilistSnapshotFreshness` for the ids on screen. A "not_found" answer
+ *  (AniList has no such title) is never recorded: it is not an outage. Bounded
+ *  like `mediaFailAt`. */
 const forcedMediaFailAt = new Map<number, number>();
 /** Bumped by every media read that lands (the `read` stamp above). */
 let mediaReadSeq = 0;
@@ -1496,14 +1506,19 @@ export function ensureAnilistMedia(anilistId: number, force = false): Promise<An
     })
     .catch((e) => {
       if (gen !== accountGen) return null;
-      console.debug("[anilist] media read failed:", errCode(e));
+      const code = errCode(e);
+      console.debug("[anilist] media read failed:", code);
       const failedAt = Date.now();
       mediaFailAt.set(anilistId, failedAt);
       if (mediaFailAt.size > MEDIA_CAP) {
         const oldest = mediaFailAt.keys().next().value;
         if (oldest !== undefined) mediaFailAt.delete(oldest);
       }
-      if (force) {
+      if (code === "not_found") {
+        // AniList answered: it has no such title (a stale or deleted mapped
+        // id). Not an outage, so it never counts as the service's failure.
+        forcedMediaFailAt.delete(anilistId);
+      } else if (force) {
         forcedMediaFailAt.delete(anilistId);
         forcedMediaFailAt.set(anilistId, failedAt);
         if (forcedMediaFailAt.size > MEDIA_CAP) {
