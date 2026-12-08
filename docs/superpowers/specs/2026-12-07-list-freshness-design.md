@@ -208,7 +208,11 @@ codebase notes (`ServiceStatusChip`, `SettingsView`, `NotificationsPanel`,
   the 2 min retry is the next try. The failure that retry counts from is the FIRST one since the last read
   (a forced read moves it, a row's own unforced re-read does not), and a Simkl row showing an error re-reads
   on the same 2 min (joining the scheduler's forced read), never every 30 s: a stamp moved by each row
-  re-read pushed the retry back forever and shut the manual gate. A check that reads nothing new and records no failure of its own waits
+  re-read pushed the retry back forever and shut the manual gate. A row's error is stale at once when a
+  later read lands (Rust checked Simkl since it failed: any row's read can end the failure, and then no
+  forced retry comes to clear it). Detail's per-season counts read is not asked again while a status
+  failure stands (each one is an unforced, unfloored activities call); the read that ends the failure
+  makes it stale. A check that reads nothing new and records no failure of its own waits
   the 2 min from when it landed (never a tight loop). A stamp ahead of the present (the clock stepped back)
   counts as unknown, so a check is due at once rather than held off for the length of the step.
 - The ring and the countdown use ONE read time per service (the list read): the Detail media read is no

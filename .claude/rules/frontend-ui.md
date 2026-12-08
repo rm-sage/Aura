@@ -2670,7 +2670,12 @@ px down. The light bridge stays at the row's middle (`rowMidY`).
   focus to the body). The read age on the tip and in Settings is `formatReadAgo` (whole minutes rounded DOWN, so it
   never reads "5 min ago" beside a countdown that still runs). Busy is an accent spinner, done a check then a refill on `--aura-spring-bouncy`
   (transform only), a failed read draws the arc in `rgb(var(--aura-warn-rgb))`. The tooltip ticks once a second
-  only while open (`RingTip`). Reduced motion comes from `src/reducedMotion.ts`.
+  only while open (`RingTip`). The button's accessible name carries the same countdown; screen-reader browse mode
+  reads it with no focus or pointer event, so a mounted ring rewrites the `aria-label` attribute in place every 5 s
+  (no React render, skipped while the window is hidden). A consumer is registered only by a surface that DRAWS
+  that service's line: the hover card arms AniList only on an anime card and Simkl only with a Simkl ref (a movie
+  hover once pulled the AniList snapshot every 5 min with no AniList ring on screen). Reduced motion comes from
+  `src/reducedMotion.ts`.
   SPLIT SEASONS (2026-12-04). A season Fribb splits into parts (Slime S2: Part 1 and Part 2, each its own
   AniList entry) still AUTO-ADAPTS: the part follows the episode in focus (`partIndexFor`, offsets from
   Rust). The tag reads "S2 · Part 2" and is a quick switch (`SeasonTag`: a button that toggles between

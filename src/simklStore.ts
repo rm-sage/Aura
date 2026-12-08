@@ -182,9 +182,17 @@ const ERROR_TTL_MS = 30 * 1000;
  *  Simkl was already failing. */
 const TITLE_ERROR_TTL_MS = FAIL_RETRY_MS;
 
-/** Fresh by the entry's own TTL: an error expires sooner than an answer. */
-function isFresh(e: { state: string; ts: number } | undefined, errorTtl = ERROR_TTL_MS): boolean {
+/** Fresh by the entry's own TTL: an error expires sooner than an answer. An
+ *  error is stale at once when `readAt` (`simklFreshness().readAt`, 0 to skip
+ *  the test) is past it: Rust has checked Simkl since that read failed, so
+ *  the failure no longer stands and the row re-reads the recovered snapshot
+ *  (no Simkl call: that check is inside the activities gap). Without it a
+ *  failure cured by ANOTHER row's read (the scheduler then plans 5 min out,
+ *  so no forced retry clears it) held "Unavailable" beside a healthy ring
+ *  for the whole error TTL. */
+function isFresh(e: { state: string; ts: number } | undefined, errorTtl = ERROR_TTL_MS, readAt = 0): boolean {
   if (!e) return false;
+  if (e.state === "error" && readAt > e.ts) return false;
   return Date.now() - e.ts < (e.state === "error" ? errorTtl : TTL_MS);
 }
 
@@ -558,7 +566,8 @@ export function useSimklTitle(
   const connected = conn.simkl && conn.scope !== "guest";
   const key = connected && ref ? keyFor(conn.scope, ref, season) : null;
   const hit = key ? cache.get(key) : undefined;
-  const fresh = isFresh(hit, TITLE_ERROR_TTL_MS);
+  // Only an error asks when Simkl was last read (see `isFresh`).
+  const fresh = isFresh(hit, TITLE_ERROR_TTL_MS, hit?.state === "error" ? simklFreshness().readAt : 0);
   useErrorExpiry(hit, fresh, TITLE_ERROR_TTL_MS);
   const seasonRef = useRef(season);
   seasonRef.current = season;
@@ -623,8 +632,18 @@ export function useSimklSeasons(simklId: string | null): SimklSeasonsState {
   const connected = conn.simkl && conn.scope !== "guest";
   const key = connected && simklId ? `${conn.scope}|${simklId}` : null;
   const hit = key ? seasonsCache.get(key) : undefined;
-  const fresh = isFresh(hit);
-  useErrorExpiry(hit, fresh);
+  // A failed counts read is not asked again while a status failure stands
+  // (the scheduler's 2 min retry is out for it, and the Detail row keeps its
+  // last answer meanwhile, so this read stays mounted): the unforced read is
+  // past Rust's activities gap, so each retry here was another
+  // /sync/activities call, every 30 s for as long as Simkl kept failing. The
+  // read that ends the failure makes the error stale (`isFresh`'s `readAt`;
+  // a forced check that lands also marks every counts entry stale). A failure
+  // of the counts read alone (no status failure standing) keeps the 30 s.
+  const sf = hit?.state === "error" ? simklFreshness() : null;
+  const errorHeld = !!sf && sf.failedAt > 0 && sf.readAt <= hit!.ts;
+  const fresh = errorHeld || isFresh(hit, ERROR_TTL_MS, sf?.readAt ?? 0);
+  useErrorExpiry(hit, fresh && !errorHeld);
   useEffect(() => {
     if (!key || !simklId || fresh || seasonsInFlight.has(key)) return;
     seasonsInFlight.add(key);

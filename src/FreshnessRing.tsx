@@ -19,6 +19,9 @@
 //     (2026-12-08). One 16 px repaint every ~6.8 s costs nothing.
 //   - The tooltip ticks once a second only while it is open: `RingTip` owns the
 //     interval and Tooltip mounts `content` only while open.
+//   - The button's accessible name is rewritten in place every 5 s (an
+//     attribute compare, no render), so screen-reader browse mode never reads
+//     a countdown minutes old.
 //
 // States, from useListFreshness: busy (accent spinner), justRead (check mark,
 // then the ring springs back full), failed (amber), else draining. Never read
@@ -92,6 +95,10 @@ function RingTip({ service, f, nudged }: { service: ListService; f: ListFreshnes
  *  itself is a 340 ms keyframe inside it). Long enough to be seen without the
  *  shake, under reduced motion. */
 const NUDGE_HOLD_MS = 1600;
+
+/** How often a mounted ring rewrites its accessible name in place (see the
+ *  label below): a string compare, no React render, no repaint. */
+const LABEL_REFRESH_MS = 5000;
 
 export default function FreshnessRing(props: {
   service: ListService;
@@ -181,10 +188,25 @@ export default function FreshnessRing(props: {
 
   // The ring does not re-render at rest, so a name taken at the last store
   // emit would go stale (a countdown minutes old). Focus and pointer entry
-  // re-render it, so the name is fresh whenever it can be announced.
+  // re-render it (exact to the second), but a screen reader's browse mode
+  // reads the name with neither, so the attribute is also rewritten in place
+  // every LABEL_REFRESH_MS (no render, no paint; skipped while the window is
+  // hidden), keeping a browsed name within a few seconds of the truth.
   const [, refreshLabel] = useState(0);
   const freshenLabel = () => refreshLabel((n) => n + 1);
   const label = ariaLabel(service, f, Date.now());
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const fRef = useRef(f);
+  fRef.current = f;
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      const b = buttonRef.current;
+      if (!b || document.hidden) return;
+      const next = ariaLabel(service, fRef.current, Date.now());
+      if (b.getAttribute("aria-label") !== next) b.setAttribute("aria-label", next);
+    }, LABEL_REFRESH_MS);
+    return () => window.clearInterval(id);
+  }, [service]);
 
   const onClick = (e: MouseEvent<HTMLButtonElement>) => {
     // A ring can sit inside a clickable row or card: the click is the ring's.
@@ -203,7 +225,7 @@ export default function FreshnessRing(props: {
       pos="top"
       className={className}
     >
-      <button type="button" className={cls} aria-label={label}
+      <button ref={buttonRef} type="button" className={cls} aria-label={label}
         onClick={onClick}
         onFocus={freshenLabel}
         onPointerEnter={freshenLabel}

@@ -115,7 +115,8 @@
   `formatShortWait`, `ringProgress`),
   `src/FreshnessRing.tsx` + `src/styles/freshness-ring.css`, `src/reducedMotion.ts`. Stores expose read times
   (`anilistSnapshotFreshness`, `simklFreshness`, `forceSimklCheck`: a failed forced Simkl re-read keeps the row
-  shown; a forced read inside Rust's 30 s floor after ANY caller's failed activities call answers `failed`, never
+  shown; a cached title error waits 2 min but is stale once a later read lands, and a per-season counts error is
+  held while a status failure stands; a forced read inside Rust's 30 s floor after ANY caller's failed activities call answers `failed`, never
   the old rows as a success; the status reply's `checkedAtMs` is read under the same snapshot lock as its rows;
   a status read that overlapped a `rateSimklTitle` write never lands over it (`ratingWrites`) and the row re-reads
   once the write ends; a row Rust picked as the latest of several cours carries `latestCour` and the AniList score

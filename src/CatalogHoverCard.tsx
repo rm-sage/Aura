@@ -1135,7 +1135,9 @@ function HoverPanel({
   // The user's AniList state (read only), at title level (season null). Asked
   // only once THIS card's detail has landed and says anime, like the anime
   // ratings above. The snapshot is fetched once and the ref resolves locally,
-  // so a hover costs no AniList request. The hook answers for the ref it was
+  // so a hover costs no AniList request of its own (a scheduled re-check that
+  // falls due while an anime card is open still runs: see the consumers
+  // below). The hook answers for the ref it was
   // given in this very render (its key is the meta id), so it can never hold
   // the previous card's state. "off" (not connected, unreadable) and
   // "unmatched" answer at once, which settles the panel without a line.
@@ -1162,10 +1164,13 @@ function HoverPanel({
   );
   const simklTitle = useSimklTitle(simklRef);
   const simklDone = !simklRef || simklTitle.state !== "loading";
-  // While the card is open it shows each connected service's list data, so
-  // the shared scheduler keeps re-checking it (the rings count down to that).
-  useFreshnessConsumer("anilist", !exiting && anilistConnected);
-  useFreshnessConsumer("simkl", !exiting && simklConnected);
+  // While the card can show a service's list line, the shared scheduler keeps
+  // re-checking it (the rings count down to that), so a check that falls due
+  // runs while such a card is open. Only then: a movie or TV card never draws
+  // the AniList line, and a card with no Simkl ref never draws the Simkl one,
+  // so neither arms that service's checks (Detail's "never a hidden row").
+  useFreshnessConsumer("anilist", !exiting && anilistConnected && anilistAnime);
+  useFreshnessConsumer("simkl", !exiting && simklConnected && !!simklRef);
 
   // The switch timers (the ratings grace, the hold cap), scoped to ONE visit
   // of a card and reset during render the moment the card changes. An id
