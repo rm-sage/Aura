@@ -109,6 +109,9 @@ import { isSkipped, useSkipMarksVersion } from "./skipMarks";
 import { isEpisodeWatched } from "./episodeSpoilers";
 import { openExternalUrl } from "./externalUrl";
 import { BrandLogo } from "./logodev";
+import { bounceGlyph } from "./reducedMotion";
+import FreshnessRing from "./FreshnessRing";
+import { useFreshnessConsumer } from "./listFreshness";
 import { splitPartLabel } from "./splitCours";
 import type { LibraryItem, MetaDetail, VideoEntry } from "./types";
 
@@ -441,38 +444,6 @@ export function currentSeasonEpisode(
     if (next === null || e < next) next = e;
   }
   return next ?? last;
-}
-
-/** Reduced motion as Settings decides it: `<html data-reduced-motion>` already
- *  folds in the OS preference under "auto" and overrides it for "always" /
- *  "never", so the media query is read only when the attribute is absent (the
- *  glassGlint.ts pattern). Shared with FreshnessRing.tsx. */
-export function motionReduced(): boolean {
-  const a = document.documentElement.getAttribute("data-reduced-motion");
-  if (a === "true") return true;
-  if (a === "false") return false;
-  return typeof window.matchMedia === "function"
-    && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-}
-
-/** The glyph's bouncy-spring scale on a favourite toggle (WAAPI, the glyph
- *  alone: a text-bearing button never scales). Skipped under reduced motion. */
-export function bounceGlyph(el: Element | null): void {
-  if (!el || typeof (el as HTMLElement).animate !== "function") return;
-  if (motionReduced()) return;
-  const fallback = "cubic-bezier(0.34, 1.4, 0.64, 1)";
-  const spring = getComputedStyle(document.documentElement)
-    .getPropertyValue("--aura-spring-bouncy").trim() || fallback;
-  const frames = (settle: string): Keyframe[] => [
-    { scale: "1", easing: "cubic-bezier(0.3, 0.7, 0.4, 1)" },
-    { scale: "1.32", offset: 0.22, easing: settle },
-    { scale: "1" },
-  ];
-  try {
-    (el as HTMLElement).animate(frames(spring), { duration: 480 });
-  } catch {
-    try { (el as HTMLElement).animate(frames(fallback), { duration: 480 }); } catch { /* no WAAPI */ }
-  }
 }
 
 /** The favourite mark beside the score on the row (visual only; the row's
@@ -900,7 +871,44 @@ export function useAnilistDetailEntry({
     seasonPart: sp,
     partPending,
     services: simklItem ? ["AniList", "Simkl"] : ["AniList"],
+    /** The matched AniList media id (null until matched): the freshness
+     *  ring's read time includes this title's media read. */
+    anilistId,
   };
+}
+
+/** What a row shows in its three value cells, compared across reads. */
+interface RowValues { status: string; ep: string; score: string }
+
+/** "Values that change light up": when the row's status, EP or SCORE differs
+ *  from what it showed for the SAME title (a read landed with news), the
+ *  changed value's glyph bounces (bounceGlyph, the favourite heart's spring;
+ *  skipped under reduced motion). Never on the first values shown, nor across
+ *  a title, season or part change (`key`). `values` null (loading, a row with
+ *  no values) keeps the last snapshot, so a re-read through the skeleton still
+ *  compares against what was shown before it. */
+function useValueBounce(rootRef: RefObject<HTMLDivElement | null>, key: string | null, values: RowValues | null): void {
+  const prev = useRef<{ key: string; v: RowValues } | null>(null);
+  const status = values?.status ?? null;
+  const ep = values?.ep ?? null;
+  const score = values?.score ?? null;
+  useLayoutEffect(() => {
+    if (key == null) { prev.current = null; return; }
+    if (status == null || ep == null || score == null) {
+      if (prev.current && prev.current.key !== key) prev.current = null;
+      return;
+    }
+    const last = prev.current;
+    prev.current = { key, v: { status, ep, score } };
+    if (!last || last.key !== key) return;
+    const root = rootRef.current;
+    if (!root) return;
+    if (last.v.status !== status) bounceGlyph(root.querySelector(".aura-al-c-status"));
+    if (last.v.ep !== ep) bounceGlyph(root.querySelector(".aura-al-c-ep .aura-al-num"));
+    if (last.v.score !== score) {
+      bounceGlyph(root.querySelector(".aura-al-c-score > :not(.aura-al-key):not(.sr-only)"));
+    }
+  }, [rootRef, key, status, ep, score]);
 }
 
 /** The AniList brand mark in a fixed 14 px box (the text fallback stays in
@@ -1058,7 +1066,25 @@ export default function AnilistHeroDock(props: Props) {
   // could not be read) shows a static note instead of pulling the hero up.
   const shownFor = useRef<string | null>(null);
   if (!d.hidden && !d.unavailable) shownFor.current = metaId;
-  if (d.unavailable && shownFor.current === metaId) {
+  const showUnavailable = d.unavailable && shownFor.current === metaId;
+  // Every branch that draws a ring keeps the scheduler armed (never the
+  // loading skeleton, never a hidden dock).
+  useFreshnessConsumer("anilist", showUnavailable || (!d.hidden && !d.loading));
+  const dockRef = useRef<HTMLDivElement>(null);
+  const shownValues = !d.hidden && !d.loading && !d.unmatched;
+  useValueBounce(
+    dockRef,
+    d.anilistId != null ? `${metaId}|${season ?? "t"}|${d.anilistId}` : null,
+    shownValues
+      ? {
+        status: d.entry?.status ?? "NONE",
+        ep: d.entry ? `${d.entry.progress}/${d.episodes ?? ""}` : "",
+        score: `${d.scoreRaw}`,
+      }
+      : null,
+  );
+  const ring = <FreshnessRing service="anilist" anilistMediaId={d.anilistId} size="row" className="aura-al-c-ring" />;
+  if (showUnavailable) {
     return (
       <div role="group" aria-label="Your AniList: could not be read"
            className="aura-al-dock" data-state="unavailable">
@@ -1066,6 +1092,7 @@ export default function AnilistHeroDock(props: Props) {
           <AnilistMark />
           <span className="aura-al-unset is-static aura-al-c-status">Unavailable</span>
         </span>
+        {ring}
       </div>
     );
   }
@@ -1097,6 +1124,7 @@ export default function AnilistHeroDock(props: Props) {
         {/* The tag keeps `tagRef`: a part picked in the score menu that has no
             AniList entry lands here, and the closing menu returns focus to it. */}
         <SeasonTag season={season} sp={sp} plain={null} service="AniList" onOpenPicker={null} tagRef={d.tagRef} />
+        {ring}
       </div>
     );
   }
@@ -1127,7 +1155,7 @@ export default function AnilistHeroDock(props: Props) {
     : null;
 
   return (
-    <div role="group" aria-label={summary}
+    <div ref={dockRef} role="group" aria-label={summary}
          className="aura-al-dock"
          data-state={entry ? "listed" : "unlisted"}>
       <button
@@ -1250,6 +1278,7 @@ export default function AnilistHeroDock(props: Props) {
           </span>
         </>
       ) : null}
+      {ring}
     </div>
   );
 }
@@ -1426,13 +1455,49 @@ export function SimklHeroRow({ metaId, mediaType, detail, season, videos, titleN
     landFocusAfterAdd(focusAfterAdd, slot, rateable, rateRef.current, linkRef.current, tagRef.current);
   }, [rateable, slot]);
 
+  // EP: the selected season's counts for a show (when Simkl answered), else
+  // the row's own counts (an anime cour, or a show whose counters failed).
+  let watched = row?.watched ?? null;
+  let total = row?.total ?? null;
+  let epScope: string | null = null;
+  if (row && perSeason && counts.state !== "error") {
+    const c = counts.state === "ready" ? counts.seasons?.get(season!) ?? null : null;
+    watched = counts.state === "ready" ? c?.watched ?? 0 : null;
+    const ownTotal = videos.filter((v) => (v.season ?? 0) === season).length;
+    total = c?.total ?? (ownTotal > 0 ? ownTotal : null);
+    epScope = `S${season}`;
+  }
+
+  const hiddenRow = !conn.simkl || conn.scope === "guest" || t.state === "off" || (!waiting && base == null);
+  const loadingRow = t.state === "loading" && !localUnmatched;
+  // Every branch that draws a ring keeps the scheduler armed (never the
+  // loading skeleton, never a hidden row).
+  useFreshnessConsumer("simkl", !hiddenRow && !loadingRow);
+  const dockRef = useRef<HTMLDivElement>(null);
+  const unmatchedRow = localUnmatched || (!row && t.unresolved);
+  // Held while a show's season counts are still coming (EP is a placeholder).
+  const shownValues = !hiddenRow && !loadingRow && t.state !== "error" && !unmatchedRow
+    && !(perSeason && counts.state === "loading");
+  useValueBounce(
+    dockRef,
+    `${slot}|${sp.index ?? "-"}`,
+    shownValues
+      ? {
+        status: row?.status ?? "NONE",
+        ep: row ? `${watched ?? ""}/${total ?? ""}` : "",
+        score: row ? `${row.rating}` : "",
+      }
+      : null,
+  );
+  const ring = <FreshnessRing service="simkl" size="row" className="aura-al-c-ring" />;
+
   if (!conn.simkl || conn.scope === "guest" || t.state === "off") return null;
   // No id Simkl can match (a `yt_id:` or other custom-addon id, a `tvdb:`
   // root): Rust never looked it up, so "Not on list" (and its "add it on
   // Simkl" advice) would be wrong. No tier at all.
   if (!waiting && base == null) return null;
 
-  if (t.state === "loading" && !localUnmatched) {
+  if (loadingRow) {
     return (
       <div role="group" aria-label="Your Simkl" aria-busy="true"
            className="aura-al-dock" data-service="simkl" data-state="loading">
@@ -1452,6 +1517,7 @@ export function SimklHeroRow({ metaId, mediaType, detail, season, videos, titleN
           <SimklMark />
           <span className="aura-al-unset is-static aura-al-c-status">Unavailable</span>
         </span>
+        {ring}
       </div>
     );
   }
@@ -1461,7 +1527,7 @@ export function SimklHeroRow({ metaId, mediaType, detail, season, videos, titleN
   const linkKind = ref?.kind ?? base?.kind ?? null;
   const searchUrl = simklSearchUrl(titleName, linkKind);
   const unlistedUrl = simklLinkFor(t, titleName, linkKind);
-  if (localUnmatched || (!row && t.unresolved)) {
+  if (unmatchedRow) {
     // Several Simkl entries could be this season and none is exactly it.
     const scopeName = sp.parts && sp.index != null ? "This part" : "This season";
     return (
@@ -1480,6 +1546,7 @@ export function SimklHeroRow({ metaId, mediaType, detail, season, videos, titleN
           <ExtGlyph className="aura-al-ext" />
         </button>
         <SeasonTag season={season} sp={sp} plain={plainTag} service="Simkl" onOpenPicker={null} tagRef={tagRef} />
+        {ring}
       </div>
     );
   }
@@ -1487,7 +1554,7 @@ export function SimklHeroRow({ metaId, mediaType, detail, season, videos, titleN
     // No row on any of the user's Simkl lists shares an id with the title (or
     // with the selected season's cour).
     return (
-      <div role="group" aria-label="Your Simkl: not on your lists"
+      <div ref={dockRef} role="group" aria-label="Your Simkl: not on your lists"
            className="aura-al-dock" data-service="simkl" data-state="unlisted">
         <button
           ref={linkRef}
@@ -1521,24 +1588,13 @@ export function SimklHeroRow({ metaId, mediaType, detail, season, videos, titleN
           onClose={closeAdd}
           closing={closing}
         />
+        {ring}
       </div>
     );
   }
 
   const url = row.url ?? simklUrl(row, ref?.kind ?? "show") ?? simklLinkFor(t, titleName, linkKind);
   const status = simklStatusLabel(row.status);
-  // EP: the selected season's counts for a show (when Simkl answered), else
-  // the row's own counts (an anime cour, or a show whose counters failed).
-  let watched = row.watched;
-  let total = row.total;
-  let epScope: string | null = null;
-  if (perSeason && counts.state !== "error") {
-    const c = counts.state === "ready" ? counts.seasons?.get(season!) ?? null : null;
-    watched = counts.state === "ready" ? c?.watched ?? 0 : null;
-    const ownTotal = videos.filter((v) => (v.season ?? 0) === season).length;
-    total = c?.total ?? (ownTotal > 0 ? ownTotal : null);
-    epScope = `S${season}`;
-  }
   const seasonTag = epScope && videos.some((v) => (v.season ?? 0) > 0 && v.season !== season) ? epScope : plainTag;
   const showEp = !!row.status && SIMKL_PROGRESS.has(row.status) && (watched ?? 0) > 0;
   // The season counts are still coming: hold the EP column (the loading row's
@@ -1554,7 +1610,7 @@ export function SimklHeroRow({ metaId, mediaType, detail, season, videos, titleN
   const name = isAnime && partText ? `${titleName} (${partText})` : titleName;
 
   return (
-    <div role="group" aria-label={summary} className="aura-al-dock" data-service="simkl" data-state="listed">
+    <div ref={dockRef} role="group" aria-label={summary} className="aura-al-dock" data-service="simkl" data-state="listed">
       <button
         ref={linkRef}
         type="button"
@@ -1632,6 +1688,7 @@ export function SimklHeroRow({ metaId, mediaType, detail, season, videos, titleN
           />
         </>
       ) : null}
+      {ring}
     </div>
   );
 }

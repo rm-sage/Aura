@@ -2637,11 +2637,13 @@ px down. The light bridge stays at the row's middle (`rowMidY`).
   (if any) holds the reads. The frontend never claims a change "made elsewhere", drops a click queued
   behind an unconfirmed write, and never retries a toggle. Spec: "Favourite read lag".
   ONE GRID FOR BOTH ROWS (`.aura-al-tier`, DetailView wraps the AniList dock and the Simkl row in it). The
-  tier is a grid `minmax(0, 1fr) repeat(7, auto) minmax(0, 1fr)` (gutter | mark | status | EP | tag |
-  add | sep | score | gutter; the add column since 2026-12-06, see "Add to list" below) and each row is a `subgrid` spanning it, so the logo, status, EP, tag and SCORE
+  tier is a grid `minmax(0, 1fr) repeat(8, auto) minmax(0, 1fr)` (gutter | mark | status | EP | tag |
+  add | sep | score | ring | gutter; the add column since 2026-12-06, see "Add to list" below; the ring
+  column since 2026-12-08: the list freshness ring, `.aura-al-c-ring`, appended LAST in every row but the
+  loading skeleton, so SCORE stays next to its hairline for the hover fade) and each row is a `subgrid` spanning it, so the logo, status, EP, tag and SCORE
   columns line up across AniList and Simkl in both materials; the link segment is itself a subgrid over
   columns 2 to 5 (mark + status), so its hover capsule still wraps both. A row places its cells by column
-  class (`.aura-al-c-mark`, `-status`, `-ep`, `-tag`, `-score`); a missing cell leaves its column empty
+  class (`.aura-al-c-mark`, `-status`, `-ep`, `-tag`, `-add`, `-score`, `-ring`); a missing cell leaves its column empty
   and `auto` collapses it to 0, so a lone row centres as before. `.aura-al-tier:empty` is `display:
   none` (no hairline when neither row draws). NOT yet verified in the running app (subgrid inside a
   button and a link): check both materials and both one-row and two-row cases before changing it.

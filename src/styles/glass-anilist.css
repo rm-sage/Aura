@@ -147,10 +147,13 @@ button.aura-al-seg:is(:hover, :focus-visible):not(:disabled):not([aria-disabled=
 /* The shared tier grid (2026-12-04; the user: move the favourite into  */
 /* the score menu "so that the anilist & simkl rows can be aligned by   */
 /* default"). DetailView wraps both rows in `.aura-al-tier`; every row   */
-/* is a SUBGRID spanning all nine columns:                              */
-/*   gutter | logo | status | EP | tag | add | hairline | SCORE | gutter */
+/* is a SUBGRID spanning all ten columns:                               */
+/*   gutter | logo | status | EP | tag | add | hairline | SCORE | ring | gutter */
 /* (the add column, 2026-12-06, holds "+ Add" on an unlisted row and is */
-/* zero wide when no row has one)                                       */
+/* zero wide when no row has one; the ring column, 2026-12-08, holds    */
+/* the list freshness ring, FreshnessRing.tsx, appended LAST in every   */
+/* row but the loading skeleton, so SCORE stays adjacent to its         */
+/* hairline for the hover fade's sibling rules)                         */
 /* The gutters take the free width (so the group is centred and each    */
 /* row's top border still runs full bleed); the content columns size to */
 /* the widest row, so the logos, status chips, EP and SCORE line up.    */
@@ -162,7 +165,7 @@ button.aura-al-seg:is(:hover, :focus-visible):not(:disabled):not([aria-disabled=
 /* ------------------------------------------------------------------ */
 .aura-al-tier {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) repeat(7, auto) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) repeat(8, auto) minmax(0, 1fr);
   align-self: stretch;
   min-width: 0;
 }
@@ -190,6 +193,8 @@ button.aura-al-seg:is(:hover, :focus-visible):not(:disabled):not([aria-disabled=
 .aura-al-tier > .aura-al-dock > .aura-al-c-add { grid-column: 6; justify-self: start; }
 .aura-al-tier > .aura-al-dock > .aura-al-dock-sep { grid-column: 7; }
 .aura-al-tier > .aura-al-dock > .aura-al-c-score { grid-column: 8; justify-self: start; }
+.aura-al-tier > .aura-al-dock > .aura-al-c-ring { grid-column: 9; justify-self: start; }
+.aura-al-c-ring { margin-left: 3px; flex: none; }
 .aura-al-c-mark { display: inline-flex; align-items: center; flex: none; }
 .aura-al-c-ep { display: inline-flex; align-items: center; gap: 8px; flex: none; }
 

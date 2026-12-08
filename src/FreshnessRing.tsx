@@ -28,7 +28,7 @@ import { useEffect, useMemo, useState, type CSSProperties, type MouseEvent } fro
 import Tooltip from "./Tooltip";
 import { checkListNow, useListFreshness, type ListFreshness, type ListService } from "./listFreshness";
 import { formatAgo, formatCheckCountdown } from "./freshTime";
-import { motionReduced } from "./AnilistDetailBlock";
+import { motionReduced } from "./reducedMotion";
 
 const SERVICE_LABEL: Record<ListService, string> = {
   anilist: "AniList",
