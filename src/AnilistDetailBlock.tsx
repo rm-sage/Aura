@@ -1476,9 +1476,12 @@ export function SimklHeroRow({ metaId, mediaType, detail, season, videos, titleN
   useFreshnessConsumer("simkl", !hiddenRow && !loadingRow);
   const dockRef = useRef<HTMLDivElement>(null);
   const unmatchedRow = localUnmatched || (!row && t.unresolved);
-  // Held while a show's season counts are still coming (EP is a placeholder).
+  // Held while a show's season counts are still coming (EP is a placeholder),
+  // and while a held answer stands in for a part not read yet (`pending`: the
+  // old part's values must never be filed under the new part's key, or its
+  // own row landing would bounce them).
   const shownValues = !hiddenRow && !loadingRow && t.state !== "error" && !unmatchedRow
-    && !(perSeason && counts.state === "loading");
+    && !t.pending && !(perSeason && counts.state === "loading");
   useValueBounce(
     dockRef,
     `${slot}|${sp.index ?? "-"}`,

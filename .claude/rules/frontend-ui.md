@@ -2649,8 +2649,9 @@ px down. The light bridge stays at the row's middle (`rowMidY`).
   button and a link): check both materials and both one-row and two-row cases before changing it.
   LIST FRESHNESS RING (`FreshnessRing.tsx`, `styles/freshness-ring.css`, 2026-12-08). A r=7 ring (16 px Detail and
   Settings, 13 px hover card) drains toward the next re-check from `src/listFreshness.ts` (the ONE scheduler for
-  AniList and Simkl: 5 min timer, 2 min retry, a 30 s manual gap, NO check on a window return: user's call
-  2026-12-08). The drain runs from `spanFrom` to `nextAt`, the SAME two instants the tooltip countdown uses: never
+  AniList and Simkl: 5 min timer, 2 min retry, a 30 s manual gap, NO check triggered by focus or visibility
+  itself: user's call 2026-12-08; showing the window again only re-arms the timer, so a check that fell due while
+  it was hidden runs once then: user-approved, KEEP it, it is not a bug). The drain runs from `spanFrom` to `nextAt`, the SAME two instants the tooltip countdown uses: never
   mix another read time in (a Detail title's own media read restarted the ring with a shorter span than the
   countdown, the 2026-12-08 mismatch). The drain is a `steps(44)` KEYFRAME animation with an inline duration and a
   negative delay, never a transition (a 5 min transition would repaint every frame), and it is deliberately NOT in

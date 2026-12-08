@@ -199,10 +199,16 @@ codebase notes (`ServiceStatusChip`, `SettingsView`, `NotificationsPanel`,
   (aria-disabled, so it keeps keyboard focus) and counts down. Rust's forced Simkl floor is the same 30 s.
   Inside it, after a failed activities call by ANY caller (Queue sync, an add, the seasons read, whose
   failures the frontend never sees), a forced read answers `failed` rather than the old rows, so the ring
-  turns amber instead of showing a check mark for a check that never ran.
+  turns amber instead of showing a check mark for a check that never ran. The floor applies to a stale
+  snapshot too (it never serves the rows, so the exemption only cost a call per forced read in an outage),
+  and a failed attempt is stamped again when it ends, so a slow failure cannot leave the next forced read
+  outside the floor.
 - The Settings well is not shown on the guest scope: no list is read there, so its countdown would sit at 0.
 - A failed check keeps what is shown (AniList's snapshot, the Simkl rows) and only turns the ring amber;
-  the 2 min retry is the next try. A check that reads nothing new and records no failure of its own waits
+  the 2 min retry is the next try. The failure that retry counts from is the FIRST one since the last read
+  (a forced read moves it, a row's own unforced re-read does not), and a Simkl row showing an error re-reads
+  on the same 2 min (joining the scheduler's forced read), never every 30 s: a stamp moved by each row
+  re-read pushed the retry back forever and shut the manual gate. A check that reads nothing new and records no failure of its own waits
   the 2 min from when it landed (never a tight loop). A stamp ahead of the present (the clock stepped back)
   counts as unknown, so a check is due at once rather than held off for the length of the step.
 - The ring and the countdown use ONE read time per service (the list read): the Detail media read is no

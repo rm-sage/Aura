@@ -145,11 +145,17 @@ function formatImportDate(at: number): string {
 }
 
 /** Renders `render(now)`, re-rendering once a second while the window is
- *  visible. Mount it only while its text is on screen. */
+ *  visible. Mount it only while its text is on screen. The state is only a
+ *  tick: the time is read at render (RingTip's rule), so a re-render from the
+ *  parent (a read landing) formats against the present, never a clock up to
+ *  a second old ("next check in 5m 01s"). */
 function Ticker({ render }: { render: (now: number) => string }) {
-  const [now, setNow] = useState(() => Date.now());
-  useIdleGatedInterval(() => setNow(Date.now()), 1000, { runOnResume: true });
-  return <>{render(now)}</>;
+  // Reads the clock during render: opted out of the React Compiler trial,
+  // which would cache the text on `render` alone.
+  "use no memo";
+  const [, tick] = useState(0);
+  useIdleGatedInterval(() => tick((n) => n + 1), 1000, { runOnResume: true });
+  return <>{render(Date.now())}</>;
 }
 
 function listLine(service: ScrobbleService, f: ListFreshness, now: number): string {

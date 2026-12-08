@@ -63,8 +63,10 @@
 //
 // Cache: per item (scope + kind + ids + season scope), LRU 40, TTL 3 min,
 // in-flight reads joined; season counts per Simkl id, LRU 20, TTL 3 min. A
-// failed read of either expires after 30 s, and a row still showing it
-// re-reads then (one timer per mounted row). Both
+// failed title read expires after the freshness scheduler's 2 min retry
+// (`FAIL_RETRY_MS`, so a row's own re-read joins the scheduler's forced one
+// instead of asking Simkl every 30 s), a failed season-count read after 30 s;
+// a row still showing either re-reads then (one timer per mounted row). Both
 // dropped on a scope or connection change and on any
 // `aura:scrobble-auth-changed` that may concern Simkl.
 // ---------------------------------------------------------------------------
@@ -82,7 +84,7 @@ import {
   type SimklKind,
 } from "./anilistStore";
 import { showAppToast } from "./AppToast";
-import { pastStamp } from "./freshnessRules";
+import { FAIL_RETRY_MS, pastStamp } from "./freshnessRules";
 
 /** Simkl's list statuses (`/sync/all-items` `status`). */
 export type SimklStatus = "watching" | "plantowatch" | "completed" | "hold" | "dropped";
@@ -172,18 +174,29 @@ const TTL_MS = 3 * 60 * 1000;
 /** A failed read is asked again after this, not held for the answer TTL
  *  (anilistStore's RESOLVE_FAIL_TTL_MS rule). */
 const ERROR_TTL_MS = 30 * 1000;
+/** A failed TITLE read waits for the freshness scheduler's retry instead
+ *  (2026-12-08): every row on screen is a consumer, so the scheduler re-reads
+ *  it with `force` at the same moment and the row's own read joins that one.
+ *  At 30 s each row asked /sync/activities again on its own (Rust floors only
+ *  forced reads), about 120 calls an hour of a 500-a-day budget, while
+ *  Simkl was already failing. */
+const TITLE_ERROR_TTL_MS = FAIL_RETRY_MS;
 
 /** Fresh by the entry's own TTL: an error expires sooner than an answer. */
-function isFresh(e: { state: string; ts: number } | undefined): boolean {
+function isFresh(e: { state: string; ts: number } | undefined, errorTtl = ERROR_TTL_MS): boolean {
   if (!e) return false;
-  return Date.now() - e.ts < (e.state === "error" ? ERROR_TTL_MS : TTL_MS);
+  return Date.now() - e.ts < (e.state === "error" ? errorTtl : TTL_MS);
 }
 
 /** A mounted row showing a fresh error re-renders once when it expires, so its
  *  effect re-reads (nothing else re-renders it then). One timer per mounted
  *  row, cleared on unmount or when the entry changes. */
-function useErrorExpiry(e: { state: string; ts: number } | undefined, fresh: boolean): void {
-  const due = e && e.state === "error" && fresh ? e.ts + ERROR_TTL_MS : 0;
+function useErrorExpiry(
+  e: { state: string; ts: number } | undefined,
+  fresh: boolean,
+  errorTtl = ERROR_TTL_MS,
+): void {
+  const due = e && e.state === "error" && fresh ? e.ts + errorTtl : 0;
   const [, bump] = useReducer((n: number) => n + 1, 0);
   useEffect(() => {
     if (!due) return;
@@ -466,10 +479,16 @@ function load(
     } catch (e) {
       const code = typeof e === "string" ? e : e instanceof Error ? e.message : String(e);
       console.debug("[simkl] title read failed:", code.trim());
-      if (myGen === gen) lastFailAt = Date.now();
+      // The scheduler's failure stamp (`simklFreshness().failedAt`, which its
+      // 2 min retry and the manual gate count from) is moved by a forced
+      // read, or by the first failure after the last read. A row's own
+      // unforced re-read failing while a failure already stands leaves it:
+      // moving it each time pushed the retry back forever and closed the
+      // manual gate again before a click could land.
+      if (myGen === gen && (force || simklFreshness().failedAt === 0)) lastFailAt = Date.now();
       // A forced re-read (the freshness check) that fails keeps the answer
       // already shown, fresh for the answer TTL (the scheduler retries it, so
-      // the 30 s error expiry must not re-ask Simkl meanwhile); only the
+      // the error expiry must not re-ask Simkl meanwhile); only the
       // failure is recorded (the ring turns amber). anilistStore's rule: a
       // failed refetch keeps the previous snapshot.
       const prev = force ? cache.get(key) : undefined;
@@ -539,8 +558,8 @@ export function useSimklTitle(
   const connected = conn.simkl && conn.scope !== "guest";
   const key = connected && ref ? keyFor(conn.scope, ref, season) : null;
   const hit = key ? cache.get(key) : undefined;
-  const fresh = isFresh(hit);
-  useErrorExpiry(hit, fresh);
+  const fresh = isFresh(hit, TITLE_ERROR_TTL_MS);
+  useErrorExpiry(hit, fresh, TITLE_ERROR_TTL_MS);
   const seasonRef = useRef(season);
   seasonRef.current = season;
   // Only a row waiting on a `notReady` answer follows the retry tick.
