@@ -2261,7 +2261,9 @@ html[data-aura-scrolling] .aura-pill-live-dot,
 html[data-aura-scrolling] .aura-dl-alert,
 html[data-aura-scrolling] .aura-poster-retry-dot,
 html[data-aura-scrolling] .aura-popup-breathe,
-html[data-aura-scrolling] .aura-bar-btn:hover {
+html[data-aura-scrolling] .aura-bar-btn:hover,
+html[data-aura-scrolling] .aura-fresh-ring .aura-fresh-arc,
+html[data-aura-scrolling] .aura-fresh-ring.is-busy svg {
   animation-play-state: paused !important;
 }
 
@@ -2753,6 +2755,10 @@ html[data-reduced-motion="true"] .aura-poster-retry-dot {
   /* bouncy k=420 c=24: zeta 0.586, overshoot 10.3% at 189ms, settles 479ms */
   --aura-spring-bouncy: linear(0, 0.0077 1.3%, 0.0315 2.7%, 0.0717 4.2%, 0.1278 5.8%, 0.1831 7.15%, 0.2531 8.7%, 0.5363 14.5%, 0.6546 17.05%, 0.7654 19.7%, 0.8574 22.25%, 0.9324 24.75%, 0.9922 27.25%, 1.0383 29.8%, 1.0716 32.45%, 1.0874 34.35%, 1.0976 36.3%, 1.1027 38.4%, 1.1028 40.65%, 1.0979 43.1%, 1.0878 45.9%, 1.0198 60.35%, 1.0065 64.45%, 0.9971 68.65%, 0.9909 73.9%, 0.9894 79.95%, 1);
   --aura-spring-bouncy-dur: 480ms;
+
+  /* Warning amber as an RGB triplet (`rgb(var(--aura-warn-rgb) / a)`): the
+     freshness ring's failed read (styles/freshness-ring.css). */
+  --aura-warn-rgb: 252 211 77;
 
   /* Cursor light (round 9, the A direction; frontend-ui.md "The cursor
      light"). glassGlint.ts reads these when the pointer goes live. Every

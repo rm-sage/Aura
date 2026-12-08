@@ -446,8 +446,8 @@ export function currentSeasonEpisode(
 /** Reduced motion as Settings decides it: `<html data-reduced-motion>` already
  *  folds in the OS preference under "auto" and overrides it for "always" /
  *  "never", so the media query is read only when the attribute is absent (the
- *  glassGlint.ts pattern). */
-function motionReduced(): boolean {
+ *  glassGlint.ts pattern). Shared with FreshnessRing.tsx. */
+export function motionReduced(): boolean {
   const a = document.documentElement.getAttribute("data-reduced-motion");
   if (a === "true") return true;
   if (a === "false") return false;
@@ -457,7 +457,7 @@ function motionReduced(): boolean {
 
 /** The glyph's bouncy-spring scale on a favourite toggle (WAAPI, the glyph
  *  alone: a text-bearing button never scales). Skipped under reduced motion. */
-function bounceGlyph(el: Element | null): void {
+export function bounceGlyph(el: Element | null): void {
   if (!el || typeof (el as HTMLElement).animate !== "function") return;
   if (motionReduced()) return;
   const fallback = "cubic-bezier(0.34, 1.4, 0.64, 1)";
