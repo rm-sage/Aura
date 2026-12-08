@@ -35,6 +35,10 @@
   outline: 2px solid color-mix(in srgb, var(--ln-accent-mark) 75%, transparent);
   outline-offset: 1px;
 }
+/* The contrast themes' white focus outline (App.css, the house controls). */
+html:is([data-theme="contrast"], [data-theme="contrast-azure"]) .aura-fresh-ring:focus-visible {
+  outline-color: #fff;
+}
 
 .aura-fresh-ring > svg {
   overflow: visible;

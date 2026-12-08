@@ -290,6 +290,9 @@ export interface SimklSeasonsState {
 const SEASONS_CAP = 20;
 const seasonsCache = new Map<string, { state: "ready" | "error"; seasons: Map<number, SimklSeasonCount> | null; ts: number }>();
 const seasonsInFlight = new Set<string>();
+/** Bumped when a forced check settles: a seasons read that started before it
+ *  may hold the pre-check snapshot, so it is stored stale (ts 0), never fresh. */
+let seasonsEpoch = 0;
 const inFlight = new Map<string, Promise<void>>();
 let gen = 0;
 let version = 0;
@@ -567,6 +570,7 @@ export function useSimklSeasons(simklId: string | null): SimklSeasonsState {
     if (!key || !simklId || fresh || seasonsInFlight.has(key)) return;
     seasonsInFlight.add(key);
     const myGen = gen;
+    const myEpoch = seasonsEpoch;
     const scope = conn.scope;
     void (async () => {
       let next: { state: "ready" | "error"; seasons: Map<number, SimklSeasonCount> | null; ts: number };
@@ -592,6 +596,7 @@ export function useSimklSeasons(simklId: string | null): SimklSeasonsState {
         next = { state: "error", seasons: null, ts: Date.now() };
       }
       if (myGen !== gen) return;
+      if (myEpoch !== seasonsEpoch) next = { ...next, ts: 0 };
       seasonsInFlight.delete(key);
       seasonsCache.delete(key);
       seasonsCache.set(key, next);
@@ -602,8 +607,10 @@ export function useSimklSeasons(simklId: string | null): SimklSeasonsState {
       }
       emit();
     })();
+    // `hit`: a read stored stale (it began before a check settled) lands while
+    // `fresh` stays false, so the new entry itself re-runs this to read again.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key, fresh, gen]);
+  }, [key, fresh, gen, hit]);
   return useMemo<SimklSeasonsState>(() => {
     if (!connected) return { state: "off", seasons: null };
     if (!simklId) return { state: "off", seasons: null };
@@ -685,9 +692,6 @@ export function forceSimklCheck(): Promise<void> {
   if (!conn.simkl || conn.scope === "guest") return Promise.resolve();
   const scope = conn.scope;
   for (const [k, v] of cache) cache.set(k, { ...v, ts: 0 });
-  // A show's per-season counts (Detail EP) have their own cache; the mounted
-  // hook sees the stale mark on this emit and re-reads.
-  for (const [k, v] of seasonsCache) seasonsCache.set(k, { ...v, ts: 0 });
   const reads: Promise<void>[] = [];
   for (const [key, m] of mountedKeys) {
     if (m.scope !== scope) continue;
@@ -697,7 +701,18 @@ export function forceSimklCheck(): Promise<void> {
   // After the loads are registered, so a row's effect (re-run by this emit)
   // joins the forced read instead of starting its own.
   emit();
-  return Promise.all(reads).then(() => undefined);
+  const myGen = gen;
+  // A show's per-season counts (Detail EP) have their own cache, marked stale
+  // only once the forced reads settle (either way): a seasons read sent now
+  // could reach Rust's snapshot before the forced one and get the old rows.
+  // Bumping the epoch stores any seasons read still out as stale too.
+  const settled = Promise.all(reads.map((r) => r.catch(() => undefined)));
+  return settled.then(() => {
+    if (myGen !== gen) return;
+    seasonsEpoch += 1;
+    for (const [k, v] of seasonsCache) seasonsCache.set(k, { ...v, ts: 0 });
+    emit();
+  });
 }
 
 function bareForce(scope: string): Promise<void> {

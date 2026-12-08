@@ -225,11 +225,27 @@ fn since_activities_attempt(scope: &str) -> Option<Duration> {
     g.iter().find(|(s, _)| s == scope).map(|(_, at)| at.elapsed())
 }
 
+/// Forget a scope's last attempt (its snapshot was dropped: a disconnect, a
+/// sign-out, another account), so the next forced read asks at once.
+fn forget_activities_attempt(scope: &str) {
+    ACTIVITIES_ATTEMPTS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(s, _)| s != scope);
+}
+
 /// A FORCED read (`max_age` is `FORCED_MIN_GAP`) answers without a new
-/// activities call while the last attempt is inside the floor. Other reads
-/// keep their own gap.
-fn within_attempt_floor(max_age: Duration, since_attempt: Option<Duration>) -> bool {
-    max_age == FORCED_MIN_GAP && matches!(since_attempt, Some(d) if d < FORCED_MIN_GAP)
+/// activities call only while the last attempt FAILED inside the floor: the
+/// attempt is newer than the snapshot's last successful check (`since_checked`,
+/// None with no snapshot). A stale snapshot (a write it could not patch)
+/// always asks, and so does a read after a successful check. Other reads keep
+/// their own gap.
+fn within_attempt_floor(
+    max_age: Duration,
+    stale: bool,
+    since_attempt: Option<Duration>,
+    since_checked: Option<Duration>,
+) -> bool {
+    let Some(attempt) = since_attempt else { return false };
+    let failed = since_checked.map_or(true, |checked| attempt < checked);
+    max_age == FORCED_MIN_GAP && !stale && failed && attempt < FORCED_MIN_GAP
 }
 
 /// Wall-clock milliseconds since the epoch.
@@ -2363,6 +2379,7 @@ fn account_key(token: &ScrobbleAuthToken) -> String {
 async fn drop_snapshot(scope: &str) {
     snapshots().lock().await.retain(|s| s.scope != scope);
     season_counts_cache().lock().await.retain(|c| c.scope != scope);
+    forget_activities_attempt(scope);
 }
 
 /// Apply a write's own outcome to the cached rows.
@@ -2539,6 +2556,7 @@ async fn list_snapshot(
     let res = refresh_snapshot(&mut g, client_id, scope, account, token, max_age).await;
     if let Err(ListFail::SignedOut) = res {
         g.retain(|s| s.scope != scope);
+        forget_activities_attempt(scope);
     }
     res
 }
@@ -2551,8 +2569,13 @@ async fn refresh_snapshot(
     token: &mut ScrobbleAuthToken,
     max_age: Duration,
 ) -> Result<Arc<Vec<SimklItem>>, ListFail> {
-    // Another account's rows are never served for this scope.
+    // Another account's rows are never served for this scope, and the old
+    // account's failed attempt never floors the new one.
+    let before = g.len();
     g.retain(|s| s.scope != scope || s.account == account);
+    if g.len() != before {
+        forget_activities_attempt(scope);
+    }
     let cached = g
         .iter()
         .find(|s| s.scope == scope)
@@ -2562,9 +2585,12 @@ async fn refresh_snapshot(
             return Ok(items.clone());
         }
     }
-    // A forced read right after a failed (or any) attempt answers from the
-    // old snapshot, or fails the same way when there is none.
-    if within_attempt_floor(max_age, since_activities_attempt(scope)) {
+    // A forced read right after a FAILED attempt answers from the old
+    // snapshot, or fails the same way when there is none. A stale snapshot
+    // or one checked since that attempt is not floored.
+    let stale = cached.as_ref().is_some_and(|c| c.2);
+    let since_checked = cached.as_ref().map(|c| c.3.elapsed());
+    if within_attempt_floor(max_age, stale, since_activities_attempt(scope), since_checked) {
         return match cached {
             Some((_, items, _, _)) => Ok(items),
             None => Err(ListFail::Failed),
@@ -5567,12 +5593,21 @@ mod tests {
     #[test]
     fn forced_read_floors_against_the_last_attempt() {
         let s = Duration::from_secs;
-        assert!(within_attempt_floor(FORCED_MIN_GAP, Some(s(1))));
-        assert!(!within_attempt_floor(FORCED_MIN_GAP, Some(s(15))));
-        assert!(!within_attempt_floor(FORCED_MIN_GAP, None));
+        // A failed attempt (newer than the last successful check, or no
+        // snapshot at all) inside the floor: floored.
+        assert!(within_attempt_floor(FORCED_MIN_GAP, false, Some(s(1)), Some(s(60))));
+        assert!(within_attempt_floor(FORCED_MIN_GAP, false, Some(s(1)), None));
+        // Past the floor, or no attempt yet: asks.
+        assert!(!within_attempt_floor(FORCED_MIN_GAP, false, Some(s(15)), Some(s(60))));
+        assert!(!within_attempt_floor(FORCED_MIN_GAP, false, None, Some(s(60))));
+        assert!(!within_attempt_floor(FORCED_MIN_GAP, false, None, None));
+        // The last attempt succeeded (the check is newer than it): asks.
+        assert!(!within_attempt_floor(FORCED_MIN_GAP, false, Some(s(3)), Some(s(2))));
+        // A stale snapshot always asks, even right after a failed attempt.
+        assert!(!within_attempt_floor(FORCED_MIN_GAP, true, Some(s(1)), Some(s(60))));
         // An unforced or write-path read keeps its own gap.
-        assert!(!within_attempt_floor(ACTIVITIES_MIN_GAP, Some(s(1))));
-        assert!(!within_attempt_floor(WRITE_FRESH, Some(s(1))));
+        assert!(!within_attempt_floor(ACTIVITIES_MIN_GAP, false, Some(s(1)), Some(s(60))));
+        assert!(!within_attempt_floor(WRITE_FRESH, false, Some(s(1)), None));
     }
 
     #[test]
