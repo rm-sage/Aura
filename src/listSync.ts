@@ -317,6 +317,10 @@ export interface ListSyncStatus {
 const holdReason: Record<Service, ListSyncHoldReason | null> = { anilist: null, simkl: null };
 const lastRunAt: Record<Service, number> = { anilist: 0, simkl: 0 };
 const waiting: Record<Service, number> = { anilist: 0, simkl: 0 };
+/** The earliest per-id backoff end among the titles the last pass skipped
+ *  for it (0: none). Shown as a "failed" hold when no pass-level hold is set;
+ *  never gates a pass (the other titles keep syncing). */
+const backoffUntil: Record<Service, number> = { anilist: 0, simkl: 0 };
 const statusCache: Record<Service, ListSyncStatus | null> = { anilist: null, simkl: null };
 const statusListeners = new Set<() => void>();
 
@@ -333,6 +337,7 @@ function setHold(service: Service, until: number, reason: ListSyncHoldReason): v
 function clearHold(service: Service): void {
   holdUntil[service] = 0;
   holdReason[service] = null;
+  backoffUntil[service] = 0;
 }
 
 function readStatus(service: Service): ListSyncStatus {
@@ -346,6 +351,11 @@ function readStatus(service: Service): ListSyncStatus {
     holdUntil: holdUntil[service],
     holdReason: holdReason[service],
   };
+  // No pass-level hold, but titles wait out a per-id retry backoff.
+  if (next.holdReason === null && backoffUntil[service] > 0) {
+    next.holdUntil = backoffUntil[service];
+    next.holdReason = "failed";
+  }
   const prev = statusCache[service];
   if (
     prev && prev.enabled === next.enabled && prev.lastRunAt === next.lastRunAt
@@ -438,9 +448,21 @@ function backoffKey(service: Service, id: string): string {
   return `${service}:${id}`;
 }
 
-function inBackoff(service: Service, id: string, now = Date.now()): boolean {
+/** Titles a pass skipped for a per-id retry backoff: still not on the site,
+ *  so they count as waiting. */
+interface BackoffTally {
+  n: number;
+  /** Earliest backoff end among them (0: none). */
+  until: number;
+}
+
+/** Count `id` into `tally` when it is in backoff. Returns whether it is. */
+function tallyBackoff(service: Service, id: string, now: number, tally: BackoffTally): boolean {
   const b = failBackoff.get(backoffKey(service, id));
-  return !!b && b.until > now;
+  if (!b || b.until <= now) return false;
+  tally.n += 1;
+  tally.until = tally.until === 0 ? b.until : Math.min(tally.until, b.until);
+  return true;
 }
 
 function noteFailed(service: Service, id: string): void {
@@ -681,6 +703,7 @@ function splitRemovals<T extends { created?: true }>(
   recs: Record<string, T>,
   planned: Set<string>,
   canDelete: (rec: T) => boolean,
+  tally: BackoffTally,
 ): string[] {
   const now = Date.now();
   const toDelete: string[] = [];
@@ -693,7 +716,9 @@ function splitRemovals<T extends { created?: true }>(
     }
     const since = missingSince.get(id);
     if (since === undefined) { missingSince.set(id, now); continue; }
-    if (now - since >= REMOVE_GRACE_MS && !inBackoff(service, id, now)) toDelete.push(id);
+    // Inside the grace a removal is not due yet (not waiting); a due one in
+    // backoff is waiting.
+    if (now - since >= REMOVE_GRACE_MS && !tallyBackoff(service, id, now, tally)) toDelete.push(id);
   }
   return toDelete;
 }
@@ -839,16 +864,18 @@ async function passAnilist(
   rec: SyncRecord,
   planned: string[],
   gen: number,
-): Promise<{ changed: boolean; waiting: number }> {
+): Promise<{ changed: boolean; waiting: number; backoffUntil: number }> {
   const recs = rec.anilist;
   const plannedSet = new Set(planned);
   const now = Date.now();
+  const tally: BackoffTally = { n: 0, until: 0 };
   const adds = planned.filter((id) => {
     const r = recs[id];
-    if (inBackoff("anilist", id, now) || isGone(rec, id, now)) return false;
-    return !r || (r.miss === true && now - r.t > MISS_RETRY_MS);
+    if (isGone(rec, id, now)) return false;
+    if (r && !(r.miss === true && now - r.t > MISS_RETRY_MS)) return false;
+    return !tallyBackoff("anilist", id, now, tally);
   });
-  const removeIds = splitRemovals("anilist", recs, plannedSet, (r) => !!r.aid && !!r.eid);
+  const removeIds = splitRemovals("anilist", recs, plannedSet, (r) => !!r.aid && !!r.eid, tally);
   let changed = false;
   // With no record there is nothing an account change could hold back: the
   // account is forgotten and the next reply's is adopted, and a pending
@@ -971,7 +998,7 @@ async function passAnilist(
     const settled = settleBatch("anilist", parsed, [...addBatch, ...removeBatch]);
     if (settled.stop) { unsent += settled.failed; break; }
   }
-  return { changed, waiting: adds.length + removeIds.length + unsent };
+  return { changed, waiting: adds.length + removeIds.length + unsent + tally.n, backoffUntil: tally.until };
 }
 
 // ---------------------------------------------------------------------------
@@ -980,16 +1007,22 @@ async function passAnilist(
 
 /** Returns how many adds and removals were left unsent (held back, refused
  *  or failed). */
-async function passSimkl(scope: string, rec: SyncRecord, planned: string[], gen: number): Promise<number> {
+async function passSimkl(
+  scope: string,
+  rec: SyncRecord,
+  planned: string[],
+  gen: number,
+): Promise<{ waiting: number; backoffUntil: number }> {
   const recs = rec.simkl;
   const plannedSet = new Set(planned);
   const now = Date.now();
   type AddItem = { key: string; kind: SimklKind; title?: string; year?: number; ids: Record<string, string | number> };
   const adds: AddItem[] = [];
+  const tally: BackoffTally = { n: 0, until: 0 };
   for (const id of planned) {
     const r = recs[id];
     if (r && !(r.miss === true && now - r.t > MISS_RETRY_MS)) continue;
-    if (inBackoff("simkl", id, now) || isGone(rec, id, now)) continue;
+    if (isGone(rec, id, now) || tallyBackoff("simkl", id, now, tally)) continue;
     const detail = peekCachedDetailById(id);
     const item = simklItemFor(id, detail?.media_type ?? null, detail);
     if (!item) {
@@ -1012,7 +1045,7 @@ async function passSimkl(scope: string, rec: SyncRecord, planned: string[], gen:
   // Only an entry whose Simkl id the add recorded is ever deleted: the
   // removal names that id, so a row missing the title's own external ids
   // (a default all-items anime row has no kitsu) can never strand it.
-  const removeIds = splitRemovals("simkl", recs, plannedSet, (r) => !!r.s);
+  const removeIds = splitRemovals("simkl", recs, plannedSet, (r) => !!r.s, tally);
   if (Object.keys(recs).length === 0) simklProbe = false;
   let probe = simklProbe;
   /** Rows of a batch that went out but were not done. */
@@ -1106,7 +1139,7 @@ async function passSimkl(scope: string, rec: SyncRecord, planned: string[], gen:
     const settled = settleBatch("simkl", parsed, [...addBatch.map((a) => a.key), ...remove.map((r) => r.key)]);
     if (settled.stop) { unsent += settled.failed; break; }
   }
-  return adds.length + removeIds.length + unsent;
+  return { waiting: adds.length + removeIds.length + unsent + tally.n, backoffUntil: tally.until };
 }
 
 // ---------------------------------------------------------------------------
@@ -1115,10 +1148,11 @@ async function passSimkl(scope: string, rec: SyncRecord, planned: string[], gen:
 
 /** Stamp a finished service pass for the status, unless the scope moved
  *  while it ran (its numbers are another account's). */
-function noteRun(service: Service, scope: string, left: number): void {
+function noteRun(service: Service, scope: string, left: { waiting: number; backoffUntil: number }): void {
   if (activeScope() !== scope) return;
   lastRunAt[service] = Date.now();
-  waiting[service] = left;
+  waiting[service] = left.waiting;
+  backoffUntil[service] = left.backoffUntil;
   emitStatus();
 }
 
@@ -1168,7 +1202,7 @@ async function runPass(): Promise<void> {
       clearHold("anilist");
       const res = await passAnilist(scope, rec, planned, gen);
       if (res.changed) invalidateAnilistSnapshot();
-      noteRun("anilist", scope, res.waiting);
+      noteRun("anilist", scope, res);
     }
     // The account may have switched, or Simkl been disconnected or its Queue
     // sync switched off, while AniList answered.
