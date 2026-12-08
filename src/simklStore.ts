@@ -21,6 +21,11 @@
 //       (rating a title on no list would make Simkl file it somewhere).
 //   noteSimklRated()  the AniList dock mirrored a score to Simkl: cached rows
 //       go stale and a mounted row re-reads (Rust patched its snapshot).
+//   simklFreshness() -> { readAt, failedAt }   forceSimklCheck() -> Promise<void>
+//       The list freshness ring's read time (Rust's last activities check,
+//       from every status reply's `checkedAtMs`) and its forced re-check
+//       (every row on screen re-reads with `force: true`, or one bare forced
+//       call when none is).
 //   simklLinkFor(state, title, kind?) -> string | null
 //       Where the Simkl row links: the matched row's own page
 //       (`row.url`: simkl.com/{movies|tv|anime}/{id}/{slug}), else for a title
@@ -108,6 +113,9 @@ export interface SimklTitleState {
   /** The answer shown is the last one for the same item while a new season
    *  scope (a part switch) is read: show it, but write nothing against it. */
   pending?: boolean;
+  /** When Rust last checked Simkl for the snapshot this answer came from (the
+   *  reply's `checkedAtMs`, ms epoch), 0 when unknown. */
+  readAt: number;
 }
 
 /** The selected season of an anime (and the episode that picks a split
@@ -122,6 +130,9 @@ export interface SimklSeasonScope {
    *  the read). */
   cour?: number | null;
 }
+
+/** Statuses whose episode count is a place in the show. */
+export const SIMKL_PROGRESS: ReadonlySet<string> = new Set(["watching", "hold", "dropped"]);
 
 const STATUS_LABELS: Record<SimklStatus, string> = {
   watching: "Watching",
@@ -187,9 +198,45 @@ interface Cached {
    *  shown as loading, never cached as an answer, asked again on a timer. */
   notReady?: boolean;
   ts: number;
+  /** The reply's `checkedAtMs` (0 when unknown or on an error). */
+  readAt: number;
 }
 
 const cache = new Map<string, Cached>();
+
+/** The latest `checkedAtMs` of ANY status reply (also a forced call with no
+ *  items), and the last time a status read failed. Both cleared by `drop()`. */
+let lastCheckedAt = 0;
+let lastFailAt = 0;
+
+/** Keys a mounted, non-waiting `useSimklTitle` shows, with a count per key
+ *  (bounded by the hooks on screen, removed on unmount): what
+ *  `forceSimklCheck` re-reads. `season` is the hook's own ref, so a forced read
+ *  sends its current episode. */
+interface MountedKey {
+  count: number;
+  scope: string;
+  ref: SimklItemRef;
+  season: { current: SimklSeasonScope | null };
+}
+const mountedKeys = new Map<string, MountedKey>();
+
+function holdKey(key: string, scope: string, ref: SimklItemRef, season: { current: SimklSeasonScope | null }): () => void {
+  const cur = mountedKeys.get(key);
+  mountedKeys.set(key, { count: (cur?.count ?? 0) + 1, scope, ref, season });
+  return () => {
+    const now = mountedKeys.get(key);
+    if (!now) return;
+    if (now.count > 1) mountedKeys.set(key, { ...now, count: now.count - 1 });
+    else mountedKeys.delete(key);
+  };
+}
+
+/** A reply's `checkedAtMs`, 0 when absent or not a plausible ms epoch. */
+function checkedAtOf(res: unknown): number {
+  const v = res && typeof res === "object" ? (res as Record<string, unknown>).checkedAtMs : undefined;
+  return typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0;
+}
 
 /** A `notReady` answer is asked again after this (slower once the map has
  *  been missing a while), only by a row still mounted on it. */
@@ -260,6 +307,8 @@ function drop(): void {
   seasonsCache.clear();
   seasonsInFlight.clear();
   notReadySince = 0;
+  lastCheckedAt = 0;
+  lastFailAt = 0;
   emit();
 }
 
@@ -342,8 +391,15 @@ function simklUrlOrNull(v: unknown): string | null {
   return /^https:\/\/(simkl\.com|api\.simkl\.com)\//.test(v) ? v : null;
 }
 
-function load(scope: string, ref: SimklItemRef, key: string, season: SimklSeasonScope | null): void {
-  if (inFlight.has(key)) return;
+function load(
+  scope: string,
+  ref: SimklItemRef,
+  key: string,
+  season: SimklSeasonScope | null,
+  force = false,
+): Promise<void> {
+  const running = inFlight.get(key);
+  if (running) return running;
   const myGen = gen;
   const p = (async () => {
     let next: Cached;
@@ -355,10 +411,12 @@ function load(scope: string, ref: SimklItemRef, key: string, season: SimklSeason
         ...(season ? { season: season.season } : {}),
         ...(season && season.episode != null && season.episode > 0 ? { episode: season.episode } : {}),
       };
-      const res = await invoke<{ results?: unknown }>("simkl_list", {
+      const res = await invoke<{ results?: unknown; checkedAtMs?: unknown }>("simkl_list", {
         scope,
-        action: { kind: "status", detail: true, items: [item] },
+        action: { kind: "status", detail: true, items: [item], ...(force ? { force: true } : {}) },
       });
+      const readAt = checkedAtOf(res);
+      if (myGen === gen && readAt > lastCheckedAt) lastCheckedAt = readAt;
       const first = Array.isArray(res?.results) ? res.results[0] : null;
       const rec = first && typeof first === "object" ? first as Record<string, unknown> : null;
       const row = rec ? parseRow(rec) : null;
@@ -372,11 +430,13 @@ function load(scope: string, ref: SimklItemRef, key: string, season: SimklSeason
         ...(notReady ? { notReady: true } : {}),
         // Never fresh: the retry tick re-reads it while a row shows it.
         ts: notReady ? 0 : Date.now(),
+        readAt,
       };
     } catch (e) {
       const code = typeof e === "string" ? e : e instanceof Error ? e.message : String(e);
       console.debug("[simkl] title read failed:", code.trim());
-      next = { state: "error", row: null, parts: null, unresolved: false, ts: Date.now() };
+      if (myGen === gen) lastFailAt = Date.now();
+      next = { state: "error", row: null, parts: null, unresolved: false, ts: Date.now(), readAt: 0 };
     }
     if (myGen !== gen) return;
     inFlight.delete(key);
@@ -399,9 +459,10 @@ function load(scope: string, ref: SimklItemRef, key: string, season: SimklSeason
     if (next.notReady) armNotReadyRetry();
   })();
   inFlight.set(key, p);
+  return p;
 }
 
-const OFF: SimklTitleState = { state: "off", row: null, parts: null, unresolved: false };
+const OFF: SimklTitleState = { state: "off", row: null, parts: null, unresolved: false, readAt: 0 };
 const LOADING: SimklTitleState = { ...OFF, state: "loading" };
 const UNMATCHED: SimklTitleState = { ...OFF, state: "unmatched" };
 /** A `notReady` answer: shown as loading (its own object, so the held-row
@@ -435,9 +496,16 @@ export function useSimklTitle(
   seasonRef.current = season;
   // Only a row waiting on a `notReady` answer follows the retry tick.
   const retryTick = hit?.notReady ? notReadyTick : 0;
+  // A non-waiting row is what a forced check re-reads (see `forceSimklCheck`).
+  useEffect(() => {
+    if (!key || !ref || wait) return;
+    return holdKey(key, conn.scope, ref, seasonRef);
+    // `ref` is keyed by `key` (and the scope is in the key).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key, wait]);
   useEffect(() => {
     if (!key || !ref || wait || fresh) return;
-    load(conn.scope, ref, key, seasonRef.current);
+    void load(conn.scope, ref, key, seasonRef.current);
     // `ref` and `season` are keyed by `key`; `gen` re-runs it after a drop.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key, wait, fresh, gen, retryTick]);
@@ -463,7 +531,7 @@ export function useSimklTitle(
     // this, and the first real answer brings the row back).
     if (hit?.notReady) return notReadyQuiet() ? NOT_READY_QUIET : NOT_READY;
     // A stale hit is still shown while it is re-read (no skeleton flash).
-    if (hit) return { state: hit.state, row: hit.row, parts: hit.parts, unresolved: hit.unresolved, url: hit.url ?? null };
+    if (hit) return { state: hit.state, row: hit.row, parts: hit.parts, unresolved: hit.unresolved, url: hit.url ?? null, readAt: hit.readAt };
     return LOADING;
     // `retryTick` re-reads the quiet clock on every retry, not only on a new hit.
   }, [connected, wait, ref, hit, retryTick]);
@@ -579,6 +647,75 @@ export function noteSimklRated(): void {
   if (cache.size === 0) return;
   for (const [k, v] of cache) cache.set(k, { ...v, ts: 0 });
   emit();
+}
+
+/** When Rust last checked Simkl (the latest `checkedAtMs` of any status reply,
+ *  or of a cached answer of the current scope), and when a status read last
+ *  failed, 0 when a read has landed since or there is none. Both 0 when Simkl
+ *  is not connected and after a drop. */
+export function simklFreshness(): { readAt: number; failedAt: number } {
+  ensureInstalled();
+  const conn = getScrobbleConnections();
+  if (!conn.simkl || conn.scope === "guest") return { readAt: 0, failedAt: 0 };
+  let readAt = lastCheckedAt;
+  const prefix = `${conn.scope}|`;
+  for (const [k, v] of cache) if (v.readAt > readAt && k.startsWith(prefix)) readAt = v.readAt;
+  return { readAt, failedAt: lastFailAt > readAt ? lastFailAt : 0 };
+}
+
+/** Key of the forced call sent with no items (no row on screen). Cannot
+ *  collide with a title key (those carry `|kind|ids`). */
+const BARE_FORCE_KEY = "|force";
+
+/** Ask Rust to check Simkl now (`force: true`, past its activities gap; its
+ *  own 15 s floor still answers from the snapshot). Every cached answer goes
+ *  stale (the `noteSimklRated` pattern) and each row on screen re-reads with
+ *  `force`; with no row on screen, one forced status call with no items still
+ *  refreshes the Rust snapshot. Reads already out for a key are joined, never
+ *  doubled. Resolves when the reads land (a failure is recorded, not thrown). */
+export function forceSimklCheck(): Promise<void> {
+  ensureInstalled();
+  const conn = getScrobbleConnections();
+  if (!conn.simkl || conn.scope === "guest") return Promise.resolve();
+  const scope = conn.scope;
+  for (const [k, v] of cache) cache.set(k, { ...v, ts: 0 });
+  const reads: Promise<void>[] = [];
+  for (const [key, m] of mountedKeys) {
+    if (m.scope !== scope) continue;
+    reads.push(load(scope, m.ref, key, m.season.current, true));
+  }
+  if (reads.length === 0) reads.push(bareForce(scope));
+  // After the loads are registered, so a row's effect (re-run by this emit)
+  // joins the forced read instead of starting its own.
+  emit();
+  return Promise.all(reads).then(() => undefined);
+}
+
+function bareForce(scope: string): Promise<void> {
+  const key = scope + BARE_FORCE_KEY;
+  const running = inFlight.get(key);
+  if (running) return running;
+  const myGen = gen;
+  const p = (async () => {
+    try {
+      const res = await invoke<{ checkedAtMs?: unknown }>("simkl_list", {
+        scope,
+        action: { kind: "status", detail: true, items: [], force: true },
+      });
+      if (myGen !== gen) return;
+      const readAt = checkedAtOf(res);
+      if (readAt > lastCheckedAt) lastCheckedAt = readAt;
+    } catch (e) {
+      const code = typeof e === "string" ? e : e instanceof Error ? e.message : String(e);
+      console.debug("[simkl] forced check failed:", code.trim());
+      if (myGen !== gen) return;
+      lastFailAt = Date.now();
+    }
+    inFlight.delete(key);
+    emit();
+  })();
+  inFlight.set(key, p);
+  return p;
 }
 
 // ---------------------------------------------------------------------------

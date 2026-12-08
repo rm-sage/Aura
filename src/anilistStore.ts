@@ -633,6 +633,14 @@ function parseSnapshot(raw: unknown, scope: string): AnilistSnapshot | null {
   };
 }
 
+/** When the list snapshot was last read (`fetchedAt`, wall clock, kept
+ *  through an invalidation) and when a read last failed, 0 when the last
+ *  read since succeeded or there is none. Both 0 after an account drop. */
+export function anilistSnapshotFreshness(): { readAt: number; failedAt: number } {
+  const readAt = snapshot?.fetchedAt ?? 0;
+  return { readAt, failedAt: lastSnapshotFailAt > readAt ? lastSnapshotFailAt : 0 };
+}
+
 /** The cached snapshot, fetched when missing or older than 10 min (or when
  *  `force`). One fetch at a time. Resolves null when AniList is not connected
  *  or nothing could be read; a failed refetch keeps the previous snapshot. */
@@ -1335,7 +1343,7 @@ const MEDIA_FAIL_BACKOFF_MS = 30 * 1000;
 /** `read` stamps the AniList read a value came from (a write's optimistic or
  *  saved state copies it), so a failed write rolls back only when no newer read
  *  has replaced the value it patched. */
-const mediaCache = new Map<number, { media: AnilistMedia; ts: number; read: number }>();
+const mediaCache = new Map<number, { media: AnilistMedia; ts: number; read: number; readAt: number }>();
 const mediaInFlight = new Map<number, Promise<AnilistMedia | null>>();
 const mediaFailAt = new Map<number, number>();
 /** Bumped by every media read that lands (the `read` stamp above). */
@@ -1356,6 +1364,18 @@ function holdMedia(id: number): () => void {
   };
 }
 
+/** When this title's AniList entry was last read (ms epoch), 0 when no read
+ *  is cached. For the list freshness ring. */
+export function anilistMediaReadAt(id: number): number {
+  return mediaCache.get(id)?.readAt ?? 0;
+}
+
+/** The AniList ids a mounted `useAnilistMedia` shows (what a forced re-check
+ *  re-reads through `ensureAnilistMedia(id, true)`). */
+export function heldAnilistMediaIds(): number[] {
+  return [...mountedMedia.keys()];
+}
+
 /** Every cached media read goes stale (the copy is still shown until its
  *  re-read lands); the ones on screen are read again now. */
 function expireMedia(): void {
@@ -1367,7 +1387,9 @@ function expireMedia(): void {
 function putMedia(media: AnilistMedia, ts = Date.now()): void {
   mediaReadSeq += 1;
   mediaCache.delete(media.id);
-  mediaCache.set(media.id, { media, ts, read: mediaReadSeq });
+  // `readAt` is the wall clock of the read, kept even when `ts` is 0 (a read
+  // kept stale is still a read: the freshness ring counts from it).
+  mediaCache.set(media.id, { media, ts, read: mediaReadSeq, readAt: Date.now() });
   while (mediaCache.size > MEDIA_CAP) {
     const oldest = mediaCache.keys().next().value;
     if (oldest === undefined) break;

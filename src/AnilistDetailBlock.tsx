@@ -90,6 +90,7 @@ import {
   addSimklTitle,
   noteSimklRated,
   rateSimklTitle,
+  SIMKL_PROGRESS,
   simklAddStatuses,
   simklChipStatus,
   simklLinkFor,
@@ -1291,9 +1292,6 @@ function simklUrl(row: SimklRow, fallbackKind: SimklItemRef["kind"]): string | n
   const path = kind === "movie" ? "movies" : kind === "anime" ? "anime" : "tv";
   return `https://simkl.com/${path}/${row.simkl}`;
 }
-
-/** Statuses whose episode count is a place in the show. */
-const SIMKL_PROGRESS = new Set(["watching", "hold", "dropped"]);
 
 export function SimklHeroRow({ metaId, mediaType, detail, season, videos, titleName, closing }: SimklRowProps) {
   const conn = useScrobbleConnections();
