@@ -194,8 +194,8 @@ function FreshnessWell({ service }: { service: ScrobbleService }) {
   }, []);
   useFreshnessConsumer(service, inView);
 
-  // "Check now" is disabled inside the 30 s manual gap (after the last read
-  // or manual check) and says how long is left. One re-render when the gap
+  // "Check now" is disabled inside the 30 s manual gap (after the latest read,
+  // failed or stalled check, or manual check) and says how long is left. One re-render when the gap
   // ends; the seconds tick only while the well is in view.
   const [, bump] = useState(0);
   const gateLeft = f.manualAt - Date.now();

@@ -65,11 +65,15 @@ function ariaLabel(service: ListService, f: ListFreshness, now: number): string 
 /** The open tooltip's body: ticks once a second while mounted (only while the
  *  tip is open). */
 function RingTip({ service, f, nudged }: { service: ListService; f: ListFreshness; nudged: boolean }) {
-  const [now, setNow] = useState(() => Date.now());
+  // The state is only a tick: the time is read at render, so a re-render from
+  // the parent (the gate ending) already shows the current line and the
+  // Tooltip measures the text it will keep.
+  const [, tick] = useState(0);
   useEffect(() => {
-    const id = setInterval(() => setNow(Date.now()), 1000);
+    const id = setInterval(() => tick((n) => n + 1), 1000);
     return () => clearInterval(id);
   }, []);
+  const now = Date.now();
   const [head, next, hint] = tipLines(service, f, now);
   const dot = head.indexOf(" · ");
   return (
