@@ -249,6 +249,55 @@
 .aura-al-line.is-tight .aura-al-key { font-size: 9.5px; letter-spacing: 0.1em; }
 .aura-al-line.is-tight .aura-al-num { font-size: 12.5px; }
 
+/* `.is-snug` (fit level 4, only when `.is-tighter` still overflows): the
+   freshness ring at the end of the line gives up its hover padding (22 px
+   button down to its 13 px glyph, no hover wash) and the gap after the heart,
+   so the heart never has to go. */
+.aura-al-line.is-snug > .aura-al-ring .aura-fresh-ring.is-line {
+  width: 13px;
+  background-color: transparent;
+}
+.aura-al-line.is-snug.has-fav > .aura-al-ring { margin-left: 0; }
+
+/* ---- "YOUR LISTS" block (hover card) ----------------------------------------
+   The AniList and Simkl lines under one quiet label (CatalogHoverCard
+   `Heading flush`, no rule), each line ending in its freshness ring
+   (FreshnessRing size="line"; `.aura-al-ring` is its Tooltip wrapper). The ring
+   is pinned right; after a favourite heart (which is pinned right itself) it
+   sits 6 px on. */
+.aura-al-lists { margin-top: 10px; }
+.aura-al-lists .aura-al-line { margin-top: 6px; }
+.aura-al-line > .aura-al-ring { margin-left: auto; }
+.aura-al-line.has-fav > .aura-al-ring { margin-left: 6px; }
+/* The line clips (overflow: hidden, for the fit ladder) and the 22 px ring is
+   its tallest child, so the ring's 1 px offset focus outline would be cut:
+   draw it inside the button here. */
+.aura-al-line > .aura-al-ring .aura-fresh-ring:focus-visible { outline-offset: -1px; }
+
+/* Grow-in for a line (or the whole block) whose read landed after the card
+   was shown: the height opens on the snappy spring (a size, never opacity),
+   the content fades in after it on a plain ease. Reduced motion: no
+   transition (`.is-still`, set from motionReduced(), and the attribute). */
+.aura-al-grow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: 0fr;
+  transition: grid-template-rows var(--aura-spring-snappy-dur) var(--aura-spring-snappy);
+}
+.aura-al-grow.is-in { grid-template-rows: 1fr; }
+.aura-al-grow > .aura-al-grow-c {
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  opacity: 0;
+  transition: opacity 200ms ease-out 120ms;
+}
+.aura-al-grow.is-in > .aura-al-grow-c { opacity: 1; }
+.aura-al-grow.is-still,
+.aura-al-grow.is-still > .aura-al-grow-c,
+html[data-reduced-motion="true"] .aura-al-grow,
+html[data-reduced-motion="true"] .aura-al-grow > .aura-al-grow-c { transition: none; }
+
 /* ---- High Contrast: the same 0.35 floor as the card bezel. ----------------- */
 html:is([data-theme="contrast"], [data-theme="contrast-azure"]) .aura-al-status,
 html:is([data-theme="contrast"], [data-theme="contrast-azure"]) .aura-al-tag {

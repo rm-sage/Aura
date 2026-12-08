@@ -26,7 +26,7 @@
 // search result) behaved differently from the rest: one rule, every card.
 // ---------------------------------------------------------------------------
 
-import { useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
 import { createPortal, flushSync } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import type { AddonEntry, MetaPreview, MetaDetail } from "./types";
@@ -57,12 +57,26 @@ import { isAnimeMeta } from "./aiometadata";
 import {
   formatScore,
   rawToFormat,
+  simklItemFor,
   statusLabel,
   useAnilistTitle,
   type AnilistStatus,
   type AnilistTitleState,
   type ScoreFormat,
 } from "./anilistStore";
+import {
+  SIMKL_PROGRESS,
+  simklChipStatus,
+  simklStatusLabel,
+  useSimklTitle,
+  type SimklStatus,
+  type SimklTitleState,
+} from "./simklStore";
+import { useScrobbleConnections } from "./scrobbleConn";
+import { useFreshnessConsumer } from "./listFreshness";
+import FreshnessRing from "./FreshnessRing";
+import { motionReduced } from "./reducedMotion";
+import { usePopPresence } from "./popPresence";
 
 const PANEL_W = 360;
 const GAP = 12;
@@ -369,6 +383,9 @@ interface AnilistLine {
   /** The part number behind `seasonTag`, null when the season is not split
    *  (or no tag is shown). */
   tagPart: number | null;
+  /** The AniList id the line belongs to (its freshness ring reads that
+   *  title's own read time too), null when unknown. */
+  mediaId: number | null;
 }
 
 /** The line for a title state; null shows nothing (not connected, not on the
@@ -392,6 +409,31 @@ function anilistLineOf(t: AnilistTitleState): AnilistLine | null {
       : null,
     tagSeason,
     tagPart,
+    mediaId: t.anilistId,
+  };
+}
+
+/** The user's own Simkl state for the hovered title, read only: the second
+ *  line under "YOUR LISTS". Every kind (movies, TV and anime), from the cached
+ *  Simkl snapshot (simklStore.ts), so a hover costs no Simkl request. */
+interface SimklLine {
+  status: SimklStatus;
+  watched: number | null;
+  total: number | null;
+  /** Simkl's own 1..10 scale, null when not rated. */
+  rating: number | null;
+}
+
+/** The line for a title state; null shows nothing (not connected, not on a
+ *  list, unmatched, unresolved, or not read yet): never "Not on list". */
+function simklLineOf(t: SimklTitleState): SimklLine | null {
+  if (t.state !== "ready" || !t.row?.status) return null;
+  const r = t.row;
+  return {
+    status: r.status!,
+    watched: r.watched,
+    total: r.total,
+    rating: r.rating > 0 ? r.rating : null,
   };
 }
 
@@ -399,14 +441,28 @@ function anilistLineOf(t: AnilistTitleState): AnilistLine | null {
  *  glass-anilist-labels.css): 1 `is-compact` (5 px gaps, a star for the SCORE
  *  key), 2 `is-tight` (the status chip, tag and figures down to the shared
  *  sizes), 3 `is-tighter` (the EP key hidden too: the score keeps its star, so
- *  the bare count still reads as the episode). Measured in Edge over every
- *  status x S2 / S12 x EP and score shapes x heart at the first, larger sizes:
- *  the worst case (S12, Rewatching, EP 100/1000, SCORE 100/100, heart) needed
+ *  the bare count still reads as the episode), 4 `is-snug` (the freshness ring
+ *  at the end of the line loses its hover padding: 22 px down to its 13 px
+ *  glyph; never the heart). Measured in Edge over every status x S2 / S12 x EP
+ *  and score shapes x heart at the first, larger sizes, before the ring: the
+ *  worst case (S12, Rewatching, EP 100/1000, SCORE 100/100, heart) needed
  *  410 px plain (stars), 355 compact, 325 tight and 307 tighter, inside the
  *  317 px left beside the hover panel's classic scrollbar. The 2026-12-04 step
  *  down (chip, tag and figures about halfway back, the 14 px logo kept) only
- *  narrows every level. Watching EP 5/12 SCORE 8/10 stays plain. */
-const LINE_FIT_CLASSES = ["", " is-compact", " is-compact is-tight", " is-compact is-tight is-tighter"];
+ *  narrows every level. Reasoned from the CSS, not measured: the ring adds
+ *  the 5 px gap, 6 px after the heart and 22 px, about 33 px at the compact
+ *  gaps, so that worst case is NOT expected to fit at `is-tighter` any more
+ *  (about 307 + 33 = 340 by the pre-step-down numbers); `is-snug` drops the
+ *  6 px and 9 px of the ring's padding (about 325). The extreme case may
+ *  still clip the ring's last pixels: a manual check in Edge. Watching
+ *  EP 5/12 SCORE 8/10 stays plain. */
+const LINE_FIT_CLASSES = [
+  "",
+  " is-compact",
+  " is-compact is-tight",
+  " is-compact is-tight is-tighter",
+  " is-compact is-tight is-tighter is-snug",
+];
 
 /** Whether a status shows the EP count: every status where the count is a
  *  place in the show (not PLANNING, where it is 0, nor COMPLETED, where it is
@@ -493,59 +549,145 @@ function AnilistHoverLine({ line }: { line: AnilistLine }) {
     line.favourite ? "favourite" : "",
   ].filter(Boolean).join(", ");
   return (
-    <p ref={lineRef} className={`aura-al-line${LINE_FIT_CLASSES[fitLevel]}`} title={summary}>
-      <BrandLogo
-        domain="anilist.co"
-        alt="AniList"
-        size={32}
-        className="h-3.5 w-3.5 flex-none object-contain"
-        fallback={
-          // Wider than the 14 px logo; the line is measured (useFitLevel),
-          // and the failed load re-fits it, so the fallback never wraps.
-          <span className="inline-flex flex-none">
-            <span aria-hidden className="aura-al-key">AL</span>
-            <span className="sr-only">AniList</span>
+    <p ref={lineRef} className={`aura-al-line${LINE_FIT_CLASSES[fitLevel]}${line.favourite ? " has-fav" : ""}`}>
+      {/* The sentence as the native title on everything BUT the ring: the
+          ring has its own tooltip, and the two would stack over it.
+          `display: contents`, so the line's flex layout is unchanged. */}
+      <span className="contents" title={summary}>
+        <BrandLogo
+          domain="anilist.co"
+          alt="AniList"
+          size={32}
+          className="h-3.5 w-3.5 flex-none object-contain"
+          fallback={
+            // Wider than the 14 px logo; the line is measured (useFitLevel),
+            // and the failed load re-fits it, so the fallback never wraps.
+            <span className="inline-flex flex-none">
+              <span aria-hidden className="aura-al-key">AL</span>
+              <span className="sr-only">AniList</span>
+            </span>
+          }
+        />
+        {line.seasonTag && <span className="aura-al-tag">{line.seasonTag}</span>}
+        <span className="aura-al-status" data-status={line.status}>{label}</span>
+        {showEp && (
+          <span className="aura-al-stat is-ep">
+            <span className="aura-al-key">EP</span>
+            <span aria-hidden className="aura-al-num">
+              {line.progress}
+              {line.total ? <span className="aura-al-of">/{line.total}</span> : null}
+            </span>
+            <span className="sr-only">
+              {`episode ${line.progress}${line.total ? ` of ${line.total}` : ""}`}
+            </span>
           </span>
-        }
-      />
-      {line.seasonTag && <span className="aura-al-tag">{line.seasonTag}</span>}
-      <span className="aura-al-status" data-status={line.status}>{label}</span>
-      {showEp && (
-        <span className="aura-al-stat is-ep">
-          <span className="aura-al-key">EP</span>
-          <span aria-hidden className="aura-al-num">
-            {line.progress}
-            {line.total ? <span className="aura-al-of">/{line.total}</span> : null}
+        )}
+        {rated && (
+          <span
+            className={`aura-al-stat is-score${
+              line.scoreFormat === "POINT_5" ? " is-stars" : line.scoreFormat === "POINT_3" ? " is-word" : ""
+            }`}
+          >
+            <span className="aura-al-key">Score</span>
+            <AnilistScoreValue raw={line.scoreRaw} format={line.scoreFormat} />
           </span>
-          <span className="sr-only">
-            {`episode ${line.progress}${line.total ? ` of ${line.total}` : ""}`}
+        )}
+        {line.favourite && (
+          <span className="aura-al-fav" role="img" aria-label="Favourite">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden>
+              <path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z" />
+            </svg>
           </span>
-        </span>
-      )}
-      {rated && (
-        <span
-          className={`aura-al-stat is-score${
-            line.scoreFormat === "POINT_5" ? " is-stars" : line.scoreFormat === "POINT_3" ? " is-word" : ""
-          }`}
-        >
-          <span className="aura-al-key">Score</span>
-          <AnilistScoreValue raw={line.scoreRaw} format={line.scoreFormat} />
-        </span>
-      )}
-      {line.favourite && (
-        <span className="aura-al-fav" role="img" aria-label="Favourite">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden>
-            <path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z" />
-          </svg>
-        </span>
-      )}
+        )}
+      </span>
+      <FreshnessRing service="anilist" anilistMediaId={line.mediaId} size="line" className="aura-al-ring" />
     </p>
   );
 }
 
-function Heading({ children }: { children: React.ReactNode }) {
+/** The Simkl line under the AniList one, in the same vocabulary: Simkl logo,
+ *  the shared status chip (simklChipStatus maps Simkl's statuses onto the
+ *  AniList colours), EP watched/total where the count is a place in the show,
+ *  the score on Simkl's own 1..10 scale ("9/10", as the Detail Simkl row
+ *  prints it) and the freshness ring. Same fit ladder as the AniList line. */
+function SimklHoverLine({ line }: { line: SimklLine }) {
+  const label = simklStatusLabel(line.status);
+  const showEp = SIMKL_PROGRESS.has(line.status) && (line.watched ?? 0) > 0;
+  const rated = line.rating != null;
+  const spoken = rated ? `${line.rating} out of 10` : "";
+  const lineRef = useRef<HTMLParagraphElement>(null);
+  const fitLevel = useFitLevel(
+    lineRef,
+    [line.status, line.watched, line.total, line.rating].join("|"),
+    LINE_FIT_CLASSES.length - 1,
+  );
+  const summary = [
+    `Your Simkl: ${label}`,
+    showEp ? `episode ${line.watched}${line.total ? ` of ${line.total}` : ""}` : "",
+    rated ? `score ${spoken}` : "not rated",
+  ].filter(Boolean).join(", ");
   return (
-    <p className="text-white/40 text-[10px] font-mono font-semibold uppercase tracking-[0.18em] mt-3 mb-1.5">
+    <p ref={lineRef} className={`aura-al-line${LINE_FIT_CLASSES[fitLevel]}`}>
+      <span className="contents" title={summary}>
+        <BrandLogo
+          domain="simkl.com"
+          alt="Simkl"
+          size={32}
+          className="h-3.5 w-3.5 flex-none rounded-[3px] object-contain"
+          fallback={
+            <span className="inline-flex flex-none">
+              <span aria-hidden className="aura-al-key">Simkl</span>
+              <span className="sr-only">Simkl</span>
+            </span>
+          }
+        />
+        <span className="aura-al-status" data-status={simklChipStatus(line.status)}>{label}</span>
+        {showEp && (
+          <span className="aura-al-stat is-ep">
+            <span className="aura-al-key">EP</span>
+            <span aria-hidden className="aura-al-num">
+              {line.watched}
+              {line.total ? <span className="aura-al-of">/{line.total}</span> : null}
+            </span>
+            <span className="sr-only">
+              {`episode ${line.watched}${line.total ? ` of ${line.total}` : ""}`}
+            </span>
+          </span>
+        )}
+        {rated && (
+          <span className="aura-al-stat is-score">
+            <span className="aura-al-key">Score</span>
+            <span aria-hidden className="aura-al-num">
+              {line.rating}
+              <span className="aura-al-of">/10</span>
+            </span>
+            <span className="sr-only">{spoken}</span>
+          </span>
+        )}
+      </span>
+      <FreshnessRing service="simkl" size="line" className="aura-al-ring" />
+    </p>
+  );
+}
+
+/** A list line (or the whole "YOUR LISTS" block) whose read landed after
+ *  this card was already up: it grows in (height on the snappy spring, the
+ *  content fading in after) instead of popping the panel taller. The
+ *  collapsed style is committed before the flip (usePopPresence), so the
+ *  first painted frame is frame 1 of the grow. Reduced motion: shown at once. */
+function GrowIn({ children }: { children: React.ReactNode }) {
+  const [still] = useState(motionReduced);
+  const { ref, visible } = usePopPresence<HTMLDivElement>(true, 0);
+  return (
+    <div ref={ref} className={`aura-al-grow${visible || still ? " is-in" : ""}${still ? " is-still" : ""}`}>
+      <div className="aura-al-grow-c">{children}</div>
+    </div>
+  );
+}
+
+function Heading({ children, flush = false }: { children: React.ReactNode; flush?: boolean }) {
+  return (
+    <p className={`text-white/40 text-[10px] font-mono font-semibold uppercase tracking-[0.18em]${flush ? "" : " mt-3 mb-1.5"}`}>
       {children}
     </p>
   );
@@ -698,6 +840,14 @@ interface ShownContent {
   aggRatings: RatingRow[];
   /** The user's AniList line for this title (null: nothing to show). */
   anilist: AnilistLine | null;
+  /** The user's Simkl line for this title (null: nothing to show). */
+  simkl: SimklLine | null;
+  /** The "YOUR LISTS" block first appeared after this card was already
+   *  shown (it grows in). Sticky for the visit, so it never re-mounts. */
+  listsLate: boolean;
+  /** That line first appeared after the block was already shown. */
+  anilistLate: boolean;
+  simklLate: boolean;
 }
 
 /** The panel's spinner glyph. `spinning` is off while its badge is faded out,
@@ -999,6 +1149,24 @@ function HoverPanel({
   );
   const anilistDone = !anilistAnime || anilistTitle.state !== "loading";
 
+  // The user's Simkl state (read only), for EVERY kind (movies, TV, anime),
+  // asked under the same gate as the AniList line: THIS card's detail has
+  // landed. Null while Simkl is not connected, so the gate below never waits
+  // on a disconnected service (`simklDone` true at once).
+  const conn = useScrobbleConnections();
+  const simklConnected = conn.simkl && conn.scope !== "guest";
+  const anilistConnected = conn.anilist && conn.scope !== "guest";
+  const simklRef = useMemo(
+    () => (simklConnected && detailReady ? simklItemFor(meta.id, meta.media_type, liveDetail) : null),
+    [simklConnected, detailReady, meta.id, meta.media_type, liveDetail],
+  );
+  const simklTitle = useSimklTitle(simklRef);
+  const simklDone = !simklRef || simklTitle.state !== "loading";
+  // While the card is open it shows each connected service's list data, so
+  // the shared scheduler keeps re-checking it (the rings count down to that).
+  useFreshnessConsumer("anilist", !exiting && anilistConnected);
+  useFreshnessConsumer("simkl", !exiting && simklConnected);
+
   // The switch timers (the ratings grace, the hold cap), scoped to ONE visit
   // of a card and reset during render the moment the card changes. An id
   // alone is not enough: on A, B, A the grace that ran out on the first visit
@@ -1045,14 +1213,28 @@ function HoverPanel({
   // Only a TRUE first open skips the ratings wait. After the cap the panel
   // is already up at its held height, so the 250 ms grace costs nothing and
   // keeps the card from landing and then growing again when its chips come.
-  // The AniList line counts like the chip row: a switch waits (within the
-  // same grace) for both, so neither grows the panel right after the swap.
+  // The AniList and Simkl lines count like the chip row: a switch waits
+  // (within the same grace) for all three, so none grows the panel right
+  // after the swap. A read landing after the grace grows its line in.
   const settled = landed
-    && ((ratingsDone && anilistDone) || graceOver
+    && ((ratingsDone && anilistDone && simklDone) || graceOver
       || (lastShownRef.current == null && capHeldRef.current == null));
   if (settled) {
     capHeldRef.current = null;
     const prevShown = lastShownRef.current;
+    const prevSame = prevShown?.meta.id === meta.id ? prevShown : null;
+    // A brief re-read (a snapshot refetch) of THIS card keeps the line it
+    // already shows rather than dropping it; another card's never.
+    const anilistLine = anilistAnime && anilistTitle.state === "loading"
+      ? (prevSame?.anilist ?? null)
+      : anilistLineOf(anilistTitle);
+    const simklLine = simklRef && simklTitle.state === "loading"
+      ? (prevSame?.simkl ?? null)
+      : simklLineOf(simklTitle);
+    // Late = first seen after this card was already on screen (prevSame).
+    // Derived from the previous render's flags, so a re-render keeps them.
+    const hadLists = !!(prevSame && (prevSame.anilist || prevSame.simkl));
+    const hasLists = !!(anilistLine || simklLine);
     lastShownRef.current = {
       meta,
       detail: liveDetail,
@@ -1060,11 +1242,11 @@ function HoverPanel({
       // already on screen, stay rather than blinking out for that render.
       aggRatings: agg.metaId === meta.id ? agg.list
         : prevShown?.meta.id === meta.id ? prevShown.aggRatings : [],
-      // Same for the AniList line: a brief re-read (a snapshot refetch) of
-      // THIS card keeps the line it already shows rather than dropping it.
-      anilist: anilistAnime && anilistTitle.state === "loading"
-        ? (prevShown?.meta.id === meta.id ? prevShown.anilist : null)
-        : anilistLineOf(anilistTitle),
+      anilist: anilistLine,
+      simkl: simklLine,
+      listsLate: !!prevSame && hasLists && (prevSame.listsLate || !hadLists),
+      anilistLate: !!prevSame && !!anilistLine && (prevSame.anilistLate || (!prevSame.anilist && hadLists)),
+      simklLate: !!prevSame && !!simklLine && (prevSame.simklLate || (!prevSame.simkl && hadLists)),
     };
   } else if (!landed && holdOver) {
     // Held past the cap: drop the other card's content. With nothing held,
@@ -1345,6 +1527,10 @@ function HoverPanel({
                 detail={shown.detail}
                 aggRatings={shown.aggRatings}
                 anilist={shown.anilist}
+                simkl={shown.simkl}
+                listsLate={shown.listsLate}
+                anilistLate={shown.anilistLate}
+                simklLate={shown.simklLate}
                 onSelectMeta={onSelectMeta}
               />
             ) : (
@@ -1420,12 +1606,17 @@ function HoverPanel({
  *  switch remounts it: per-title hook state (release dates, avatar failures)
  *  starts fresh instead of showing the previous title's for a frame. */
 function PanelContent({
-  meta, detail, aggRatings, anilist, onSelectMeta,
+  meta, detail, aggRatings, anilist, simkl, listsLate, anilistLate, simklLate, onSelectMeta,
 }: {
   meta: MetaPreview;
   detail: MetaDetail | null;
   aggRatings: RatingRow[];
   anilist: AnilistLine | null;
+  simkl: SimklLine | null;
+  /** The block, or one line in it, arrived after the card was shown: grow it in. */
+  listsLate: boolean;
+  anilistLate: boolean;
+  simklLate: boolean;
   onSelectMeta?: (m: MetaPreview) => void;
 }) {
   const isEpisodic = meta.media_type === "series" || meta.media_type === "anime";
@@ -1549,9 +1740,22 @@ function PanelContent({
 
       {ratings.length > 0 && <RatingChipsRow ratings={ratings} />}
 
-      {/* The user's own AniList entry (read only). Nothing when the title is
-          not on their list or not matched: no "Not on list" noise. */}
-      {anilist && <AnilistHoverLine line={anilist} />}
+      {/* The user's own AniList and Simkl entries (read only) under one
+          quiet "YOUR LISTS" label, each line ending in its freshness ring.
+          Nothing for a service the title is not on, or not matched on: no
+          "Not on list" noise, and no block at all when neither has it. */}
+      {(anilist || simkl) && (() => {
+        const al = anilist && <AnilistHoverLine line={anilist} />;
+        const sk = simkl && <SimklHoverLine line={simkl} />;
+        const block = (
+          <div className="aura-al-lists">
+            <Heading flush>Your lists</Heading>
+            {al && (anilistLate ? <GrowIn>{al}</GrowIn> : al)}
+            {sk && (simklLate ? <GrowIn>{sk}</GrowIn> : sk)}
+          </div>
+        );
+        return listsLate ? <GrowIn>{block}</GrowIn> : block;
+      })()}
 
       {tags.length > 0 && (
         <>
