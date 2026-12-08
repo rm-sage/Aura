@@ -236,5 +236,5 @@
 - Modify: `.claude/rules/frontend-ui.md` (one paragraph: the ring, its drain is a stepped animation in the pause list, warn token)
 
 - [ ] **Step 1:** Full gates: `cd src-tauri && cargo check --message-format=short && cargo test --lib && cd .. && pnpm exec tsc --noEmit && pnpm exec vite build --mode verify`; all green.
-- [ ] **Step 2:** Grep the diff for `—` and `–`; none.
+- [ ] **Step 2:** Grep the diff for em and en dashes (U+2014, U+2013); none.
 - [ ] **Step 3: Commit** `docs: list freshness in the codebase map and UI rules`.
