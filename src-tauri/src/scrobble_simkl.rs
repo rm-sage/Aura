@@ -2106,17 +2106,28 @@ const COUR_STATUS_RANK: &[&str] = &["watching", "hold", "plantowatch", "complete
 
 /// The cour an anime status read with no season means when one id names
 /// several rows (Simkl keeps a row per cour and the rows carry no date or
-/// season): the most current status (`COUR_STATUS_RANK`), then the greatest
-/// numeric AniList id, then the greatest MAL id. A status read only: a
-/// destructive write keeps `unique_list_item`.
+/// season): the most current status (`COUR_STATUS_RANK`), then the newer cour
+/// by an id BOTH rows carry: the greater AniList id, else the greater MAL id,
+/// else the greater Simkl id. A missing id is unknown, never the lowest: a
+/// newer cour Simkl has no AniList mapping for yet (MAL only) must not lose to
+/// season 1 for lacking one. A status read only: a destructive write keeps
+/// `unique_list_item`.
 fn pick_latest_cour<'a>(items: &'a [SimklItem], rows: &[usize]) -> Option<&'a SimklItem> {
     let num = |i: &SimklItem, k: &str| i.ids.get(k).and_then(|v| v.parse::<u64>().ok());
+    let rank = |i: &SimklItem| COUR_STATUS_RANK.iter().position(|s| *s == i.status).map_or(0, |p| COUR_STATUS_RANK.len() - p);
+    let newer = |a: &SimklItem, b: &SimklItem| {
+        for k in ["anilist", "mal", "simkl"] {
+            if let (Some(x), Some(y)) = (num(a, k), num(b, k)) {
+                if x != y {
+                    return x.cmp(&y);
+                }
+            }
+        }
+        std::cmp::Ordering::Equal
+    };
     rows.iter()
         .filter_map(|&n| items.get(n))
-        .max_by_key(|i| {
-            let rank = COUR_STATUS_RANK.iter().position(|s| *s == i.status).map_or(0, |p| COUR_STATUS_RANK.len() - p);
-            (rank, num(i, "anilist"), num(i, "mal"))
-        })
+        .max_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| newer(a, b)))
 }
 
 /// The ONE row every shared id agrees on, for a destructive write. `None` when
@@ -5771,6 +5782,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(pick_latest_cour(&mal, &[0, 1]).and_then(|i| i.simkl()), Some("2"));
+        // A newer cour with no AniList id (MAL only) is not outranked by an
+        // older one that has both: the MAL ids decide, in either order.
+        let mixed = parse_all_items(
+            r#"{ "anime": [
+                {"status":"completed","show":{"ids":{"simkl":10,"anilist":"20","mal":"20","imdb":"tt1"}}},
+                {"status":"completed","show":{"ids":{"simkl":11,"mal":"52000","imdb":"tt1"}}}
+            ] }"#,
+        )
+        .unwrap();
+        assert_eq!(pick_latest_cour(&mixed, &[0, 1]).and_then(|i| i.simkl()), Some("11"));
+        assert_eq!(pick_latest_cour(&mixed, &[1, 0]).and_then(|i| i.simkl()), Some("11"));
+        // No id in common but Simkl's own: the newer Simkl row.
+        let apart = parse_all_items(
+            r#"{ "anime": [
+                {"status":"hold","show":{"ids":{"simkl":30,"anilist":"500","imdb":"tt1"}}},
+                {"status":"hold","show":{"ids":{"simkl":31,"mal":"900","imdb":"tt1"}}}
+            ] }"#,
+        )
+        .unwrap();
+        assert_eq!(pick_latest_cour(&apart, &[0, 1]).and_then(|i| i.simkl()), Some("31"));
+        assert_eq!(pick_latest_cour(&apart, &[1, 0]).and_then(|i| i.simkl()), Some("31"));
         assert!(pick_latest_cour(&items, &[]).is_none());
         // Through status_results: a no-season anime query now names the row.
         let q = |season: Option<u32>| SimklStatusQuery {

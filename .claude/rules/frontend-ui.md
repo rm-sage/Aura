@@ -2653,13 +2653,16 @@ px down. The light bridge stays at the row's middle (`rowMidY`).
   itself: user's call 2026-12-08; showing the window again only re-arms the timer, so a check that fell due while
   it was hidden runs once then: user-approved, KEEP it, it is not a bug). The drain runs from `spanFrom` to `nextAt`, the SAME two instants the tooltip countdown uses: never
   mix another read time in (a Detail title's own media read restarted the ring with a shorter span than the
-  countdown, the 2026-12-08 mismatch). The drain is a `steps(44)` KEYFRAME animation with an inline duration and a
-  negative delay, never a transition (a 5 min transition would repaint every frame), and it is deliberately NOT in
-  the `data-aura-scrolling` pause list: a paused animation resumes where it stopped, so each scroll left the ring
-  behind the countdown; one 16 px step every ~6.8 s costs nothing. The negative delay is only a first guess: a CSS
-  animation's clock starts at its first rendered frame, and it restarts after busy (`animation: none`) or a
-  display:none ancestor, so the arc's `animationstart` seeks it to the true elapsed time (`syncDrain`; checked in a
-  real browser for all three cases). The manual gap counts from the latest read, failed or stalled check, or manual
+  countdown, the 2026-12-08 mismatch). The drain is 44 discrete steps of the arc's INLINE `stroke-dashoffset`,
+  each set by a timer at its step boundary (~6.8 s apart over 5 min) and worked out from `spanFrom` / `nextAt`
+  every time, so scrolling, busy or a display:none ancestor can never leave it behind the countdown; no timer
+  while the window is hidden, and showing it repaints the step at once. NEVER a CSS animation or transition for
+  it (audit round 5, 2026-12-08): stroke-dashoffset animates on the main thread only, and Blink runs a main frame
+  (animation update, style recalc, prepaint, layerize) on EVERY vsync for a running main-thread animation's whole
+  active phase, `steps()` included. Measured in headless Edge on a bare 16 px ring over 3 s: `steps(44)` 720
+  style recalcs (one per frame, like `linear`), none without the animation; so the old keyframe drain kept the
+  renderer awake at rest on every Detail page and Settings well (the only main-frame driver under reduced
+  motion, where the title-bar sweeps stop). The manual gap counts from the latest read, failed or stalled check, or manual
   check (a failure counts so a click never lands in Rust's forced Simkl floor; a failure the frontend never saw,
   another caller's activities call, is answered `failed` by that floor rather than as a check that found nothing).
   The Settings well is not mounted on the guest scope (no list is read there). A click inside it reads nothing:
@@ -2667,12 +2670,16 @@ px down. The light bridge stays at the row's middle (`rowMidY`).
   ("You can check again in 18s", shown before the click too) holds the warn tone for 1.6 s, and a polite live
   region announces the wait (the nudge ends with the gate, or on a click that goes through); Settings' "Check now"
   reads "Check in 18s" and is `aria-disabled`, never natively disabled (a focused button that turns disabled drops
-  focus to the body). The read age on the tip and in Settings is `formatReadAgo` (whole minutes rounded DOWN, so it
+  focus to the body); its accessible name is an `aria-label` that changes only with the state ("Check now", "Checking",
+  "Check now, available again in a few seconds") with the ticking text aria-hidden, since a focused button whose
+  name changes every second is re-spoken every second. The read age on the tip and in Settings is `formatReadAgo` (whole minutes rounded DOWN, so it
   never reads "5 min ago" beside a countdown that still runs). Busy is an accent spinner, done a check then a refill on `--aura-spring-bouncy`
   (transform only), a failed read draws the arc in `rgb(var(--aura-warn-rgb))`. The tooltip ticks once a second
   only while open (`RingTip`). The button's accessible name carries the same countdown; screen-reader browse mode
   reads it with no focus or pointer event, so a mounted ring rewrites the `aria-label` attribute in place every 5 s
-  (no React render, skipped while the window is hidden). A consumer is registered only by a surface that DRAWS
+  (no React render, skipped while the window is hidden and while the ring HAS FOCUS: a name change on the focused
+  element is spoken again, so a resting focus heard the whole countdown every 5 s; focus already re-renders the
+  exact name). A consumer is registered only by a surface that DRAWS
   that service's line: the hover card arms AniList only on an anime card and Simkl only with a Simkl ref (a movie
   hover once pulled the AniList snapshot every 5 min with no AniList ring on screen). Reduced motion comes from
   `src/reducedMotion.ts`.

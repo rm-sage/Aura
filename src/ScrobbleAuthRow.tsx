@@ -27,7 +27,7 @@ import {
   type ListFreshness,
 } from "./listFreshness";
 import { useListSyncStatus, type ListSyncHoldReason, type ListSyncStatus } from "./listSync";
-import { useListImportLastRun } from "./listImport";
+import { lastRunFor, useListImportLastRun } from "./listImport";
 import { formatAgo, formatCheckCountdown, formatReadAgo, formatShortWait } from "./freshTime";
 
 // ---------------------------------------------------------------------------
@@ -179,10 +179,12 @@ function queueLine(s: ListSyncStatus, now: number): string {
   return head;
 }
 
-function FreshnessWell({ service }: { service: ScrobbleService }) {
+function FreshnessWell({ service, account }: { service: ScrobbleService; account: string | null }) {
   const f = useListFreshness(service);
   const sync = useListSyncStatus(service);
-  const lastImport = useListImportLastRun(service);
+  // Only the connected account's own import (another account signed in under
+  // the same Stremio scope never shows it as its own).
+  const lastImport = lastRunFor(useListImportLastRun(service), account);
 
   // Tick only while the well is on screen (the Settings page scrolls).
   const ref = useRef<HTMLDivElement | null>(null);
@@ -216,6 +218,10 @@ function FreshnessWell({ service }: { service: ScrobbleService }) {
   // Never natively disabled: a focused button that turns disabled drops
   // focus to the body (ListImportRow's rule). aria-disabled and a guarded
   // click instead, so keyboard focus stays and the countdown stays reachable.
+  // Its accessible name changes only with the state ("Check now", "Checking",
+  // "Check now, available again in a few seconds") and the ticking
+  // "Check in Ns" is visual only: a focused button whose name changes every
+  // second is spoken again every second.
   const unavailable = f.busy || gated;
   const onCheckNow = () => {
     if (unavailable) return;
@@ -243,15 +249,18 @@ function FreshnessWell({ service }: { service: ScrobbleService }) {
             onClick={onCheckNow}
             aria-disabled={unavailable || undefined}
             aria-busy={f.busy || undefined}
+            aria-label={f.busy ? "Checking" : gated ? "Check now, available again in a few seconds" : "Check now"}
             className={`aura-glass-flat aura-glass-press px-3 py-1 rounded-lg min-w-[6.5rem]
                        text-center tabular-nums text-[11px] font-medium tracking-wide
                        ${unavailable ? "text-white/60 cursor-default" : "text-white/75 hover:text-white"}`}
           >
-            {f.busy
-              ? "Checking"
-              : gated
-                ? live((now) => `Check in ${formatShortWait(f.manualAt - now)}`)
-                : "Check now"}
+            <span aria-hidden>
+              {f.busy
+                ? "Checking"
+                : gated
+                  ? live((now) => `Check in ${formatShortWait(f.manualAt - now)}`)
+                  : "Check now"}
+            </span>
           </button>
         </div>
         <div className={rowCls}>
@@ -650,7 +659,7 @@ export default function ScrobbleAuthRow({
         </p>
       )}
       {freshness && connected && !status?.expired && !pending && (
-        <FreshnessWell service={service} />
+        <FreshnessWell service={service} account={status?.username ?? null} />
       )}
     </div>
   );

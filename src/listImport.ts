@@ -65,7 +65,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { LibraryItem } from "./types";
 import { normalizeLibrary } from "./libraryNormalize";
 import { getManualWatchedScope, getManualWatchedState, setManualWatchedMany } from "./manualWatched";
-import { getScrobbleConnections, subscribeScrobbleConnections } from "./scrobbleConn";
+import { getScrobbleConnections, subscribeScrobbleConnections, summaryFor, type ScrobbleAuthStatus } from "./scrobbleConn";
 import { showAppToast } from "./AppToast";
 import { markAnimeIds as markAnimeIdsBulk } from "./aiometadata";
 import { seedListSyncExists } from "./listSync";
@@ -263,6 +263,27 @@ export interface ListImportLastRun {
   at: number;
   /** Titles it added (Library + Queue); 0 for "nothing to import". */
   added: number;
+  /** The service account that ran it (its username, lower-cased), when known.
+   *  The stamp is kept per Stremio scope, so a different AniList / Simkl
+   *  account connected under the same scope must not show it as its own
+   *  (`lastRunFor`); a reconnect of the SAME account keeps it. */
+  account?: string;
+}
+
+/** A username as stamped and compared (trimmed, lower-cased, capped). */
+export function importAccountKey(name: string | null | undefined): string | undefined {
+  if (typeof name !== "string") return undefined;
+  const k = name.trim().toLowerCase();
+  return k && k.length <= 200 ? k : undefined;
+}
+
+/** The stamp to show for the account connected now (`account`, its username):
+ *  hidden when both are known and differ. An unknown side (an older stamp, a
+ *  summary with no username) shows it, as before. */
+export function lastRunFor(run: ListImportLastRun | null, account: string | null | undefined): ListImportLastRun | null {
+  if (!run) return null;
+  const now = importAccountKey(account);
+  return run.account && now && run.account !== now ? null : run;
 }
 
 type LastRuns = Partial<Record<ListImportService, ListImportLastRun>>;
@@ -281,7 +302,8 @@ function readLastRunEntry(v: unknown): ListImportLastRun | undefined {
   const o = v as Record<string, unknown>;
   if (typeof o.at !== "number" || !Number.isFinite(o.at) || o.at <= 0) return undefined;
   const added = typeof o.added === "number" && Number.isFinite(o.added) && o.added >= 0 ? Math.floor(o.added) : 0;
-  return { at: o.at, added };
+  const account = importAccountKey(typeof o.account === "string" ? o.account : null);
+  return account ? { at: o.at, added, account } : { at: o.at, added };
 }
 
 function loadLastRuns(scope: string): LastRuns {
@@ -319,9 +341,10 @@ function touchLastRunScope(scope: string): void {
 }
 
 /** A run finished (a cancel is not a run): stamp it for `scope`. */
-function stampLastRun(service: ListImportService, scope: string, added: number): void {
+function stampLastRun(service: ListImportService, scope: string, added: number, account: string | undefined): void {
   if (!scope || scope === "guest") return;
-  const runs: LastRuns = { ...loadLastRuns(scope), [service]: { at: Date.now(), added } };
+  const entry: ListImportLastRun = account ? { at: Date.now(), added, account } : { at: Date.now(), added };
+  const runs: LastRuns = { ...loadLastRuns(scope), [service]: entry };
   touchLastRunScope(scope);
   safeSetItem(LAST_RUN_PREFIX + scope, JSON.stringify(runs));
   lastRunCache = { scope, runs };
@@ -800,13 +823,18 @@ async function runInner(service: ListImportService): Promise<void> {
 
   let mapped: MappedEntry[];
   let raw: LibraryItem[];
+  // Which service account this run reads (its username), for the last-run
+  // stamp. A local keyring read; a failure only leaves the stamp unowned.
+  let account: string | undefined;
   try {
-    const [lists, lib] = await Promise.all([
+    const [lists, lib, auth] = await Promise.all([
       invoke<unknown>(COMMAND[service], { scope: conn.scope, action: { kind: "importLists" } })
         .catch((e) => { throw new Error(`list:${errCode(e)}`); }),
       invoke<LibraryItem[]>("library_get", { authKey })
         .catch((e) => { throw new Error(`library:${errCode(e)}`); }),
+      invoke<ScrobbleAuthStatus>("get_scrobble_auth_status", { scope: conn.scope }).catch(() => null),
     ]);
+    account = importAccountKey(summaryFor(auth, service)?.username);
     mapped = service === "anilist" ? parseAnilist(lists).map(mapAnilist) : mapSimklAll(parseSimkl(lists));
     raw = Array.isArray(lib) ? lib.filter((i) => i && typeof i.id === "string") : [];
   } catch (e) {
@@ -902,7 +930,7 @@ async function runInner(service: ListImportService): Promise<void> {
         : `Your ${name} lists have nothing to import`,
     );
     set(service, { phase: "done", counts, unmatched: unmatchedTitles, scope: conn.scope });
-    stampLastRun(service, conn.scope, 0);
+    stampLastRun(service, conn.scope, 0, account);
     return;
   }
 
@@ -1091,6 +1119,6 @@ async function runInner(service: ListImportService): Promise<void> {
   // A run that added nothing because every write failed is not a run to show
   // as "last run, 0 added".
   if (done.library + done.queue > 0 || !libraryFailed) {
-    stampLastRun(service, conn.scope, done.library + done.queue);
+    stampLastRun(service, conn.scope, done.library + done.queue, account);
   }
 }

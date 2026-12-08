@@ -11,17 +11,24 @@
 // click too).
 //
 // Cost rules (styles/freshness-ring.css):
-//   - No per-second repaint at rest: the drain is ONE `steps(44)` keyframe
-//     animation, its duration the span and its negative delay the time already
-//     spent, re-keyed when the span changes. It is NOT in the
-//     `data-aura-scrolling` pause list: a paused animation resumes where it
-//     stopped, so every scroll left the ring further behind the countdown
-//     (2026-12-08). One 16 px repaint every ~6.8 s costs nothing.
+//   - Nothing runs per frame at rest: the drain is 44 discrete steps of the
+//     arc's inline `stroke-dashoffset`, each set by a timer at its step
+//     boundary (~6.8 s apart over 5 min), worked out from `spanFrom` and
+//     `nextAt` every time, so it never falls behind the countdown (scrolling,
+//     a display:none ancestor and busy cannot leave it late). Never a CSS
+//     animation or transition: a running main-thread animation (and
+//     stroke-dashoffset on an SVG circle is one) makes Blink run a main frame
+//     (animation update, style recalc, prepaint) on EVERY vsync for its whole
+//     active phase, `steps()` included: measured 2026-12-08, 720 style recalcs
+//     in 3 s for one 16 px ring, 0 with the timer. No timer while the window is
+//     hidden; showing it again repaints the step at once.
 //   - The tooltip ticks once a second only while it is open: `RingTip` owns the
 //     interval and Tooltip mounts `content` only while open.
 //   - The button's accessible name is rewritten in place every 5 s (an
 //     attribute compare, no render), so screen-reader browse mode never reads
-//     a countdown minutes old.
+//     a countdown minutes old. Never while the ring has focus: a name change on
+//     the focused element is spoken again (NVDA, Narrator), so a resting focus
+//     heard the whole sentence every 5 s; focus re-renders it exactly instead.
 //
 // States, from useListFreshness: busy (accent spinner), justRead (check mark,
 // then the ring springs back full), failed (amber), else draining. Never read
@@ -32,11 +39,12 @@
 // on its own.
 // ---------------------------------------------------------------------------
 
-import { useEffect, useMemo, useRef, useState, type AnimationEvent, type CSSProperties, type MouseEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from "react";
 import Tooltip from "./Tooltip";
 import { checkListNow, useListFreshness, type ListFreshness, type ListService } from "./listFreshness";
 import { formatCheckCountdown, formatReadAgo, formatShortWait } from "./freshTime";
 import { motionReduced } from "./reducedMotion";
+import { isWindowHidden, subscribeWindowVisibility } from "./windowVisibility";
 
 const SERVICE_LABEL: Record<ListService, string> = {
   anilist: "AniList",
@@ -100,6 +108,9 @@ const NUDGE_HOLD_MS = 1600;
  *  label below): a string compare, no React render, no repaint. */
 const LABEL_REFRESH_MS = 5000;
 
+/** The drain's steps: the arc's dash (circumference 2 pi 7 = 43.98). */
+const DRAIN_STEPS = 44;
+
 export default function FreshnessRing(props: {
   service: ListService;
   size: "row" | "line";
@@ -108,40 +119,43 @@ export default function FreshnessRing(props: {
   const { service, size, className } = props;
   const f = useListFreshness(service);
 
-  // The drain's timing, fixed per span: the render that sees a new span takes
-  // "now" once, and the animation runs on from there with no further render.
-  // That first delay is only a starting guess: see `syncDrain`.
+  // The drain: from full at `spanFrom` to empty at `nextAt`, one dash unit per
+  // step, painted by a timer at each step boundary (see the header). Busy and
+  // never-read leave the arc to the stylesheet (the spinner's short arc, or
+  // full). Laid out before paint, so a new span never shows the old step.
   const draining = f.spanFrom > 0 && f.nextAt > f.spanFrom;
-  const drain = useMemo(() => {
-    if (!draining) return null;
-    const now = Date.now();
-    return {
-      key: `${f.spanFrom}:${f.nextAt}`,
-      d: f.nextAt - f.spanFrom,
-      delay: -Math.max(0, now - f.spanFrom),
-    };
-  }, [draining, f.spanFrom, f.nextAt]);
-
-  // A CSS animation's clock starts when it STARTS, not when its delay was
-  // worked out: a drain restarted after busy (`animation: none` while
-  // checking), shown again after a display:none ancestor (the app body during
-  // playback), or first rendered after the window was hidden would run behind
-  // the countdown by that gap. Every (re)start fires animationstart, so the
-  // drain is seeked to the true elapsed time there. One seek per start.
-  const spanFromRef = useRef(f.spanFrom);
-  spanFromRef.current = f.spanFrom;
-  const syncDrain = (e: AnimationEvent<SVGCircleElement>) => {
-    if (e.animationName !== "aura-fresh-drain") return;
-    const from = spanFromRef.current;
-    if (from <= 0) return;
-    for (const a of e.currentTarget.getAnimations()) {
-      if ((a as CSSAnimation).animationName !== "aura-fresh-drain") continue;
-      // currentTime counts from the start of the (negative) delay: active
-      // time = currentTime - delay, so the target is elapsed + delay.
-      const delay = a.effect?.getTiming().delay;
-      a.currentTime = Date.now() - from + (typeof delay === "number" ? delay : 0);
+  const arcRef = useRef<SVGCircleElement>(null);
+  useLayoutEffect(() => {
+    const el = arcRef.current;
+    if (!el) return;
+    if (!draining || f.busy) {
+      el.style.removeProperty("stroke-dashoffset");
+      return;
     }
-  };
+    const from = f.spanFrom;
+    const span = f.nextAt - f.spanFrom;
+    let timer = 0;
+    const paint = () => {
+      timer = 0;
+      const now = Date.now();
+      const step = Math.min(DRAIN_STEPS, Math.max(0, Math.floor(((now - from) / span) * DRAIN_STEPS)));
+      el.style.setProperty("stroke-dashoffset", String(step));
+      // Empty: nothing left to paint until the next span. Hidden: nothing is
+      // seen, and showing the window repaints (below).
+      if (step >= DRAIN_STEPS || isWindowHidden()) return;
+      const due = from + ((step + 1) * span) / DRAIN_STEPS;
+      // A little past the boundary, so the paint it causes lands on the new step.
+      timer = window.setTimeout(paint, Math.max(0, due - now) + 20);
+    };
+    paint();
+    const off = subscribeWindowVisibility(() => {
+      if (!isWindowHidden() && timer === 0) paint();
+    });
+    return () => {
+      off();
+      if (timer) window.clearTimeout(timer);
+    };
+  }, [draining, f.busy, f.spanFrom, f.nextAt]);
 
   // A click inside the manual gap: a short sideways nudge (none under reduced
   // motion), the tip's last line lit, and the wait announced to assistive
@@ -180,7 +194,6 @@ export default function FreshnessRing(props: {
     "aura-fresh-ring",
     `is-${size}`,
     state,
-    drain ? "is-draining" : "",
     still ? "is-still" : "",
     // Two class names for one keyframe, so a second click restarts it.
     nudge > 0 ? `is-nudge is-nudge-${nudge}` : "",
@@ -191,7 +204,10 @@ export default function FreshnessRing(props: {
   // re-render it (exact to the second), but a screen reader's browse mode
   // reads the name with neither, so the attribute is also rewritten in place
   // every LABEL_REFRESH_MS (no render, no paint; skipped while the window is
-  // hidden), keeping a browsed name within a few seconds of the truth.
+  // hidden), keeping a browsed name within a few seconds of the truth. Not
+  // while the button has focus: changing the focused element's name makes a
+  // screen reader speak it again, so a resting focus heard the countdown every
+  // 5 s, and focus already took an exact name (`onFocus`).
   const [, refreshLabel] = useState(0);
   const freshenLabel = () => refreshLabel((n) => n + 1);
   const label = ariaLabel(service, f, Date.now());
@@ -201,7 +217,7 @@ export default function FreshnessRing(props: {
   useEffect(() => {
     const id = window.setInterval(() => {
       const b = buttonRef.current;
-      if (!b || document.hidden) return;
+      if (!b || document.hidden || document.activeElement === b) return;
       const next = ariaLabel(service, fRef.current, Date.now());
       if (b.getAttribute("aria-label") !== next) b.setAttribute("aria-label", next);
     }, LABEL_REFRESH_MS);
@@ -232,18 +248,7 @@ export default function FreshnessRing(props: {
       >
         <svg viewBox="0 0 16 16" aria-hidden focusable="false">
           <circle className="aura-fresh-track" cx="8" cy="8" r="7" />
-          <circle
-            key={drain?.key ?? "still"}
-            onAnimationStart={syncDrain}
-            className="aura-fresh-arc"
-            cx="8"
-            cy="8"
-            r="7"
-            style={drain ? ({
-              "--d": `${drain.d}ms`,
-              "--delay": `${drain.delay}ms`,
-            } as CSSProperties) : undefined}
-          />
+          <circle ref={arcRef} className="aura-fresh-arc" cx="8" cy="8" r="7" />
         </svg>
         <span className="aura-fresh-ok" aria-hidden>
           <svg viewBox="0 0 12 12" focusable="false">

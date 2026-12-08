@@ -210,7 +210,9 @@ codebase notes (`ServiceStatusChip`, `SettingsView`, `NotificationsPanel`,
   on the same 2 min (joining the scheduler's forced read), never every 30 s: a stamp moved by each row
   re-read pushed the retry back forever and shut the manual gate. A row's error is stale at once when a
   later read lands (Rust checked Simkl since it failed: any row's read can end the failure, and then no
-  forced retry comes to clear it). Detail's per-season counts read is not asked again while a status
+  forced retry comes to clear it). A row's ANSWER is stale the same way once a newer snapshot exists (another
+  title's unforced read past Rust's 5 min activities gap checks Simkl and moves the read time with no forced
+  check): the row re-reads locally, so it never shows older rows under a ring that says "read just now". Detail's per-season counts read is not asked again while a status
   failure stands (each one is an unforced, unfloored activities call); the read that ends the failure
   makes it stale. A check that reads nothing new and records no failure of its own waits
   the 2 min from when it landed (never a tight loop). A stamp ahead of the present (the clock stepped back)
@@ -218,3 +220,14 @@ codebase notes (`ServiceStatusChip`, `SettingsView`, `NotificationsPanel`,
 - The ring and the countdown use ONE read time per service (the list read): the Detail media read is no
   longer mixed in, since it restarted the ring with a shorter span than the countdown. The drain is no
   longer paused while scrolling (it fell behind the countdown).
+- The drain is NOT a CSS animation or transition (this replaces "ONE CSS transition" in "The ring" above):
+  a running main-thread animation makes Chromium run a main frame on every vsync for as long as it runs,
+  `steps()` included, which broke "nothing repaints every second at rest" while any ring was mounted. It is
+  44 inline `stroke-dashoffset` steps, each set by a timer at its boundary (about 6.8 s apart over 5 min),
+  none while the window is hidden.
+- The ring's accessible name is not rewritten while the ring has focus, and Settings' "Check now" keeps an
+  accessible name that changes only with its state (the "Check in Ns" countdown is visual only): a focused
+  control whose name changes is spoken again by screen readers.
+- Settings' "Import: last run" belongs to the service account that ran it (its username is stamped with it):
+  another AniList / Simkl account connected under the same Stremio account does not show it; a reconnect of
+  the same account keeps it.

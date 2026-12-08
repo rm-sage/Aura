@@ -189,10 +189,16 @@ const TITLE_ERROR_TTL_MS = FAIL_RETRY_MS;
  *  (no Simkl call: that check is inside the activities gap). Without it a
  *  failure cured by ANOTHER row's read (the scheduler then plans 5 min out,
  *  so no forced retry clears it) held "Unavailable" beside a healthy ring
- *  for the whole error TTL. */
-function isFresh(e: { state: string; ts: number } | undefined, errorTtl = ERROR_TTL_MS, readAt = 0): boolean {
+ *  for the whole error TTL. An ANSWER is stale the same way when it came
+ *  from an older snapshot than `readAt` (its own `readAt`, when known): an
+ *  unforced read past Rust's activities gap (another title's) checks Simkl
+ *  and moves the service read time with no forced check, so the old row sat
+ *  under a ring saying "read just now" for the rest of its TTL. Its re-read
+ *  is local too (Rust is inside its gap after that check). */
+function isFresh(e: { state: string; ts: number; readAt?: number } | undefined, errorTtl = ERROR_TTL_MS, readAt = 0): boolean {
   if (!e) return false;
   if (e.state === "error" && readAt > e.ts) return false;
+  if (e.state !== "error" && e.readAt && e.readAt > 0 && readAt > e.readAt) return false;
   return Date.now() - e.ts < (e.state === "error" ? errorTtl : TTL_MS);
 }
 
@@ -566,8 +572,9 @@ export function useSimklTitle(
   const connected = conn.simkl && conn.scope !== "guest";
   const key = connected && ref ? keyFor(conn.scope, ref, season) : null;
   const hit = key ? cache.get(key) : undefined;
-  // Only an error asks when Simkl was last read (see `isFresh`).
-  const fresh = isFresh(hit, TITLE_ERROR_TTL_MS, hit?.state === "error" ? simklFreshness().readAt : 0);
+  // Against when Simkl was last read (see `isFresh`): an error once a read
+  // lands, an answer once a newer snapshot exists.
+  const fresh = isFresh(hit, TITLE_ERROR_TTL_MS, hit ? simklFreshness().readAt : 0);
   useErrorExpiry(hit, fresh, TITLE_ERROR_TTL_MS);
   const seasonRef = useRef(season);
   seasonRef.current = season;

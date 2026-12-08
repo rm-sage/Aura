@@ -10,10 +10,13 @@
 
    r = 7 in a 16 px box ("row": Detail, Settings) or 13 px ("line": the hover
    card). Circumference 2 pi 7 = 43.98, so the dash is 44 and the drain is
-   44 steps: one repaint per step, never per frame. The drain is NOT in the
-   data-aura-scrolling pause list (App.css): a paused drain resumes where it
-   stopped, so it fell further behind the countdown with every scroll. Springs
-   move transform (scale / translate) only, never opacity. */
+   44 steps of the arc's inline stroke-dashoffset, each set by a timer in
+   FreshnessRing.tsx at its step boundary. Never a keyframe animation or a
+   transition here: a running animation of stroke-dashoffset (main thread
+   only) makes Blink run a main frame on every vsync for its whole active
+   phase, steps() included (measured 2026-12-08), so a mounted ring kept the
+   renderer busy at rest. Springs move transform (scale / translate) only,
+   never opacity. */
 
 .aura-fresh-ring {
   position: relative;
@@ -67,15 +70,9 @@ html:is([data-theme="contrast"], [data-theme="contrast-azure"]) .aura-fresh-ring
   stroke-dashoffset: 0;
 }
 
-/* Draining: full at the read, empty at the next check. --d is the span,
-   --delay minus the time already spent (both inline, FreshnessRing.tsx). */
-@keyframes aura-fresh-drain {
-  from { stroke-dashoffset: 0; }
-  to { stroke-dashoffset: 44; }
-}
-.aura-fresh-ring.is-draining .aura-fresh-arc {
-  animation: aura-fresh-drain var(--d) steps(44) var(--delay) forwards;
-}
+/* Draining: full at the read (0), empty at the next check (44); the step is
+   the arc's inline stroke-dashoffset (FreshnessRing.tsx), removed while busy
+   so the spinner's short arc below applies. */
 
 /* Busy: a short accent arc spinning at 0.9 s a turn. */
 @keyframes aura-fresh-spin {
@@ -84,7 +81,6 @@ html:is([data-theme="contrast"], [data-theme="contrast-azure"]) .aura-fresh-ring
 }
 .aura-fresh-ring.is-busy > svg { animation: aura-fresh-spin 0.9s linear infinite; }
 .aura-fresh-ring.is-busy .aura-fresh-arc {
-  animation: none;
   stroke: var(--ln-accent-mark);
   stroke-dashoffset: 31.68;
 }
