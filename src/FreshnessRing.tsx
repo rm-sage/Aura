@@ -29,6 +29,10 @@
 //     a countdown minutes old. Never while the ring has focus: a name change on
 //     the focused element is spoken again (NVDA, Narrator), so a resting focus
 //     heard the whole sentence every 5 s; focus re-renders it exactly instead.
+//     A re-render while focused keeps the name's time too, unless what the
+//     name says changed (busy, failed, a new read or schedule, the gate
+//     opening or closing): a gated press, the nudge ending and the check
+//     mark clearing re-render with nothing new, and only moved the seconds.
 //
 // States, from useListFreshness: busy (accent spinner), justRead (check mark,
 // then the ring springs back full), failed (amber), else draining. Never read
@@ -209,9 +213,29 @@ export default function FreshnessRing(props: {
   // screen reader speak it again, so a resting focus heard the countdown every
   // 5 s, and focus already took an exact name (`onFocus`).
   const [, refreshLabel] = useState(0);
-  const freshenLabel = () => refreshLabel((n) => n + 1);
-  const label = ariaLabel(service, f, Date.now());
   const buttonRef = useRef<HTMLButtonElement>(null);
+  // The instant the name is worked out at. Unfocused: every render. Focused:
+  // only when focus arrives or a field the name reads changed, so a render
+  // that changes nothing the listener needs (a gated press, the nudge ending,
+  // the check mark clearing) leaves the name, and its seconds, as they were.
+  const labelAtRef = useRef(0);
+  const labelKeyRef = useRef("");
+  const gateOpen = !f.busy && f.manualAt > Date.now();
+  const labelKey = `${f.readAt}|${f.spanFrom}|${f.nextAt}|${f.manualAt}|${f.busy}|${f.failed}|${gateOpen}`;
+  const hasFocus = buttonRef.current !== null && document.activeElement === buttonRef.current;
+  if (!hasFocus || labelKey !== labelKeyRef.current || labelAtRef.current === 0) {
+    labelAtRef.current = Date.now();
+  }
+  labelKeyRef.current = labelKey;
+  const label = ariaLabel(service, f, labelAtRef.current);
+  /** Focus and pointer entry take an exact name (pointer entry only when the
+   *  button is not focused: a focused name change is spoken again). */
+  const freshenLabel = (force: boolean) => {
+    const b = buttonRef.current;
+    if (!force && b && document.activeElement === b) return;
+    labelAtRef.current = Date.now();
+    refreshLabel((n) => n + 1);
+  };
   const fRef = useRef(f);
   fRef.current = f;
   useEffect(() => {
@@ -229,9 +253,11 @@ export default function FreshnessRing(props: {
     e.stopPropagation();
     // A gated click re-keys the nudge (a second click restarts it); any other
     // click went through (or joined a check), so the nudge ends.
+    // No name refresh here: a press that starts or joins a check changes the
+    // name through its state (busy), and a gated one is announced by the live
+    // region below, so moving the name's seconds would only repeat it.
     if (checkListNow(service) === "gated") setNudge((n) => (n % 2) + 1);
     else setNudge(0);
-    freshenLabel();
   };
 
   return (
@@ -243,8 +269,8 @@ export default function FreshnessRing(props: {
     >
       <button ref={buttonRef} type="button" className={cls} aria-label={label}
         onClick={onClick}
-        onFocus={freshenLabel}
-        onPointerEnter={freshenLabel}
+        onFocus={() => freshenLabel(true)}
+        onPointerEnter={() => freshenLabel(false)}
       >
         <svg viewBox="0 0 16 16" aria-hidden focusable="false">
           <circle className="aura-fresh-track" cx="8" cy="8" r="7" />

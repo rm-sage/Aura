@@ -3200,9 +3200,18 @@ fn status_results(items: &[SimklItem], queries: &[SimklStatusQuery], detail: boo
 /// The AniList / MAL ids of every main-run cour Fribb lists for an IMDb id
 /// (empty when the map is not loaded or does not know it).
 fn title_cour_ids(imdb: &str) -> Vec<(Option<u64>, Option<u64>)> {
-    crate::anime_id_map::rows_for_imdb(imdb)
-        .into_iter()
-        .filter(|r| r.is_main && (r.anilist_id.is_some() || r.mal_id.is_some()))
+    main_run_cour_ids(crate::anime_id_map::rows_for_imdb(imdb))
+}
+
+/// The ids of the main-run cours among `rows`: main kind (TV / ONA) with an
+/// AniList or MAL id, never a row tagged season 0. Fribb lists spin-off ONAs
+/// there under the series' IMDb id (Lupin III vs Cat's Eye, Gundam SEED
+/// Stargazer), and one never speaks for the series (AniList's
+/// `title_candidates` reads it the same way). An untagged main row is kept:
+/// a new cour, or an absolute-numbered run, may carry no season tag.
+fn main_run_cour_ids(rows: Vec<crate::anime_id_map::AnimeIdRow>) -> Vec<(Option<u64>, Option<u64>)> {
+    rows.into_iter()
+        .filter(|r| r.is_main && r.season() != Some(0) && (r.anilist_id.is_some() || r.mal_id.is_some()))
         .map(|r| (r.anilist_id, r.mal_id))
         .collect()
 }
@@ -5898,5 +5907,53 @@ mod tests {
         let show = SimklStatusQuery { kind: Some("show".into()), ..q() };
         let r = status_results_full(&items, &[show], true, true, "cid", unknown, cours);
         assert_eq!(r["results"][0]["simkl"], json!("1"));
+    }
+
+    #[test]
+    fn title_cours_never_take_a_season_zero_spin_off() {
+        use crate::anime_id_map::AnimeIdRow;
+        let row = |anilist: u64, season: Option<u32>, is_main: bool| AnimeIdRow {
+            anilist_id: Some(anilist),
+            mal_id: None,
+            season_tvdb: season,
+            is_main,
+            ..Default::default()
+        };
+        // S1, S2, a season-0 ONA (main kind), an OVA, an untagged main row.
+        let rows = vec![
+            row(100, Some(1), true),
+            row(200, Some(2), true),
+            row(500, Some(0), true),
+            row(600, Some(1), false),
+            row(700, None, true),
+        ];
+        assert_eq!(
+            main_run_cour_ids(rows),
+            vec![(Some(100), None), (Some(200), None), (Some(700), None)],
+        );
+        // TMDB tag only: season 0 there is a special too.
+        let tmdb_zero = AnimeIdRow { anilist_id: Some(800), season_tmdb: Some(0), is_main: true, ..Default::default() };
+        assert!(main_run_cour_ids(vec![tmdb_zero]).is_empty());
+        // Through status_results: S1 and S2 completed, the spin-off watching.
+        // The series' own latest cour answers, never the spin-off.
+        let items = parse_all_items(
+            r#"{ "anime": [
+                {"status":"completed","show":{"ids":{"simkl":1,"anilist":"100","imdb":"tt7654321"}}},
+                {"status":"completed","show":{"ids":{"simkl":2,"anilist":"200"}}},
+                {"status":"watching","show":{"ids":{"simkl":5,"anilist":"500"}}}
+            ] }"#,
+        )
+        .unwrap();
+        let unknown = |_: &str, _: u32, _: Option<u32>| (crate::anilist_list::SeasonCour::Unknown, None);
+        let cours = |_: &str| main_run_cour_ids(vec![row(100, Some(1), true), row(200, Some(2), true), row(500, Some(0), true)]);
+        let q = SimklStatusQuery {
+            key: "t".into(),
+            kind: Some("anime".into()),
+            ids: ids(&[("imdb", json!("tt7654321"))]),
+            season: None,
+            episode: None,
+        };
+        let r = status_results_full(&items, &[q], true, true, "cid", unknown, cours);
+        assert_eq!((r["results"][0]["status"].clone(), r["results"][0]["simkl"].clone()), (json!("completed"), json!("2")));
     }
 }

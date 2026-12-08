@@ -428,6 +428,7 @@ function dropAccountData(): void {
   mediaCache.clear();
   mediaInFlight.clear();
   mediaFailAt.clear();
+  forcedMediaFailAt.clear();
   // A write still out for the dropped account finds no marker of its own when
   // it ends (identity check), so it neither clears nor follows up a new one.
   favouriteBusy.clear();
@@ -647,7 +648,14 @@ function parseSnapshot(raw: unknown, scope: string): AnilistSnapshot | null {
 export function anilistSnapshotFreshness(): { readAt: number; failedAt: number } {
   const now = Date.now();
   const readAt = pastStamp(snapshot?.fetchedAt ?? 0, now);
-  const failAt = pastStamp(lastSnapshotFailAt, now);
+  // A forced media read of a title on screen that failed counts too: the
+  // Detail row shows that read's entry, so a list read that landed while it
+  // failed must not read as "just read" (the row would keep its old copy).
+  let failAt = pastStamp(lastSnapshotFailAt, now);
+  for (const id of mountedMedia.keys()) {
+    const at = pastStamp(forcedMediaFailAt.get(id) ?? 0, now);
+    if (at > failAt) failAt = at;
+  }
   return { readAt, failedAt: failAt > readAt ? failAt : 0 };
 }
 
@@ -1356,6 +1364,11 @@ const MEDIA_FAIL_BACKOFF_MS = 30 * 1000;
 const mediaCache = new Map<number, { media: AnilistMedia; ts: number; read: number }>();
 const mediaInFlight = new Map<number, Promise<AnilistMedia | null>>();
 const mediaFailAt = new Map<number, number>();
+/** When a FORCED media read of an id last failed (a check's or an
+ *  invalidation's re-read: the shown copy is now known to be behind), until a
+ *  read of that id lands. Folded into `anilistSnapshotFreshness` for the ids on
+ *  screen. Bounded like `mediaFailAt`. */
+const forcedMediaFailAt = new Map<number, number>();
 /** Bumped by every media read that lands (the `read` stamp above). */
 let mediaReadSeq = 0;
 /** Bumped by every invalidation: a media read that was out when one arrived
@@ -1370,7 +1383,11 @@ function holdMedia(id: number): () => void {
   return () => {
     const n = (mountedMedia.get(id) ?? 1) - 1;
     if (n > 0) mountedMedia.set(id, n);
-    else mountedMedia.delete(id);
+    else {
+      mountedMedia.delete(id);
+      // Its failure no longer speaks for what is shown: the ring re-reads.
+      if (forcedMediaFailAt.has(id)) emit();
+    }
   };
 }
 
@@ -1434,6 +1451,7 @@ export function ensureAnilistMedia(anilistId: number, force = false): Promise<An
       const media = parseMedia(raw);
       if (!media) throw new Error("failed");
       mediaFailAt.delete(anilistId);
+      forcedMediaFailAt.delete(anilistId);
       const w = writtenSinceFor(anilistId, startSeq);
       // A favourite write still out: this read may predate it, so the flag
       // keeps the state the heart shows (with or without a cached copy). A
@@ -1479,10 +1497,19 @@ export function ensureAnilistMedia(anilistId: number, force = false): Promise<An
     .catch((e) => {
       if (gen !== accountGen) return null;
       console.debug("[anilist] media read failed:", errCode(e));
-      mediaFailAt.set(anilistId, Date.now());
+      const failedAt = Date.now();
+      mediaFailAt.set(anilistId, failedAt);
       if (mediaFailAt.size > MEDIA_CAP) {
         const oldest = mediaFailAt.keys().next().value;
         if (oldest !== undefined) mediaFailAt.delete(oldest);
+      }
+      if (force) {
+        forcedMediaFailAt.delete(anilistId);
+        forcedMediaFailAt.set(anilistId, failedAt);
+        if (forcedMediaFailAt.size > MEDIA_CAP) {
+          const oldest = forcedMediaFailAt.keys().next().value;
+          if (oldest !== undefined) forcedMediaFailAt.delete(oldest);
+        }
       }
       return hit?.media ?? null;
     })

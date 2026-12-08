@@ -37,7 +37,10 @@
 //     that service's state; a read still out from before lands into nothing.
 //   - One check in flight per service; any other trigger joins it.
 //   - AniList check: `ensureAnilistSnapshot(true)`, then `ensureAnilistMedia(id,
-//     true)` for every held id. Simkl check: `forceSimklCheck()`.
+//     true)` for every held id. Simkl check: `forceSimklCheck()`. A held
+//     id's failed forced media read counts as the AniList failure (folded into
+//     `anilistSnapshotFreshness`): the Detail row shows that read, so a list
+//     read alone must not read as fresh.
 //   - A check is judged by what happened DURING it: one that lands with no
 //     newer read and no failure recorded since it started (nothing to read,
 //     or Rust's 30 s Simkl floor answering from a snapshot it checked inside

@@ -1084,7 +1084,10 @@ export default function AnilistHeroDock(props: Props) {
       }
       : null,
   );
-  const ring = <FreshnessRing service="anilist" size="row" className="aura-al-c-ring" />;
+  // Keyed: every branch below returns the same root and puts the ring LAST,
+  // so a check that changes the branch (Not on list to listed, Unavailable
+  // to a row) keeps the one ring node: its focus and open tip survive.
+  const ring = <FreshnessRing key="fresh-ring" service="anilist" size="row" className="aura-al-c-ring" />;
   if (showUnavailable) {
     return (
       <div role="group" aria-label="Your AniList: could not be read"
@@ -1493,7 +1496,8 @@ export function SimklHeroRow({ metaId, mediaType, detail, season, videos, titleN
       }
       : null,
   );
-  const ring = <FreshnessRing service="simkl" size="row" className="aura-al-c-ring" />;
+  // Keyed, and LAST in every branch (see the AniList ring): one node across them.
+  const ring = <FreshnessRing key="fresh-ring" service="simkl" size="row" className="aura-al-c-ring" />;
 
   if (!conn.simkl || conn.scope === "guest" || t.state === "off") return null;
   // No id Simkl can match (a `yt_id:` or other custom-addon id, a `tvdb:`

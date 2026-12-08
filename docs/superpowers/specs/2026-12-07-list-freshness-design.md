@@ -225,7 +225,12 @@ codebase notes (`ServiceStatusChip`, `SettingsView`, `NotificationsPanel`,
   `steps()` included, which broke "nothing repaints every second at rest" while any ring was mounted. It is
   44 inline `stroke-dashoffset` steps, each set by a timer at its boundary (about 6.8 s apart over 5 min),
   none while the window is hidden.
-- The ring's accessible name is not rewritten while the ring has focus, and Settings' "Check now" keeps an
+- An AniList check whose list read landed but whose forced media read of a title on screen failed is a
+  failed check (amber, the 2 min retry): the Detail row shows that media read, so it would otherwise keep old
+  values under a ring that says "read just now". The failure stands until that title reads again or leaves
+  the screen.
+- The ring's accessible name is not rewritten while the ring has focus (nor moved by a re-render that changes
+  nothing it says), and Settings' "Check now" keeps an
   accessible name that changes only with its state (the "Check in Ns" countdown is visual only): a focused
   control whose name changes is spoken again by screen readers.
 - Settings' "Import: last run" belongs to the service account that ran it (its username is stamped with it):

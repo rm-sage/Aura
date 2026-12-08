@@ -2679,7 +2679,13 @@ px down. The light bridge stays at the row's middle (`rowMidY`).
   reads it with no focus or pointer event, so a mounted ring rewrites the `aria-label` attribute in place every 5 s
   (no React render, skipped while the window is hidden and while the ring HAS FOCUS: a name change on the focused
   element is spoken again, so a resting focus heard the whole countdown every 5 s; focus already re-renders the
-  exact name). A consumer is registered only by a surface that DRAWS
+  exact name). A re-render while the ring has focus keeps the name's time too (audit round 6): only a field the
+  name reads (read, schedule, busy, failed, the gate opening or closing) moves it, so a gated press, the nudge
+  ending and the check mark clearing are not re-spoken; the press itself never refreshes the name. On the Detail
+  rows the ring is KEYED and LAST in every branch, so a check that changes the row's branch (Not on list to
+  listed, Unavailable to a row) keeps the one node, its focus and its open tip. An AniList check counts a
+  failed forced media read of a title on screen as its failure (`forcedMediaFailAt`, folded into
+  `anilistSnapshotFreshness`): the Detail row shows that read, so the list read alone never reads fresh. A consumer is registered only by a surface that DRAWS
   that service's line: the hover card arms AniList only on an anime card and Simkl only with a Simkl ref (a movie
   hover once pulled the AniList snapshot every 5 min with no AniList ring on screen). Reduced motion comes from
   `src/reducedMotion.ts`.
