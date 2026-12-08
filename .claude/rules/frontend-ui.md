@@ -2647,6 +2647,14 @@ px down. The light bridge stays at the row's middle (`rowMidY`).
   and `auto` collapses it to 0, so a lone row centres as before. `.aura-al-tier:empty` is `display:
   none` (no hairline when neither row draws). NOT yet verified in the running app (subgrid inside a
   button and a link): check both materials and both one-row and two-row cases before changing it.
+  LIST FRESHNESS RING (`FreshnessRing.tsx`, `styles/freshness-ring.css`, 2026-12-08). A r=7 ring (16 px Detail and
+  Settings, 13 px hover card) drains toward the next re-check from `src/listFreshness.ts` (the ONE scheduler for
+  AniList and Simkl: 5 min timer, 60 s focus return rule, 15 s click throttle, 2 min retry). The drain is a
+  `steps(44)` KEYFRAME animation with an inline duration and a negative delay, never a transition: the
+  `data-aura-scrolling` pause list only pauses animations, and a 5 min transition would repaint every frame (the
+  ring is in that list). Busy is an accent spinner, done a check then a refill on `--aura-spring-bouncy`
+  (transform only), a failed read draws the arc in `rgb(var(--aura-warn-rgb))`. The tooltip ticks once a second
+  only while open (`RingTip`). Reduced motion comes from `src/reducedMotion.ts`.
   SPLIT SEASONS (2026-12-04). A season Fribb splits into parts (Slime S2: Part 1 and Part 2, each its own
   AniList entry) still AUTO-ADAPTS: the part follows the episode in focus (`partIndexFor`, offsets from
   Rust). The tag reads "S2 · Part 2" and is a quick switch (`SeasonTag`: a button that toggles between

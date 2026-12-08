@@ -4,6 +4,8 @@
 
 ## Where to look first by symptom
 
+- "AniList / Simkl change on the site not showing in Aura" -> `src/listFreshness.ts` (scheduler), the stores
+  (`anilistStore.ts`, `simklStore.ts`), `scrobble_simkl.rs` `ACTIVITIES_MIN_GAP` / `FORCED_MIN_GAP`.
 - "Volume slider snaps back" / "speed does not change" -> the `set_*` Tauri commands in `lib.rs`;
   verify they submit a typed `SetProperty`, not `Command(vec!["set_property", ...])`.
 - "MPV renders behind UI" / black bar at top -> `App.tsx` TitleBar `opaque` prop, body `hidden` class

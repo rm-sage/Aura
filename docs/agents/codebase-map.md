@@ -106,6 +106,13 @@
   min, optimistic rating by the row's Simkl id, only for a title already on a Simkl list;
   `useSimklSeasons` for per-season counts, 20 entries / 3 min) and `src/styles/glass-anilist.css`. The hover card shows a one-line AniList
   summary (`AnilistHoverLine` in `CatalogHoverCard.tsx`).
+  List freshness (AniList + Simkl): `src/listFreshness.ts` (the one module-level scheduler: consumer refcount,
+  5 min timer, focus / visible return rule, click throttle; `useFreshnessConsumer`, `useListFreshness`,
+  `checkListNow`), `src/freshnessRules.ts` (import-free rules: `RECHECK_MS`, `RETURN_STALE_MS`, `CLICK_THROTTLE_MS`,
+  `FAIL_RETRY_MS`), `src/freshTime.ts` (import-free `formatAgo`, `formatCheckCountdown`, `ringProgress`),
+  `src/FreshnessRing.tsx` + `src/styles/freshness-ring.css`, `src/reducedMotion.ts`. Stores expose read times
+  (`anilistSnapshotFreshness`, `simklFreshness`, `forceSimklCheck`); `useListSyncStatus` (listSync) and
+  `useListImportLastRun` (listImport, `aura:list-import-last:v1:<scope>`) feed the Settings well.
 - **Subtitles + media**: `subtitles.rs` (OpenSubtitles v1: search incl. moviehash, download,
   add-to-mpv), `subsync.rs` (Live Sync cue lists: SRT / WebVTT / ASS parsing for external tracks,
   WINDOWED ffmpeg extraction for embedded ones), `media_controls.rs` (SMTC via souvlaki),
