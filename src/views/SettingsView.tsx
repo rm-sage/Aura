@@ -98,6 +98,7 @@ import ScrobbleAuthRow from "../ScrobbleAuthRow";
 import { requestRerunOnboarding } from "../onboarding";
 import { sheet } from "../glassSheet";
 import { useListDroplet } from "../glassListDroplet";
+import { formatAgo } from "../freshTime";
 
 /** App version. Sourced from package.json via the `VITE_APP_VERSION`
  *  define in vite.config.ts so a single version bump in package.json
@@ -2448,22 +2449,6 @@ function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
   return `${(n / (1024 * 1024)).toFixed(2)} MB`;
-}
-
-function formatAgo(diffMs: number): string {
-  if (diffMs < 0) return "just now";
-  const sec = Math.round(diffMs / 1000);
-  if (sec < 45)  return "just now";
-  const min = Math.round(diffMs / 60_000);
-  if (min < 60)  return `${min} min ago`;
-  const hr  = Math.round(diffMs / 3_600_000);
-  if (hr < 24)   return `${hr}h ago`;
-  const day = Math.round(diffMs / 86_400_000);
-  if (day < 30)  return `${day}d ago`;
-  const mon = Math.round(diffMs / (86_400_000 * 30));
-  if (mon < 12)  return `${mon}mo ago`;
-  const yr  = Math.round(diffMs / (86_400_000 * 365));
-  return `${yr}y ago`;
 }
 
 function AboutSection() {

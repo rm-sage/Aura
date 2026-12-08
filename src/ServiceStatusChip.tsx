@@ -34,6 +34,7 @@ import {
   useStatusAddons,
   useStatusPanelPhase,
 } from "./serviceStatusStore";
+import { formatAgo } from "./freshTime";
 
 // ---------------------------------------------------------------------------
 // ServiceStatusChip: the title-bar status monitor. It grew out of the old
@@ -1363,28 +1364,6 @@ function ProviderToggleRow({
       </button>
     </Tooltip>
   );
-}
-
-/** Compact relative-time formatter. Deliberately NO seconds bucket: the
- *  clock behind this advances every TICK_INTERVAL_MS, so a "42s ago" reading
- *  would be wrong the instant after it rendered and would sit frozen until the
- *  next tick; "just now" is true for the whole sub-minute window. Matches
- *  SettingsView's formatAgo. If you ever want real seconds here, the tick has
- *  to drop to 1 s with it (same rule as releaseCountdown.ts::showsSeconds). */
-function formatAgo(diffMs: number): string {
-  if (diffMs < 0) return "just now";
-  const sec = Math.round(diffMs / 1000);
-  if (sec < 45) return "just now";
-  const min = Math.round(diffMs / 60_000);
-  if (min < 60) return `${min} min ago`;
-  const hr = Math.round(diffMs / 3_600_000);
-  if (hr < 24) return `${hr}h ago`;
-  const day = Math.round(diffMs / 86_400_000);
-  if (day < 30) return `${day}d ago`;
-  const mon = Math.round(diffMs / (86_400_000 * 30));
-  if (mon < 12) return `${mon}mo ago`;
-  const yr = Math.round(diffMs / (86_400_000 * 365));
-  return `${yr}y ago`;
 }
 
 function CloudIcon({ state }: { state: ChipState }) {

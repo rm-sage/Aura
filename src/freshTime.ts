@@ -1,0 +1,44 @@
+/** Import-free time helpers for list freshness (read age, check countdown,
+ *  ring fill). No imports so it can be checked under plain node. */
+
+/** Compact relative-time formatter. Deliberately NO seconds bucket: the
+ *  clock behind this advances every tick, so a "42s ago" reading would be
+ *  wrong the instant after it rendered; "just now" is true for the whole
+ *  sub-minute window. If you ever want real seconds here, the tick has to
+ *  drop to 1 s with it (same rule as releaseCountdown.ts::showsSeconds). */
+export function formatAgo(diffMs: number): string {
+  if (diffMs < 0) return "just now";
+  const sec = Math.round(diffMs / 1000);
+  if (sec < 45) return "just now";
+  const min = Math.round(diffMs / 60_000);
+  if (min < 60) return `${min} min ago`;
+  const hr = Math.round(diffMs / 3_600_000);
+  if (hr < 24) return `${hr}h ago`;
+  const day = Math.round(diffMs / 86_400_000);
+  if (day < 30) return `${day}d ago`;
+  const mon = Math.round(diffMs / (86_400_000 * 30));
+  if (mon < 12) return `${mon}mo ago`;
+  const yr = Math.round(diffMs / (86_400_000 * 365));
+  return `${yr}y ago`;
+}
+
+/** Time until the next re-check as m:ss ("4m 05s"). Rounds UP to whole
+ *  seconds and floors at 0. Hours never occur at a 5 min cadence, but a
+ *  value of an hour or more still reads sanely ("1h 05m"). */
+export function formatCheckCountdown(ms: number): string {
+  const total = Math.max(0, Math.ceil(ms / 1000));
+  const m = Math.floor(total / 60);
+  if (m >= 60) {
+    const h = Math.floor(m / 60);
+    return `${h}h ${String(m % 60).padStart(2, "0")}m`;
+  }
+  return `${m}m ${String(total % 60).padStart(2, "0")}s`;
+}
+
+/** Fraction of the read-to-next-check span still REMAINING, clamped 0..1.
+ *  0 when the span is empty or inverted. */
+export function ringProgress(readAt: number, nextAt: number, now: number): number {
+  if (nextAt <= readAt) return 0;
+  const f = (nextAt - now) / (nextAt - readAt);
+  return Math.min(1, Math.max(0, f));
+}
