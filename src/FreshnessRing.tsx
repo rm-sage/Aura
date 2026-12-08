@@ -46,12 +46,12 @@ function tipLines(service: ListService, f: ListFreshness, now: number): [string,
   return [`${label} · ${read}`, next, "Click to check now"];
 }
 
+/** The button's accessible name: the tip's lines as one sentence. */
 function ariaLabel(service: ListService, f: ListFreshness, now: number): string {
-  const [, next] = tipLines(service, f, now);
-  const label = SERVICE_LABEL[service];
-  const read = f.readAt > 0 ? `read ${formatAgo(now - f.readAt)}` : "not read yet";
+  const [head, next, hint] = tipLines(service, f, now);
+  const lead = head.replace(" · ", ", ");
   const nextPart = f.busy || f.failed ? `. ${next}` : `, ${next.charAt(0).toLowerCase()}${next.slice(1)}`;
-  return `${label}, ${read}${nextPart}. Click to check now`;
+  return `${lead}${nextPart}. ${hint}`;
 }
 
 /** The open tooltip's body: ticks once a second while mounted (only while the
@@ -110,6 +110,11 @@ export default function FreshnessRing(props: {
     still ? "is-still" : "",
   ].filter(Boolean).join(" ");
 
+  // The ring does not re-render at rest, so a name taken at the last store
+  // emit would go stale (a countdown minutes old). Focus and pointer entry
+  // re-render it, so the name is fresh whenever it can be announced.
+  const [, refreshLabel] = useState(0);
+  const freshenLabel = () => refreshLabel((n) => n + 1);
   const label = ariaLabel(service, f, Date.now());
 
   const onClick = (e: MouseEvent<HTMLButtonElement>) => {
@@ -125,7 +130,11 @@ export default function FreshnessRing(props: {
       pos="top"
       className={className}
     >
-      <button type="button" className={cls} aria-label={label} onClick={onClick}>
+      <button type="button" className={cls} aria-label={label}
+        onClick={onClick}
+        onFocus={freshenLabel}
+        onPointerEnter={freshenLabel}
+      >
         <svg viewBox="0 0 16 16" aria-hidden focusable="false">
           <circle className="aura-fresh-track" cx="8" cy="8" r="7" />
           <circle
