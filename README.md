@@ -11,14 +11,14 @@
 </p>
 
 <!--
-SCREENSHOT 1 (hero): docs/screenshots/home.png
+SCREENSHOT 1 (hero): docs/screenshots/home.webp
 Capture the Home view on an ULTRAWIDE display (ideally 3440x1440) so the 21:9 hero carousel
 and the wide multi-column catalog rows are both visible. Pick a colorful featured title in the
 hero. This is the showcase image, so make it look its best: a populated library, a few catalog
 rows beneath the hero, the glass title bar at the top. Landscape orientation, high resolution.
 -->
 <p align="center">
-  <img src="docs/screenshots/home.png" alt="Aura home screen on an ultrawide display" width="920">
+  <img src="docs/screenshots/home.webp" alt="Aura home screen on an ultrawide display" width="920">
 </p>
 
 Aura is a native Win32 application (no browser chrome, transparent webview, libmpv embedded as a
@@ -148,14 +148,14 @@ optional but nice.
   countdown, with nothing extra fetched.
 
 <!--
-SCREENSHOT 3 (discovery + ratings): docs/screenshots/detail.png
+SCREENSHOT 3 (discovery + ratings): docs/screenshots/detail.webp
 Capture a title Detail page for a well known movie or anime so the rating tiles (IMDb, RT, MAL,
 AniList logos), the synopsis, cast row, and the streams list grouped by addon with quality chips are
 all visible. Alternatively, capture a catalog poster with the mini-meta hover panel open. Choose
 whichever reads as the richest single image of Aura's discovery layer.
 -->
 <p align="center">
-  <img src="docs/screenshots/detail.png" alt="Title detail page with multi-source ratings and stream sources" width="920">
+  <img src="docs/screenshots/detail.webp" alt="Title detail page with multi-source ratings and stream sources" width="920">
 </p>
 
 ## Anime and skip tooling
@@ -199,7 +199,7 @@ whichever reads as the richest single image of Aura's discovery layer.
   (baked in, or your own under Settings > API Keys) and is inert without one.
 
 <p align="center">
-  <img src="docs/screenshots/story-arcs.png" alt="Story Arcs view on the Detail page with arc tiles" width="920">
+  <img src="docs/screenshots/story-arcs.webp" alt="Story Arcs view on the Detail page with arc tiles" width="920">
 </p>
 
 ## Subtitles
@@ -277,7 +277,7 @@ ring if you can trigger auto-advance). The dark scrim over a paused frame looks 
   to your Queue, listing any title it cannot match, and a privacy toggle keeps the entries Aura
   creates on AniList private, with no activity posted.
 <p align="center">
-  <img src="docs/screenshots/history-scrobble.png" alt="History page with multi-select and the Scrobble All action" width="920">
+  <img src="docs/screenshots/history-scrobble.webp" alt="History page with multi-select and the Scrobble All action" width="920">
 </p>
 
 ## Casting

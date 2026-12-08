@@ -1,7 +1,20 @@
 # Screenshot tooling
 
 Captures the REAL running dev app (signed in, your real library) for the README
-(`docs/screenshots/*.png`) and for release notes (`docs/release-notes/img/<tag>/*.png`).
+(`docs/screenshots/`) and for release notes (`docs/release-notes/img/<tag>/`).
+
+Two ways to take a shot:
+
+- **CDP render (default for every shot except playback).** The page is re-laid out at a normal
+  16:9 size (`--viewport`, default 1600x900 CSS px) and rasterised at `--scale` (default 2) device
+  pixels per CSS px with `Page.captureScreenshot`, saved as WebP (`--format`, `--quality` 92). Text
+  stays sharp when GitHub or Aura's lightbox shows the image at full size, and a full window is
+  ~400-900 KB instead of a ~6 MB PNG. A shot can ask for a taller viewport (`viewportH`) when its
+  crop is taller than 900 px: a crop never reaches past the viewport.
+- **Window grab (playback shots).** The mpv video is a separate native window that a page render
+  never contains, so playback shots grab the real window at 1 device px per CSS px (see below).
+  Do not use the window grab for anything else: a 1x grab of an ultrawide window, shrunk to fit a
+  page, is what made the older images blurry and unzoomable.
 
 - `capture.mjs` attaches to the app's WebView2 over the Chrome DevTools Protocol with
   `playwright-core` (no browser download: `connectOverCDP` needs no binary), drives the UI
@@ -43,8 +56,12 @@ node scripts/screenshots/capture.mjs --only detail --set detail=movie:tt0245429
 | `--release vX.Y.Z` | Write to `docs/release-notes/img/vX.Y.Z/` and print the lines to paste |
 | `--playback` | Allow the playback shots (rules below) |
 | `--play-budget S` | Unpaused seconds allowed for the playback session (default 75, hard max 90; enforced as given, no floor) |
-| `--set key=value` | `detail`, `arcs`, `anime`: a title id (`series:tt0388629`, opened with no write) or a name (searched); `play`: History title filter; `playKind`: `series` / `movie` / `any`; `hoverRow` / `hoverTitle`: the Home row title and card name the hover shot uses |
-| `--method M` | `auto` (PrintWindow, screen copy if blank), `print`, or `screen` |
+| `--set key=value` | `detail`, `arcs`, `anime`: a title id (`series:tt0388629`, opened with no write) or a name (searched); `play`: History title filter; `playKind`: `series` / `movie` / `any`; `hoverRow` / `hoverTitle`: the Home row title and card name the hover shot uses; `listsRow` / `listsTitle`: the same for `lists-hover` (a title on both of your lists) |
+| `--render R` | `auto` (CDP render, window grab for playback shots), `cdp`, or `window` |
+| `--viewport WxH` | CSS layout size for CDP renders (default 1600x900) |
+| `--scale N` | Device pixels per CSS px for CDP renders, 1..3 (default 2) |
+| `--format F`, `--quality Q` | CDP render format, `webp` (default, quality 92) or `png` |
+| `--method M` | Window grab: `auto` (PrintWindow, screen copy if blank), `print`, or `screen` |
 | `--pid N`, `--hwnd H` | Choose the window when the "Aura" title search is ambiguous |
 
 Size and pose the window yourself first (an ultrawide, maximized window for the hero shot), pick
@@ -73,6 +90,24 @@ inside the bitmap, DPI); `capture.mjs` maps an element's `getBoundingClientRect(
 `client origin + css * devicePixelRatio`, checking `innerWidth * devicePixelRatio` against the real
 client width (and logging the scale it used when they differ). Full-window shots are cropped to the
 client area, which drops the invisible border a maximized window has.
+
+## Filler data (privacy)
+
+Screenshots are public. Before every grab, and undone right after it, the page is masked in the
+DOM only (`helpers.mjs` `h.mask`, nothing is written anywhere):
+
+- Always (`h.scrub`): addon names that point at your own instances (a fork / nightly / personal
+  tag in brackets) lose that tag, and the rail's account monogram becomes "A".
+- History (`historyFiller` in `shots.mjs`): clock times, per-day watched time, the item count, the
+  watched total and the type chip counts are seeded filler.
+- Settings AniList / Simkl rows (`accountFiller`): the connected account name, the sign-in
+  expiry and the import line are filler.
+- The Watch stats panel is never your own: `demoStats.mjs` mounts a SECOND StatsPanel (Aura's own
+  component, imported through the Vite dev server) over a seeded year of synthetic plays of
+  public titles. Dev server only.
+
+A new shot that shows account names, watch times, totals or other history stats adds a mask
+(`mask(page, h, s)` in its table entry) the same way.
 
 ## Safety rules (read before running)
 
@@ -126,15 +161,16 @@ image on a line of its own with a blank line before and after:
 ```markdown
 Some text about the feature.
 
-![Catalog hover card with synopsis, ratings and cast](https://raw.githubusercontent.com/rm-sage/Aura/vX.Y.Z/docs/release-notes/img/vX.Y.Z/hover-card.png)
+![Catalog hover card with synopsis, ratings and cast](https://raw.githubusercontent.com/rm-sage/Aura/vX.Y.Z/docs/release-notes/img/vX.Y.Z/hover-card.webp)
 
 More text.
 ```
 
 The run prints these lines for every image it saved. Aura's in-app renderer
 (`src/releaseNotesRender.tsx`) draws only images from the Aura repo or GitHub attachments, through
-the on-device resize proxy; anything else is dropped. Keep images at most 1600 px wide (`--release`
-caps every shot's `maxWidth` at 1600), and keep the tag body under GitHub's 8000-character cap (an image line costs
-about 150 characters).
+the on-device resize proxy (it decodes PNG, JPEG and WebP); anything else is dropped. With
+`--release` a CDP render is capped at 2000 px wide (a 1000 CSS px crop at 2x) and a window grab at
+1600 px. Keep the tag body under GitHub's 8000-character cap (an image line costs about 150
+characters).
 
 README screenshots (`docs/screenshots/`) are refreshed whenever a pictured surface changes.

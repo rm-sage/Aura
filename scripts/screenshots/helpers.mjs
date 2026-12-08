@@ -110,6 +110,102 @@ export function makeHelpers(page, { log, opts, net, playBudgetS }) {
 
   h.visible = async (selector) => !!(await h.first(selector, { timeout: 0 }));
 
+  // ---------------------------------------------------------------------
+  // Filler data (DOM only, visual only, restored after the grab)
+  // ---------------------------------------------------------------------
+
+  /** Installs `window.__auraShot` in the page: setText / setStyle / setAttr
+   *  record each original value so `h.unmask()` can put it back. Nothing is
+   *  written to storage, the backend or any account; React may also repaint
+   *  over a masked node on its next render, which is harmless. */
+  h.maskLib = async () => {
+    await page.evaluate(() => {
+      if (window.__auraShot) return;
+      const undo = [];
+      let orig = new Map();
+      window.__auraShot = {
+        setText(node, text) {
+          if (!node || node.nodeValue === text) return;
+          if (!orig.has(node)) {
+            orig.set(node, node.nodeValue);
+            undo.push(() => { node.nodeValue = orig.get(node); });
+          }
+          node.nodeValue = text;
+        },
+        /** Replace the visible text of `el` (its first non-empty text node
+         *  gets `text`, the others are emptied). */
+        setElText(el, text) {
+          if (!el) return;
+          const w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+          let first = true;
+          for (let n = w.nextNode(); n; n = w.nextNode()) {
+            if (!n.nodeValue.trim()) continue;
+            window.__auraShot.setText(n, first ? text : "");
+            first = false;
+          }
+        },
+        setStyle(el, prop, value) {
+          if (!el) return;
+          const old = el.style.getPropertyValue(prop);
+          const pri = el.style.getPropertyPriority(prop);
+          undo.push(() => el.style.setProperty(prop, old, pri));
+          el.style.setProperty(prop, value, "important");
+        },
+        setAttr(el, name, value) {
+          if (!el) return;
+          const had = el.hasAttribute(name);
+          const old = el.getAttribute(name);
+          undo.push(() => (had ? el.setAttribute(name, old) : el.removeAttribute(name)));
+          el.setAttribute(name, value);
+        },
+        /** Every text node under `root` whose value matches `re`. */
+        textNodes(root, re) {
+          const out = [];
+          const w = document.createTreeWalker(root || document.body, NodeFilter.SHOW_TEXT);
+          for (let n = w.nextNode(); n; n = w.nextNode()) if (!re || re.test(n.nodeValue)) out.push(n);
+          return out;
+        },
+        /** A repeatable pseudo-random sequence, so filler is the same every run. */
+        rng(seed) {
+          let x = seed >>> 0 || 1;
+          return () => { x ^= x << 13; x ^= x >>> 17; x ^= x << 5; return ((x >>> 0) % 10000) / 10000; };
+        },
+        restore() {
+          while (undo.length) { try { undo.pop()(); } catch {} }
+          orig = new Map();
+        },
+      };
+    });
+  };
+
+  /** Mask with a page-side function `(lib, arg) => void`. */
+  h.mask = async (fn, arg) => {
+    await h.maskLib();
+    await page.evaluate(([src, a]) => {
+      // eslint-disable-next-line no-new-func
+      const f = new Function("lib", "arg", `return (${src})(lib, arg);`);
+      return f(window.__auraShot, a);
+    }, [fn.toString(), arg ?? null]);
+  };
+
+  /** Always applied: names that point at the user's own addon instances
+   *  (a fork / nightly / personal tag in an addon's display name). */
+  h.scrub = async () => {
+    await h.mask((lib) => {
+      const re = /\s*[([][^()[\]]*\b(fork|nightly|sage'?s)\b[^()[\]]*[)\]]/gi;
+      for (const n of lib.textNodes(document.body, /\b(fork|nightly|sage'?s)\b/i)) {
+        lib.setText(n, n.nodeValue.replace(re, "").replace(/\bsage'?s\b\s*/gi, ""));
+      }
+      // The account monogram on the rail's User Panel row (the user's initials).
+      for (const el of document.querySelectorAll(".aura-rail-monogram")) lib.setElText(el, "A");
+    });
+  };
+
+  h.unmask = async () => {
+    await page.evaluate(() => window.__auraShot?.restore());
+  };
+
+
   h.escape = async () => {
     await page.keyboard.press("Escape");
     await sleep(250);

@@ -19,7 +19,148 @@
 // first) opens the Detail page with no write; a name goes through the search
 // box, which saves it to the synced search recents.
 
-const README_W = 1840; // README shows full-window shots at 920 px: 2x for HiDPI
+import { openDemoStats, closeDemoStats } from "./demoStats.mjs";
+
+const README_W = 1840; // window-grab README shots (playback): 2x the 920 px README column
+
+// ---------------------------------------------------------------------------
+// Filler masks (page side, `(lib) => void`, see helpers.mjs h.mask). Visual
+// only, restored right after the grab; nothing is written anywhere.
+// ---------------------------------------------------------------------------
+
+/** History: clock times, per-day watched time, the item count, the watched
+ *  total and the type chip counts become seeded filler. */
+function historyFiller(lib) {
+  const r = lib.rng(0x5eed);
+  const main = document.querySelector("main") ?? document.body;
+  const dur = (m) => (m >= 60 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${m}m`);
+  let plays = 0;
+  // Each day lists newest first: count down from a seeded evening start.
+  let clock = 22 * 60;
+  const hhmm = (m) => {
+    const h24 = Math.floor(m / 60) % 24, mm = m % 60;
+    return `${((h24 + 11) % 12) + 1}:${String(mm).padStart(2, "0")} ${h24 < 12 ? "AM" : "PM"}`;
+  };
+  for (const n of lib.textNodes(main, /\S/)) {
+    const v = n.nodeValue;
+    const t = v.trim();
+    if (/^[\d,]+ items? from playback and skips$/.test(t)) lib.setText(n, v.replace(/[\d,]+/, "1,284"));
+    else if (/^\d+h \d+m$/.test(t) && n.parentElement?.closest("button[aria-haspopup='dialog']")) lib.setText(n, v.replace(t, "312h 40m"));
+    else if (/^\d{1,2}:\d{2} [AP]M$/.test(t)) {
+      lib.setText(n, v.replace(t, hhmm(clock)));
+      clock = Math.max(9 * 60, clock - (24 + Math.floor(r() * 30)));
+    } else if (/^\d+ plays?$/.test(t)) {
+      plays = Number(t.split(" ")[0]);
+      clock = (19 + Math.floor(r() * 4)) * 60 + Math.floor(r() * 60);
+    }
+    else if (/^(\d+h )?\d+m$/.test(t) && plays) {
+      lib.setText(n, v.replace(t, dur(plays * (21 + Math.floor(r() * 4)))));
+      plays = 0;
+    }
+  }
+  const chips = [...main.querySelectorAll(".aura-filter-chip span.tabular-nums")];
+  const fake = { All: "1284", Movies: "96", Series: "402", Anime: "786" };
+  for (const c of chips) {
+    const label = c.parentElement?.textContent?.replace(c.textContent ?? "", "").trim();
+    if (label && fake[label]) lib.setElText(c, fake[label]);
+  }
+}
+
+/** Settings AniList / Simkl rows: the connected account name, the sign-in
+ *  expiry, and a sample import line. */
+function accountFiller(lib) {
+  const names = { AniList: "aura_viewer", Simkl: "Aura Viewer" };
+  for (const row of document.querySelectorAll("[data-settings-row][data-settings-label]")) {
+    const label = row.getAttribute("data-settings-label");
+    if (!names[label]) continue;
+    // The smallest element reading "Connected · <name>".
+    const all = [...row.querySelectorAll("*")].filter((e) => /^Connected\s*·\s*\S/i.test(e.textContent?.trim() ?? ""));
+    const tight = all.filter((e) => !all.some((o) => o !== e && e.contains(o)));
+    for (const e of tight) lib.setElText(e, `Connected · ${names[label]}`);
+    // "Expires" and the date can be separate text nodes: replace the element.
+    // (Filler dates that agree with the "in N months" line under them.)
+    const exp = { AniList: "Expires Aug 12, 2027, 9:20 PM", Simkl: "Expires Jun 18, 2027, 6:05 PM" }[label];
+    for (const n of lib.textNodes(row, /^\s*Expires\b/)) lib.setElText(n.parentElement, exp);
+    for (const n of lib.textNodes(row, /none recorded on this device/)) {
+      lib.setText(n, n.nodeValue.replace("none recorded on this device", label === "AniList" ? "last run Dec 3 · 14 added" : "last run Dec 3 · 9 added"));
+    }
+  }
+}
+
+/** Hover a catalog card on Home: the row titled `row` (else the first catalog
+ *  row) and the card whose name contains `title` (else the second fully
+ *  visible card). Tags the card `data-shot-hover-card` for the crop. */
+async function hoverHomeCard(page, h, s, { row, title }) {
+  await h.home();
+  if (!(await h.first("button[data-meta-card]", { timeout: 20000 }))) h.skip("no catalog cards on Home");
+  const rowFound = await page.evaluate((row) => {
+    const sec = row
+      ? [...document.querySelectorAll("h2, h3")].find((e) => e.textContent?.trim() === row)?.closest("section")
+      : null;
+    if (row && !sec) return false;
+    (sec ?? document).querySelector("button[data-meta-card]")?.scrollIntoView({ block: "center" });
+    sec?.setAttribute("data-shot-row", "");
+    return true;
+  }, row ?? null);
+  if (!rowFound) h.skip(`no Home row titled "${row}"`);
+  s.row = !!row;
+  await h.sleep(900);
+  const idx = await page.evaluate((want) => {
+    const vw = innerWidth, vh = innerHeight;
+    const scope = document.querySelector("[data-shot-row]");
+    const all = [...document.querySelectorAll("button[data-meta-card]")];
+    const cards = all.map((c) => (scope && !scope.contains(c) ? null : c));
+    const ok = cards
+      .map((c, i) => ({ i, c }))
+      .filter(({ c }) => c)
+      .map(({ c, i }) => ({ i, r: c.getBoundingClientRect() }))
+      .filter(({ r }) => r.width > 0 && r.left >= 0 && r.right <= vw && r.top >= 60 && r.bottom <= vh - 40);
+    if (want) {
+      const w = want.toLowerCase();
+      const i = cards.findIndex((c) =>
+        c && (c.querySelector("img[alt]")?.getAttribute("alt") || c.getAttribute("aria-label") || c.textContent || "").toLowerCase().includes(w));
+      if (i < 0) return -1;
+      cards[i].scrollIntoView({ block: "center", inline: "center" });
+      return i;
+    }
+    return (ok[1] ?? ok[0])?.i ?? -1;
+  }, title ?? null);
+  await h.sleep(600);
+  if (idx < 0) h.skip(title ? `no card named "${title}" in that row` : "no fully visible catalog card");
+  await page.evaluate((i) => {
+    document.querySelectorAll("[data-shot-hover-card]").forEach((e) => e.removeAttribute("data-shot-hover-card"));
+    document.querySelectorAll("button[data-meta-card]")[i]?.setAttribute("data-shot-hover-card", "");
+  }, idx);
+  s.tagged = true;
+  await pointAt(page, await page.$("[data-shot-hover-card]"));
+  if (!(await h.first("[data-hover-panel='true']", { timeout: 6000 }))) {
+    h.skip("the hover card did not open (Settings may use the button or press-and-hold mode)");
+  }
+  await h.sleep(900); // open animation
+}
+
+/** Move the pointer onto the centre of `el` (an ElementHandle) where it sits
+ *  now, without the scroll a locator hover does first (that scroll can leave
+ *  a card under its row's header). A hover only: nothing is clicked. */
+async function pointAt(page, el) {
+  const c = await el.evaluate((e) => {
+    const r = e.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  });
+  await page.mouse.move(c.x - 30, c.y - 20);
+  await page.mouse.move(c.x, c.y, { steps: 6 });
+}
+
+async function unhoverHomeCard(page, h, s) {
+  await h.mouseAway();
+  if (s.tagged || s.row) {
+    await page.evaluate(() =>
+      document.querySelectorAll("[data-shot-hover-card], [data-shot-row]").forEach((e) => {
+        e.removeAttribute("data-shot-hover-card");
+        e.removeAttribute("data-shot-row");
+      }));
+  }
+}
 
 export const shots = [
   // -------------------------------------------------------------------------
@@ -80,6 +221,7 @@ export const shots = [
       if (!(await h.first(".aura-content-card", { timeout: 15000 }))) h.skip("History is empty");
       await h.mouseAway();
     },
+    async mask(page, h) { await h.mask(historyFiller); },
   },
   {
     name: "live-tv",
@@ -286,7 +428,8 @@ export const shots = [
     desc: "Details list grouped into About, Airing, Production and Source material",
     kind: "feature",
     crop: ".aura-facts",
-    pad: 20,
+    pad: 12, // more reaches into the Details heading above the list
+    viewportH: 1500, // the grouped list is taller than a 900 px window
     maxWidth: 1400,
     async steps(page, h) {
       await h.open(h.opts.anime ?? "series:tt22248376"); // Frieren
@@ -306,18 +449,19 @@ export const shots = [
     crop: "[role='dialog'][aria-labelledby]:has(.aura-stats-card)",
     pad: 24,
     maxWidth: 1600,
+    // Filler data: a standalone panel over a seeded year of synthetic plays
+    // (demoStats.mjs), never the user's own history.
     async steps(page, h, s) {
       await h.rail("History");
-      const btn = await h.first("button[aria-haspopup='dialog']:has-text('watched')", { timeout: 15000 });
-      if (!btn) h.skip("no watched total on History (empty history)");
-      await btn.click(); // opens a read-only panel
+      await h.mask(historyFiller); // the page under the dim
+      await openDemoStats(page);
       s.open = true;
       if (!(await h.first("[role='dialog'] .aura-stats-card", { timeout: 8000 }))) h.skip("the Stats panel did not open");
       await h.sleep(1800); // charts + posters
       await h.mouseAway();
     },
     async cleanup(page, h, s) {
-      if (s.open && (await h.visible("[role='dialog'] .aura-stats-card"))) await h.escape();
+      if (s.open) await closeDemoStats(page);
     },
   },
   {
@@ -351,69 +495,88 @@ export const shots = [
     pad: 24,
     maxWidth: 1600,
     async steps(page, h, s) {
-      await h.home();
-      if (!(await h.first("button[data-meta-card]", { timeout: 20000 }))) h.skip("no catalog cards on Home");
-      // Bring the row fully on screen (a scroll, no write): the row titled
-      // `--set hoverRow=...` when given, else the first catalog row.
-      const rowFound = await page.evaluate((row) => {
-        const sec = row
-          ? [...document.querySelectorAll("h2, h3")].find((e) => e.textContent?.trim() === row)?.closest("section")
-          : null;
-        if (row && !sec) return false;
-        (sec ?? document).querySelector("button[data-meta-card]")?.scrollIntoView({ block: "center" });
-        sec?.setAttribute("data-shot-row", "");
-        return true;
-      }, h.opts.hoverRow ?? null);
-      if (!rowFound) h.skip(`no Home row titled "${h.opts.hoverRow}"`);
-      s.row = !!h.opts.hoverRow;
-      await h.sleep(900);
-      // The second fully visible catalog card of that row (the first can sit
-      // under the rail's shadow).
-      const idx = await page.evaluate((want) => {
-        const vw = innerWidth, vh = innerHeight;
-        const scope = document.querySelector("[data-shot-row]");
-        const all = [...document.querySelectorAll("button[data-meta-card]")];
-        const cards = all.map((c) => (scope && !scope.contains(c) ? null : c));
-        const ok = cards
-          .map((c, i) => ({ i, c }))
-          .filter(({ c }) => c)
-          .map(({ c, i }) => ({ i, r: c.getBoundingClientRect() }))
-          .filter(({ r }) => r.width > 0 && r.left >= 0 && r.right <= vw && r.top >= 60 && r.bottom <= vh - 40);
-        if (want) {
-          // `--set hoverTitle=...`: that card, scrolled into the row's view.
-          const w = want.toLowerCase();
-          const i = cards.findIndex((c) =>
-            c && (c.querySelector("img[alt]")?.getAttribute("alt") || c.textContent || "").toLowerCase().includes(w));
-          if (i < 0) return -1;
-          cards[i].scrollIntoView({ block: "center", inline: "center" });
-          return i;
-        }
-        return (ok[1] ?? ok[0])?.i ?? -1;
-      }, h.opts.hoverTitle ?? null);
-      await h.sleep(600);
-      if (idx < 0) h.skip("no fully visible catalog card");
-      // Tag it for the crop union (a DOM attribute on Aura's own page, gone
-      // with the next render of that card; nothing is persisted).
-      await page.evaluate((i) => {
-        document.querySelectorAll("[data-shot-hover-card]").forEach((e) => e.removeAttribute("data-shot-hover-card"));
-        document.querySelectorAll("button[data-meta-card]")[i]?.setAttribute("data-shot-hover-card", "");
-      }, idx);
-      s.tagged = true;
-      await page.locator("button[data-meta-card]").nth(idx).hover();
-      if (!(await h.first("[data-hover-panel='true']", { timeout: 6000 }))) {
-        h.skip("the hover card did not open (Settings may use the button or press-and-hold mode)");
-      }
-      await h.sleep(900); // open animation
+      await hoverHomeCard(page, h, s, { row: h.opts.hoverRow, title: h.opts.hoverTitle });
+    },
+    async cleanup(page, h, s) { await unhoverHomeCard(page, h, s); },
+  },
+
+  // v2.5.2: list freshness (the ring, its tip, the Settings status well)
+  {
+    name: "lists-hover",
+    out: "lists-hover.png",
+    desc: "Hover card Your lists block with the AniList and Simkl lines and the freshness ring tip",
+    kind: "feature",
+    crop: ["[data-hover-panel='true']", "[role='tooltip']"],
+    pad: 24,
+    async steps(page, h, s) {
+      // A title on both lists (`--set listsRow=... listsTitle=...`).
+      await hoverHomeCard(page, h, s, {
+        row: h.opts.listsRow ?? "AniList Trending Series",
+        title: h.opts.listsTitle ?? "Apothecary",
+      });
+      const sel = "[data-hover-panel='true'] .aura-al-lists .aura-al-ring button";
+      if (!(await h.first(sel, { timeout: 8000 }))) h.skip("no Your lists block on that card");
+      await h.sleep(1200); // the Simkl line grows in
+      // The panel lets the pointer through to the page (unless Alt is held),
+      // so the ring's tip opens by focus, with the pointer still on the card.
+      // Focus only: a click would check.
+      await page.evaluate((sel) => document.querySelector(sel)?.focus({ preventScroll: true }), sel);
+      if (!(await h.first("[role='tooltip']", { timeout: 3000 }))) h.skip("the ring tip did not open");
+      await h.sleep(400);
     },
     async cleanup(page, h, s) {
-      await h.mouseAway();
-      if (s.tagged || s.row) {
-        await page.evaluate(() =>
-          document.querySelectorAll("[data-shot-hover-card], [data-shot-row]").forEach((e) => {
-            e.removeAttribute("data-shot-hover-card");
-            e.removeAttribute("data-shot-row");
-          }));
-      }
+      await page.evaluate(() => document.activeElement?.blur?.()).catch(() => {});
+      await unhoverHomeCard(page, h, s);
     },
+  },
+  {
+    name: "lists-detail",
+    out: "lists-detail.png",
+    desc: "Detail page AniList and Simkl rows, each with its freshness ring, and the ring tip",
+    kind: "feature",
+    crop: ["[data-shot-strip]", "[role='tooltip']"],
+    pad: 22,
+    async steps(page, h) {
+      await h.open(h.opts.anime ?? "series:tt22248376"); // Frieren
+      const ok = await page.waitForFunction(() => document.querySelectorAll(".aura-al-c-ring button").length >= 2,
+        null, { timeout: 20000 }).then(() => true, () => false);
+      if (!ok) h.skip("no AniList and Simkl rows with rings (a service not connected?)");
+      // Tag the meta strip: the closest box holding both rings.
+      await page.evaluate(() => {
+        const rings = [...document.querySelectorAll(".aura-al-c-ring")];
+        let box = rings[0];
+        while (box && !rings.every((r) => box.contains(r))) box = box.parentElement;
+        // Crop the hero identity column (logo, strip, ratings), as anilist-block does.
+        (box?.closest(".text-center") ?? box)?.setAttribute("data-shot-strip", "");
+      });
+      await h.sleep(1200);
+      await pointAt(page, await page.$(".aura-al-c-ring button")); // tooltip only
+      if (!(await h.first("[role='tooltip']", { timeout: 3000 }))) h.skip("the ring tip did not open");
+      await h.sleep(400);
+    },
+    async cleanup(page, h) {
+      await h.mouseAway();
+      await page.evaluate(() => document.querySelectorAll("[data-shot-strip]").forEach((e) => e.removeAttribute("data-shot-strip"))).catch(() => {});
+      await h.closeDetail();
+    },
+  },
+  {
+    name: "settings-lists",
+    out: "settings-lists.png",
+    desc: "Settings AniList row with Your list, Queue sync and Import status",
+    kind: "feature",
+    crop: "[data-settings-row][data-settings-label='AniList']",
+    pad: 20,
+    async steps(page, h) {
+      await h.rail("Settings");
+      const row = await h.first("[data-settings-row][data-settings-label='AniList']", { timeout: 10000 });
+      if (!row) h.skip("no AniList row in Settings");
+      await page.evaluate(() =>
+        document.querySelector("[data-settings-row][data-settings-label='AniList']")?.scrollIntoView({ block: "start" }));
+      await page.mouse.wheel(0, -80); // a little air above the row
+      await h.sleep(1500);
+      await h.mouseAway();
+    },
+    async mask(page, h) { await h.mask(accountFiller); },
   },
 ];

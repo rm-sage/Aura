@@ -23,10 +23,18 @@
 //                      title filter), playKind (series | movie | any)
 //   --method M         auto | print | screen (grab-window.ps1 -Method)
 //   --pid N / --hwnd H pick the window when the title search is ambiguous
+//   --render R         auto (default): non-playback shots render through CDP at
+//                      --scale x a --viewport CSS layout, playback shots grab the
+//                      window (only it holds the video); cdp | window force one
+//   --viewport WxH     CSS layout size for CDP renders (default 1600x900)
+//   --scale N          device pixels per CSS px for CDP renders (default 2)
+//   --format F         webp (default) or png for CDP renders; webp is saved at
+//                      --quality (default 92): a 2x PNG of a full window is ~6 MB
+//   --quality Q        WebP quality for CDP renders, 50..100 (default 92)
 //   --list             print the shot table and exit
 
 import { execFile } from "node:child_process";
-import { mkdir } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -39,6 +47,10 @@ const ROOT = path.resolve(HERE, "..", "..");
 const GRAB = path.join(HERE, "grab-window.ps1");
 const REPO_RAW = "https://raw.githubusercontent.com/rm-sage/Aura";
 const RELEASE_MAX_W = 1600;
+// CDP renders for release notes: Aura's changelog panel and GitHub's notes
+// column are under 1000 CSS px wide, so 2000 px keeps a full 2x on any crop
+// that fits them and bounds what the in-app lightbox has to decode.
+const RELEASE_CDP_MAX_W = 2000;
 
 // ---------------------------------------------------------------------------
 // Arguments
@@ -46,7 +58,8 @@ const RELEASE_MAX_W = 1600;
 
 function parseArgs(argv) {
   const a = { port: Number(process.env.AURA_CDP_PORT) || 9333, only: null, release: null, playback: false,
-    list: false, set: {}, method: "auto", pid: null, hwnd: null, playBudget: 75 };
+    list: false, set: {}, method: "auto", pid: null, hwnd: null, playBudget: 75,
+    render: "auto", vw: 1600, vh: 900, scale: 2, format: "webp", quality: 92 };
   for (let i = 0; i < argv.length; i++) {
     const k = argv[i];
     const v = () => {
@@ -64,6 +77,16 @@ function parseArgs(argv) {
       case "--method": a.method = v(); break;
       case "--pid": a.pid = Number(v()); break;
       case "--hwnd": a.hwnd = v(); break;
+      case "--render": a.render = v(); break;
+      case "--scale": a.scale = Number(v()); break;
+      case "--format": a.format = v(); break;
+      case "--quality": a.quality = Number(v()); break;
+      case "--viewport": {
+        const m = /^(\d+)x(\d+)$/.exec(v());
+        if (!m) fail("--viewport expects WxH, e.g. 1600x900");
+        a.vw = Number(m[1]); a.vh = Number(m[2]);
+        break;
+      }
       case "--set": {
         const kv = v();
         const eq = kv.indexOf("=");
@@ -80,6 +103,11 @@ function parseArgs(argv) {
   if (!Number.isInteger(a.port) || a.port < 1024 || a.port > 65535) fail("--port must be 1024..65535");
   if (a.release && !/^v\d+\.\d+\.\d+$/.test(a.release)) fail("--release must look like v2.4.2");
   if (!["auto", "print", "screen"].includes(a.method)) fail("--method is auto, print or screen");
+  if (!["auto", "cdp", "window"].includes(a.render)) fail("--render is auto, cdp or window");
+  if (!(a.scale >= 1 && a.scale <= 3)) fail("--scale must be 1..3");
+  if (!["webp", "png"].includes(a.format)) fail("--format is webp or png");
+  if (!(Number.isInteger(a.quality) && a.quality >= 50 && a.quality <= 100)) fail("--quality must be 50..100");
+  if (a.vw < 800 || a.vh < 500 || a.vw > 3840 || a.vh > 2160) fail("--viewport must be within 800x500..3840x2160");
   if (!(a.playBudget > 0) || a.playBudget > PLAY_BUDGET_MAX_S) fail(`--play-budget must be over 0 and at most ${PLAY_BUDGET_MAX_S} (used exactly as given)`);
   return a;
 }
@@ -151,6 +179,74 @@ async function cropFor(page, args, selectors, padCss) {
 }
 
 // ---------------------------------------------------------------------------
+// CDP render (sharp, HiDPI): the page re-laid out at --viewport CSS px and
+// rasterised at --scale device px per CSS px, so text stays crisp when GitHub
+// or Aura's lightbox shows the image at full size. A full-window grab of the
+// real window cannot do that: it is 1 device px per CSS px on a 100% display,
+// and an ultrawide window then has to be shrunk to fit a page. The video layer
+// is a separate native window, so playback shots still grab the window.
+// ---------------------------------------------------------------------------
+
+function useCdp(args, shot) {
+  if (args.render === "cdp") return true;
+  if (args.render === "window") return false;
+  return !shot.playback;
+}
+
+async function emulate(cdp, args) {
+  await cdp.send("Emulation.setDeviceMetricsOverride", {
+    width: args.vw, height: args.vh, deviceScaleFactor: args.scale, mobile: false,
+    screenWidth: args.vw, screenHeight: args.vh,
+  });
+  // Aura's webview is transparent (the shell never paints a backdrop); an
+  // opaque near-black base keeps an unpainted pixel from coming out clear.
+  await cdp.send("Emulation.setDefaultBackgroundColorOverride", { color: { r: 8, g: 8, b: 12, a: 1 } });
+}
+
+async function unemulate(cdp) {
+  await cdp.send("Emulation.clearDeviceMetricsOverride").catch(() => {});
+  await cdp.send("Emulation.setDefaultBackgroundColorOverride", {}).catch(() => {});
+}
+
+async function cdpShot(page, cdp, args, selectors, padCss, maxW, file) {
+  const m = await page.evaluate((sels) => {
+    const out = { iw: innerWidth, ih: innerHeight, rect: null, missing: null };
+    if (!sels) return out;
+    let u = null;
+    for (const s of sels) {
+      const el = [...document.querySelectorAll(s)].find((e) => {
+        const r = e.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      });
+      if (!el) { out.missing = s; return out; }
+      const r = el.getBoundingClientRect();
+      u = u
+        ? { l: Math.min(u.l, r.left), t: Math.min(u.t, r.top), r: Math.max(u.r, r.right), b: Math.max(u.b, r.bottom) }
+        : { l: r.left, t: r.top, r: r.right, b: r.bottom };
+    }
+    out.rect = u;
+    return out;
+  }, selectors);
+  if (m.missing) throw new SkipShot(`crop target not on screen: ${m.missing}`);
+  let clip = { x: 0, y: 0, width: m.iw, height: m.ih };
+  if (m.rect) {
+    const x0 = Math.max(0, Math.floor(m.rect.l - padCss));
+    const y0 = Math.max(0, Math.floor(m.rect.t - padCss));
+    const x1 = Math.min(m.iw, Math.ceil(m.rect.r + padCss));
+    const y1 = Math.min(m.ih, Math.ceil(m.rect.b + padCss));
+    if (x1 - x0 < 8 || y1 - y0 < 8) throw new SkipShot("crop target lies outside the viewport");
+    clip = { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
+  }
+  const k = maxW ? Math.min(1, maxW / (clip.width * args.scale)) : 1;
+  const { data } = await cdp.send("Page.captureScreenshot", {
+    format: args.format, ...(args.format === "webp" ? { quality: args.quality } : {}),
+    fromSurface: true, captureBeyondViewport: false, clip: { ...clip, scale: k },
+  });
+  await writeFile(file, Buffer.from(data, "base64"));
+  return { w: Math.round(clip.width * args.scale * k), h: Math.round(clip.height * args.scale * k) };
+}
+
+// ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
 
@@ -219,6 +315,23 @@ page.on("requestfinished", (r) => inflight.delete(r));
 page.on("requestfailed", (r) => inflight.delete(r));
 
 const h = makeHelpers(page, { log, opts: args.set, net: { inflight: () => inflight.size }, playBudgetS: args.playBudget });
+const cdp = await page.context().newCDPSession(page);
+let emulating = false;
+// `on` is false, or the CSS viewport { vw, vh } to render at (a shot may ask
+// for a taller one than --viewport: a crop never reaches past the viewport).
+const setEmulation = async (on) => {
+  const key = on ? `${on.vw}x${on.vh}` : false;
+  if (key === emulating) return;
+  if (on) {
+    await emulate(cdp, { ...args, vw: on.vw, vh: on.vh });
+    log(`CDP render: ${on.vw}x${on.vh} CSS px at ${args.scale}x`);
+    await h.sleep(800); // the resize re-lays out every page and row window
+  } else {
+    await unemulate(cdp);
+    await h.sleep(500);
+  }
+  emulating = key;
+};
 
 let interrupted = false;
 process.on("SIGINT", async () => {
@@ -226,6 +339,8 @@ process.on("SIGINT", async () => {
   interrupted = true;
   log("interrupted: leaving playback if it is up");
   await Promise.race([h.endPlayback().catch(() => {}), new Promise((r) => setTimeout(r, 5000))]);
+  await Promise.race([h.unmask().catch(() => {}), new Promise((r) => setTimeout(r, 2000))]);
+  await Promise.race([unemulate(cdp), new Promise((r) => setTimeout(r, 2000))]);
   process.exit(130);
 });
 
@@ -234,22 +349,36 @@ try {
   for (const shot of selected) {
     if (interrupted) break;
     const s = {};
-    const file = path.join(outDir, shot.out);
     log(`--- ${shot.name}: ${shot.desc}`);
+    const viaCdp = useCdp(args, shot);
+    // A CDP render is saved in --format (webp by default); a window grab is PNG.
+    const file = path.join(outDir, viaCdp ? shot.out.replace(/\.png$/i, `.${args.format}`) : shot.out);
     try {
+      await setEmulation(viaCdp && { vw: args.vw, vh: shot.viewportH ?? args.vh });
       await shot.steps(page, h, s);
       await h.settle();
       if (shot.beforeGrab) await shot.beforeGrab(page, h, s);
+      // Filler data over anything personal (addon instance names always,
+      // plus the shot's own mask), restored right after the grab.
+      await h.scrub();
+      if (shot.mask) await shot.mask(page, h, s);
       const sels = shot.crop ? (Array.isArray(shot.crop) ? shot.crop : [shot.crop]) : null;
-      const { crop } = await cropFor(page, args, sels, shot.pad ?? 16);
-      const extra = ["-Out", file, "-Crop", crop.join(","), "-Method", args.method];
-      // Release-note images stay at most 1600 px wide (README.md); README
-      // shots keep their own (2x) width.
-      const maxW = args.release ? Math.min(shot.maxWidth || RELEASE_MAX_W, RELEASE_MAX_W) : shot.maxWidth;
-      if (maxW) extra.push("-MaxWidth", String(maxW));
-      const res = await grab(args, extra);
-      log(`saved ${path.relative(ROOT, res.out)} (${res.outW}x${res.outH}, ${res.method})`);
-      results.push({ shot, ok: true, file: res.out });
+      if (viaCdp) {
+        const maxW = shot.cdpMaxWidth ?? (args.release ? RELEASE_CDP_MAX_W : null);
+        const res = await cdpShot(page, cdp, args, sels, shot.pad ?? 16, maxW, file);
+        log(`saved ${path.relative(ROOT, file)} (${res.w}x${res.h}, cdp ${args.scale}x)`);
+        results.push({ shot, ok: true, file });
+      } else {
+        const { crop } = await cropFor(page, args, sels, shot.pad ?? 16);
+        const extra = ["-Out", file, "-Crop", crop.join(","), "-Method", args.method];
+        // Release-note images stay at most 1600 px wide (README.md); README
+        // shots keep their own (2x) width.
+        const maxW = args.release ? Math.min(shot.maxWidth || RELEASE_MAX_W, RELEASE_MAX_W) : shot.maxWidth;
+        if (maxW) extra.push("-MaxWidth", String(maxW));
+        const res = await grab(args, extra);
+        log(`saved ${path.relative(ROOT, res.out)} (${res.outW}x${res.outH}, ${res.method})`);
+        results.push({ shot, ok: true, file: res.out });
+      }
     } catch (e) {
       if (e instanceof SkipShot) {
         log(`SKIP ${shot.name}: ${e.message}`);
@@ -259,11 +388,13 @@ try {
         results.push({ shot, ok: false, why: `failed: ${String(e.message ?? e).split("\n")[0]}` });
       }
     } finally {
+      await h.unmask().catch((e) => log(`unmask ${shot.name}: ${e.message ?? e}`));
       if (shot.cleanup) await shot.cleanup(page, h, s).catch((e) => log(`cleanup ${shot.name}: ${e.message ?? e}`));
     }
   }
 } finally {
   await h.endPlayback().catch((e) => log(`endPlayback: ${e.message ?? e}`));
+  await setEmulation(false).catch((e) => log(`unemulate: ${e.message ?? e}`));
 }
 
 console.log("");
@@ -275,7 +406,7 @@ if (args.release) {
   if (done.length) {
     console.log("\nRelease-note lines (one per image, blank lines around each):\n");
     for (const r of done) {
-      console.log(`![${r.shot.desc}](${REPO_RAW}/${args.release}/docs/release-notes/img/${args.release}/${r.shot.out})\n`);
+      console.log(`![${r.shot.desc}](${REPO_RAW}/${args.release}/docs/release-notes/img/${args.release}/${path.basename(r.file)})\n`);
     }
   }
 }
