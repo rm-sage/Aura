@@ -364,6 +364,12 @@ function subscribeStore(cb: () => void): () => void {
 
 const getVersion = () => version;
 
+/** Subscribe outside React to any store change (a read landing, a failure,
+ *  an account drop). The list freshness scheduler re-arms on it. */
+export function subscribeAnilistStore(cb: () => void): () => void {
+  return subscribeStore(cb);
+}
+
 /** The account generation, read during render so a drop re-runs the hooks'
  *  fetch effects (a drop always emits, so the read is fresh). */
 function currentAccountGen(): number {

@@ -343,6 +343,12 @@ function subscribe(cb: () => void): () => void {
   listeners.add(cb);
   return () => { listeners.delete(cb); };
 }
+
+/** Subscribe outside React to any store change. The list freshness
+ *  scheduler re-arms on it. */
+export function subscribeSimklStore(cb: () => void): () => void {
+  return subscribe(cb);
+}
 const getVersion = () => version;
 
 function keyFor(scope: string, ref: SimklItemRef, season?: SimklSeasonScope | null): string {
