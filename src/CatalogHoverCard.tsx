@@ -687,7 +687,7 @@ function GrowIn({ children }: { children: React.ReactNode }) {
 
 function Heading({ children, flush = false }: { children: React.ReactNode; flush?: boolean }) {
   return (
-    <p className={`text-white/40 text-[10px] font-mono font-semibold uppercase tracking-[0.18em]${flush ? "" : " mt-3 mb-1.5"}`}>
+    <p className={`text-white/60 text-[10px] font-mono font-semibold uppercase tracking-[0.18em]${flush ? "" : " mt-3 mb-1.5"}`}>
       {children}
     </p>
   );
