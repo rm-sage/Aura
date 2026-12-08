@@ -2262,7 +2262,6 @@ html[data-aura-scrolling] .aura-dl-alert,
 html[data-aura-scrolling] .aura-poster-retry-dot,
 html[data-aura-scrolling] .aura-popup-breathe,
 html[data-aura-scrolling] .aura-bar-btn:hover,
-html[data-aura-scrolling] .aura-fresh-ring .aura-fresh-arc,
 html[data-aura-scrolling] .aura-fresh-ring.is-busy svg {
   animation-play-state: paused !important;
 }

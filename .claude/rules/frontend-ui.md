@@ -2649,10 +2649,16 @@ px down. The light bridge stays at the row's middle (`rowMidY`).
   button and a link): check both materials and both one-row and two-row cases before changing it.
   LIST FRESHNESS RING (`FreshnessRing.tsx`, `styles/freshness-ring.css`, 2026-12-08). A r=7 ring (16 px Detail and
   Settings, 13 px hover card) drains toward the next re-check from `src/listFreshness.ts` (the ONE scheduler for
-  AniList and Simkl: 5 min timer, 60 s focus return rule, 15 s click throttle, 2 min retry). The drain is a
-  `steps(44)` KEYFRAME animation with an inline duration and a negative delay, never a transition: the
-  `data-aura-scrolling` pause list only pauses animations, and a 5 min transition would repaint every frame (the
-  ring is in that list). Busy is an accent spinner, done a check then a refill on `--aura-spring-bouncy`
+  AniList and Simkl: 5 min timer, 2 min retry, a 30 s manual gap, NO check on a window return: user's call
+  2026-12-08). The drain runs from `spanFrom` to `nextAt`, the SAME two instants the tooltip countdown uses: never
+  mix another read time in (a Detail title's own media read restarted the ring with a shorter span than the
+  countdown, the 2026-12-08 mismatch). The drain is a `steps(44)` KEYFRAME animation with an inline duration and a
+  negative delay, never a transition (a 5 min transition would repaint every frame), and it is deliberately NOT in
+  the `data-aura-scrolling` pause list: a paused animation resumes where it stopped, so each scroll left the ring
+  behind the countdown; one 16 px step every ~6.8 s costs nothing. A click inside the manual gap reads nothing: the
+  ring nudges sideways (`is-nudge-1` / `-2`, translate only, off under reduced motion) and the tip's last line
+  ("You can check again in 18s", shown before the click too) lights in the warn tone; Settings' "Check now" is
+  disabled with "Check in 18s". Busy is an accent spinner, done a check then a refill on `--aura-spring-bouncy`
   (transform only), a failed read draws the arc in `rgb(var(--aura-warn-rgb))`. The tooltip ticks once a second
   only while open (`RingTip`). Reduced motion comes from `src/reducedMotion.ts`.
   SPLIT SEASONS (2026-12-04). A season Fribb splits into parts (Slime S2: Part 1 and Part 2, each its own

@@ -1083,7 +1083,7 @@ export default function AnilistHeroDock(props: Props) {
       }
       : null,
   );
-  const ring = <FreshnessRing service="anilist" anilistMediaId={d.anilistId} size="row" className="aura-al-c-ring" />;
+  const ring = <FreshnessRing service="anilist" size="row" className="aura-al-c-ring" />;
   if (showUnavailable) {
     return (
       <div role="group" aria-label="Your AniList: could not be read"

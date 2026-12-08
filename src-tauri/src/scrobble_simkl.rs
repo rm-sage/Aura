@@ -166,8 +166,9 @@ const READ_TIMEOUT: Duration = Duration::from_secs(20);
 const ACTIVITIES_MIN_GAP: Duration = Duration::from_secs(5 * 60);
 /// The floor of a FORCED status read (the list freshness scheduler, a ring
 /// click): inside it the snapshot answers without asking activities, so a
-/// burst of forced checks costs one call.
-const FORCED_MIN_GAP: Duration = Duration::from_secs(15);
+/// burst of forced checks costs one call. The same 30 s as the frontend's
+/// manual gap (`MANUAL_GAP_MS`, freshnessRules.ts).
+const FORCED_MIN_GAP: Duration = Duration::from_secs(30);
 /// The `/sync/activities` calls made today: `(local day number, count)`.
 /// Counted only (logged under `simkl`), never capped.
 static ACTIVITIES_DAY: std::sync::Mutex<(i64, u32)> = std::sync::Mutex::new((0, 0));
@@ -5587,7 +5588,7 @@ mod tests {
         assert!(matches!(a, SimklAction::Status { force: true, .. }));
         let a: SimklAction = serde_json::from_value(json!({ "kind": "status", "items": [] })).unwrap();
         assert!(matches!(a, SimklAction::Status { force: false, .. }));
-        assert_eq!(FORCED_MIN_GAP, Duration::from_secs(15));
+        assert_eq!(FORCED_MIN_GAP, Duration::from_secs(30));
     }
 
     #[test]
@@ -5598,7 +5599,8 @@ mod tests {
         assert!(within_attempt_floor(FORCED_MIN_GAP, false, Some(s(1)), Some(s(60))));
         assert!(within_attempt_floor(FORCED_MIN_GAP, false, Some(s(1)), None));
         // Past the floor, or no attempt yet: asks.
-        assert!(!within_attempt_floor(FORCED_MIN_GAP, false, Some(s(15)), Some(s(60))));
+        assert!(within_attempt_floor(FORCED_MIN_GAP, false, Some(s(29)), Some(s(60))));
+        assert!(!within_attempt_floor(FORCED_MIN_GAP, false, Some(s(30)), Some(s(60))));
         assert!(!within_attempt_floor(FORCED_MIN_GAP, false, None, Some(s(60))));
         assert!(!within_attempt_floor(FORCED_MIN_GAP, false, None, None));
         // The last attempt succeeded (the check is newer than it): asks.

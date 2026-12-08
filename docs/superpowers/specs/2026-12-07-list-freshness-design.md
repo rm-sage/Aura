@@ -186,3 +186,16 @@ codebase notes (`ServiceStatusChip`, `SettingsView`, `NotificationsPanel`,
   read combine into one `readAt` per row.
 - Whether the Rust force throttle is 30 s or the same constant as the frontend.
 - Ring colours per theme beyond "derive from `--ln-accent-rgb` and white alphas".
+
+## Amendment (2026-12-08, the user's call after first use)
+
+- No re-check on a return to the window (visible or focused): it fired too often. The 5 min timer and
+  manual checks are the only triggers; a check that fell due while the window was hidden runs when it
+  shows again.
+- Manual checks (ring, "Check now") are gated to one per 30 s per service, counted from the later of the
+  last read and the last manual check. A gated click shows it: the ring nudges and the tooltip's last line
+  says when a check is possible; Settings' button is disabled and counts down. Rust's forced Simkl floor
+  is the same 30 s.
+- The ring and the countdown use ONE read time per service (the list read): the Detail media read is no
+  longer mixed in, since it restarted the ring with a shorter span than the countdown. The drain is no
+  longer paused while scrolling (it fell behind the countdown).

@@ -107,9 +107,10 @@
   `useSimklSeasons` for per-season counts, 20 entries / 3 min) and `src/styles/glass-anilist.css`. The hover card shows a one-line AniList
   summary (`AnilistHoverLine` in `CatalogHoverCard.tsx`).
   List freshness (AniList + Simkl): `src/listFreshness.ts` (the one module-level scheduler: consumer refcount,
-  5 min timer, focus / visible return rule, click throttle; `useFreshnessConsumer`, `useListFreshness`,
-  `checkListNow`), `src/freshnessRules.ts` (import-free rules: `RECHECK_MS`, `RETURN_STALE_MS`, `CLICK_THROTTLE_MS`,
-  `FAIL_RETRY_MS`), `src/freshTime.ts` (import-free `formatAgo`, `formatCheckCountdown`, `ringProgress`),
+  5 min timer, no check on a window return, a 30 s manual gap; `useFreshnessConsumer`, `useListFreshness`,
+  `checkListNow` returning `"gated"` inside the gap), `src/freshnessRules.ts` (import-free rules: `RECHECK_MS`,
+  `MANUAL_GAP_MS`, `FAIL_RETRY_MS`, `nextCheckAt`, `spanStartAt`, `manualAllowedAt`), `src/freshTime.ts` (import-free
+  `formatAgo`, `formatCheckCountdown`, `formatShortWait`, `ringProgress`),
   `src/FreshnessRing.tsx` + `src/styles/freshness-ring.css`, `src/reducedMotion.ts`. Stores expose read times
   (`anilistSnapshotFreshness`, `simklFreshness`, `forceSimklCheck`); `useListSyncStatus` (listSync) and
   `useListImportLastRun` (listImport, `aura:list-import-last:v1:<scope>`) feed the Settings well.

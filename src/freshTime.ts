@@ -35,6 +35,13 @@ export function formatCheckCountdown(ms: number): string {
   return `${m}m ${String(total % 60).padStart(2, "0")}s`;
 }
 
+/** A short wait as whole seconds ("18s"), rounded UP and floored at 0;
+ *  a minute or more falls back to `formatCheckCountdown`. */
+export function formatShortWait(ms: number): string {
+  const total = Math.max(0, Math.ceil(ms / 1000));
+  return total < 60 ? `${total}s` : formatCheckCountdown(ms);
+}
+
 /** Fraction of the read-to-next-check span still REMAINING, clamped 0..1.
  *  0 when the span is empty or inverted. */
 export function ringProgress(readAt: number, nextAt: number, now: number): number {

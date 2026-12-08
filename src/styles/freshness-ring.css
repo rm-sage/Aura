@@ -10,9 +10,10 @@
 
    r = 7 in a 16 px box ("row": Detail, Settings) or 13 px ("line": the hover
    card). Circumference 2 pi 7 = 43.98, so the dash is 44 and the drain is
-   44 steps: one repaint per step, never per frame. The drain is a keyframe
-   animation (not a transition) so the data-aura-scrolling pause list in App.css
-   can hold it. Springs move transform (scale) only, never opacity. */
+   44 steps: one repaint per step, never per frame. The drain is NOT in the
+   data-aura-scrolling pause list (App.css): a paused drain resumes where it
+   stopped, so it fell further behind the countdown with every scroll. Springs
+   move transform (scale / translate) only, never opacity. */
 
 .aura-fresh-ring {
   position: relative;
@@ -124,6 +125,25 @@ html:not([data-glass="liquid"]) .aura-fresh-ring.is-busy {
 .aura-fresh-ring.is-done .aura-fresh-ok { opacity: 1; scale: 1; }
 .aura-fresh-ring.is-done > svg { opacity: 0; scale: 0.6; }
 
+/* Gated: a click inside the 30 s manual gap reads nothing, so the ring gives
+   a short sideways nudge (the "not yet" shake) and the tip's last line lights.
+   Two names for one motion so a repeat click restarts it (FreshnessRing.tsx
+   alternates is-nudge-1 / is-nudge-2). Translate only. */
+@keyframes aura-fresh-nudge-1 {
+  0%, 100% { translate: 0 0; }
+  20% { translate: -2.5px 0; }
+  45% { translate: 2px 0; }
+  70% { translate: -1px 0; }
+}
+@keyframes aura-fresh-nudge-2 {
+  0%, 100% { translate: 0 0; }
+  20% { translate: -2.5px 0; }
+  45% { translate: 2px 0; }
+  70% { translate: -1px 0; }
+}
+.aura-fresh-ring.is-nudge-1 { animation: aura-fresh-nudge-1 340ms ease-out; }
+.aura-fresh-ring.is-nudge-2 { animation: aura-fresh-nudge-2 340ms ease-out; }
+
 /* High Contrast: the resting arc at full white (busy and warn keep their
    colours: their rules are more specific). */
 html:is([data-theme="contrast"], [data-theme="contrast-azure"]) .aura-fresh-arc { stroke: #fff; }
@@ -132,7 +152,9 @@ html:is([data-theme="contrast"], [data-theme="contrast-azure"]) .aura-fresh-arc 
    motionReduced() into .is-still): no spin, no spring; state swaps are
    instant. The drain stays: it is a slow fill level, not motion. */
 html[data-reduced-motion="true"] .aura-fresh-ring > svg,
-.aura-fresh-ring.is-still > svg {
+.aura-fresh-ring.is-still > svg,
+html[data-reduced-motion="true"] .aura-fresh-ring.is-nudge,
+.aura-fresh-ring.is-still.is-nudge {
   animation: none;
   transition: none;
 }
@@ -145,4 +167,7 @@ html[data-reduced-motion="true"] .aura-fresh-ok,
 .aura-fresh-tip { line-height: 1.5; letter-spacing: 0; }
 .aura-fresh-tip-h { font-weight: 650; color: #fff; }
 .aura-fresh-tip-n { font-variant-numeric: tabular-nums; color: rgb(255 255 255 / 0.92); }
-.aura-fresh-tip-m { color: rgb(255 255 255 / 0.62); }
+.aura-fresh-tip-m { color: rgb(255 255 255 / 0.62); transition: color 150ms ease; }
+/* The gated click lit the "check again in" line (warn tone, above 4.5:1 on
+   the tip glass). */
+.aura-fresh-tip-m.is-nudged { color: rgb(var(--aura-warn-rgb)); }

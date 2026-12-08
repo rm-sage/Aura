@@ -12,19 +12,26 @@
 //   useFreshnessConsumer(service, enabled)   refcount: the first consumer of a
 //       service arms the scheduler for it, the last disarms. Nothing runs with
 //       zero consumers.
-//   useListFreshness(service, anilistMediaId?)
-//       -> { readAt, nextAt, busy, failed, justRead }   (a STABLE object while
-//       nothing changed; never re-renders per second: the ring drains in CSS)
-//   checkListNow(service)   a user's forced read (the ring, "Check now");
-//       a no-op while throttled (CLICK_THROTTLE_MS per service).
+//   useListFreshness(service)
+//       -> { readAt, spanFrom, nextAt, manualAt, busy, failed, justRead }
+//       (a STABLE object while nothing changed; never re-renders per second:
+//       the ring drains in CSS)
+//   checkListNow(service) -> "started" | "joined" | "gated" | "off"
+//       a user's forced read (the ring, "Check now"); "gated" inside the
+//       manual gap (MANUAL_GAP_MS after the later of the last read and the
+//       last manual check), so the caller can show it.
 //
 // Rules
 //   - One setTimeout, to the earliest `nextCheckAt` across services that have
 //     consumers. None while the window is hidden.
-//   - Back to the window (visible again or focused): each service whose last
-//     read is `dueOnReturn` and is not inside a failure / stall retry window
-//     (`returnCheckAllowed`) checks ONCE, then the timer re-arms from the new
-//     read (no catch-up burst for ticks missed while away).
+//   - No check on a return to the window (user's call, 2026-12-08). Showing
+//     the window again only re-arms the timer, so a check that fell due while
+//     it was hidden runs once then (no catch-up burst).
+//   - ONE read time per service: the list read. The ring drains from
+//     `spanFrom` (the read, or the failure being retried) to `nextAt`, the
+//     same instants the countdown uses, so the two always agree. A Detail
+//     title's own media read is NOT mixed in (it restarted the ring with a
+//     shorter span than the countdown: the 2026-12-08 mismatch).
 //   - A service runs only when connected and not on the guest scope. A scope or
 //     connection change (or an `aura:scrobble-auth-changed` naming it) resets
 //     that service's state; a read still out from before lands into nothing.
@@ -32,7 +39,7 @@
 //   - AniList check: `ensureAnilistSnapshot(true)`, then `ensureAnilistMedia(id,
 //     true)` for every held id. Simkl check: `forceSimklCheck()`.
 //   - A check that lands with no newer read and no recorded failure (nothing
-//     to read, or Rust's 15 s Simkl floor) is scheduled as a failure, never
+//     to read, or Rust's 30 s Simkl floor) is scheduled as a failure, never
 //     earlier than the rule's own due time, so it cannot loop.
 //
 // Bounded: two fixed per-service entries, counters for consumers, one timer,
@@ -42,12 +49,11 @@
 import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
 import {
   RECHECK_MS,
-  clickAllowed,
+  manualAllowedAt,
   nextCheckAt,
-  returnCheckAllowed,
+  spanStartAt,
 } from "./freshnessRules";
 import {
-  anilistMediaReadAt,
   anilistSnapshotFreshness,
   ensureAnilistMedia,
   ensureAnilistSnapshot,
@@ -56,15 +62,20 @@ import {
 } from "./anilistStore";
 import { forceSimklCheck, simklFreshness, subscribeSimklStore } from "./simklStore";
 import { getScrobbleConnections, subscribeScrobbleConnections } from "./scrobbleConn";
-import { isWindowFocused, isWindowHidden, subscribeWindowVisibility } from "./windowVisibility";
+import { isWindowHidden, subscribeWindowVisibility } from "./windowVisibility";
 
 export type ListService = "anilist" | "simkl";
 
 export interface ListFreshness {
   /** Last successful read, ms epoch (0 = none). */
   readAt: number;
+  /** Where the ring's drain starts: the instant `nextAt` counts from (the
+   *  read, or the failure / stalled check being retried). */
+  spanFrom: number;
   /** When the next scheduled check is due, ms epoch (0 = now / unknown). */
   nextAt: number;
+  /** When a manual check is next allowed, ms epoch (at or before now: now). */
+  manualAt: number;
   /** A check (scheduled or clicked) is in flight. */
   busy: boolean;
   /** The last read failed (a failure newer than the last read). */
@@ -182,15 +193,23 @@ function storeFreshness(service: ListService): { readAt: number; failedAt: numbe
   return service === "anilist" ? anilistSnapshotFreshness() : simklFreshness();
 }
 
-/** When the scheduler next checks `service`: the rule over the store's
- *  freshness, pushed later (never earlier) by a stalled check, which counts as
- *  a failure at the time it landed. */
-function schedDue(service: ListService): number {
+/** When the scheduler next checks `service` (`due`) and the instant that
+ *  counts from (`from`, where the ring's drain starts): the rule over the
+ *  store's freshness, pushed later (never earlier) by a stalled check, which
+ *  counts as a failure at the time it landed. */
+function schedule(service: ListService): { due: number; from: number } {
   const f = storeFreshness(service);
   const due = nextCheckAt(f);
+  const from = spanStartAt(f);
   const stall = states[service].stallAt;
-  if (stall <= f.readAt) return due;
-  return Math.max(due, nextCheckAt({ readAt: f.readAt, failedAt: stall }));
+  if (stall <= f.readAt) return { due, from };
+  const stalled = { readAt: f.readAt, failedAt: stall };
+  const stallDue = nextCheckAt(stalled);
+  return stallDue > due ? { due: stallDue, from: spanStartAt(stalled) } : { due, from };
+}
+
+function schedDue(service: ListService): number {
+  return schedule(service).due;
 }
 
 // ---------------------------------------------------------------------------
@@ -240,25 +259,32 @@ function runCheck(service: ListService, user: boolean): void {
   emit();
 }
 
-/** A user's forced read. A no-op while throttled; while a check is out it
- *  joins that one (and still takes the throttle). */
-export function checkListNow(service: ListService): void {
+export type ManualCheckResult = "started" | "joined" | "gated" | "off";
+
+/** When a manual check of `service` is next allowed (ms epoch; at or before
+ *  now: now). */
+function manualAt(service: ListService): number {
+  return manualAllowedAt(storeFreshness(service).readAt, states[service].lastForcedAt);
+}
+
+/** A user's forced read. While a check is out it joins that one ("joined":
+ *  the spinner already shows it). Inside the manual gap it does nothing and
+ *  says so ("gated"), for the caller to show. "off": the service cannot run. */
+export function checkListNow(service: ListService): ManualCheckResult {
   ensureAuthListener();
   syncScope(service);
-  if (!runnable(service)) return;
+  if (!runnable(service)) return "off";
   const st = states[service];
+  if (st.inFlight) {
+    st.userWaiting = true;
+    return "joined";
+  }
   const now = Date.now();
-  if (!clickAllowed(st.lastForcedAt, now)) return;
+  if (manualAt(service) > now) return "gated";
   st.lastForcedAt = now;
   runCheck(service, true);
   arm();
-}
-
-/** When the user last forced a read of `service` (0: never, or reset since).
- *  Settings' "Check now" stays disabled for CLICK_THROTTLE_MS after it. */
-export function listCheckForcedAt(service: ListService): number {
-  syncScope(service);
-  return states[service].lastForcedAt;
+  return "started";
 }
 
 // ---------------------------------------------------------------------------
@@ -268,8 +294,6 @@ export function listCheckForcedAt(service: ListService): number {
 let timer: ReturnType<typeof setTimeout> | null = null;
 let timerAt = 0;
 let unsubs: (() => void)[] = [];
-let wasHidden = false;
-let wasFocused = true;
 
 function totalConsumers(): number {
   return states.anilist.consumers + states.simkl.consumers;
@@ -322,22 +346,9 @@ function onTimer(): void {
   arm();
 }
 
+/** Hidden: the timer stops. Shown again: it re-arms (a check that fell due
+ *  meanwhile runs then). Never a check of its own on a return. */
 function onVisibility(): void {
-  const hidden = isWindowHidden();
-  const focused = isWindowFocused();
-  const returned = (wasHidden && !hidden) || (!wasFocused && focused && !hidden);
-  wasHidden = hidden;
-  wasFocused = focused;
-  if (returned) {
-    const now = Date.now();
-    for (const s of SERVICES) {
-      const st = states[s];
-      syncScope(s);
-      if (st.consumers === 0 || st.inFlight || !runnable(s)) continue;
-      const f = storeFreshness(s);
-      if (returnCheckAllowed(f.readAt, f.failedAt, st.stallAt, now)) runCheck(s, false);
-    }
-  }
   arm();
 }
 
@@ -350,8 +361,6 @@ function onStoreOrConn(): void {
 
 function start(): void {
   ensureAuthListener();
-  wasHidden = isWindowHidden();
-  wasFocused = isWindowFocused();
   unsubs = [
     subscribeWindowVisibility(onVisibility),
     subscribeScrobbleConnections(onStoreOrConn),
@@ -394,7 +403,7 @@ export function useFreshnessConsumer(service: ListService, enabled: boolean): vo
 }
 
 const IDLE: ListFreshness = Object.freeze({
-  readAt: 0, nextAt: 0, busy: false, failed: false, justRead: false,
+  readAt: 0, spanFrom: 0, nextAt: 0, manualAt: 0, busy: false, failed: false, justRead: false,
 });
 
 function subscribeAll(cb: () => void): () => void {
@@ -410,45 +419,41 @@ function subscribeAll(cb: () => void): () => void {
   };
 }
 
-function compute(service: ListService, mediaId: number | null): ListFreshness | null {
+function compute(service: ListService): ListFreshness | null {
   syncScope(service);
   if (!runnable(service)) return null;
   const st = states[service];
   const f = storeFreshness(service);
-  let readAt = f.readAt;
-  if (service === "anilist" && mediaId != null && mediaId > 0) {
-    readAt = Math.max(readAt, anilistMediaReadAt(mediaId));
-  }
+  const sched = schedule(service);
   return {
-    readAt,
-    nextAt: schedDue(service),
+    readAt: f.readAt,
+    spanFrom: sched.from,
+    nextAt: sched.due,
+    manualAt: manualAt(service),
     busy: st.inFlight !== null,
-    // Against the SNAPSHOT read time only, so Detail (with a media read) and
-    // Settings agree on a failed snapshot.
     failed: f.failedAt > f.readAt,
     justRead: st.justRead,
   };
 }
 
-/** The freshness ring's data for `service` (for AniList on Detail, pass the
- *  title's id: the read time is the newer of the list and that title's read).
- *  Returns the same object until a field changes. */
-export function useListFreshness(service: ListService, anilistMediaId?: number | null): ListFreshness {
+/** The freshness ring's data for `service`. Returns the same object until a
+ *  field changes. */
+export function useListFreshness(service: ListService): ListFreshness {
   const last = useRef<ListFreshness>(IDLE);
-  const mediaId = service === "anilist" ? anilistMediaId ?? null : null;
   const getSnapshot = useCallback((): ListFreshness => {
-    const next = compute(service, mediaId);
+    const next = compute(service);
     if (!next) {
       last.current = IDLE;
       return IDLE;
     }
     const p = last.current;
-    if (p.readAt === next.readAt && p.nextAt === next.nextAt && p.busy === next.busy
+    if (p.readAt === next.readAt && p.spanFrom === next.spanFrom && p.nextAt === next.nextAt
+        && p.manualAt === next.manualAt && p.busy === next.busy
         && p.failed === next.failed && p.justRead === next.justRead) {
       return p;
     }
     last.current = next;
     return next;
-  }, [service, mediaId]);
+  }, [service]);
   return useSyncExternalStore(subscribeAll, getSnapshot, getSnapshot);
 }

@@ -681,7 +681,7 @@ export function simklFreshness(): { readAt: number; failedAt: number } {
 const BARE_FORCE_KEY = "|force";
 
 /** Ask Rust to check Simkl now (`force: true`, past its activities gap; its
- *  own 15 s floor still answers from the snapshot). Every cached answer goes
+ *  own 30 s floor still answers from the snapshot). Every cached answer goes
  *  stale (the `noteSimklRated` pattern) and each row on screen re-reads with
  *  `force`; with no row on screen, one forced status call with no items still
  *  refreshes the Rust snapshot. Reads already out for a key are joined, never

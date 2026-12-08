@@ -22,15 +22,13 @@ import {
 import FreshnessRing from "./FreshnessRing";
 import {
   checkListNow,
-  listCheckForcedAt,
   useFreshnessConsumer,
   useListFreshness,
   type ListFreshness,
 } from "./listFreshness";
-import { CLICK_THROTTLE_MS } from "./freshnessRules";
 import { useListSyncStatus, type ListSyncHoldReason, type ListSyncStatus } from "./listSync";
 import { useListImportLastRun } from "./listImport";
-import { formatAgo, formatCheckCountdown } from "./freshTime";
+import { formatAgo, formatCheckCountdown, formatShortWait } from "./freshTime";
 
 // ---------------------------------------------------------------------------
 // ScrobbleAuthRow - one row in the Scrobbling section (AniList, Simkl), also
@@ -125,7 +123,7 @@ function expiryTickMs(diffMs: number): number {
 // ---------------------------------------------------------------------------
 
 const FRESHNESS_COPY =
-  "Changes made on AniList or Simkl can take a few minutes to reach Aura. Aura re-checks both every 5 minutes while you are looking at them, and again when you come back to Aura.";
+  "Changes made on AniList or Simkl can take a few minutes to reach Aura. Aura re-checks both every 5 minutes while you are looking at them, and you can check by hand once every 30 seconds.";
 
 /** Extra search keywords for the row while the well is shown. */
 const FRESHNESS_KEYWORDS = " Freshness, last checked, refresh.";
@@ -196,21 +194,20 @@ function FreshnessWell({ service }: { service: ScrobbleService }) {
   }, []);
   useFreshnessConsumer(service, inView);
 
-  // "Check now" stays disabled for the click throttle. The forced time is
-  // module state, read on each render (every check start and landing emits).
+  // "Check now" is disabled inside the 30 s manual gap (after the last read
+  // or manual check) and says how long is left. One re-render when the gap
+  // ends; the seconds tick only while the well is in view.
   const [, bump] = useState(0);
-  const forcedAt = listCheckForcedAt(service);
-  const throttleLeft = forcedAt > 0 ? forcedAt + CLICK_THROTTLE_MS - Date.now() : 0;
-  const throttled = throttleLeft > 0;
+  const gateLeft = f.manualAt - Date.now();
+  const gated = !f.busy && gateLeft > 0;
   useEffect(() => {
-    if (!throttled) return;
-    const id = window.setTimeout(() => bump((n) => n + 1), throttleLeft + 50);
+    if (!gated) return;
+    const id = window.setTimeout(() => bump((n) => n + 1), gateLeft + 50);
     return () => window.clearTimeout(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [forcedAt, throttled]);
+  }, [f.manualAt, gated]);
   const onCheckNow = () => {
     checkListNow(service);
-    bump((n) => n + 1);
   };
 
   const live = (render: (now: number) => string) =>
@@ -232,12 +229,17 @@ function FreshnessWell({ service }: { service: ScrobbleService }) {
           <button
             type="button"
             onClick={onCheckNow}
-            disabled={f.busy || throttled}
-            className="aura-glass-flat aura-glass-press px-3 py-1 rounded-lg
+            disabled={f.busy || gated}
+            className="aura-glass-flat aura-glass-press px-3 py-1 rounded-lg min-w-[6.5rem]
+                       text-center tabular-nums
                        text-white/75 text-[11px] font-medium tracking-wide
-                       hover:text-white disabled:opacity-50"
+                       hover:text-white disabled:text-white/60 disabled:cursor-default"
           >
-            Check now
+            {f.busy
+              ? "Checking"
+              : gated
+                ? live((now) => `Check in ${formatShortWait(f.manualAt - now)}`)
+                : "Check now"}
           </button>
         </div>
         <div className={rowCls}>
