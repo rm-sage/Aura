@@ -164,6 +164,52 @@ const READ_TIMEOUT: Duration = Duration::from_secs(20);
 /// every app, and Aura's own writes patch the snapshot, so it does not go
 /// stale on them.
 const ACTIVITIES_MIN_GAP: Duration = Duration::from_secs(5 * 60);
+/// The floor of a FORCED status read (the list freshness scheduler, a ring
+/// click): inside it the snapshot answers without asking activities, so a
+/// burst of forced checks costs one call.
+const FORCED_MIN_GAP: Duration = Duration::from_secs(15);
+/// The `/sync/activities` calls made today: `(local day number, count)`.
+/// Counted only (logged under `simkl`), never capped.
+static ACTIVITIES_DAY: std::sync::Mutex<(i64, u32)> = std::sync::Mutex::new((0, 0));
+/// The count that earns one warn line a day (the free tier allows about 500
+/// calls a day across every app).
+const ACTIVITIES_WARN_AT: u32 = 400;
+
+/// Count one activities call on local day `today`: a new day restarts at 1.
+/// Returns the new count and whether this call is the one that passed
+/// `ACTIVITIES_WARN_AT` (true once a day).
+fn bump_activities_day(state: &mut (i64, u32), today: i64) -> (u32, bool) {
+    if state.0 != today {
+        *state = (today, 0);
+    }
+    state.1 = state.1.saturating_add(1);
+    (state.1, state.1 == ACTIVITIES_WARN_AT + 1)
+}
+
+/// Days since the epoch on the local calendar (the derivation of
+/// `scrobble_anilist::today_local`).
+fn local_day_number() -> i64 {
+    (now_secs() as i64 + crate::devlog::local_utc_offset_minutes() as i64 * 60).div_euclid(86_400)
+}
+
+/// Count and log one `/sync/activities` call.
+fn count_activities_call() {
+    let (n, warn) = {
+        let mut g = ACTIVITIES_DAY.lock().unwrap_or_else(|e| e.into_inner());
+        bump_activities_day(&mut g, local_day_number())
+    };
+    crate::devlog!(info, "simkl", "activities calls today: {n}");
+    if warn {
+        crate::devlog!(warn, "simkl", "activities calls today passed 400 (free limit about 500)");
+    }
+}
+
+/// Wall-clock milliseconds since the epoch.
+fn wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
 /// The oldest snapshot a planSync decision may rest on: the never-demote
 /// check of an add and the "still plantowatch" check of a destructive
 /// `/sync/history/remove`. Older, one activities read (cheap, and a no-op
@@ -1996,6 +2042,24 @@ fn find_list_item<'a>(items: &'a [SimklItem], query: &Map<String, Value>, kind: 
     match_groups(items, query, kind, true).into_iter().find(|g| g.len() == 1).map(|g| &items[g[0]])
 }
 
+/// Simkl's list statuses, most current first, for `pick_latest_cour`.
+const COUR_STATUS_RANK: &[&str] = &["watching", "hold", "plantowatch", "completed", "dropped"];
+
+/// The cour an anime status read with no season means when one id names
+/// several rows (Simkl keeps a row per cour and the rows carry no date or
+/// season): the most current status (`COUR_STATUS_RANK`), then the greatest
+/// numeric AniList id, then the greatest MAL id. A status read only: a
+/// destructive write keeps `unique_list_item`.
+fn pick_latest_cour<'a>(items: &'a [SimklItem], rows: &[usize]) -> Option<&'a SimklItem> {
+    let num = |i: &SimklItem, k: &str| i.ids.get(k).and_then(|v| v.parse::<u64>().ok());
+    rows.iter()
+        .filter_map(|&n| items.get(n))
+        .max_by_key(|i| {
+            let rank = COUR_STATUS_RANK.iter().position(|s| *s == i.status).map_or(0, |p| COUR_STATUS_RANK.len() - p);
+            (rank, num(i, "anilist"), num(i, "mal"))
+        })
+}
+
 /// The ONE row every shared id agrees on, for a destructive write. `None` when
 /// nothing matches or two ids point at different rows. A TMDB id counts only
 /// inside the title's known namespace.
@@ -2225,6 +2289,9 @@ struct ListSnapshot {
     activities: Value,
     items: Arc<Vec<SimklItem>>,
     checked: Instant,
+    /// `checked` on the wall clock (ms since the epoch), for the status
+    /// reply's `checkedAtMs` (the "read N min ago" line).
+    checked_wall_ms: u64,
     /// Ask activities on the next read, inside the gap too (a write whose
     /// reply could not be read, a rating of a title not in the library).
     stale: bool,
@@ -2233,6 +2300,12 @@ struct ListSnapshot {
 fn snapshots() -> &'static tokio::sync::Mutex<Vec<ListSnapshot>> {
     static SNAPSHOTS: OnceLock<tokio::sync::Mutex<Vec<ListSnapshot>>> = OnceLock::new();
     SNAPSHOTS.get_or_init(|| tokio::sync::Mutex::new(Vec::new()))
+}
+
+/// When `scope`'s snapshot last checked activities (ms since the epoch), 0
+/// when there is none.
+async fn snapshot_checked_ms(scope: &str) -> u64 {
+    snapshots().lock().await.iter().find(|s| s.scope == scope).map_or(0, |s| s.checked_wall_ms)
 }
 
 /// Serialises Simkl list writes that decide on the snapshot (the Detail
@@ -2463,6 +2536,7 @@ async fn refresh_snapshot(
     }
     // Read the activities BEFORE the pulls they anchor (a change made while
     // the rows download then moves `all` past what is saved).
+    count_activities_call();
     let raw = get_raw(client_id, scope, token, ACTIVITIES_PATH, &[]).await?;
     let Some(acts) = serde_json::from_str::<Value>(&raw).ok().filter(Value::is_object) else {
         crate::devlog!(warn, "scrobble", "Simkl {ACTIVITIES_PATH}: unreadable body ({} bytes)", raw.len());
@@ -2476,6 +2550,7 @@ async fn refresh_snapshot(
             if old_all == new_all {
                 if let Some(s) = g.iter_mut().find(|s| s.scope == scope) {
                     s.checked = Instant::now();
+                    s.checked_wall_ms = wall_ms();
                     s.stale = false;
                 }
                 return Ok(items);
@@ -2497,6 +2572,7 @@ async fn refresh_snapshot(
         activities: acts,
         items: items.clone(),
         checked: Instant::now(),
+        checked_wall_ms: wall_ms(),
         stale: false,
     });
     while g.len() > SNAPSHOT_SCOPES {
@@ -2718,6 +2794,10 @@ pub enum SimklAction {
         /// Simkl id alone so the write lands on exactly the row it shows).
         #[serde(default)]
         detail: bool,
+        /// A forced check (the list freshness scheduler): asks activities
+        /// past `ACTIVITIES_MIN_GAP`, floored at `FORCED_MIN_GAP`.
+        #[serde(default)]
+        force: bool,
     },
     Rate {
         item: SimklRateItem,
@@ -3015,6 +3095,16 @@ fn status_results_with(
             let scope = if detail { season_scope(q, map_loaded, &cour) } else { None };
             let ids = scope.as_ref().map_or(&q.ids, |s| &s.ids);
             let hit = if ids.is_empty() { None } else { find_list_item(items, ids, q.kind.as_deref()) };
+            // An anime with no season whose ids each name several cours: the
+            // latest cour, where the answer was otherwise "no row".
+            let hit = hit.or_else(|| {
+                if ids.is_empty() || scope.is_some() || q.season.is_some() || q.kind.as_deref() != Some("anime") {
+                    return None;
+                }
+                let group = match_groups(items, ids, q.kind.as_deref(), true).into_iter().next()?;
+                let rows: Vec<usize> = group.into_iter().filter(|&n| items[n].kind == "anime").collect();
+                pick_latest_cour(items, &rows)
+            });
             let mut row = match hit {
                 Some(hit) if detail => json!({
                     "key": q.key,
@@ -4219,11 +4309,17 @@ pub async fn simkl_list(scope: String, action: SimklAction) -> Result<Value, Str
     };
     let account = account_key(&token);
     match action {
-        SimklAction::Status { items: queries, detail } => {
-            let items = list_snapshot(client_id, &scope, &account, &mut token, ACTIVITIES_MIN_GAP)
+        SimklAction::Status { items: queries, detail, force } => {
+            let max_age = if force { FORCED_MIN_GAP } else { ACTIVITIES_MIN_GAP };
+            let items = list_snapshot(client_id, &scope, &account, &mut token, max_age)
                 .await
                 .map_err(|f| f.code())?;
-            Ok(status_results(&items, &queries, detail, client_id))
+            let mut reply = status_results(&items, &queries, detail, client_id);
+            let checked = snapshot_checked_ms(&scope).await;
+            if let Some(obj) = reply.as_object_mut() {
+                obj.insert("checkedAtMs".to_string(), json!(checked));
+            }
+            Ok(reply)
         }
         SimklAction::Rate { item, rating } => simkl_rate(client_id, &scope, &account, &mut token, item, rating).await,
         SimklAction::PlanSync { add, remove, account: owner } => {
@@ -5203,7 +5299,7 @@ mod tests {
         let a: SimklAction = serde_json::from_value(json!({ "kind": "planSync", "add": [] })).unwrap();
         assert!(matches!(a, SimklAction::PlanSync { account: None, .. }));
         let a: SimklAction = serde_json::from_value(json!({ "kind": "status", "items": [{ "key": "k", "ids": {} }] })).unwrap();
-        assert!(matches!(a, SimklAction::Status { ref items, detail: false } if items.len() == 1));
+        assert!(matches!(a, SimklAction::Status { ref items, detail: false, .. } if items.len() == 1));
         let a: SimklAction =
             serde_json::from_value(json!({ "kind": "status", "items": [], "detail": true })).unwrap();
         assert!(matches!(a, SimklAction::Status { detail: true, .. }));
@@ -5420,5 +5516,84 @@ mod tests {
             }
             _ => panic!("add"),
         }
+    }
+
+    #[test]
+    fn status_force_deserializes() {
+        let a: SimklAction = serde_json::from_value(json!({ "kind": "status", "items": [], "force": true })).unwrap();
+        assert!(matches!(a, SimklAction::Status { force: true, .. }));
+        let a: SimklAction = serde_json::from_value(json!({ "kind": "status", "items": [] })).unwrap();
+        assert!(matches!(a, SimklAction::Status { force: false, .. }));
+        assert_eq!(FORCED_MIN_GAP, Duration::from_secs(15));
+    }
+
+    #[test]
+    fn activities_day_counter_resets_and_warns_once() {
+        let mut state = (10_i64, 399_u32);
+        assert_eq!(bump_activities_day(&mut state, 10), (400, false));
+        assert_eq!(bump_activities_day(&mut state, 10), (401, true));
+        assert_eq!(bump_activities_day(&mut state, 10), (402, false));
+        assert_eq!(bump_activities_day(&mut state, 11), (1, false));
+        assert_eq!(state, (11, 1));
+    }
+
+    #[test]
+    fn latest_cour_prefers_watching_then_newest_id() {
+        let items = parse_all_items(
+            r#"{ "anime": [
+                {"status":"completed","show":{"ids":{"simkl":1,"anilist":"100","imdb":"tt1"}}},
+                {"status":"watching","show":{"ids":{"simkl":2,"anilist":"200","imdb":"tt1"}}},
+                {"status":"completed","show":{"ids":{"simkl":3,"anilist":"300","imdb":"tt1"}}}
+            ] }"#,
+        )
+        .unwrap();
+        assert_eq!(pick_latest_cour(&items, &[0, 1, 2]).and_then(|i| i.ids.get("anilist").cloned()), Some("200".into()));
+        let done = parse_all_items(
+            r#"{ "anime": [
+                {"status":"completed","show":{"ids":{"simkl":1,"anilist":"100","imdb":"tt1"}}},
+                {"status":"completed","show":{"ids":{"simkl":2,"anilist":"200","imdb":"tt1"}}},
+                {"status":"completed","show":{"ids":{"simkl":3,"anilist":"300","imdb":"tt1"}}}
+            ] }"#,
+        )
+        .unwrap();
+        assert_eq!(pick_latest_cour(&done, &[0, 1, 2]).and_then(|i| i.ids.get("anilist").cloned()), Some("300".into()));
+        // No anilist id: the greatest MAL id breaks the tie.
+        let mal = parse_all_items(
+            r#"{ "anime": [
+                {"status":"hold","show":{"ids":{"simkl":1,"mal":"9","imdb":"tt1"}}},
+                {"status":"hold","show":{"ids":{"simkl":2,"mal":"40","imdb":"tt1"}}}
+            ] }"#,
+        )
+        .unwrap();
+        assert_eq!(pick_latest_cour(&mal, &[0, 1]).and_then(|i| i.simkl()), Some("2"));
+        assert!(pick_latest_cour(&items, &[]).is_none());
+        // Through status_results: a no-season anime query now names the row.
+        let q = |season: Option<u32>| SimklStatusQuery {
+            key: "t".into(),
+            kind: Some("anime".into()),
+            ids: ids(&[("imdb", json!("tt1"))]),
+            season,
+            episode: None,
+        };
+        let r = status_results_with(&items, &[q(None)], true, true, "cid", |_: &str, _: u32, _: Option<u32>| {
+            (crate::anilist_list::SeasonCour::Unknown, None)
+        });
+        assert_eq!((r["results"][0]["status"].clone(), r["results"][0]["simkl"].clone()), (json!("watching"), json!("2")));
+        let plain = status_results_with(&items, &[q(None)], false, true, "cid", |_: &str, _: u32, _: Option<u32>| {
+            (crate::anilist_list::SeasonCour::Unknown, None)
+        });
+        assert_eq!(plain["results"][0]["status"], json!("watching"));
+        // A show query keeps "no row" for a shared id.
+        let show = SimklStatusQuery { kind: Some("show".into()), ..q(None) };
+        let r = status_results_with(&items, &[show], false, true, "cid", |_: &str, _: u32, _: Option<u32>| {
+            (crate::anilist_list::SeasonCour::Unknown, None)
+        });
+        assert!(r["results"][0].get("status").is_none());
+        // A query WITH a season keeps the season rule (Unknown past S1 with no
+        // exact id and the map loaded: no row).
+        let r = status_results_with(&items, &[q(Some(2))], true, true, "cid", |_: &str, _: u32, _: Option<u32>| {
+            (crate::anilist_list::SeasonCour::Unknown, None)
+        });
+        assert!(r["results"][0].get("status").is_none());
     }
 }

@@ -160,7 +160,7 @@ paths:
   `[meta]`, `[catalog]`, `[search]`, `[subtitles]`, `[ratings]`, `[rpc]`, `[win32]`, `[smtc]`,
   `[scrobble]`, `[publicmetadb]`, `[mpv]` (the playback engine), `[cast]`, `[iptv]`, `[sync]`,
   `[aniskip]`, `[introdb]`, `[skipdetect]` (the layered OP/ED detector), `[arcs]`, `[release-dates]` (movie digital / theatrical dates), `[subsync]`, `[downloads]`, `[history]` (the watch-history store), `[status]` (the service status probes),
-  `[anilist]` (AniList lists, scores, favourites and import: `anilist_list.rs`, counts and ids only; the frontend logs `[anilist]`, `[simkl]` and `[list-sync]` to the console), `[backup]` (the user-data snapshot ledger), `[perf]` (the Performance Monitor's GPU counters), `[tenrai]` (the MyAnimeList client), `[manga]` (manga chapters: MangaUpdates + Fandom), `[airing-check]` (frontend, the stream check for an
+  `[anilist]` (AniList lists, scores, favourites and import: `anilist_list.rs`, counts and ids only; the frontend logs `[anilist]`, `[simkl]` and `[list-sync]` to the console), `[backup]` (the user-data snapshot ledger), `[perf]` (the Performance Monitor's GPU counters), `[tenrai]` (the MyAnimeList client), `[simkl]` (Rust: the Simkl activities call counter, one line per `/sync/activities` call and one warn a day past 400; the rest of `scrobble_simkl.rs` logs `[scrobble]`), `[manga]` (manga chapters: MangaUpdates + Fandom), `[airing-check]` (frontend, the stream check for an
   airing show's next episode), `[extras]` (frontend,
   the anime metadata tabs on the detail page), `[next-up]` (frontend, the Next-Up card's timing
   inputs: the elected ending with its source and level, trusted end, preview, media end).
