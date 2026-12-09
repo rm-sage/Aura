@@ -19,10 +19,6 @@
 //!   * No network and no logging here: the caller (`anilist_list.rs`) paces the
 //!     request and logs counts and ids only, never title text.
 
-// Consumed by `anilist_list.rs` (the resolve fallback and the SearchMedia
-// action); until that wiring lands nothing outside the tests reaches it.
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -294,7 +290,8 @@ impl TitleMatchCache {
         e.answer
     }
 
-    pub fn len(&self) -> usize {
+    #[cfg(test)]
+    fn len(&self) -> usize {
         self.by_hints.len()
     }
 

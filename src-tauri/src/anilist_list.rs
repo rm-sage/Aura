@@ -5,14 +5,17 @@
 //!
 //! One tagged command (`kind`) covers the title resolve, the list snapshot,
 //! the Detail page's Media read, score and favourite writes, the Queue to
-//! Planning sync and the import read. Spec:
+//! Planning sync, the import read and the Fix match search (`searchMedia`). Spec:
 //! `docs/superpowers/specs/2026-12-02-anilist-lists-ratings-favourites.md`.
 //!
 //! Rules this module keeps:
-//!   * Only confident matches are written. A title resolves ONLY through an
-//!     exact source (an AIOMetadata `anilist_id`, an `anilist:` id, yuna.moe for
+//!   * Only confident matches are written. A title resolves through an exact
+//!     source first (an AIOMetadata `anilist_id`, an `anilist:` id, yuna.moe for
 //!     `kitsu:` / `mal:` / `anidb:`, or a Fribb row through the STRICT season
-//!     lookup). Never a title search, never the SEQUEL walk.
+//!     lookup); only after a real miss (never a not-ready answer), the strict
+//!     title match of `anilist_title_match.rs` (`title_fallback`: exactly one
+//!     candidate passing every gate, bounded and paced). Never the SEQUEL walk.
+//!     Spec: `docs/superpowers/specs/2026-12-08-anilist-title-match-and-fix-match-design.md`.
 //!   * Every save declares only the variables it sends (`SaveArgs`), so nothing
 //!     is ever cleared by a null.
 //!   * The Planning sync never demotes: it writes only to a title with NO
@@ -44,6 +47,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Runtime};
 
+use crate::anilist_title_match as tm;
 use crate::scrobble_anilist::{self as al, de_null_default, de_score100, AnilistError, SaveArgs};
 use crate::scrobble_auth;
 
@@ -137,6 +141,19 @@ pub struct TitleRef {
     /// Fribb's episode offset. Without it such a season has no single answer.
     #[serde(default)]
     pub episode: Option<u32>,
+    /// Title-match hints (`anilist_title_match.rs`), sent only for a title
+    /// the strict title match may judge: a movie, or a series with exactly
+    /// one season above 0, at title level or season 1, never a split season.
+    /// Read only after every exact source missed. The title is capped by
+    /// `TitleHints::new`.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// The Aura year (the first 4-digit year of the title's release info).
+    #[serde(default)]
+    pub year: Option<u32>,
+    /// The season's video count (series only).
+    #[serde(default)]
+    pub episodes: Option<u32>,
 }
 
 /// A Queue removal: delete `entryId` only while it is still PLANNING.
@@ -176,6 +193,15 @@ pub enum AnilistAction {
         remove: Vec<PlanRemove>,
     },
     ImportLists,
+    /// The Fix match search (a user typing, never automatic): AniList's public
+    /// search, up to 10 rows, no gates. See `action_search_media`. `kind`
+    /// ("series" / "movie") only orders the rows; on the wire it is
+    /// `mediaKind`, since the action's own tag already owns `kind`.
+    SearchMedia {
+        query: String,
+        #[serde(default, rename = "mediaKind")]
+        kind: Option<String>,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -296,6 +322,14 @@ pub struct Candidate {
     /// other row. The hover card's "S2 · P2" tag and the Planning pick read it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub part: Option<u32>,
+    /// `"title"` for an answer of the strict title match (`title_fallback`);
+    /// absent for every exact source.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via: Option<&'static str>,
+    /// The title match's MyAnimeList id, when AniList knows it; absent for
+    /// every exact source.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mal_id: Option<u64>,
 }
 
 /// One cour of a split season for the Detail page's part switch: where its
@@ -351,6 +385,11 @@ enum NotReady {
     /// The yuna.moe lookup failed (offline, timeout, server error): it says
     /// nothing about the mapping.
     LookupFailed,
+    /// Every exact source missed and the strict title match could not ask
+    /// this pass: over `MAX_LOOKUPS_PER_CALL`, its lookup failed, or the
+    /// title-lookup backoff is running. Resolve answers `notReady`, PlanSync
+    /// `deferred`: never a miss.
+    TitleDeferred,
 }
 
 fn resolve_local(r: &TitleRef) -> Local {
@@ -361,7 +400,7 @@ fn resolve_local(r: &TitleRef) -> Local {
 fn resolve_local_with(r: &TitleRef, map_ready: impl Fn() -> bool) -> Local {
     // 1. AIOMetadata's exact per-season id.
     if let Some(aid) = r.anilist_id.filter(|n| *n > 0) {
-        return Local::Done(vec![Candidate { anilist_id: aid, season: r.season, part: None }]);
+        return Local::Done(vec![Candidate { anilist_id: aid, season: r.season, part: None, via: None, mal_id: None }]);
     }
     let Some(root) = al::parse_show_id(r.id.trim()) else { return Local::Done(Vec::new()) };
     // 2. An anime-database id names one entry: the meta's ROOT, which is one
@@ -375,7 +414,7 @@ fn resolve_local_with(r: &TitleRef, map_ready: impl Fn() -> bool) -> Local {
             return Local::Done(Vec::new());
         }
         return match prefix.to_lowercase().as_str() {
-            "anilist" => Local::Done(vec![Candidate { anilist_id: n, season: None, part: None }]),
+            "anilist" => Local::Done(vec![Candidate { anilist_id: n, season: None, part: None, via: None, mal_id: None }]),
             p @ ("kitsu" | "mal" | "anidb") => Local::Yuna(p.to_string(), n),
             _ => Local::Done(Vec::new()),
         };
@@ -439,7 +478,7 @@ fn title_candidates(rows: &[crate::anime_id_map::AnimeIdRow]) -> Vec<Candidate> 
     let mains: Vec<Candidate> = rows
         .iter()
         .filter(|r| r.is_main && row_season(r) != Some(0))
-        .filter_map(|r| r.anilist_id.map(|a| Candidate { anilist_id: a, season: row_season(r), part: part_of(rows, r) }))
+        .filter_map(|r| r.anilist_id.map(|a| Candidate { anilist_id: a, season: row_season(r), part: part_of(rows, r), via: None, mal_id: None }))
         .filter(|c| seen.insert(c.anilist_id))
         .collect();
     if !mains.is_empty() || rows.iter().any(|r| r.is_main) {
@@ -448,7 +487,7 @@ fn title_candidates(rows: &[crate::anime_id_map::AnimeIdRow]) -> Vec<Candidate> 
     match rows {
         [only] if row_season(only) != Some(0) => only
             .anilist_id
-            .map(|a| vec![Candidate { anilist_id: a, season: row_season(only), part: None }])
+            .map(|a| vec![Candidate { anilist_id: a, season: row_season(only), part: None, via: None, mal_id: None }])
             .unwrap_or_default(),
         _ => Vec::new(),
     }
@@ -460,7 +499,7 @@ fn resolve_imdb(imdb: &str, is_movie: bool, season: Option<u32>, episode: Option
     if is_movie {
         // 4. A movie: exactly one Fribb row, or nothing.
         return match rows.as_slice() {
-            [only] => only.anilist_id.map(|a| vec![Candidate { anilist_id: a, season: None, part: None }]).unwrap_or_default(),
+            [only] => only.anilist_id.map(|a| vec![Candidate { anilist_id: a, season: None, part: None, via: None, mal_id: None }]).unwrap_or_default(),
             _ => Vec::new(),
         };
     }
@@ -469,7 +508,7 @@ fn resolve_imdb(imdb: &str, is_movie: bool, season: Option<u32>, episode: Option
         Some(0) => Vec::new(),
         // 3. A season: exact or nothing.
         Some(s) => exact_season_row(&rows, s, episode)
-            .and_then(|r| r.anilist_id.map(|a| vec![Candidate { anilist_id: a, season: Some(s), part: part_of(&rows, r) }]))
+            .and_then(|r| r.anilist_id.map(|a| vec![Candidate { anilist_id: a, season: Some(s), part: part_of(&rows, r), via: None, mal_id: None }]))
             .unwrap_or_default(),
         // 5. Title level.
         None => title_candidates(&rows),
@@ -562,7 +601,7 @@ async fn yuna_lookup(source: &str, id: u64) -> Result<Option<u64>, ()> {
 }
 
 fn yuna_candidates(answer: Option<u64>) -> Vec<Candidate> {
-    answer.map(|a| vec![Candidate { anilist_id: a, season: None, part: None }]).unwrap_or_default()
+    answer.map(|a| vec![Candidate { anilist_id: a, season: None, part: None, via: None, mal_id: None }]).unwrap_or_default()
 }
 
 /// Resolves every ref of one call, answers in `refs` order. Refs that need no
@@ -627,6 +666,341 @@ async fn resolve_refs(refs: &[TitleRef]) -> Vec<Result<Vec<Candidate>, NotReady>
         }
     }
     out.into_iter().map(|a| a.unwrap_or(Err(NotReady::LookupFailed))).collect()
+}
+
+// ---------------------------------------------------------------------------
+// The strict title match (after a real miss only)
+// ---------------------------------------------------------------------------
+
+/// Which resolve a title fallback runs for. Both answer an overflow or a
+/// failure `NotReady::TitleDeferred` (Resolve sends it as `notReady`,
+/// PlanSync as the outcome `deferred`); only the log line differs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum FallbackMode {
+    Resolve,
+    PlanSync,
+}
+
+impl FallbackMode {
+    fn label(self) -> &'static str {
+        match self {
+            FallbackMode::Resolve => "resolve",
+            FallbackMode::PlanSync => "planSync",
+        }
+    }
+}
+
+/// What the title fallback reads besides the search: the cache, the
+/// process-wide backoff and the Fribb split test. Production wires
+/// `anilist_title_match`'s statics (`live_title_env`); tests inject their own,
+/// so no test shares state with another or reaches AniList.
+struct TitleEnv<'a> {
+    cache: &'a Mutex<tm::TitleMatchCache>,
+    backing_off: &'a (dyn Fn() -> bool + Sync),
+    start_backoff: &'a (dyn Fn() + Sync),
+    is_split: &'a (dyn Fn(&TitleRef) -> bool + Sync),
+}
+
+fn live_title_env() -> TitleEnv<'static> {
+    TitleEnv {
+        cache: tm::cache(),
+        backing_off: &tm::backing_off,
+        start_backoff: &tm::start_backoff,
+        is_split: &title_ref_split,
+    }
+}
+
+/// Whether Fribb splits the season a title-match ref speaks for (season 1 at
+/// title level) into several cours: such a season is never matched by title.
+fn title_ref_split(r: &TitleRef) -> bool {
+    if r.media_type.as_deref() == Some("movie") {
+        return false;
+    }
+    let Some(root) = al::parse_show_id(r.id.trim()) else { return false };
+    if root.contains(':') {
+        return false;
+    }
+    let s = r.season.unwrap_or(1);
+    crate::anime_id_map::split_season_offsets(&crate::anime_id_map::rows_for_imdb(root), s).is_some()
+}
+
+/// The `root:season` key a ref's title match is indexed under (season 1 for
+/// title level), or None when the ref may never be title-matched: no
+/// parsable id, an exact AIOMetadata id, a season other than 1, or a
+/// Fribb-split season.
+fn title_root_key(r: &TitleRef, env: &TitleEnv<'_>) -> Option<String> {
+    if r.anilist_id.is_some_and(|n| n > 0) || !matches!(r.season, None | Some(1)) {
+        return None;
+    }
+    let root = al::parse_show_id(r.id.trim())?;
+    if (env.is_split)(r) {
+        return None;
+    }
+    Some(format!("{root}:{}", r.season.unwrap_or(1)))
+}
+
+/// The ref's hints, or None when it sent none the judge can use (no title,
+/// no year, or a series with no episode count, which no candidate can pass).
+fn title_hints(r: &TitleRef) -> Option<tm::TitleHints> {
+    let is_movie = r.media_type.as_deref() == Some("movie");
+    if !is_movie && !r.episodes.is_some_and(|n| n > 0) {
+        return None;
+    }
+    tm::TitleHints::new(r.title.as_deref()?, r.year, r.episodes, is_movie)
+}
+
+/// The search text for a ref's lookup: its own title, trimmed and capped (the
+/// judge compares normalized forms; AniList searches the readable one).
+fn title_search_text(r: &TitleRef) -> String {
+    r.title.as_deref().unwrap_or("").trim().chars().take(SEARCH_QUERY_MAX).collect()
+}
+
+fn title_candidate(r: &TitleRef, hit: tm::TitleHit) -> Candidate {
+    let season = if r.media_type.as_deref() == Some("movie") { None } else { r.season };
+    Candidate { anilist_id: hit.anilist_id, season, part: None, via: Some("title"), mal_id: hit.mal_id }
+}
+
+/// The strict title match over the answers of `resolve_refs`, in place. Only a
+/// REAL miss (`Ok([])`, never not-ready) of a ref the match may judge is
+/// touched (`title_root_key`):
+///   * with hints: the cached answer, else one `search` (at most
+///     `MAX_LOOKUPS_PER_CALL` per call, deduplicated by hints, one at a time
+///     through the AniList pacer) judged by `tm::accept` and cached; a ref
+///     over the cap, whose lookup failed, or met during the backoff is
+///     `NotReady::TitleDeferred`, never a miss. A failure starts the backoff
+///     and stops the call's remaining lookups.
+///   * without hints (the hover card): the cache's root index only, never a
+///     request.
+///
+/// Logs counts and ids only, never the title text.
+async fn title_fallback<F, Fut>(
+    refs: &[TitleRef],
+    answers: &mut [Result<Vec<Candidate>, NotReady>],
+    mode: FallbackMode,
+    env: &TitleEnv<'_>,
+    search: F,
+) where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<tm::SearchMedia>, ()>>,
+{
+    let mut waiting: Vec<(usize, tm::TitleHints, String)> = Vec::new();
+    {
+        let now = Instant::now();
+        let Ok(cache) = env.cache.lock() else { return };
+        for (i, r) in refs.iter().enumerate() {
+            if !matches!(answers.get(i), Some(Ok(c)) if c.is_empty()) {
+                continue;
+            }
+            let Some(root_key) = title_root_key(r, env) else { continue };
+            match title_hints(r) {
+                None => {
+                    if let Some(hit) = cache.by_root(&root_key, now) {
+                        answers[i] = Ok(vec![title_candidate(r, hit)]);
+                    }
+                }
+                Some(hints) => match cache.get(&hints, now) {
+                    Some(Some(hit)) => answers[i] = Ok(vec![title_candidate(r, hit)]),
+                    Some(None) => {}
+                    None => waiting.push((i, hints, root_key)),
+                },
+            }
+        }
+    }
+    if waiting.is_empty() {
+        return;
+    }
+    let blocked = (env.backing_off)();
+    let mut asked: HashMap<tm::TitleHints, Option<tm::TitleHit>> = HashMap::new();
+    let (mut lookups, mut matched, mut deferred) = (0usize, 0usize, 0usize);
+    let mut failed = false;
+    for (i, hints, root_key) in waiting {
+        let answer = if let Some(a) = asked.get(&hints) {
+            Some(*a)
+        } else if blocked || failed || lookups >= tm::MAX_LOOKUPS_PER_CALL {
+            None
+        } else {
+            lookups += 1;
+            match search(title_search_text(&refs[i])).await {
+                Ok(media) => {
+                    let hit = tm::accept(&hints, &media);
+                    if let Ok(mut cache) = env.cache.lock() {
+                        cache.insert(hints.clone(), root_key, hit, Instant::now());
+                    }
+                    asked.insert(hints, hit);
+                    Some(hit)
+                }
+                Err(()) => {
+                    failed = true;
+                    (env.start_backoff)();
+                    None
+                }
+            }
+        };
+        match answer {
+            Some(Some(hit)) => {
+                matched += 1;
+                crate::devlog!(debug, LOG, "{}: title match anilist {}", mode.label(), hit.anilist_id);
+                answers[i] = Ok(vec![title_candidate(&refs[i], hit)]);
+            }
+            Some(None) => {}
+            None => {
+                deferred += 1;
+                answers[i] = Err(NotReady::TitleDeferred);
+            }
+        }
+    }
+    crate::devlog!(
+        info, LOG,
+        "{}: title match: {lookups} lookup(s), {matched} matched, {deferred} deferred{}",
+        mode.label(),
+        if blocked { " (backing off)" } else if failed { " (a lookup failed; backing off)" } else { "" },
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The public AniList search (title match and Fix match)
+// ---------------------------------------------------------------------------
+
+/// Longest search text (in chars) a SearchMedia call accepts.
+const SEARCH_QUERY_MAX: usize = 200;
+/// Most rows a SearchMedia call returns (the query's `perPage`).
+const SEARCH_RESULTS_MAX: usize = 10;
+/// Longest title text (in chars) a SearchMedia row carries.
+const SEARCH_TEXT_MAX: usize = 200;
+
+/// Why a public search gave no answer.
+#[derive(Debug, PartialEq)]
+enum SearchFail {
+    /// A live 429 park, or AniList answered 429: nothing was read.
+    RateLimited,
+    /// Transport, HTTP, GraphQL or decode error.
+    Failed,
+}
+
+#[derive(Deserialize)]
+struct SearchResp {
+    #[serde(default)]
+    data: Option<SearchData>,
+    #[serde(default)]
+    errors: Option<Vec<Value>>,
+}
+
+#[derive(Deserialize)]
+struct SearchData {
+    #[serde(rename = "Page")]
+    page: Option<SearchPage>,
+}
+
+#[derive(Deserialize)]
+struct SearchPage {
+    #[serde(default, deserialize_with = "de_null_default")]
+    media: Vec<Option<tm::SearchMedia>>,
+}
+
+/// The media of a search answer. Any GraphQL error, or no `Page`, is a
+/// failure (never read as "no titles"), so it is never cached as a no-match.
+fn parse_search(resp: SearchResp) -> Result<Vec<tm::SearchMedia>, SearchFail> {
+    if resp.errors.as_ref().is_some_and(|e| !e.is_empty()) {
+        return Err(SearchFail::Failed);
+    }
+    let page = resp.data.and_then(|d| d.page).ok_or(SearchFail::Failed)?;
+    Ok(page.media.into_iter().flatten().collect())
+}
+
+/// One public search (`tm::SEARCH_QUERY`, no token) through the shared AniList
+/// client and pacer, no retry. `what` names the caller in the log; neither
+/// the search text nor the URL is logged.
+async fn search_public(q: &str, what: &str) -> Result<Vec<tm::SearchMedia>, SearchFail> {
+    let body = json!({ "query": tm::SEARCH_QUERY, "variables": { "q": q } });
+    let resp = match al::post_public_paced(&body).await {
+        Ok(r) => r,
+        Err(None) => {
+            crate::devlog!(warn, LOG, "{what}: AniList rate limit, not sent");
+            return Err(SearchFail::RateLimited);
+        }
+        Err(Some(e)) => {
+            crate::devlog!(warn, LOG, "{what} request failed: {}", crate::stremio::reqwest_err_for_log(&e));
+            return Err(SearchFail::Failed);
+        }
+    };
+    let status = resp.status().as_u16();
+    if status == 429 {
+        crate::devlog!(warn, LOG, "{what}: rate-limited");
+        return Err(SearchFail::RateLimited);
+    }
+    if !resp.status().is_success() {
+        crate::devlog!(warn, LOG, "{what}: HTTP {status}");
+        return Err(SearchFail::Failed);
+    }
+    let parsed: SearchResp = match resp.json().await {
+        Ok(v) => v,
+        Err(e) => {
+            crate::devlog!(warn, LOG, "{what} parse error: {}", crate::stremio::reqwest_err_for_log(&e));
+            return Err(SearchFail::Failed);
+        }
+    };
+    let out = parse_search(parsed);
+    if out.is_err() {
+        crate::devlog!(warn, LOG, "{what}: AniList answered an error");
+    }
+    out
+}
+
+/// The search text of a SearchMedia call: trimmed, never empty, at most
+/// `SEARCH_QUERY_MAX` chars (a longer one is refused, not cut).
+fn search_query(raw: &str) -> Option<String> {
+    let q = raw.trim();
+    (!q.is_empty() && q.chars().count() <= SEARCH_QUERY_MAX).then(|| q.to_string())
+}
+
+fn cap_text(s: &str) -> Option<String> {
+    let t: String = s.trim().chars().take(SEARCH_TEXT_MAX).collect();
+    (!t.is_empty()).then_some(t)
+}
+
+/// A cover URL the frontend may load (through the `/img` proxy): https, well
+/// formed, bounded; anything else is dropped.
+fn safe_cover(url: &str) -> Option<String> {
+    let u = url.trim();
+    (u.starts_with("https://") && crate::stremio::validate_url(u).is_ok()).then(|| u.to_string())
+}
+
+/// Whether `format` fits the asked kind (`series` / `movie`).
+fn format_fits_kind(kind: Option<&str>, format: Option<&str>) -> bool {
+    match kind {
+        Some("movie") => format == Some("MOVIE"),
+        Some("series") => matches!(format, Some("TV" | "TV_SHORT" | "ONA")),
+        _ => false,
+    }
+}
+
+/// The SearchMedia rows: AniList's order, with the rows whose format fits
+/// `kind` moved first (stable), at most `SEARCH_RESULTS_MAX`, each id once.
+fn search_rows(media: Vec<tm::SearchMedia>, kind: Option<&str>) -> Vec<Value> {
+    let mut seen = HashSet::new();
+    let mut media: Vec<tm::SearchMedia> = media.into_iter().filter(|m| m.id > 0 && seen.insert(m.id)).collect();
+    media.sort_by_key(|m| !format_fits_kind(kind, m.format.as_deref()));
+    media
+        .into_iter()
+        .take(SEARCH_RESULTS_MAX)
+        .map(|m| {
+            let titles = m.title.clone().unwrap_or_default();
+            let title = [&titles.english, &titles.romaji, &titles.native]
+                .into_iter()
+                .flatten()
+                .find_map(|t| cap_text(t));
+            json!({
+                "anilistId": m.id,
+                "malId": m.id_mal.filter(|&i| i > 0),
+                "title": title,
+                "native": titles.native.as_deref().and_then(cap_text),
+                "format": m.format.as_deref().and_then(cap_text),
+                "year": m.start_date.as_ref().and_then(|d| d.year).or(m.season_year),
+                "episodes": m.episodes,
+                "cover": m.cover_image.as_ref().and_then(|c| c.medium.as_deref()).and_then(safe_cover),
+            })
+        })
+        .collect()
 }
 
 /// The one entry a Planning write targets: a single candidate, or, for a
@@ -1409,13 +1783,19 @@ async fn action_resolve(refs: Vec<TitleRef>) -> Result<Value, String> {
     let mut results = Vec::with_capacity(refs.len());
     let mut matched = 0usize;
     let (mut not_ready, mut lookup_failed) = (0usize, 0usize);
-    let answers = resolve_refs(&refs).await;
+    let mut answers = resolve_refs(&refs).await;
+    title_fallback(&refs, &mut answers, FallbackMode::Resolve, &live_title_env(), |q| async move {
+        search_public(&q, "resolve title search").await.map_err(|_| ())
+    })
+    .await;
     for (r, answer) in refs.iter().zip(answers) {
         match &answer {
             Ok(c) if !c.is_empty() => matched += 1,
             Ok(_) => {}
             Err(NotReady::MapLoading) => not_ready += 1,
             Err(NotReady::LookupFailed) => lookup_failed += 1,
+            // Counted and logged by `title_fallback`.
+            Err(NotReady::TitleDeferred) => {}
         }
         let answered = answer.is_ok();
         let mut row = resolve_row(&r.key, answer);
@@ -2218,6 +2598,11 @@ enum AddPlan {
     /// The Fribb map is still loading, or the yuna.moe lookup failed:
     /// reported `failed` (listSync's per-id backoff), never `unmatched`.
     NotReady,
+    /// Every exact source missed and the title match could not ask this pass
+    /// (`NotReady::TitleDeferred`: over the per-call cap, a failed lookup, the
+    /// backoff): reported `deferred`, which listSync treats as not attempted
+    /// (no miss, no failed hold, no per-id backoff).
+    Deferred,
     /// Every candidate id (the target first), and the one a create writes to
     /// (None: ambiguous, so only an existing entry can answer for it).
     Ids { all: Vec<u64>, target: Option<u64> },
@@ -2226,9 +2611,37 @@ enum AddPlan {
 impl AddPlan {
     fn ids(&self) -> &[u64] {
         match self {
-            AddPlan::NotReady => &[],
+            AddPlan::NotReady | AddPlan::Deferred => &[],
             AddPlan::Ids { all, .. } => all,
         }
+    }
+}
+
+/// What one resolve answer plans for a Planning add.
+fn add_plan(r: &TitleRef, answer: Result<Vec<Candidate>, NotReady>) -> AddPlan {
+    match answer {
+        Err(NotReady::TitleDeferred) => AddPlan::Deferred,
+        Err(_) => AddPlan::NotReady,
+        Ok(candidates) => {
+            let target = plan_target(&candidates, r.season);
+            let mut all: Vec<u64> = target.into_iter().collect();
+            for c in &candidates {
+                if !all.contains(&c.anilist_id) {
+                    all.push(c.anilist_id);
+                }
+            }
+            AddPlan::Ids { all, target }
+        }
+    }
+}
+
+/// The row of an add that was not resolved this pass (`failed` or
+/// `deferred`), or None for one that was.
+fn unresolved_plan_row(key: &str, plan: &AddPlan) -> Option<PlanResult> {
+    match plan {
+        AddPlan::NotReady => Some(plan_row(key, "failed", None)),
+        AddPlan::Deferred => Some(plan_row(key, "deferred", None)),
+        AddPlan::Ids { .. } => None,
     }
 }
 
@@ -2265,22 +2678,12 @@ async fn action_plan_sync(
     // Every candidate of a ref is read (a series the user tracks only under a
     // later season already has an entry: nothing is created for it), the
     // target first so an entry on it is the one reported.
-    let mut plans: Vec<AddPlan> = Vec::with_capacity(add.len());
-    for (r, answer) in add.iter().zip(resolve_refs(&add).await) {
-        plans.push(match answer {
-            Err(_) => AddPlan::NotReady,
-            Ok(candidates) => {
-                let target = plan_target(&candidates, r.season);
-                let mut all: Vec<u64> = target.into_iter().collect();
-                for c in &candidates {
-                    if !all.contains(&c.anilist_id) {
-                        all.push(c.anilist_id);
-                    }
-                }
-                AddPlan::Ids { all, target }
-            }
-        });
-    }
+    let mut answers = resolve_refs(&add).await;
+    title_fallback(&add, &mut answers, FallbackMode::PlanSync, &live_title_env(), |q| async move {
+        search_public(&q, "planSync title search").await.map_err(|_| ())
+    })
+    .await;
+    let plans: Vec<AddPlan> = add.iter().zip(answers).map(|(r, answer)| add_plan(r, answer)).collect();
     let mut ids: Vec<u64> = plans.iter().flat_map(AddPlan::ids).copied().collect();
     ids.sort_unstable();
     ids.dedup();
@@ -2301,22 +2704,25 @@ async fn action_plan_sync(
             }
         }
     }
-    let (mut created, mut exists, mut unmatched, mut failed) = (0u32, 0u32, 0u32, 0u32);
+    let (mut created, mut exists, mut unmatched, mut failed, mut deferred) = (0u32, 0u32, 0u32, 0u32, 0u32);
     let exists_row = |key: &str, aid: u64, entry: &EntryRef| PlanResult {
         entry_id: Some(entry.id),
         status: Some(entry.status.clone()),
         ..plan_row(key, "exists", Some(aid))
     };
     for (i, (r, plan)) in add.iter().zip(&plans).enumerate() {
-        let (all, target) = match plan {
-            // Not a miss: listSync asks again on its next pass.
-            AddPlan::NotReady => {
+        // Not a miss: listSync asks again on its next pass.
+        if let Some(row) = unresolved_plan_row(&r.key, plan) {
+            if matches!(plan, AddPlan::Deferred) {
+                deferred += 1;
+            } else {
                 failed += 1;
-                results.push(plan_row(&r.key, "failed", None));
-                continue;
             }
-            AddPlan::Ids { all, target } => (all, *target),
-        };
+            results.push(row);
+            continue;
+        }
+        let AddPlan::Ids { all, target } = plan else { continue };
+        let target = *target;
         if all.is_empty() {
             unmatched += 1;
             results.push(plan_row(&r.key, "unmatched", None));
@@ -2624,7 +3030,7 @@ async fn action_plan_sync(
 
     crate::devlog!(
         info, LOG,
-        "planSync: created={created} exists={exists} unmatched={unmatched} deleted={deleted} kept={kept} failed={failed}{}",
+        "planSync: created={created} exists={exists} unmatched={unmatched} deleted={deleted} kept={kept} failed={failed} deferred={deferred}{}",
         if rate_limited { " (rate-limited)" } else { "" },
     );
     let mut out = json!({ "results": results, "account": plan_account(token) });
@@ -2703,6 +3109,26 @@ async fn action_import<R: Runtime>(app: &AppHandle<R>, token: &str, scope: &str)
     Ok(json!({ "entries": out }))
 }
 
+/// The Fix match search: AniList's public search for `query` (trimmed; empty
+/// or over `SEARCH_QUERY_MAX` chars is `failed`), up to `SEARCH_RESULTS_MAX`
+/// rows `{ anilistId, malId, title, native, format, year, episodes, cover }`
+/// (`title` english, else romaji). No gates: the user picks. Nothing is cached
+/// and a failure starts no title-match backoff (the user asked).
+async fn action_search_media(query: &str, kind: Option<&str>) -> Result<Value, String> {
+    let Some(q) = search_query(query) else {
+        return Err(E_FAILED.to_string());
+    };
+    match search_public(&q, "searchMedia").await {
+        Ok(media) => {
+            let rows = search_rows(media, kind);
+            crate::devlog!(debug, LOG, "searchMedia: {} result(s)", rows.len());
+            Ok(json!({ "results": rows }))
+        }
+        Err(SearchFail::RateLimited) => Err(E_RATE_LIMITED.to_string()),
+        Err(SearchFail::Failed) => Err(E_FAILED.to_string()),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The command
 // ---------------------------------------------------------------------------
@@ -2733,6 +3159,7 @@ pub async fn anilist_list<R: Runtime>(
         AnilistAction::AddEntry { anilist_id, status } => action_add_entry(&token, &scope, anilist_id, &status).await,
         AnilistAction::PlanSync { add, remove } => action_plan_sync(&token, &scope, add, remove).await,
         AnilistAction::ImportLists => action_import(&app, &token, &scope).await,
+        AnilistAction::SearchMedia { query, kind } => action_search_media(&query, kind.as_deref()).await,
     }
 }
 
@@ -3233,11 +3660,14 @@ mod tests {
             season,
             anilist_id,
             episode: None,
+            title: None,
+            year: None,
+            episodes: None,
         }
     }
 
     fn c(anilist_id: u64, season: Option<u32>) -> Candidate {
-        Candidate { anilist_id, season, part: None }
+        Candidate { anilist_id, season, part: None, via: None, mal_id: None }
     }
 
     #[test]
@@ -3364,7 +3794,7 @@ mod tests {
         assert_eq!(t(&[c(1, None), c(2, Some(2))]), None, "mixed tags");
         assert_eq!(t(&[c(2, Some(2)), c(1, None), c(3, Some(3))]), None, "mixed tags");
         // A split first season plans its Part 1; parts never break other ties.
-        let p = |id: u64, season: u32, part: u32| Candidate { anilist_id: id, season: Some(season), part: Some(part) };
+        let p = |id: u64, season: u32, part: u32| Candidate { anilist_id: id, season: Some(season), part: Some(part), via: None, mal_id: None };
         assert_eq!(t(&[p(12, 1, 2), p(11, 1, 1), c(20, Some(2))]), Some(11));
         assert_eq!(t(&[p(12, 1, 2), c(11, Some(1))]), None, "a part tied with an unsplit row");
         assert_eq!(t(&[c(10, Some(1)), p(21, 2, 1), p(22, 2, 2)]), Some(10));
@@ -3378,7 +3808,7 @@ mod tests {
         assert_eq!(t(&[c(202, Some(2)), c(203, Some(3))]), None);
         assert_eq!(t(&[c(203, Some(3)), c(202, Some(2))]), None);
         // A split second season with no season 1: still nothing.
-        let p = |id: u64, season: u32, part: u32| Candidate { anilist_id: id, season: Some(season), part: Some(part) };
+        let p = |id: u64, season: u32, part: u32| Candidate { anilist_id: id, season: Some(season), part: Some(part), via: None, mal_id: None };
         assert_eq!(t(&[p(21, 2, 1), p(22, 2, 2)]), None);
         // A lone main row tagged season 2 at title level: nothing.
         assert_eq!(t(&[c(202, Some(2))]), None);
@@ -3710,5 +4140,362 @@ mod tests {
         let (doc, vars) = al::build_save(21, &add_entry_args("PLANNING", Some(true)));
         assert_eq!(vars.get("private"), Some(&json!(true)));
         assert!(doc.contains("$private: Boolean"), "{doc}");
+    }
+
+    // -- The strict title match (`title_fallback`) and SearchMedia --
+
+    /// A title-match bench: its own cache, backoff flag and split ids, so no
+    /// test shares state with another, and a fake search (never AniList).
+    struct Bench {
+        cache: Mutex<tm::TitleMatchCache>,
+        backoff: std::sync::atomic::AtomicBool,
+        split_ids: Vec<&'static str>,
+    }
+
+    fn bench() -> Bench {
+        Bench { cache: Mutex::new(tm::TitleMatchCache::default()), backoff: Default::default(), split_ids: Vec::new() }
+    }
+
+    /// Runs `title_fallback` over `answers` with a fake search answering
+    /// `reply` every time; returns how many searches it made and their texts.
+    async fn run_fallback(
+        b: &Bench,
+        refs: &[TitleRef],
+        answers: &mut [Result<Vec<Candidate>, NotReady>],
+        mode: FallbackMode,
+        reply: Result<Vec<tm::SearchMedia>, ()>,
+    ) -> Vec<String> {
+        use std::sync::atomic::Ordering;
+        let backing_off = || b.backoff.load(Ordering::SeqCst);
+        let start_backoff = || b.backoff.store(true, Ordering::SeqCst);
+        let is_split = |r: &TitleRef| b.split_ids.contains(&r.id.as_str());
+        let env = TitleEnv { cache: &b.cache, backing_off: &backing_off, start_backoff: &start_backoff, is_split: &is_split };
+        let asked: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        title_fallback(refs, answers, mode, &env, |q| {
+            asked.lock().unwrap().push(q);
+            let reply = reply.clone();
+            async move { reply }
+        })
+        .await;
+        asked.into_inner().unwrap()
+    }
+
+    fn hinted(id: &str, season: Option<u32>, title: &str, year: u32, episodes: u32) -> TitleRef {
+        TitleRef {
+            title: Some(title.to_string()),
+            year: Some(year),
+            episodes: Some(episodes),
+            ..tref(id, Some("series"), season, None)
+        }
+    }
+
+    fn found(id: u64, mal: Option<u64>, format: &str, status: &str, episodes: Option<u32>, year: u32, english: &str) -> tm::SearchMedia {
+        tm::SearchMedia {
+            id,
+            id_mal: mal,
+            format: Some(format.to_string()),
+            status: Some(status.to_string()),
+            episodes,
+            start_date: Some(tm::FuzzyYear { year: Some(year) }),
+            title: Some(tm::MediaTitles { english: Some(english.to_string()), ..Default::default() }),
+            ..Default::default()
+        }
+    }
+
+    fn misses(n: usize) -> Vec<Result<Vec<Candidate>, NotReady>> {
+        (0..n).map(|_| Ok(Vec::new())).collect()
+    }
+
+    #[tokio::test]
+    async fn title_fallback_only_after_a_real_miss() {
+        let b = bench();
+        let refs = [
+            hinted("tt9100001", Some(1), "Alpha Title", 2026, 8),
+            hinted("tt9100002", Some(1), "Beta Title", 2026, 8),
+            hinted("tt9100003", Some(1), "Gamma Title", 2026, 8),
+            hinted("tt9100004", Some(1), "Delta Title", 2026, 8),
+        ];
+        let mut answers = vec![
+            Ok(vec![c(5, Some(1))]),
+            Err(NotReady::MapLoading),
+            Err(NotReady::LookupFailed),
+            Ok(Vec::new()),
+        ];
+        let asked = run_fallback(&b, &refs, &mut answers, FallbackMode::Resolve, Ok(Vec::new())).await;
+        // Only the real miss asked, with its own readable title.
+        assert_eq!(asked, vec!["Delta Title".to_string()]);
+        assert_eq!(answers[0], Ok(vec![c(5, Some(1))]));
+        assert_eq!(answers[1], Err(NotReady::MapLoading));
+        assert_eq!(answers[2], Err(NotReady::LookupFailed));
+        assert_eq!(answers[3], Ok(Vec::new()));
+    }
+
+    #[tokio::test]
+    async fn title_fallback_needs_hints_and_season_one() {
+        let mut b = bench();
+        b.split_ids = vec!["tt9100015"];
+        let refs = [
+            TitleRef { title: None, ..hinted("tt9100011", Some(1), "No Title", 2026, 8) },
+            TitleRef { year: None, ..hinted("tt9100012", Some(1), "No Year", 2026, 8) },
+            hinted("tt9100013", Some(2), "Season Two", 2026, 8),
+            hinted("tt9100014", Some(0), "Specials", 2026, 8),
+            hinted("tt9100015", Some(1), "Split Season", 2026, 8),
+            hinted("tt9100016", None, "Split At Title Level", 2026, 8),
+            TitleRef { episodes: None, ..hinted("tt9100017", Some(1), "No Count", 2026, 8) },
+            TitleRef { anilist_id: Some(42), ..hinted("tt9100018", Some(1), "Exact Id", 2026, 8) },
+            TitleRef { title: Some("  ".to_string()), ..hinted("tt9100019", Some(1), "x", 2026, 8) },
+        ];
+        // tt9100016 is split at season 1 too (title level reads season 1).
+        b.split_ids.push("tt9100016");
+        let mut answers = misses(refs.len());
+        let asked = run_fallback(&b, &refs, &mut answers, FallbackMode::Resolve, Ok(Vec::new())).await;
+        assert!(asked.is_empty(), "{asked:?}");
+        assert!(answers.iter().all(|a| a == &Ok(Vec::new())), "{answers:?}");
+    }
+
+    #[tokio::test]
+    async fn lookup_cap_answers_not_ready() {
+        let b = bench();
+        let refs: Vec<TitleRef> = (0..8).map(|i| hinted(&format!("tt92000{i:02}"), None, &format!("Title {i}"), 2026, 8)).collect();
+        let mut answers = misses(refs.len());
+        let asked = run_fallback(&b, &refs, &mut answers, FallbackMode::Resolve, Ok(Vec::new())).await;
+        assert_eq!(asked.len(), tm::MAX_LOOKUPS_PER_CALL);
+        assert_eq!(tm::MAX_LOOKUPS_PER_CALL, 6);
+        for a in &answers[..6] {
+            assert_eq!(a, &Ok(Vec::new()), "a lookup that found nothing is a miss");
+        }
+        for a in &answers[6..] {
+            assert_eq!(a, &Err(NotReady::TitleDeferred), "an overflow is never a miss");
+        }
+        let row = resolve_row(&refs[7].key, answers.pop().unwrap());
+        assert_eq!(row, json!({ "key": "tt9200007", "notReady": true }));
+        // The six no-matches were cached: the next call asks only the two left.
+        let mut again = misses(refs.len());
+        let asked = run_fallback(&b, &refs, &mut again, FallbackMode::Resolve, Ok(Vec::new())).await;
+        assert_eq!(asked, vec!["Title 6".to_string(), "Title 7".to_string()]);
+        assert!(again.iter().all(|a| a == &Ok(Vec::new())));
+    }
+
+    #[tokio::test]
+    async fn same_hints_share_one_lookup() {
+        let b = bench();
+        let refs = [hinted("tt9300001", Some(1), "Twin", 2026, 8), hinted("tt9300001", None, "Twin", 2026, 8)];
+        let mut answers = misses(2);
+        let reply = Ok(vec![found(555, None, "TV", "FINISHED", Some(8), 2026, "Twin")]);
+        let asked = run_fallback(&b, &refs, &mut answers, FallbackMode::Resolve, reply).await;
+        assert_eq!(asked.len(), 1);
+        assert_eq!(answers[0].as_ref().unwrap()[0].anilist_id, 555);
+        assert_eq!(answers[1].as_ref().unwrap()[0].anilist_id, 555);
+    }
+
+    #[tokio::test]
+    async fn failed_lookup_is_not_ready_and_backs_off() {
+        use std::sync::atomic::Ordering;
+        let b = bench();
+        let refs = [hinted("tt9400001", Some(1), "Down One", 2026, 8), hinted("tt9400002", Some(1), "Down Two", 2026, 8)];
+        let mut answers = misses(2);
+        let asked = run_fallback(&b, &refs, &mut answers, FallbackMode::Resolve, Err(())).await;
+        // The first failure stops the call: one request, both not ready.
+        assert_eq!(asked.len(), 1);
+        assert_eq!(answers, vec![Err(NotReady::TitleDeferred), Err(NotReady::TitleDeferred)]);
+        assert!(b.backoff.load(Ordering::SeqCst), "a failed lookup starts the backoff");
+        assert_eq!(resolve_row("k", Err(NotReady::TitleDeferred)), json!({ "key": "k", "notReady": true }));
+        // A failure is never cached: nothing was stored.
+        let h = title_hints(&refs[0]).unwrap();
+        assert_eq!(b.cache.lock().unwrap().get(&h, Instant::now()), None);
+
+        // Within the backoff: no request at all, still not ready, while a
+        // cached answer keeps answering.
+        let cached = hinted("tt9400003", Some(1), "Cached Title", 2026, 8);
+        b.cache.lock().unwrap().insert(
+            title_hints(&cached).unwrap(),
+            "tt9400003:1".to_string(),
+            Some(tm::TitleHit { anilist_id: 777, mal_id: None }),
+            Instant::now(),
+        );
+        let refs = [hinted("tt9400001", Some(1), "Down One", 2026, 8), cached];
+        let mut answers = misses(2);
+        let asked = run_fallback(&b, &refs, &mut answers, FallbackMode::Resolve, Ok(Vec::new())).await;
+        assert!(asked.is_empty());
+        assert_eq!(answers[0], Err(NotReady::TitleDeferred));
+        assert_eq!(answers[1].as_ref().unwrap()[0].anilist_id, 777);
+        // The production backoff is 60 s.
+        assert_eq!(tm::BACKOFF, std::time::Duration::from_secs(60));
+    }
+
+    #[tokio::test]
+    async fn plan_sync_overflow_is_deferred_not_failed() {
+        let b = bench();
+        let refs: Vec<TitleRef> = (0..8).map(|i| hinted(&format!("tt95000{i:02}"), None, &format!("Plan {i}"), 2026, 8)).collect();
+        let mut answers = misses(refs.len());
+        run_fallback(&b, &refs, &mut answers, FallbackMode::PlanSync, Ok(Vec::new())).await;
+        let rows: Vec<Option<Value>> = refs
+            .iter()
+            .zip(answers)
+            .map(|(r, a)| unresolved_plan_row(&r.key, &add_plan(r, a)).map(|row| serde_json::to_value(row).unwrap()))
+            .collect();
+        // The six asked are plain misses (planned as such, no row here); the
+        // two over the cap are deferred, never failed or unmatched.
+        assert!(rows[..6].iter().all(Option::is_none), "{rows:?}");
+        assert_eq!(rows[6], Some(json!({ "key": "tt9500006", "outcome": "deferred" })));
+        assert_eq!(rows[7], Some(json!({ "key": "tt9500007", "outcome": "deferred" })));
+
+        // A failed lookup is deferred too.
+        let b = bench();
+        let refs = [hinted("tt9500100", Some(1), "Plan Down", 2026, 8)];
+        let mut answers = misses(1);
+        run_fallback(&b, &refs, &mut answers, FallbackMode::PlanSync, Err(())).await;
+        let plan = add_plan(&refs[0], answers.pop().unwrap());
+        assert_eq!(unresolved_plan_row("p", &plan).map(|r| r.outcome), Some("deferred"));
+        // A map still loading stays `failed` (listSync's per-id backoff).
+        let plan = add_plan(&refs[0], Err(NotReady::MapLoading));
+        assert_eq!(unresolved_plan_row("p", &plan).map(|r| r.outcome), Some("failed"));
+        // A title match plans its id like any candidate.
+        let hit = title_candidate(&refs[0], tm::TitleHit { anilist_id: 137662, mal_id: None });
+        match add_plan(&refs[0], Ok(vec![hit])) {
+            AddPlan::Ids { all, target } => assert_eq!((all, target), (vec![137662], Some(137662))),
+            _ => panic!("a title match is planned"),
+        }
+    }
+
+    #[tokio::test]
+    async fn hintless_title_ref_reads_cache_only() {
+        let b = bench();
+        let witch = found(137662, Some(62927), "ONA", "FINISHED", Some(8), 2026, "Release that Witch");
+        let refs = [hinted("tt40370555", Some(1), "Release that Witch", 2026, 8)];
+        let mut answers = misses(1);
+        let asked = run_fallback(&b, &refs, &mut answers, FallbackMode::Resolve, Ok(vec![witch])).await;
+        assert_eq!(asked.len(), 1);
+        assert_eq!(
+            resolve_row("w", answers.pop().unwrap()),
+            json!({ "key": "w", "candidates": [{ "anilistId": 137662, "season": 1, "via": "title", "malId": 62927 }] })
+        );
+        // The hover card's title-level ref carries no hints: the cache's root
+        // index answers it, and a search that would fail is never made.
+        let hover = [tref("tt40370555", Some("series"), None, None)];
+        let mut answers = misses(1);
+        let asked = run_fallback(&b, &hover, &mut answers, FallbackMode::Resolve, Err(())).await;
+        assert!(asked.is_empty());
+        assert_eq!(
+            resolve_row("tt40370555", answers.pop().unwrap()),
+            json!({ "key": "tt40370555", "candidates": [{ "anilistId": 137662, "season": null, "via": "title", "malId": 62927 }] })
+        );
+        // A hintless ref for a root never judged stays a miss, with no request.
+        let other = [tref("tt40370556", Some("series"), None, None)];
+        let mut answers = misses(1);
+        let asked = run_fallback(&b, &other, &mut answers, FallbackMode::Resolve, Err(())).await;
+        assert!(asked.is_empty());
+        assert_eq!(answers[0], Ok(Vec::new()));
+    }
+
+    #[test]
+    fn via_and_mal_serialize_only_for_title_hits() {
+        assert_eq!(serde_json::to_value(c(21, None)).unwrap(), json!({ "anilistId": 21, "season": null }));
+        let r = tref("tt9600001", Some("movie"), Some(1), None);
+        let hit = title_candidate(&r, tm::TitleHit { anilist_id: 9, mal_id: Some(3) });
+        // A movie's title match is title level, whatever season the ref named.
+        assert_eq!(
+            serde_json::to_value(hit).unwrap(),
+            json!({ "anilistId": 9, "season": null, "via": "title", "malId": 3 })
+        );
+        let hit = title_candidate(&r, tm::TitleHit { anilist_id: 9, mal_id: None });
+        assert_eq!(serde_json::to_value(hit).unwrap(), json!({ "anilistId": 9, "season": null, "via": "title" }));
+    }
+
+    #[test]
+    fn title_refs_read_their_hints() {
+        let r: TitleRef = serde_json::from_value(json!({
+            "key": "k", "id": "tt40370555", "mediaType": "series", "season": 1,
+            "title": "Release that Witch", "year": 2026, "episodes": 8,
+        }))
+        .unwrap();
+        assert_eq!((r.title.as_deref(), r.year, r.episodes), (Some("Release that Witch"), Some(2026), Some(8)));
+        // Hints are optional: an older frontend's ref reads as before.
+        let r: TitleRef = serde_json::from_value(json!({ "key": "k", "id": "tt1" })).unwrap();
+        assert_eq!((r.title, r.year, r.episodes), (None, None, None));
+    }
+
+    #[test]
+    fn search_media_action_reads_query_and_kind() {
+        let a: AnilistAction =
+            serde_json::from_value(json!({ "kind": "searchMedia", "query": "witch", "mediaKind": "series" })).unwrap();
+        assert!(matches!(a, AnilistAction::SearchMedia { ref query, kind: Some(ref k) } if query == "witch" && k == "series"));
+        let a: AnilistAction = serde_json::from_value(json!({ "kind": "searchMedia", "query": "witch" })).unwrap();
+        assert!(matches!(a, AnilistAction::SearchMedia { kind: None, .. }));
+        // The query is trimmed; empty or over 200 chars is refused.
+        assert_eq!(search_query("  Release that Witch "), Some("Release that Witch".to_string()));
+        assert_eq!(search_query("   "), None);
+        assert_eq!(search_query(&"a".repeat(200)), Some("a".repeat(200)));
+        assert_eq!(search_query(&"a".repeat(201)), None);
+    }
+
+    #[test]
+    fn search_rows_shape_cap_and_order() {
+        let mut romaji_only = found(2, None, "MOVIE", "FINISHED", Some(1), 2020, "x");
+        romaji_only.title = Some(tm::MediaTitles {
+            romaji: Some("Romaji Name".into()),
+            native: Some("Native".into()),
+            english: Some("   ".into()),
+        });
+        romaji_only.cover_image = Some(tm::Cover { medium: Some("http://img.example/c.jpg".into()) });
+        let mut witch = found(137662, Some(62927), "ONA", "FINISHED", Some(8), 2026, "Release that Witch");
+        witch.cover_image = Some(tm::Cover { medium: Some("https://img.example/c.jpg".into()) });
+        let long = found(3, Some(0), "TV", "RELEASING", None, 2026, &"L".repeat(300));
+        let rows = search_rows(vec![romaji_only.clone(), witch.clone(), long, witch.clone()], Some("series"));
+        // Series formats first (stable), each id once.
+        let ids: Vec<u64> = rows.iter().map(|r| r["anilistId"].as_u64().unwrap()).collect();
+        assert_eq!(ids, vec![137662, 3, 2]);
+        assert_eq!(
+            rows[0],
+            json!({
+                "anilistId": 137662, "malId": 62927, "title": "Release that Witch", "native": null,
+                "format": "ONA", "year": 2026, "episodes": 8, "cover": "https://img.example/c.jpg",
+            })
+        );
+        // Capped text, a zero MAL id dropped, an unknown count kept null.
+        assert_eq!(rows[1]["title"].as_str().unwrap().chars().count(), SEARCH_TEXT_MAX);
+        assert_eq!(rows[1]["malId"], Value::Null);
+        assert_eq!(rows[1]["episodes"], Value::Null);
+        // English blank: romaji. A plain-http cover is dropped.
+        assert_eq!(rows[2]["title"], json!("Romaji Name"));
+        assert_eq!(rows[2]["native"], json!("Native"));
+        assert_eq!(rows[2]["cover"], Value::Null);
+        // A movie search puts the movie first; no kind keeps AniList's order.
+        let ids: Vec<u64> = search_rows(vec![witch.clone(), romaji_only.clone()], Some("movie"))
+            .iter()
+            .map(|r| r["anilistId"].as_u64().unwrap())
+            .collect();
+        assert_eq!(ids, vec![2, 137662]);
+        let ids: Vec<u64> =
+            search_rows(vec![romaji_only, witch], None).iter().map(|r| r["anilistId"].as_u64().unwrap()).collect();
+        assert_eq!(ids, vec![2, 137662]);
+        // At most ten rows.
+        let many: Vec<tm::SearchMedia> =
+            (1..=15).map(|i| found(i, None, "TV", "FINISHED", Some(12), 2020, &format!("T{i}"))).collect();
+        assert_eq!(search_rows(many, None).len(), SEARCH_RESULTS_MAX);
+    }
+
+    #[test]
+    fn a_search_answer_with_errors_is_a_failure_not_no_titles() {
+        let parse = |v: Value| parse_search(serde_json::from_value(v).unwrap());
+        let ok = parse(json!({ "data": { "Page": { "media": [
+            null,
+            { "id": 137662, "idMal": 62927, "format": "ONA", "status": "FINISHED", "episodes": 8,
+              "seasonYear": 2026, "startDate": { "year": 2026 }, "countryOfOrigin": "CN",
+              "title": { "romaji": "Fangkai Nage Nuwu", "english": "Release that Witch", "native": null },
+              "synonyms": null, "coverImage": { "medium": null } }
+        ] } } }))
+        .unwrap();
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].id, 137662);
+        assert_eq!(parse(json!({ "data": { "Page": { "media": [] } } })).unwrap().len(), 0);
+        assert_eq!(parse(json!({ "data": { "Page": { "media": null } } })).unwrap().len(), 0);
+        assert_eq!(parse(json!({ "data": null, "errors": [{ "message": "x" }] })).unwrap_err(), SearchFail::Failed);
+        assert_eq!(
+            parse(json!({ "data": { "Page": { "media": [] } }, "errors": [{ "message": "x" }] })).unwrap_err(),
+            SearchFail::Failed
+        );
+        assert_eq!(parse(json!({ "data": { "Page": null } })).unwrap_err(), SearchFail::Failed);
+        assert_eq!(parse(json!({})).unwrap_err(), SearchFail::Failed);
     }
 }
