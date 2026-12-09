@@ -160,8 +160,11 @@ pub struct SearchMedia {
     #[serde(rename = "startDate")]
     pub start_date: Option<FuzzyYear>,
     pub title: Option<MediaTitles>,
-    #[serde(default)]
-    pub synonyms: Vec<String>,
+    /// `[String]` on AniList: the list and each item may be null (a null list
+    /// reads as empty, a null item is skipped by the judge), so one such
+    /// candidate never fails the whole page.
+    #[serde(default, deserialize_with = "crate::scrobble_anilist::de_null_default")]
+    pub synonyms: Vec<Option<String>>,
     #[serde(rename = "coverImage")]
     pub cover_image: Option<Cover>,
 }
@@ -176,7 +179,7 @@ pub struct TitleHit {
 /// Gate 1: the normalized title equals one of the candidate's titles.
 fn title_equal(hints: &TitleHints, m: &SearchMedia) -> bool {
     let named = m.title.iter().flat_map(|t| [&t.english, &t.romaji, &t.native]).flatten();
-    named.chain(m.synonyms.iter()).any(|s| normalize_title(s) == hints.title)
+    named.chain(m.synonyms.iter().flatten()).any(|s| normalize_title(s) == hints.title)
 }
 
 /// Gate 2: AniList's start year (else its season year) equals the Aura year.
@@ -240,9 +243,11 @@ fn fresh(answer: &Option<TitleHit>, at: Instant, now: Instant) -> bool {
     now.saturating_duration_since(at) < ttl
 }
 
-/// Title-match answers by hints, plus a second index by `root:season` (filled
-/// by hits) so a ref with no hints (the hover card) can read a match without
-/// a request. The index only points into the main map, so the cap bounds both.
+/// Title-match answers by hints, plus a second index by `root:season` so a
+/// ref with no hints (the hover card) can read a match without a request. The
+/// index points at the LATEST hints stored for a root, hit or miss, so a newer
+/// no-match (say the season grew a video) is never shadowed by an older match.
+/// It only points into the main map, so the cap bounds both.
 #[derive(Default)]
 pub struct TitleMatchCache {
     by_hints: HashMap<TitleHints, Entry>,
@@ -273,14 +278,13 @@ impl TitleMatchCache {
             let by_hints = &self.by_hints;
             self.roots.retain(|_, h| by_hints.contains_key(h));
         }
-        if answer.is_some() {
-            self.roots.insert(root_key.clone(), hints.clone());
-        }
+        // Hit or miss: the root answers what was judged last for it.
+        self.roots.insert(root_key.clone(), hints.clone());
         self.by_hints.insert(hints, Entry { answer, at: now, root_key });
     }
 
-    /// The fresh title MATCH stored for `root_key` (`root:season`), if any. A
-    /// no-match never answers here.
+    /// The fresh title MATCH last stored for `root_key` (`root:season`), if
+    /// any. A no-match (including one newer than an earlier match) answers None.
     pub fn by_root(&self, root_key: &str, now: Instant) -> Option<TitleHit> {
         let hints = self.roots.get(root_key)?;
         let e = self.by_hints.get(hints)?;
@@ -381,7 +385,7 @@ mod tests {
         assert_eq!(accept(&native_hints, &[native]).map(|h| h.anilist_id), Some(1));
 
         let mut synonym = base();
-        synonym.synonyms = vec!["Other".into(), "Fangkai Nage Nuwu".into()];
+        synonym.synonyms = vec![None, Some("Other".into()), Some("Fangkai Nage Nuwu".into())];
         assert_eq!(accept(&hints, &[synonym]).map(|h| h.anilist_id), Some(1));
     }
 
@@ -503,5 +507,38 @@ mod tests {
         assert_eq!(c.by_root(&format!("tt{first_kept}:1"), now), hit(first_kept as u64));
         assert_eq!(c.by_root("tt9999:1", now), hit(9999));
         assert!(c.root_index_len() <= c.len());
+    }
+
+    #[test]
+    fn newer_miss_for_a_root_hides_older_hit() {
+        let t0 = Instant::now();
+        let mut c = TitleMatchCache::default();
+        let n8 = series("Release that Witch", 2026, 8);
+        let n9 = series("Release that Witch", 2026, 9);
+        c.insert(n8.clone(), "tt1:1".into(), Some(TitleHit { anilist_id: 1, mal_id: None }), t0);
+        assert_eq!(c.by_root("tt1:1", t0).map(|h| h.anilist_id), Some(1));
+        c.insert(n9, "tt1:1".into(), None, t0 + Duration::from_secs(60));
+        assert_eq!(c.by_root("tt1:1", t0 + Duration::from_secs(60)), None);
+        // The older hit itself is still cached under its own hints.
+        assert_eq!(c.get(&n8, t0 + Duration::from_secs(60)).flatten().map(|h| h.anilist_id), Some(1));
+    }
+
+    #[test]
+    fn null_synonyms_parse() {
+        let page = r#"[
+            {"id": 1, "idMal": null, "format": "ONA", "status": "FINISHED", "episodes": 8,
+             "seasonYear": 2026, "startDate": {"year": 2026}, "countryOfOrigin": "CN",
+             "title": {"romaji": null, "english": "Something Else", "native": null},
+             "synonyms": null, "coverImage": null},
+            {"id": 2, "idMal": 5, "format": "TV", "status": "FINISHED", "episodes": 8,
+             "seasonYear": 2026, "startDate": {"year": 2026}, "countryOfOrigin": "CN",
+             "title": {"romaji": null, "english": "Other", "native": null},
+             "synonyms": [null, "Release that Witch"], "coverImage": {"medium": null}}
+        ]"#;
+        let media: Vec<SearchMedia> = serde_json::from_str(page).expect("page parses");
+        assert!(media[0].synonyms.is_empty());
+        assert_eq!(media[1].synonyms, vec![None, Some("Release that Witch".to_string())]);
+        let hints = series("Release that Witch", 2026, 8);
+        assert_eq!(accept(&hints, &media), Some(TitleHit { anilist_id: 2, mal_id: Some(5) }));
     }
 }
