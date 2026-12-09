@@ -561,6 +561,51 @@ export const shots = [
     },
   },
   {
+    name: "fix-match",
+    out: "fix-match.png",
+    desc: "Detail AniList row's \"By title\" chip (or \"Not matched\") with the Fix match search open",
+    kind: "feature",
+    crop: ["[data-shot-strip]", "[data-fix-match-menu]"],
+    pad: 22,
+    viewportH: 1100,
+    async steps(page, h) {
+      await h.open(h.opts.anime ?? "series:tt40370555"); // Release that Witch
+      // The trigger: the "By title" / "Your pick" chip or the "Not matched"
+      // segment. Opening it only searches; a result is NEVER clicked (that
+      // writes a synced pick).
+      const ok = await page.waitForFunction(() => [...document.querySelectorAll("button[aria-haspopup='dialog']")]
+        .some((b) => /^(By title|Your pick|Not matched)$/.test(b.textContent?.trim() ?? "")), null, { timeout: 20000 })
+        .then(() => true, () => false);
+      if (!ok) h.skip("no Fix match trigger on the AniList row");
+      await page.evaluate(() => {
+        const t = [...document.querySelectorAll("button[aria-haspopup='dialog']")]
+          .find((b) => /^(By title|Your pick|Not matched)$/.test(b.textContent?.trim() ?? ""));
+        t.setAttribute("data-shot-trigger", "");
+        let box = t;
+        for (let i = 0; i < 6 && box.parentElement; i++) box = box.parentElement;
+        (t.closest(".text-center") ?? box).setAttribute("data-shot-strip", "");
+      });
+      await h.sleep(800);
+      await page.click("[data-shot-trigger]");
+      const rows = await page.waitForFunction(() => document.querySelectorAll("[data-fix-match-menu] [role='option']").length >= 1,
+        null, { timeout: 20000 }).then(() => true, () => false);
+      if (!rows) {
+        const said = await page.evaluate(() => document.querySelector("[data-fix-match-menu]")?.innerText.replace(/\s+/g, " ").slice(0, 200) ?? "(menu not open)");
+        h.skip(`the Fix match search showed no rows: ${said}`);
+      }
+      await h.mouseAway();
+      await h.sleep(1500); // covers load
+    },
+    async cleanup(page, h) {
+      await page.keyboard.press("Escape").catch(() => {});
+      await h.sleep(300);
+      await page.evaluate(() => document.querySelectorAll("[data-shot-strip],[data-shot-trigger]").forEach((e) => {
+        e.removeAttribute("data-shot-strip"); e.removeAttribute("data-shot-trigger");
+      })).catch(() => {});
+      await h.closeDetail();
+    },
+  },
+  {
     name: "settings-lists",
     out: "settings-lists.png",
     desc: "Settings AniList row with Your list, Queue sync and Import status",
