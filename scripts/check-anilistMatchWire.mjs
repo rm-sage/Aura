@@ -43,7 +43,9 @@ const events = [];
 const listeners = new Map();
 globalThis.window = {
   dispatchEvent: (e) => {
-    events.push(e.type);
+    // The persist event is a local save status (fired on every save), not a
+    // change signal: the change-event assertions below ignore it.
+    if (e.type !== "aura:anilist-matches-persist") events.push(e.type);
     for (const fn of listeners.get(e.type) ?? []) fn(e);
     return true;
   },
