@@ -86,9 +86,9 @@ const NAMESPACES: &[&str] = &[
     "recent-searches",
     "title-state",
     "anilist-id-map",
-    // After `anilist-id-map`, before `history`. A proxy that predates it
-    // answers 400 and the frontend keeps the picks local (its
-    // `unsupportedNamespaces` latch) until the proxy allowlist is updated.
+    // After `anilist-id-map`, before `history`. The deployed proxy allows it
+    // since 2026-12-09; one that predates it answers 400 and the picks stay
+    // local until its allowlist is updated.
     "anilist-matches",
     "history",
 ];

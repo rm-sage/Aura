@@ -119,7 +119,7 @@ matches). `malId` rides along for consumers that need it.
 - Sync: a new namespace `anilist-matches` (`sync.rs` `NAMESPACES`, `sync.ts` `SYNC_NAMESPACES` / `MERGERS` /
   readLocal / writeLocal / triggers, Settings `NAMESPACE_LABEL` "AniList matches"). An etag-less push is held unless
   the last pull answered 404 (as settings and history are). **The Aura Cloud proxy must add `anilist-matches` to its
-  allowlist** (`docs/AURA_PROXY_V2_SPEC.md` section 5); until it is redeployed the client keeps the namespace local
+  allowlist** (`docs/AURA_PROXY_V2_SPEC.md` section 5; deployed 2026-12-09); until it is redeployed the client keeps the namespace local
   and resumes on its own (the existing `unsupportedNamespaces` latch).
 - Backups: `userDataBackup.ts` collects and restores it. A restore MERGES the snapshot's picks into the live map
   (newest entry per key wins, `mergeAnilistMatchesFromBackup`), never replaces it: a replace would drop picks made
