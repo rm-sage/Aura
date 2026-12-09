@@ -81,11 +81,25 @@
 //     backoff (10 min doubling to 6 h) so one id that always fails cannot
 //     re-hit the service every pass.
 //
+// AniList matching (2026-12-08, spec
+// docs/superpowers/specs/2026-12-08-anilist-title-match-and-fix-match-design.md):
+// each AniList add carries the user's Fix match pick as its exact `anilistId`
+// (`getAnilistPick(id, null) ?? getAnilistPick(id, 1)`, never over
+// AIOMetadata's own season-1 id), else the strict title match's hints from
+// the CACHED detail only (`peekCachedDetailById`, never a meta fetch). A
+// `deferred` row (the title match could not ask this pass: over Rust's
+// per-call cap, a failed lookup, its backoff) is not attempted: nothing is
+// recorded, no hold, no per-id backoff, and a later pass asks again
+// (DEFERRED_RETRY_MS, doubling while passes keep deferring). A new pick
+// clears that title's AniList `miss` and nudges a pass. Records from before
+// title matching carry no `missRev`: their AniList misses are dropped once on
+// load (MISS_REV), so titles missed under the old rules are asked again.
+//
 // Record, per scope and service, device-local (never synced):
 //   aura:list-sync:v1:<scope> = { anilist: { [auraId]: { aid?, eid?, created?, t, miss? } },
 //                                 simkl:   { [auraId]: { created?, t, miss?, k?, s? } },
 //                                 sa?: <Simkl account>, aa?: <AniList account>,
-//                                 gone?: { [auraId]: t } }
+//                                 gone?: { [auraId]: t }, missRev?: 2 }
 // capped at 3000 ids per service (oldest `t` evicted) and 1000 tombstones.
 // The Stremio auth key (so the scope) changes on every sign-in, so only the
 // two most recently used scopes keep a record (`aura:list-sync-scopes:v1`).
@@ -108,10 +122,14 @@ import {
   invalidateAnilistSnapshot,
   LIST_ENTRY_ADDED_EVENT,
   simklItemFor,
+  titleMatchHints,
   type AnilistTitleRef,
   type ListEntryAddedDetail,
   type SimklKind,
 } from "./anilistStore";
+import { getAnilistMatchesWire, getAnilistPick, subscribeAnilistMatches } from "./anilistMatches";
+import { isPick, splitMatchKey } from "./anilistMatchWire";
+import type { MetaDetail } from "./types";
 
 const STORAGE_PREFIX = "aura:list-sync:v1:";
 const CAP_PER_SERVICE = 3000;
@@ -121,6 +139,14 @@ const RATE_LIMIT_RETRY_MS = 2 * 60 * 1000;
 const FAILED_RETRY_MS = 10 * 60 * 1000;
 const QUOTA_RETRY_MS = 60 * 60 * 1000;
 const MISS_RETRY_MS = 7 * 24 * 60 * 60 * 1000;
+/** The record's miss revision. A record without it (written before the strict
+ *  title match) drops its AniList misses once on load, so those titles are
+ *  asked again under the new rules; the next save stamps it. */
+const MISS_REV = 2;
+/** A pass that left AniList adds `deferred` (the title match could not ask)
+ *  asks again after this, doubling per pass that still defers, up to
+ *  FAILED_RETRY_MS. Past Rust's 60 s title-lookup backoff. */
+const DEFERRED_RETRY_MS = 90 * 1000;
 /** How long a title must have been out of the Queue before its entry goes. */
 const REMOVE_GRACE_MS = 60 * 1000;
 const ANILIST_BATCH = 25;
@@ -150,6 +176,9 @@ interface SyncRecord {
   aa?: string;
   /** auraId -> when this device deleted its entry (see GONE_TTL_MS). */
   gone: Record<string, number>;
+  /** MISS_REV once the record's AniList misses were made under the strict
+   *  title match rules (absent: an older record, its misses are dropped). */
+  missRev?: number;
 }
 
 type Service = "anilist" | "simkl";
@@ -181,15 +210,20 @@ function isToken(v: unknown): v is string {
 }
 
 function loadRecord(scope: string): SyncRecord {
-  const out: SyncRecord = { anilist: {}, simkl: {}, gone: {} };
+  const out: SyncRecord = { anilist: {}, simkl: {}, gone: {}, missRev: MISS_REV };
   try {
     const raw = localStorage.getItem(storageKey(scope));
     if (!raw) return out;
     const parsed: unknown = JSON.parse(raw);
     if (!isObj(parsed)) return out;
+    // An older record's AniList misses predate the strict title match (and
+    // Fix match picks): dropped once, so the next pass asks for them again.
+    // The Simkl misses stand (nothing about Simkl matching changed).
+    const oldMisses = parsed.missRev !== MISS_REV;
     if (isObj(parsed.anilist)) {
       for (const [id, v] of Object.entries(parsed.anilist)) {
         if (!isObj(v) || typeof v.t !== "number") continue;
+        if (oldMisses && v.miss === true) continue;
         const rec: AnilistRec = { t: v.t };
         if (typeof v.aid === "number" && v.aid > 0) rec.aid = v.aid;
         if (typeof v.eid === "number" && v.eid > 0) rec.eid = v.eid;
@@ -426,6 +460,15 @@ interface Disowns {
 }
 const pendingDisowns = new Map<string, Disowns>();
 const DISOWN_CAP = 200;
+/** scope -> Aura ids the user just matched by hand (a Fix match pick): their
+ *  AniList `miss` goes, so the next pass adds them with the pick. Merged like
+ *  the seeds, capped at CAP_PER_SERVICE per scope. */
+const pendingUnmiss = new Map<string, Set<string>>();
+/** Consecutive passes that left AniList adds `deferred` (0: the last did not). */
+let deferredStreak = 0;
+/** Each matched key's AniList id as last seen (`onMatchesChange` diffs it),
+ *  null until the first look. Bounded by the match store's own caps. */
+let lastPicks: Map<string, number> | null = null;
 let lastConnKey = "";
 /** Simkl was connected again while running (possibly another account, and a
  *  new grant either way): the next Simkl pass makes one call even with
@@ -525,6 +568,13 @@ function mergeSeeds(scope: string, rec: SyncRecord): boolean {
       for (const r of Object.values(rec[service])) {
         if (r.created) { delete r.created; changed = true; }
       }
+    }
+  }
+  const unmiss = pendingUnmiss.get(scope);
+  if (unmiss) {
+    pendingUnmiss.delete(scope);
+    for (const id of unmiss) {
+      if (rec.anilist[id]?.miss) { delete rec.anilist[id]; changed = true; }
     }
   }
   const marks = pendingMarks.get(scope);
@@ -833,12 +883,17 @@ function settleBatch(
 ): { stop: boolean; failed: number } {
   const failed = new Set<string>();
   const answered = new Set<string>();
+  /** `deferred` rows (AniList: the title match could not ask this pass): not
+   *  attempted, so neither a failure (no hold, no per-id backoff) nor an
+   *  answer. */
+  const deferred = new Set<string>();
   for (const row of parsed.rows) {
     if (row.outcome === "failed") failed.add(row.key);
+    else if (row.outcome === "deferred") deferred.add(row.key);
     else answered.add(row.key);
   }
   // A row the reply left out was not done either.
-  for (const id of sent) if (!answered.has(id)) failed.add(id);
+  for (const id of sent) if (!answered.has(id) && !deferred.has(id)) failed.add(id);
   for (const id of answered) noteAnswered(service, id);
   if (parsed.quota) { handleError(service, "quota"); return { stop: true, failed: failed.size }; }
   if (parsed.rateLimited) { handleError(service, "rate_limited"); return { stop: true, failed: failed.size }; }
@@ -864,7 +919,7 @@ async function passAnilist(
   rec: SyncRecord,
   planned: string[],
   gen: number,
-): Promise<{ changed: boolean; waiting: number; backoffUntil: number }> {
+): Promise<{ changed: boolean; waiting: number; backoffUntil: number; deferred: number }> {
   const recs = rec.anilist;
   const plannedSet = new Set(planned);
   const now = Date.now();
@@ -890,6 +945,8 @@ async function passAnilist(
     || (rec.aa === undefined && Object.keys(recs).length > 0);
   /** Rows of a batch that went out but were not done. */
   let unsent = 0;
+  /** Adds answered `deferred` (also counted in `unsent`). */
+  let deferred = 0;
 
   while (adds.length > 0 || removeIds.length > 0 || probe) {
     if (gen !== resetGen) break;
@@ -925,10 +982,7 @@ async function passAnilist(
     }
     if (addBatch.length === 0 && removeBatch.length === 0 && !probe) continue;
     probe = false;
-    const add: AnilistTitleRef[] = addBatch.map((id) => {
-      const mediaType = peekCachedDetailById(id)?.media_type;
-      return { key: id, id, ...(mediaType ? { mediaType } : {}), season: null };
-    });
+    const add: AnilistTitleRef[] = addBatch.map((id) => anilistAddRef(id));
     const remove = removeBatch.map((id) => ({
       key: id, anilistId: recs[id].aid as number, entryId: recs[id].eid as number,
     }));
@@ -989,6 +1043,12 @@ async function passAnilist(
           delete recs[row.key];
           missingSince.delete(row.key);
           break;
+        case "deferred":
+          // Not attempted (the title match could not ask this pass): nothing
+          // recorded, no hold, no per-id backoff; a later pass asks again.
+          deferred += 1;
+          unsent += 1;
+          break;
         default:
           // "failed": nothing recorded, the retry asks again.
           break;
@@ -998,7 +1058,50 @@ async function passAnilist(
     const settled = settleBatch("anilist", parsed, [...addBatch, ...removeBatch]);
     if (settled.stop) { unsent += settled.failed; break; }
   }
-  return { changed, waiting: adds.length + removeIds.length + unsent + tally.n, backoffUntil: tally.until };
+  return {
+    changed,
+    waiting: adds.length + removeIds.length + unsent + tally.n,
+    backoffUntil: tally.until,
+    deferred,
+  };
+}
+
+/** Whether every season-1 video of a cached detail carries the same
+ *  AIOMetadata `anilist_id` (the Detail row's exact season id, which beats a
+ *  pick). */
+function seasonOneHasExactId(detail: MetaDetail | null): boolean {
+  let id: number | null = null;
+  for (const v of detail?.videos ?? []) {
+    if ((v.season ?? 0) !== 1) continue;
+    const a = v.anilist_id;
+    if (typeof a !== "number" || !(a > 0)) return false;
+    if (id === null) id = a;
+    else if (id !== a) return false;
+  }
+  return id !== null;
+}
+
+/** One AniList Planning add: title level (Planning a series is its first
+ *  season). The user's Fix match pick is its exact `anilistId` (title level,
+ *  else season 1), unless AIOMetadata names the season itself; with no pick,
+ *  the strict title match's hints from the CACHED detail (no meta fetch). */
+function anilistAddRef(id: string): AnilistTitleRef {
+  const detail = peekCachedDetailById(id);
+  const mediaType = detail?.media_type;
+  const isMovie = (mediaType ?? "").toLowerCase() === "movie";
+  const pick = isMovie || !seasonOneHasExactId(detail)
+    ? getAnilistPick(id, null) ?? (isMovie ? null : getAnilistPick(id, 1))
+    : null;
+  const ref: AnilistTitleRef = { key: id, id, ...(mediaType ? { mediaType } : {}), season: null };
+  if (pick) return { ...ref, anilistId: pick.a };
+  const hints = titleMatchHints(detail, detail?.videos, null, isMovie);
+  if (!hints) return ref;
+  return {
+    ...ref,
+    title: hints.title,
+    year: hints.year,
+    ...(hints.episodes != null ? { episodes: hints.episodes } : {}),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1180,6 +1283,8 @@ async function runPass(): Promise<void> {
   const scope = conn.scope;
   const gen = resetGen;
   let workAt = Infinity;
+  /** When deferred AniList adds are asked again (Infinity: none). */
+  let deferredRetryAt = Infinity;
   try {
     const rec = loadRecord(scope);
     mergeSeeds(scope, rec);
@@ -1207,6 +1312,14 @@ async function runPass(): Promise<void> {
       const res = await passAnilist(scope, rec, planned, gen);
       if (res.changed) invalidateAnilistSnapshot();
       noteRun("anilist", scope, res);
+      // Deferred adds were not attempted: ask again later (sooner than any
+      // hold, longer each pass that still defers).
+      if (res.deferred > 0) {
+        deferredRetryAt = Date.now() + Math.min(DEFERRED_RETRY_MS * 2 ** deferredStreak, FAILED_RETRY_MS);
+        deferredStreak = Math.min(deferredStreak + 1, 8);
+      } else {
+        deferredStreak = 0;
+      }
     }
     // The account may have switched, or Simkl been disconnected or its Queue
     // sync switched off, while AniList answered.
@@ -1225,7 +1338,7 @@ async function runPass(): Promise<void> {
         if (!plannedSet.has(id) && !missingSince.has(id)) failBackoff.delete(key);
       }
       persist(scope, rec, gen);
-      workAt = nextWorkAt(rec, plannedSet);
+      workAt = Math.min(nextWorkAt(rec, plannedSet), deferredRetryAt);
     }
   } catch (e) {
     console.debug("[list-sync] pass failed:", errCode(e));
@@ -1328,6 +1441,41 @@ function onListEntryAdded(ev: Event): void {
   if (mergeSeeds(d.scope, rec)) saveRecord(d.scope, rec);
 }
 
+/** The match store changed (a pick, a clear, a pull, an account swap): every
+ *  title with a NEW or changed pick loses its AniList `miss` (now when no pass
+ *  holds the record, else by that pass's save) and a pass is nudged, so the
+ *  Queue adds it with the pick. A clear changes nothing here. */
+function onMatchesChange(): void {
+  const wire = getAnilistMatchesWire();
+  const cur = new Map<string, number>();
+  for (const [k, e] of Object.entries(wire.e)) if (isPick(e)) cur.set(k, e.a);
+  const prev = lastPicks;
+  lastPicks = cur;
+  if (prev === null) return;
+  const ids: string[] = [];
+  for (const [k, a] of cur) {
+    if (prev.get(k) === a) continue;
+    const root = splitMatchKey(k)?.rootId;
+    if (root) ids.push(root);
+  }
+  if (ids.length === 0) return;
+  const scope = activeScope();
+  if (!scope) return;
+  const set = pendingUnmiss.get(scope) ?? new Set<string>();
+  pendingUnmiss.set(scope, set);
+  for (const id of ids) { set.delete(id); set.add(id); }
+  while (set.size > CAP_PER_SERVICE) {
+    const oldest = set.values().next().value;
+    if (oldest === undefined) break;
+    set.delete(oldest);
+  }
+  if (!running) {
+    const rec = loadRecord(scope);
+    if (mergeSeeds(scope, rec)) saveRecord(scope, rec);
+  }
+  schedule();
+}
+
 /** Strip `created` from every record of `services` in `scope` (now when no
  *  pass is running, else by that pass's save). */
 function pauseServices(scope: string, services: Service[]): void {
@@ -1355,6 +1503,7 @@ export function resetListSyncRecords(): void {
   pendingMarks.clear();
   pendingPauses.clear();
   pendingDisowns.clear();
+  pendingUnmiss.clear();
   const keys: string[] = [];
   try {
     for (let i = 0; i < localStorage.length; i += 1) {
@@ -1401,12 +1550,16 @@ export function startListSync(options: ListSyncOptions = {}): () => void {
   const offDiff = onWatchedSync(onQueueDiff);
   const offConn = subscribeScrobbleConnections(onConnChange);
   window.addEventListener(LIST_ENTRY_ADDED_EVENT, onListEntryAdded);
+  lastPicks = null;
+  onMatchesChange();
+  const offMatches = subscribeAnilistMatches(onMatchesChange);
   onConnChange();
   return () => {
     started = false;
     offManual();
     offDiff();
     offConn();
+    offMatches();
     window.removeEventListener(LIST_ENTRY_ADDED_EVENT, onListEntryAdded);
     if (timer !== null) { window.clearTimeout(timer); timer = null; }
     opts = {};
@@ -1417,6 +1570,9 @@ export function startListSync(options: ListSyncOptions = {}): () => void {
     pendingMarks.clear();
     pendingPauses.clear();
     pendingDisowns.clear();
+    pendingUnmiss.clear();
+    deferredStreak = 0;
+    lastPicks = null;
     lastConnKey = "";
     simklProbe = false;
     anilistProbeSeq = 0;

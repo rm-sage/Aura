@@ -102,6 +102,8 @@ export {
   SCORE_FORMATS,
 } from "./anilistScore";
 export type { ScoreFormat, AnilistStatus } from "./anilistScore";
+export { titleMatchHints } from "./titleMatchHints";
+export type { TitleMatchHints } from "./titleMatchHints";
 
 // ---------------------------------------------------------------------------
 // Wire types (anilist_list / simkl_list, per the spec)
@@ -124,6 +126,15 @@ export interface AnilistTitleRef {
    *  cour, and Rust answers `cours` so the key follows the cour, never the
    *  episode); omitted, such a season has no single answer. */
   episode?: number | null;
+  /** Strict title match hints (`titleMatchHints`), sent only for a title the
+   *  match may judge (a movie, or a one-season series at title level or
+   *  season 1). Rust reads them only after every exact source missed. Not
+   *  part of the cache key (`anilistBaseKey`): hints never split the cache. */
+  title?: string | null;
+  /** The Aura year (first 4-digit year of `release_info`). */
+  year?: number | null;
+  /** The season's video count (series only). */
+  episodes?: number | null;
 }
 
 /** What a hook caller passes: a ref without the key (the store keys it). */
@@ -135,6 +146,11 @@ export interface AnilistCandidate {
   /** 1-based part of a season Fribb splits into cours (Slime Season 2 Part
    *  1 / Part 2); null for any other entry. */
   part: number | null;
+  /** "title" for an answer of Rust's strict title match; absent for every
+   *  exact source. */
+  via?: "title";
+  /** The title match's MyAnimeList id (title matches only). */
+  malId?: number | null;
 }
 
 /** One cour of a split season (Rust `CourPart`, the resolve answer's
@@ -834,11 +850,20 @@ const RESOLVE_NOT_READY_QUIET_AFTER_MS = 5 * 60 * 1000;
 interface ResolveEntry {
   candidates: AnilistCandidate[] | null; // null = the call failed
   ts: number;
+  /** The answer was asked with title-match hints (or needed none: a local
+   *  exact answer). A miss asked WITHOUT them (the hover card's title-level
+   *  ref of a movie shares the Detail page's key) is asked again by a ref
+   *  that carries hints, so a hint-less miss never hides a title match. */
+  hinted: boolean;
 }
 
 const resolveCache = new Map<string, ResolveEntry>();
 const resolvePending = new Map<string, AnilistTitleRef>();
 const resolveInFlight = new Set<string>();
+/** Hinted refs that arrived while a hint-less ask of the same key was in
+ *  flight: asked once that answer lands, if it is a hint-less miss. Bounded
+ *  by RESOLVE_CAP. */
+const resolveHintedAfterFlight = new Map<string, AnilistTitleRef>();
 let resolveTimer: number | null = null;
 /** Refs answered `not_ready` and not answered since (bounded by RESOLVE_CAP).
  *  The retry timer asks again for the ones a surface still holds. */
@@ -966,7 +991,15 @@ function notReadyQuiet(): boolean {
  *  resolve cache. Only these key by cour; every other ref ignores `episode`. */
 const splitCours = new Map<string, number[]>();
 
-/** A ref's key without its episode. */
+/** A ref carries title-match hints (a title and a year: Rust needs both). */
+function refHasHints(ref: AnilistRefInput): boolean {
+  return typeof ref.title === "string" && ref.title.trim() !== ""
+    && typeof ref.year === "number" && ref.year > 0;
+}
+
+/** A ref's key without its episode. The title-match hints (`title`, `year`,
+ *  `episodes`) are deliberately NOT part of it: hints never split the cache
+ *  (a hint-less miss is asked again by a hinted ref instead, `ResolveEntry`). */
 function anilistBaseKey(ref: AnilistRefInput): string {
   const aid = ref.anilistId && ref.anilistId > 0 ? ref.anilistId : "";
   const season = ref.season == null ? "t" : String(ref.season);
@@ -1056,9 +1089,9 @@ function localCandidates(ref: AnilistRefInput): AnilistCandidate[] | null {
   return null;
 }
 
-function setResolved(key: string, candidates: AnilistCandidate[] | null): void {
+function setResolved(key: string, candidates: AnilistCandidate[] | null, hinted = true): void {
   resolveCache.delete(key);
-  resolveCache.set(key, { candidates, ts: Date.now() });
+  resolveCache.set(key, { candidates, ts: Date.now(), hinted });
   while (resolveCache.size > RESOLVE_CAP) {
     const oldest = resolveCache.keys().next().value;
     if (oldest === undefined) break;
@@ -1082,7 +1115,14 @@ function parseCandidates(raw: unknown): AnilistCandidate[] {
     const r = c as Record<string, unknown>;
     const id = num(r.anilistId);
     const part = num(r.part);
-    if (id > 0) out.push({ anilistId: id, season: numOrNull(r.season), part: part > 0 ? part : null });
+    if (!(id > 0)) continue;
+    const cand: AnilistCandidate = { anilistId: id, season: numOrNull(r.season), part: part > 0 ? part : null };
+    if (r.via === "title") {
+      const mal = num(r.malId);
+      cand.via = "title";
+      cand.malId = mal > 0 ? mal : null;
+    }
+    out.push(cand);
   }
   return out;
 }
@@ -1135,13 +1175,13 @@ async function flushResolve(): Promise<void> {
             noteSplitCours(base, cours, parseCourParts(r.parts));
             storeKey = anilistRefKey(sent);
           }
-          setResolved(storeKey, parseCandidates(r.candidates));
+          setResolved(storeKey, parseCandidates(r.candidates), sent ? refHasHints(sent) : false);
           resolveRetry.delete(r.key);
         }
       }
       for (const r of refs) {
         if (answered.has(r.key)) continue;
-        setResolved(r.key, []);
+        setResolved(r.key, [], refHasHints(r));
         resolveRetry.delete(r.key);
       }
       if (notReady.length > 0) {
@@ -1177,26 +1217,68 @@ async function flushResolve(): Promise<void> {
     }
   }
   emit();
+  // Hinted refs that waited on a hint-less ask of their key: asked now if
+  // that answer was a hint-less miss (requestResolve decides).
+  if (resolveHintedAfterFlight.size > 0) {
+    const waiting = [...resolveHintedAfterFlight];
+    resolveHintedAfterFlight.clear();
+    for (const [key, r] of waiting) {
+      if (!resolveInFlight.has(key)) requestResolve(r);
+      else resolveHintedAfterFlight.set(key, r);
+    }
+  }
 }
 
-function requestResolve(ref: AnilistRefInput): void {
-  const key = anilistRefKey(ref);
-  if (freshResolved(key)) return;
-  const local = localCandidates(ref);
-  if (local) {
-    setResolved(key, local);
-    emit();
-    return;
-  }
-  if (resolveInFlight.has(key) || resolvePending.has(key)) return;
-  resolvePending.set(key, {
+/** A cached answer that still stands for this ref: anything but a miss asked
+ *  without hints, when this ref carries them. */
+function resolvedFor(ref: AnilistRefInput, key: string): boolean {
+  const e = freshResolved(key);
+  if (!e) return false;
+  return e.hinted || !(e.candidates && e.candidates.length === 0) || !refHasHints(ref);
+}
+
+/** The wire form of a ref (only the fields it sets). */
+function wireRef(key: string, ref: AnilistRefInput): AnilistTitleRef {
+  const hinted = refHasHints(ref);
+  return {
     key,
     id: ref.id,
     ...(ref.mediaType ? { mediaType: ref.mediaType } : {}),
     season: ref.season ?? null,
     ...(ref.anilistId && ref.anilistId > 0 ? { anilistId: ref.anilistId } : {}),
     ...(ref.episode != null && ref.episode > 0 ? { episode: ref.episode } : {}),
-  });
+    ...(hinted ? { title: (ref.title as string).trim(), year: ref.year as number } : {}),
+    ...(hinted && ref.episodes != null && ref.episodes > 0 ? { episodes: ref.episodes } : {}),
+  };
+}
+
+function requestResolve(ref: AnilistRefInput): void {
+  const key = anilistRefKey(ref);
+  if (resolvedFor(ref, key)) return;
+  const local = localCandidates(ref);
+  if (local) {
+    setResolved(key, local);
+    emit();
+    return;
+  }
+  if (resolveInFlight.has(key)) {
+    // A hint-less ask of the same key is out: this one goes once it lands.
+    if (refHasHints(ref)) {
+      resolveHintedAfterFlight.delete(key);
+      resolveHintedAfterFlight.set(key, wireRef(key, ref));
+      while (resolveHintedAfterFlight.size > RESOLVE_CAP) {
+        const oldest = resolveHintedAfterFlight.keys().next().value;
+        if (oldest === undefined) break;
+        resolveHintedAfterFlight.delete(oldest);
+      }
+    }
+    return;
+  }
+  const pending = resolvePending.get(key);
+  // A queued hint-less ask is upgraded to carry the hints (same key, same
+  // exact answer; only the title match reads them).
+  if (pending && (refHasHints(pending) || !refHasHints(ref))) return;
+  resolvePending.set(key, wireRef(key, ref));
   if (resolveTimer === null) {
     resolveTimer = window.setTimeout(() => { void flushResolve(); }, RESOLVE_BATCH_MS);
   }
@@ -1226,6 +1308,11 @@ export interface AnilistTitleState {
   /** The ref's season is split into cours: each part's offset and exact ids
    *  (the Detail page's part switch). Null for any other season. */
   parts: CourPart[] | null;
+  /** How the shown candidate was matched: an exact source, or Rust's strict
+   *  title match ("title"). The store never answers "pick": a user's pick
+   *  reaches it as the ref's `anilistId` (an exact answer), and the Detail
+   *  rows, which know they sent one, label it themselves. */
+  matchVia: "exact" | "title" | "pick";
   /** The state shown is the last ready one of the same title / season, held
    *  while a re-keyed ref (a cour or part switch) resolves: show it, but write
    *  nothing against it (it may be the previous part's entry). */
@@ -1235,6 +1322,7 @@ export interface AnilistTitleState {
 const OFF_TITLE: AnilistTitleState = {
   state: "off", entry: null, favourite: false, candidates: [],
   scoreFormat: "POINT_100", anilistId: null, season: null, part: null, multiSeason: false, parts: null,
+  matchVia: "exact",
 };
 const LOADING_TITLE: AnilistTitleState = { ...OFF_TITLE, state: "loading" };
 
@@ -1297,6 +1385,7 @@ function computeTitle(ref: AnilistRefInput | null): AnilistTitleState {
     part: shown?.part ?? null,
     multiSeason: candidates.length > 1,
     parts: splitParts.get(anilistBaseKey(ref)) ?? null,
+    matchVia: shown?.via === "title" ? "title" : "exact",
   };
 }
 

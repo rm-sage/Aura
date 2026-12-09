@@ -73,6 +73,8 @@ import {
   type SimklTitleState,
 } from "./simklStore";
 import { useScrobbleConnections } from "./scrobbleConn";
+import { useAnilistPick } from "./anilistMatches";
+import { sharedSeasonAnilistId } from "./AnilistDetailBlock";
 import { useFreshnessConsumer } from "./listFreshness";
 import FreshnessRing from "./FreshnessRing";
 import { motionReduced } from "./reducedMotion";
@@ -1146,8 +1148,29 @@ function HoverPanel({
     || (liveDetail != null && isAnimeMeta(liveDetail))
     || !!(liveDetail?.mal_id || liveDetail?.kitsu_id || liveDetail?.anidb_id)
   );
+  // The user's Fix match pick answers this title-level ref as its exact id:
+  // a movie's (title level), or the season-1 pick of a show with exactly one
+  // season above 0 (else the title-level one). Never over AIOMetadata's own
+  // season-1 id (it beats a pick). No title-match hints are sent from here:
+  // a title match reaches the card only from Rust's cache (no request).
+  const hoverIsMovie = (meta.media_type ?? "").toLowerCase() === "movie";
+  const hoverVideos = liveDetail?.videos;
+  const oneSeasonShow = useMemo(() => {
+    if (hoverIsMovie || !hoverVideos) return false;
+    const seasons = new Set<number>();
+    for (const v of hoverVideos) {
+      const s = v.season ?? 1;
+      if (s > 0) seasons.add(s);
+    }
+    return seasons.size === 1 && seasons.has(1) && sharedSeasonAnilistId(hoverVideos, 1) == null;
+  }, [hoverIsMovie, hoverVideos]);
+  const titlePick = useAnilistPick(anilistAnime && (hoverIsMovie || oneSeasonShow) ? meta.id : null, null);
+  const seasonOnePick = useAnilistPick(anilistAnime && oneSeasonShow ? meta.id : null, 1);
+  const hoverPickId = (hoverIsMovie ? titlePick : seasonOnePick ?? titlePick)?.a ?? null;
   const anilistTitle = useAnilistTitle(
-    anilistAnime ? { id: meta.id, mediaType: meta.media_type, season: null } : null,
+    anilistAnime
+      ? { id: meta.id, mediaType: meta.media_type, season: null, ...(hoverPickId != null ? { anilistId: hoverPickId } : {}) }
+      : null,
   );
   const anilistDone = !anilistAnime || anilistTitle.state !== "loading";
 

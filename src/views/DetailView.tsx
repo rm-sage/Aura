@@ -2825,6 +2825,7 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
                             season={selectedSeason}
                             videos={detail?.videos ?? NO_VIDEOS}
                             detailReady={detail != null}
+                            detail={detail ?? null}
                             titleName={detail?.name ?? meta.name}
                             closing={closing}
                           />
