@@ -902,8 +902,10 @@ function armNotReadyRetry(now = false): void {
       // Only refs a surface still holds: an unmounted one leaves the waiting
       // set and asks again through its own effect when it mounts. A held one
       // STAYS in the set while it is re-asked, so its real answer (when it
-      // comes) is what tells `flushResolve` the map has loaded.
-      if (!mountedRefs.has(key) || freshResolved(key)) {
+      // comes) is what tells `flushResolve` the map has loaded. A hinted ref is
+      // not answered by a hint-less miss of its key (resolvedFor), so it keeps
+      // being asked rather than sit on "loading" behind it.
+      if (!mountedRefs.has(key) || resolvedFor(r, key)) {
         resolveRetry.delete(key);
         continue;
       }
@@ -1343,7 +1345,17 @@ function computeTitle(ref: AnilistRefInput | null): AnilistTitleState {
   if (!ref) return OFF_TITLE;
   const conn = getScrobbleConnections();
   if (!conn.anilist || conn.scope === "guest") return OFF_TITLE;
-  const resolved = freshResolved(anilistRefKey(ref)) ?? resolveCache.get(anilistRefKey(ref)) ?? null;
+  const cached = freshResolved(anilistRefKey(ref)) ?? resolveCache.get(anilistRefKey(ref)) ?? null;
+  // A miss asked WITHOUT hints does not stand for a ref that carries them
+  // (resolvedFor): its hinted re-ask is pending, so it reads as no answer yet
+  // (loading, or quiet while the map is missing), never as "unmatched". A
+  // notReady answer to that re-ask (over the lookup cap, a failed lookup's
+  // backoff) caches nothing, so the stale miss would otherwise stay on screen
+  // as a miss through every retry.
+  const resolved = cached && !cached.hinted && cached.candidates !== null
+    && cached.candidates.length === 0 && refHasHints(ref)
+    ? null
+    : cached;
   if (resolved && resolved.candidates === null) return OFF_TITLE;
   const snap = snapshot && snapshot.scope === conn.scope ? snapshot : null;
   if (!resolved || !snap) {
