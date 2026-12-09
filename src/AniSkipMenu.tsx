@@ -42,7 +42,7 @@ import {
   introDbPrimaryNumbering, submitToIntroDb,
 } from "./introdb";
 import { peekCachedDetailById } from "./metaCache";
-import { resolveSplitCour } from "./skipCour";
+import { resolveSplitCour, skipCourPick } from "./skipCour";
 import { splitCourQuery } from "./skipCourSplit";
 import {
   skipConfidenceInfo, skipHeldReason, skipKindLabel, skipSourceHint, skipSourceLabel,
@@ -231,6 +231,27 @@ export default function AniSkipMenu({
           setMalResolving(false);
         }
         return;
+      }
+      // The skip pipeline's Step 0.5: the user's AniList "Fix match" pick for
+      // this title and season, its MAL id (else its AniList id resolved) with
+      // the season's episode number.
+      const pick = skipCourPick(activeTarget, peekCachedDetailById(seriesKey)?.videos);
+      if (pick) {
+        let m: number | null = pick.m;
+        if (m == null) {
+          try {
+            const r = await invoke<number | null>("resolve_mal_id", { source: "anilist", id: pick.a });
+            m = typeof r === "number" ? r : null;
+          } catch { /* fall through to the chain below */ }
+        }
+        if (cancelled) return;
+        if (m != null) {
+          console.info(`[aniskip] menu: user match -> mal=${m} ep=${targetEpisode}`);
+          setMalId(m);
+          setPairEpisode(targetEpisode);
+          setMalResolving(false);
+          return;
+        }
       }
       // The skip pipeline's split-season step (resolveSkipCour's Step 1.25):
       // one IMDb season can be two MAL entries (Slime S2E13 is MAL 41487

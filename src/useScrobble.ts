@@ -120,7 +120,9 @@ export interface ActiveScrobbleTarget {
    *  episode local to it (1-indexed). Threaded to scrobble.rs so the AniList
    *  fast-path saves directly to the exact entry, skipping all id-mapping
    *  heuristics. Stamped by App's target-enrichment effect from the matching
-   *  VideoEntry; absent for non-AIOMetadata sources. */
+   *  VideoEntry, else from the user's AniList "Fix match" pick for the title
+   *  and season (the season's episode number; 1 for a movie); absent
+   *  otherwise. */
   anilist_id?: number | null;
   anilist_episode?: number | null;
 }

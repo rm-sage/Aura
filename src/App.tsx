@@ -45,7 +45,7 @@ import { isNewer } from "./updater";
 import { checkForUpdatePlugin, downloadAndInstallUpdatePlugin, type UpdateInfo } from "./updaterPlugin";
 import { advanceWatchedAfter } from "./autoAdvance";
 import { clearAutoBumpedForVideo, setAutoBumpedScope } from "./autoBumped";
-import { setAnilistMatchesScope } from "./anilistMatches";
+import { getAnilistPick, setAnilistMatchesScope } from "./anilistMatches";
 import { mirrorWatchedFromCloud, pushItemWatched } from "./watchedSync";
 import { onWatchedSync } from "./manualWatched";
 import { useScrobble, type ActiveScrobbleTarget } from "./useScrobble";
@@ -4676,22 +4676,48 @@ export default function App() {
     // absolute) and only until stamped.
     const needAbsolute =
       activeTarget.absolute_episode_num == null && s != null && s > 1 && e != null;
-    // Embedded AniList id/episode (AIOMetadata): stamp for ANY anime episode
-    // (incl. season 1 / single-cour), once. Gated on an episode number so movies
-    // and non-episodic targets — which can never carry a per-video anilist_id —
-    // don't trigger a fetch here (they previously did none). Absent for
-    // non-AIOMetadata sources, where the resolver falls back to the Fribb id-map
-    // / SEQUEL-walk / title search.
-    const needAnilist = activeTarget.anilist_id == null && e != null;
-    if (!needAbsolute && !needAnilist) return;
-    const targetId = activeTarget.id;
+    // AniList id/episode, stamped once while the target has none. First the
+    // embedded pair (AIOMetadata) of the video being played, for ANY anime
+    // episode (incl. season 1 / single-cour); else the user's "Fix match" pick
+    // for this title and season (anilistMatches.ts), with the season's episode
+    // number. Movies take this path too, for a pick only (episode 1): no movie
+    // video carries an embedded pair. A series target needs an episode number.
+    // With neither, the scrobbler falls back to the Fribb id-map / SEQUEL-walk
+    // / title search as before.
     const mediaType = activeTarget.media_type;
+    const isMovie = mediaType === "movie";
+    const needAnilist = activeTarget.anilist_id == null && (isMovie || e != null);
+    const targetId = activeTarget.id;
     const seriesId = activeTarget.series_id ?? targetId;
+    const pick = needAnilist ? getAnilistPick(seriesId, isMovie ? null : s ?? null) : null;
+    const pickAid = pick?.a ?? null;
+    const pickAep = isMovie ? 1 : e;
+    // A movie can only take a pick, so with no pick there is nothing to do.
+    if (!needAbsolute && !(needAnilist && (!isMovie || pick))) return;
+    // Only a pick is needed (a movie: no embedded pair to look for, no
+    // absolute number): stamp it without the meta fetch.
+    if (!needAbsolute && isMovie && pickAid != null) {
+      setActiveTarget((prev) => {
+        if (!prev || prev.id !== targetId || prev.anilist_id != null) return prev;
+        return { ...prev, anilist_id: pickAid, anilist_episode: pickAep };
+      });
+      return;
+    }
     let cancelled = false;
     (async () => {
       const detail = await getMetaDetailFallback(addons, mediaType, seriesId)
         .catch(() => null);
-      if (cancelled || !detail?.videos || detail.videos.length === 0) return;
+      if (cancelled) return;
+      if (!detail?.videos || detail.videos.length === 0) {
+        // No videos to read a pair from: the pick still applies.
+        if (needAnilist && pickAid != null && pickAep != null) {
+          setActiveTarget((prev) => {
+            if (!prev || prev.id !== targetId || prev.anilist_id != null) return prev;
+            return { ...prev, anilist_id: pickAid, anilist_episode: pickAep };
+          });
+        }
+        return;
+      }
       // Absolute episode = prior-cour episode counts + this cour-relative ep.
       let absoluteEp: number | null = null;
       if (needAbsolute && s != null && e != null) {
@@ -4706,8 +4732,11 @@ export default function App() {
       const vid = needAnilist
         ? detail.videos.find((v) => v.id === targetId)
         : undefined;
-      const aid = needAnilist ? vid?.anilist_id ?? null : null;
-      const aep = needAnilist ? vid?.anilist_episode ?? null : null;
+      // The video's own pair wins (AIOMetadata's per-season id beats a pick);
+      // the pick fills in only when the video carries no pair.
+      const vidPair = vid?.anilist_id != null && vid.anilist_episode != null;
+      const aid = needAnilist ? (vidPair ? vid!.anilist_id! : pickAid) : null;
+      const aep = needAnilist ? (vidPair ? vid!.anilist_episode! : pickAep) : null;
       const vidTitle = needAnilist ? (vid?.title || undefined) : undefined;
       // Patch via functional setState — if the user has already swapped to a
       // different episode by the time the meta resolves, the id check refuses

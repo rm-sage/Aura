@@ -12,7 +12,8 @@
 //       One run at a time per service (a call during that service's run is
 //       ignored). Reads the lists (`anilist_list` / `simkl_list` importLists)
 //       and a `library_get`, maps each entry to an Aura id (exact, never
-//       guessed; none = unmatched, listed), skips what Aura already has, then
+//       guessed, or the user's AniList "Fix match" pick for it; none =
+//       unmatched, listed), skips what Aura already has, then
 //       asks which lists to import (the offer below, answered by the
 //       ListImportDialog a mounted ListImportRow draws), and writes ONLY the
 //       chosen ones: ONE `library_put` for the Library part (built from a
@@ -69,6 +70,7 @@ import { getScrobbleConnections, subscribeScrobbleConnections, summaryFor, type 
 import { showAppToast } from "./AppToast";
 import { markAnimeIds as markAnimeIdsBulk } from "./aiometadata";
 import { seedListSyncExists } from "./listSync";
+import { findPickByAnilistId } from "./anilistMatches";
 import { safeSetItem } from "./storageQuota";
 
 export type ListImportService = "anilist" | "simkl";
@@ -530,14 +532,22 @@ function anilistOwnImdb(e: AnilistEntry): string | null {
 
 function mapAnilist(e: AnilistEntry): MappedEntry {
   const imdb = anilistOwnImdb(e);
-  const id = imdb ?? (e.ids.kitsu ? `kitsu:${e.ids.kitsu}` : e.ids.mal ? `mal:${e.ids.mal}` : null);
+  const exact = imdb ?? (e.ids.kitsu ? `kitsu:${e.ids.kitsu}` : e.ids.mal ? `mal:${e.ids.mal}` : null);
+  // No exact id: the user's "Fix match" pick naming this AniList entry fills
+  // it in (the title's root id; the Library and Queue records are keyed at the
+  // root, so the pick's season has nowhere to ride and only decides the type).
+  const reverse = exact === null ? findPickByAnilistId(e.anilistId) : null;
+  const id = exact ?? reverse?.rootId ?? null;
   // "movie" only for a MOVIE that maps to its own id (its own tt from a movie
-  // row, or its own kitsu / mal id); everything else is "series".
-  const type: "movie" | "series" = e.format === "MOVIE" && id !== null ? "movie" : "series";
+  // row, its own kitsu / mal id, or a title-level pick); everything else is
+  // "series".
+  const type: "movie" | "series" =
+    e.format === "MOVIE" && id !== null && (reverse === null || reverse.season === 0) ? "movie" : "series";
   const candidates: string[] = [];
   if (imdb) candidates.push(imdb);
   if (e.ids.kitsu) candidates.push(`kitsu:${e.ids.kitsu}`);
   if (e.ids.mal) candidates.push(`mal:${e.ids.mal}`);
+  if (reverse) candidates.push(reverse.rootId);
   candidates.push(`anilist:${e.anilistId}`);
   return {
     list: e.status === "CURRENT" ? "library" : "queue",

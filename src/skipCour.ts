@@ -9,7 +9,8 @@
 // skipCourRef the theme prefetch reads) stay at the live call site.
 
 import { invoke } from "@tauri-apps/api/core";
-import type { MetaDetail } from "./types";
+import type { MetaDetail, VideoEntry } from "./types";
+import { getAnilistPick, type MatchPick } from "./anilistMatches";
 import { readSplitCour, splitCourQuery, type SplitCourAnswer, type SplitCourQuery } from "./skipCourSplit";
 
 /** The split-season step (`skip_detect` `cour`, skipCourSplit.ts): the cour
@@ -40,9 +41,11 @@ export interface SkipCour {
    *  anime no step could name). */
   malId: number | null;
   /** "aiometadata" (the video's own pair), "anilist" (its AniList pair
-   *  resolved), else null (the caller logs "aniskip"). */
+   *  resolved), "user-match" (the user's AniList pick), "fribb-split" (a
+   *  split season's cour), else null (the caller logs "aniskip"). */
   malSource: string | null;
-  /** The episode LOCAL to the cour, from Step 0's pair; null otherwise. */
+  /** The episode LOCAL to the cour, from Step 0's pair, the user's pick
+   *  (the season's episode number) or the split step; null otherwise. */
   courEpisode: number | null;
   /** The series-level steps (2 and 3) were skipped, since every one of them
    *  names the first cour: a tt-keyed season > 1, or a tt-keyed season Fribb
@@ -74,6 +77,9 @@ export interface SkipCour {
  * Resolution priority:
  *   0. The playing video's own cour ids from the addon (mal_id/mal_episode,
  *      else anilist_id/anilist_episode), used only as a whole pair.
+ *   0.5. The user's AniList "Fix match" pick for this title and season
+ *      (`skipCourPick`): its MAL id (else its AniList id resolved) with the
+ *      season's episode number. Before Step 2, so a wrong addon id never wins.
  *   1. Anime-prefix video id (kitsu/mal/anidb/anilist): extract the
  *      cour-specific show id from target.id and resolve via yuna.moe.
  *      AIOMetadata's cour-aggregation patch encodes the cour-specific provider
@@ -136,6 +142,24 @@ export async function resolveSkipCour(
     console.info(
       `[aniskip] per-episode ids from the addon -> mal=${malId} ep=${courEpisode}`,
     );
+  }
+  // Step 0.5: the user's "Fix match" pick for this title and season
+  // (anilistMatches.ts). A deliberate choice, offered only where no exact
+  // source matched, so it comes right after the addon's own pair and before
+  // every other step: a wrong AniDB / Kitsu id from the addon (Step 2) never
+  // beats it. Its MAL id, else its AniList id resolved, with the episode
+  // number of the season.
+  if (!malId) {
+    const pick = skipCourPick(target, detail?.videos);
+    if (pick) {
+      const viaPick = pick.m ?? await tryResolve("anilist", pick.a);
+      if (viaPick) {
+        malId = viaPick;
+        courEpisode = Number.isFinite(target.episode_num as number) ? (target.episode_num as number) : null;
+        malSource = "user-match";
+        if (log) console.info(`[aniskip] user match -> mal=${malId} ep=${courEpisode}`);
+      }
+    }
   }
   // Step 1: parse cour-specific show id from target.id.
   // `kitsu:49240:9` -> ("kitsu", 49240); `mal:59978:9` is
@@ -263,6 +287,24 @@ export async function resolveSkipCour(
     } catch { /* leave null, falls through to skip log */ }
   }
   return { malId, malSource, courEpisode, laterSeasonTt, splitSeason, ...skipCourEpisodes(target, courEpisode) };
+}
+
+/** The user's AniList pick that names this target's cour: the pick for the
+ *  title's root and the target's season, used for season 1 (or a target with
+ *  no season above 1) or a show with one season above 0. Season 0 never: a
+ *  pick there is the title-level one (a movie). Shared by the skip chain, the
+ *  AniSkip menu and the Details tabs (animeExtras.ts). */
+export function skipCourPick(
+  target: SkipCourTarget,
+  videos: VideoEntry[] | null | undefined,
+): MatchPick | null {
+  const season = Number.isFinite(target.season as number) ? (target.season as number) : null;
+  if (season === 0) return null;
+  const oneSeason = new Set(
+    (videos ?? []).map((v) => v.season).filter((n): n is number => typeof n === "number" && n > 0),
+  ).size === 1;
+  if (season != null && season > 1 && !oneSeason) return null;
+  return getAnilistPick(target.series_id ?? target.id, season);
 }
 
 /**

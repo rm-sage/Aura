@@ -29,6 +29,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { PersistentCache } from "./persistentCache";
 import { dedupedInvoke } from "./invokeDedupe";
 import { parseSplitMalParts, splitSeasonCourLabels } from "./splitCours";
+import { skipCourPick } from "./skipCour";
 import type { MetaDetail, VideoEntry } from "./types";
 
 // ── Wire types. Field names mirror the RUST field names, not wire names:
@@ -237,6 +238,10 @@ export async function fetchExtras<T>(
  *
  * Falls back to `detail.mal_id` when nothing resolves, so a single-entry show
  * with no season structure still works.
+ *
+ * The user's AniList "Fix match" pick (anilistMatches.ts) comes first where it
+ * applies (`skipCourPick`, the skip chain's Step 0.5: title level, season 1 or
+ * a one-season show): its MAL id, else its AniList id resolved.
  */
 export async function resolveCourMalIds(
   detail: MetaDetail | null,
@@ -244,6 +249,18 @@ export async function resolveCourMalIds(
   seriesName: string,
 ): Promise<CourRef[]> {
   const rootMal = typeof detail?.mal_id === "number" ? detail.mal_id : null;
+  const rootId = detail?.id ?? null;
+  const pickMal = async (season: number | undefined): Promise<number | null> => {
+    const pick = rootId ? skipCourPick({ id: rootId, season }, videos) : null;
+    if (!pick) return null;
+    if (pick.m != null) return pick.m;
+    try {
+      const m = await invoke<number | null>("resolve_mal_id", { source: "anilist", id: pick.a });
+      return typeof m === "number" ? m : null;
+    } catch {
+      return null;
+    }
+  };
 
   // Season 0 is specials and never corresponds to a MAL TV entry.
   const seasons = Array.from(
@@ -255,7 +272,8 @@ export async function resolveCourMalIds(
   ).sort((a, b) => a - b);
 
   if (seasons.length === 0) {
-    return rootMal ? [{ malId: rootMal, label: seriesName }] : [];
+    const malId = (await pickMal(undefined)) ?? rootMal;
+    return malId ? [{ malId, label: seriesName }] : [];
   }
 
   // Same derivation the in-player AniSkip menu uses: the resolver keys Fribb
@@ -272,17 +290,19 @@ export async function resolveCourMalIds(
   for (const season of seasons) {
     // One representative episode id per season is all the resolver needs.
     const sample = videos.find((v) => v.season === season);
-    let resolved: number | null = null;
-    try {
-      const m = await invoke<number | null>("resolve_mal_for_aniskip", {
-        targetId:   sample?.id ?? detail?.id ?? "",
-        seriesImdb,
-        season,
-        title:      seriesName,
-      });
-      resolved = typeof m === "number" ? m : null;
-    } catch {
-      resolved = null;
+    let resolved: number | null = await pickMal(season);
+    if (resolved === null) {
+      try {
+        const m = await invoke<number | null>("resolve_mal_for_aniskip", {
+          targetId:   sample?.id ?? detail?.id ?? "",
+          seriesImdb,
+          season,
+          title:      seriesName,
+        });
+        resolved = typeof m === "number" ? m : null;
+      } catch {
+        resolved = null;
+      }
     }
     // No single answer for an IMDb season can mean Fribb splits it into
     // several entries (Slime Season 2 Part 1 / Part 2, both TVDB season 2):
