@@ -15,9 +15,10 @@
 // applySettingsScope). Synced as the `anilist-matches` namespace (sync.ts),
 // backed up by userDataBackup.ts. Shape, merge and caps: anilistMatchWire.ts.
 //
-// Events: ANILIST_MATCHES_CHANGED_EVENT for a local edit (sync pushes, a
-// backup is scheduled), ANILIST_MATCHES_REHYDRATED_EVENT for a scope swap, a
-// pull or a restore (UI refresh only, no push).
+// Events: ANILIST_MATCHES_CHANGED_EVENT for a local edit or a backup restore
+// that added something (sync pushes, a backup is scheduled; a restore MERGES,
+// see mergeAnilistMatchesFromBackup), ANILIST_MATCHES_REHYDRATED_EVENT for a
+// scope swap or a pull (UI refresh only, no push).
 // ---------------------------------------------------------------------------
 
 import { useSyncExternalStore } from "react";
@@ -30,7 +31,7 @@ export type { MatchPick } from "./anilistMatchWire";
 
 const STORAGE_KEY_PREFIX = "aura:anilist-matches:";
 export const ANILIST_MATCHES_CHANGED_EVENT = "aura:anilist-matches-changed";
-/** UI refresh with no cloud push (a scope swap, a pull, a restore). */
+/** UI refresh with no cloud push (a scope swap, a pull). */
 export const ANILIST_MATCHES_REHYDRATED_EVENT = "aura:anilist-matches-rehydrated";
 
 let _scope = "guest";
@@ -196,10 +197,34 @@ export function replaceAnilistMatchesFromWire(v: unknown, opts: { push: boolean 
   emit(push);
 }
 
-/** Re-read the active scope from localStorage (after a backup restore wrote
- *  the key directly). */
-export function reloadAnilistMatchesFromStorage(): void {
-  setEntries(loadFromStorage(_scope));
-  _hydrated = true;
-  emit(false);
+/** Folds a backup snapshot's picks into the live map (a restore). MERGES,
+ *  never replaces: newest entry per key wins, as in a pull, so a restore can
+ *  bring back a pick the live map lost but never drops one made after the
+ *  snapshot. Replacing would also leave the cloud etag valid, so the next
+ *  pull would answer 304 and the next push would publish the shrunken map
+ *  over every pick the cloud held. `scope` is the snapshot's scope: a
+ *  snapshot of another account is merged into that account's stored key and
+ *  leaves the live map alone. When the merge changed the active map it emits
+ *  the change event, so sync publishes the merged map with the usual
+ *  If-Match (a superset of what it held) and a backup is scheduled. */
+export function mergeAnilistMatchesFromBackup(v: unknown, scope: string): void {
+  const target = scope || "guest";
+  const now = Date.now();
+  const incoming = pruneEntries(fromWire(v), now);
+  if (Object.keys(incoming).length === 0) return;
+  if (target !== _scope) {
+    const stored = loadFromStorage(target);
+    const merged = pruneEntries(mergeEntries(stored, incoming), now);
+    if (sameEntries(merged, stored)) return;
+    try {
+      localStorage.setItem(anilistMatchesStorageKey(target), JSON.stringify(toWire(merged)));
+    } catch { /* quota / private mode: nothing else to keep it in */ }
+    return;
+  }
+  ensureHydrated();
+  const next = pruneEntries(mergeEntries(_entries, incoming), now);
+  if (sameEntries(next, _entries)) return;
+  setEntries(next);
+  persist();
+  emit(true);
 }

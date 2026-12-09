@@ -23,8 +23,11 @@
 //   • aura:auto-bumped-series:<scope> — auto-bumped flags (per account since
 //     v2.4.0; older snapshots carry the device-wide `...:v1` set).
 //   • aura:anilist-matches:<scope> - the user's AniList "Fix match" picks
-//     (anilistMatches.ts). A snapshot from before them has no field, and its
-//     restore leaves the live picks alone.
+//     (anilistMatches.ts). Restored by MERGING (newest entry per title and
+//     season wins), never by replacing: a replace would drop picks made after
+//     the snapshot, and with the cloud etag still valid the next push would
+//     publish that loss. A snapshot without picks (no field, or null) leaves
+//     the live picks alone.
 //   • aura:settings:v1           — AuraSettings (cross-scope).
 //
 // What this DOESN'T protect: Stremio's cloud-synced library (datastoreGet
@@ -55,7 +58,7 @@ import { resetListSyncRecords } from "./listSync";
 import { reloadSkipMarksFromStorage } from "./skipMarks";
 import { reloadAutoBumpedFromStorage, autoBumpedStorageKey } from "./autoBumped";
 import {
-  anilistMatchesStorageKey, reloadAnilistMatchesFromStorage, ANILIST_MATCHES_CHANGED_EVENT,
+  anilistMatchesStorageKey, mergeAnilistMatchesFromBackup, ANILIST_MATCHES_CHANGED_EVENT,
 } from "./anilistMatches";
 import {
   getHistoryScope,
@@ -128,8 +131,9 @@ export interface BackupPayload {
     history:      string | null;
     autoBumped:   string | null;
     auraSettings: string | null;
-    /** Absent on snapshots taken before the picks existed: such a restore
-     *  leaves the live picks as they are. */
+    /** Absent on snapshots taken before the picks existed, null when there
+     *  were none: either way the restore leaves the live picks as they are.
+     *  A string is merged into them (mergeAnilistMatchesFromBackup). */
     anilistMatches?: string | null;
   };
 }
@@ -219,9 +223,6 @@ export function applyBackupPayload(payload: BackupPayload): void {
   // Into this scope's key. A pre-v2.4.0 snapshot holds the device-wide id
   // array, which autoBumped.ts still reads (as undated bumps).
   writeOrRemove(autoBumpedStorageKey(safeScope),   v.autoBumped);
-  // Only when the snapshot has the field (see BackupPayload.values).
-  const restoreMatches = v.anilistMatches !== undefined;
-  if (restoreMatches) writeOrRemove(anilistMatchesStorageKey(safeScope), v.anilistMatches ?? null);
 
   // History goes into the store. Null meant "the key was absent" when the
   // snapshot was taken, which restored as an empty history, so it still does.
@@ -270,7 +271,16 @@ export function applyBackupPayload(payload: BackupPayload): void {
   reloadManualWatchedFromStorage();
   reloadSkipMarksFromStorage();
   reloadAutoBumpedFromStorage();
-  if (restoreMatches) reloadAnilistMatchesFromStorage();
+  // AniList picks MERGE into the live map rather than replace it (see the
+  // header): only a string carries picks, and one that does not parse is
+  // left out, like history.
+  if (typeof v.anilistMatches === "string") {
+    try {
+      mergeAnilistMatchesFromBackup(JSON.parse(v.anilistMatches), safeScope);
+    } catch {
+      console.warn("[backup] snapshot AniList matches do not parse; picks left as they are");
+    }
+  }
   window.dispatchEvent(new CustomEvent("aura:settings-changed"));
 }
 
