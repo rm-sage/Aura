@@ -36,6 +36,8 @@
 //!   - `recent-searches` — recent search query strings
 //!   - `title-state`     — per-title volume / shader / lang preferences
 //!   - `anilist-id-map`  — IMDB → AniList media id cache
+//!   - `anilist-matches` - the user's AniList "Fix match" picks (per title
+//!     and season, with dated clears; merge in `src/anilistMatchWire.ts`)
 //!
 //! Blobs are arbitrary JSON; the Rust side is namespace-agnostic. The
 //! frontend owns merge semantics for each namespace (last-writer-wins,
@@ -84,6 +86,10 @@ const NAMESPACES: &[&str] = &[
     "recent-searches",
     "title-state",
     "anilist-id-map",
+    // After `anilist-id-map`, before `history`. A proxy that predates it
+    // answers 400 and the frontend keeps the picks local (its
+    // `unsupportedNamespaces` latch) until the proxy allowlist is updated.
+    "anilist-matches",
     "history",
 ];
 
@@ -1010,4 +1016,20 @@ pub async fn nudge_release_poller<R: Runtime>(
         return Err(format!("nudge_release_poller http {status}"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anilist_matches_namespace_is_allowed_and_ordered() {
+        assert!(validate_namespace("anilist-matches").is_ok());
+        let pos = |n: &str| NAMESPACES.iter().position(|&x| x == n).unwrap();
+        // Pulled after the id map and before history (the pull sweep walks
+        // NAMESPACES in order).
+        assert!(pos("anilist-id-map") < pos("anilist-matches"));
+        assert!(pos("anilist-matches") < pos("history"));
+        assert!(validate_namespace("anilist-match").is_err());
+    }
 }

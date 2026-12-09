@@ -45,6 +45,7 @@ import { isNewer } from "./updater";
 import { checkForUpdatePlugin, downloadAndInstallUpdatePlugin, type UpdateInfo } from "./updaterPlugin";
 import { advanceWatchedAfter } from "./autoAdvance";
 import { clearAutoBumpedForVideo, setAutoBumpedScope } from "./autoBumped";
+import { setAnilistMatchesScope } from "./anilistMatches";
 import { mirrorWatchedFromCloud, pushItemWatched } from "./watchedSync";
 import { onWatchedSync } from "./manualWatched";
 import { useScrobble, type ActiveScrobbleTarget } from "./useScrobble";
@@ -4325,6 +4326,8 @@ export default function App() {
     // The Continue Watching suppression set is per account too: one account's
     // auto-bump must not hide the show from another's Continue Watching.
     setAutoBumpedScope(scope);
+    // The user's AniList "Fix match" picks are per account too.
+    setAnilistMatchesScope(scope);
     setHistoryScope(newHistoryScope, { legacyScope: legacyAuthScope });
     // Backups follow the same scope so a sign-out / sign-in cycle's
     // auto-snapshots land under the right user-<hash> directory and

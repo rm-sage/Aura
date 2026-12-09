@@ -2149,6 +2149,7 @@ const NAMESPACE_LABEL: Record<string, string> = {
   "recent-searches":  "Recent searches",
   "title-state":      "Per-title preferences",
   "anilist-id-map":   "AniList ID cache",
+  "anilist-matches":  "AniList matches",
   "history":          "Watch history",
 };
 

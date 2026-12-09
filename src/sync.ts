@@ -14,6 +14,10 @@ import { AUDIO_ORDER_NOTICE_ID } from "./legacyAudioPriority";
 import { HDR_OFFER_NOTICE_ID } from "./hdrMode";
 import { isDevTestNotificationId } from "./devNotifications";
 import { mergeAutoBumpedWire } from "./autoBumpedWire";
+import {
+  fromWire as matchesFromWire, mergeEntries as mergeMatchEntries,
+  pruneEntries as pruneMatchEntries, sameEntries as sameMatchEntries, toWire as matchesToWire,
+} from "./anilistMatchWire";
 
 // ---------------------------------------------------------------------------
 // Aura Cloud sync orchestrator (frontend)
@@ -41,6 +45,10 @@ import { mergeAutoBumpedWire } from "./autoBumpedWire";
 //         title-state     — per-title last-writer-wins
 //         anilist-id-map  — union; on per-id conflict, the entry with
 //                           more episodes wins (multi-season disambig)
+//         anilist-matches - per account, newest entry per title and season
+//                           wins, clears included (anilistMatchWire.ts); an
+//                           etag-less push is held unless the last pull
+//                           answered 404, as for settings and history
 //
 //   3. Debounced push triggers wired to the existing change events
 //      (`aura:settings-changed`, `aura:manual-state-changed`, etc.).
@@ -107,6 +115,10 @@ export const SYNC_NAMESPACES = [
   "recent-searches",
   "title-state",
   "anilist-id-map",
+  // The user's AniList "Fix match" picks (anilistMatches.ts). After the id map,
+  // before history; a proxy that predates it answers 400 and the picks stay
+  // local (the `unsupportedNamespaces` latch) until its allowlist has it.
+  "anilist-matches",
   "history",
 ] as const;
 
@@ -232,6 +244,7 @@ function resetSyncSession(): void {
   lastEtag.clear();
   historyCloudAbsent = false;
   settingsCloudAbsent = false;
+  anilistMatchesCloudAbsent = false;
   settingsPulledThisSession = false;
   // A pull or push already in flight belongs to the account being left: it
   // must not merge into, or stamp etags for, the next one (see accountGen).
@@ -369,6 +382,20 @@ const mergeAutoBumped: MergeFn<string[]> = (local, server) => {
   autoBumpedMergeDiffers =
     merged.length !== serverSet.size || merged.some((s) => !serverSet.has(s));
   return merged;
+};
+
+/** True when the last anilist-matches merge produced something the cloud does
+ *  not hold (writeLocal then re-publishes it). Same role as
+ *  autoBumpedMergeDiffers. */
+let anilistMatchesMergeDiffers = false;
+
+const mergeAnilistMatches: MergeFn<unknown> = (local, server) => {
+  // Per key newest wins, a clear on a tie; a missing key removes nothing, so an
+  // empty or unreadable side cannot erase the other's picks.
+  const serverEntries = matchesFromWire(server);
+  const merged = pruneMatchEntries(mergeMatchEntries(matchesFromWire(local), serverEntries), Date.now());
+  anilistMatchesMergeDiffers = !sameMatchEntries(merged, serverEntries);
+  return matchesToWire(merged);
 };
 
 interface NotificationEntry {
@@ -570,6 +597,7 @@ const MERGERS: Record<SyncNamespace, MergeFn<any>> = {
   "recent-searches": mergeServerWinsRecentSearches,
   "title-state":     mergeServerWinsTitleState,
   "anilist-id-map":  mergeAnilistIdMap as MergeFn<any>,
+  "anilist-matches": mergeAnilistMatches as MergeFn<any>,
   history:           mergeHistory as MergeFn<any>,
 };
 
@@ -899,6 +927,13 @@ async function readLocal(namespace: SyncNamespace): Promise<unknown> {
   if (namespace === "manual-state") {
     return readManualStateAggregate();
   }
+  if (namespace === "anilist-matches") {
+    // Per-account store, read in its wire shape (dynamic import as below).
+    try {
+      const m = await import("./anilistMatches");
+      return m.getAnilistMatchesWire();
+    } catch { return null; }
+  }
   if (namespace === "auto-bumped") {
     // Per-account store, read in its wire shape. Dynamic import as for
     // skip-marks below.
@@ -964,6 +999,18 @@ async function writeLocal(namespace: SyncNamespace, value: unknown): Promise<voi
       m.replaceAutoBumpedFromWire(value, { push });
     } catch (e) {
       console.warn("[sync] writeLocal auto-bumped failed:", e);
+    }
+    return;
+  }
+  if (namespace === "anilist-matches") {
+    // Pushes again only when the merge holds something the cloud does not.
+    const push = anilistMatchesMergeDiffers;
+    anilistMatchesMergeDiffers = false;
+    try {
+      const m = await import("./anilistMatches");
+      m.replaceAnilistMatchesFromWire(value, { push });
+    } catch (e) {
+      console.warn("[sync] writeLocal anilist-matches failed:", e);
     }
     return;
   }
@@ -1175,6 +1222,7 @@ export function syncPullAll(): Promise<void> {
         }
         if (answeredNs === "history") historyCloudAbsent = outcome.status === "missing";
         if (answeredNs === "settings") settingsCloudAbsent = outcome.status === "missing";
+        if (answeredNs === "anilist-matches") anilistMatchesCloudAbsent = outcome.status === "missing";
         if (outcome.status === "fresh") {
           const blob = outcome.blob;
           const ns = blob.namespace as SyncNamespace;
@@ -1253,6 +1301,15 @@ export function syncPullAll(): Promise<void> {
           if (ns === "settings") {
             settingsPulledThisSession = true;
             if (readSettingsUnpushed() !== null) debouncedPush("settings");
+          }
+          // Picks made while the push was held (no etag yet) publish now.
+          if (ns === "anilist-matches") {
+            try {
+              const m = await import("./anilistMatches");
+              if (gen === accountGen && Object.keys(m.getAnilistMatchesWire().e).length > 0) {
+                debouncedPush("anilist-matches");
+              }
+            } catch { /* the next local change pushes */ }
           }
         }
       }
@@ -1378,6 +1435,14 @@ export async function syncPushNow(namespace: SyncNamespace): Promise<void> {
       throw new Error("held until a pull has answered for this account's settings; it publishes after the next pull");
     }
   }
+  if (namespace === "anilist-matches") {
+    if (activeScope() === "guest") return;
+    // A null If-Match overwrites unconditionally: only when the last pull found
+    // no cloud copy. Otherwise the pull's merge publishes the picks.
+    if (!lastEtag.has("anilist-matches") && !anilistMatchesCloudAbsent) {
+      throw new Error("held until a pull has answered for this account's AniList matches; it publishes after the next pull");
+    }
+  }
   // Rust answers with the session of the moment it runs: once the account
   // changed, an answer must not stamp its etag on the new account, and a 412's
   // server blob must not be merged into the new account's store.
@@ -1431,6 +1496,12 @@ export async function syncPushNow(namespace: SyncNamespace): Promise<void> {
     lastEtag.set(namespace, result.server.etag);
     persistEtags();
     console.warn("[sync] push settings conflicted twice; the next pull merges again");
+  } else if (namespace === "anilist-matches") {
+    // Keep the merged copy's etag: no etag would hold the push (see above), and
+    // the next attempt takes a 412 and merges again, losing nothing.
+    lastEtag.set(namespace, result.server.etag);
+    persistEtags();
+    console.warn("[sync] push anilist-matches conflicted twice; the next attempt merges again");
   } else {
     // Two consecutive conflicts is rare (third device writing
     // mid-merge). Drop the etag so the next attempt force-overwrites;
@@ -1472,6 +1543,10 @@ function clearSettingsUnpushed(seen: string | null): void {
  *  means this device has not merged the cloud copy (its pull failed). Same rule
  *  as historyCloudAbsent. A device holding an etag does not need it (a 412 merges). */
 let settingsCloudAbsent = false;
+
+/** Last pull's answer for anilist-matches was 404: the only state in which an
+ *  etag-less push may go (same rule as settingsCloudAbsent). */
+let anilistMatchesCloudAbsent = false;
 
 /** This session's pull answered for settings (a 200 merged, a 304 or a 404)
  *  for the current account, or a settings push landed. NOT the persisted etag:
@@ -1795,6 +1870,7 @@ export function installSyncTriggers(): void {
   window.addEventListener("aura:manual-watched-changed",  () => debouncedPush("manual-state"));
   window.addEventListener("aura:skip-marks-changed",      () => debouncedPush("skip-marks"));
   window.addEventListener("aura:auto-bumped-changed",     () => debouncedPush("auto-bumped"));
+  window.addEventListener("aura:anilist-matches-changed", () => debouncedPush("anilist-matches"));
   window.addEventListener("aura:notifications-changed",   () => debouncedPush("notifications"));
   window.addEventListener("aura:recent-searches-changed", () => debouncedPush("recent-searches"));
 

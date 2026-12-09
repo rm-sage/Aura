@@ -22,6 +22,9 @@
 //     auth_key prefix, so the payload carries both.
 //   • aura:auto-bumped-series:<scope> — auto-bumped flags (per account since
 //     v2.4.0; older snapshots carry the device-wide `...:v1` set).
+//   • aura:anilist-matches:<scope> - the user's AniList "Fix match" picks
+//     (anilistMatches.ts). A snapshot from before them has no field, and its
+//     restore leaves the live picks alone.
 //   • aura:settings:v1           — AuraSettings (cross-scope).
 //
 // What this DOESN'T protect: Stremio's cloud-synced library (datastoreGet
@@ -51,6 +54,9 @@ import { reloadManualWatchedFromStorage } from "./manualWatched";
 import { resetListSyncRecords } from "./listSync";
 import { reloadSkipMarksFromStorage } from "./skipMarks";
 import { reloadAutoBumpedFromStorage, autoBumpedStorageKey } from "./autoBumped";
+import {
+  anilistMatchesStorageKey, reloadAnilistMatchesFromStorage, ANILIST_MATCHES_CHANGED_EVENT,
+} from "./anilistMatches";
 import {
   getHistoryScope,
   historyReady,
@@ -122,6 +128,9 @@ export interface BackupPayload {
     history:      string | null;
     autoBumped:   string | null;
     auraSettings: string | null;
+    /** Absent on snapshots taken before the picks existed: such a restore
+     *  leaves the live picks as they are. */
+    anilistMatches?: string | null;
   };
 }
 
@@ -162,6 +171,7 @@ export function collectBackupPayload(
       history:      null,
       autoBumped:   localStorage.getItem(autoBumpedStorageKey(safeScope)),
       auraSettings: localStorage.getItem(KEYS.auraSettings),
+      anilistMatches: localStorage.getItem(anilistMatchesStorageKey(safeScope)),
     },
   };
 }
@@ -209,6 +219,9 @@ export function applyBackupPayload(payload: BackupPayload): void {
   // Into this scope's key. A pre-v2.4.0 snapshot holds the device-wide id
   // array, which autoBumped.ts still reads (as undated bumps).
   writeOrRemove(autoBumpedStorageKey(safeScope),   v.autoBumped);
+  // Only when the snapshot has the field (see BackupPayload.values).
+  const restoreMatches = v.anilistMatches !== undefined;
+  if (restoreMatches) writeOrRemove(anilistMatchesStorageKey(safeScope), v.anilistMatches ?? null);
 
   // History goes into the store. Null meant "the key was absent" when the
   // snapshot was taken, which restored as an empty history, so it still does.
@@ -257,6 +270,7 @@ export function applyBackupPayload(payload: BackupPayload): void {
   reloadManualWatchedFromStorage();
   reloadSkipMarksFromStorage();
   reloadAutoBumpedFromStorage();
+  if (restoreMatches) reloadAnilistMatchesFromStorage();
   window.dispatchEvent(new CustomEvent("aura:settings-changed"));
 }
 
@@ -396,6 +410,7 @@ export function startAutoBackup(initialScope: string): () => void {
   window.addEventListener("aura:manual-watched-changed", onChange);
   window.addEventListener("aura:history-changed",        onHistory);
   window.addEventListener("aura:settings-changed",       onChange);
+  window.addEventListener(ANILIST_MATCHES_CHANGED_EVENT,  onChange);
   // The startup snapshot is DEFERRED to the first setAutoBackupScope call.
   //
   // It used to fire here, but App.tsx calls startAutoBackup("guest") before
@@ -418,6 +433,7 @@ export function startAutoBackup(initialScope: string): () => void {
     window.removeEventListener("aura:manual-watched-changed", onChange);
     window.removeEventListener("aura:history-changed",        onHistory);
     window.removeEventListener("aura:settings-changed",       onChange);
+    window.removeEventListener(ANILIST_MATCHES_CHANGED_EVENT,  onChange);
   };
 }
 

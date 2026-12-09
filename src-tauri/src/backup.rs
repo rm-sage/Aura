@@ -6,7 +6,9 @@
 //
 // Persists rolling snapshots of NON-Stremio-synced state — Aura's local
 // Queue (manualWatched "planned"), watch History, manual "watched" /
-// "in-progress" marks, and the AuraSettings localStorage blob — to disk
+// "in-progress" marks, the user's AniList "Fix match" picks
+// (`aura:anilist-matches:<scope>`, absent from older snapshots), and the
+// AuraSettings localStorage blob, all of it written to disk
 // under <app_data_dir>/backups/<scope>/<unix-millis>.aura-backup.json
 //
 // WHY — these stores live entirely in the WebView's localStorage, which is

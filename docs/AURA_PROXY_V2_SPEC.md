@@ -194,11 +194,14 @@ notifications
 recent-searches
 title-state
 anilist-id-map
+anilist-matches
 history
 ```
 
-`history` and `skip-marks` are the two most recent additions; if the deployed
-proxy predates them it answers `400 unknown_namespace` for those names and the
+`anilist-matches` (added 2026-12-08, the user's AniList "Fix match" picks) is the
+newest name: the deployed proxy must be updated to allow it. `history` and
+`skip-marks` came before it; if the deployed proxy predates any of them it
+answers `400 unknown_namespace` for those names and the
 desktop keeps them local (it latches the name off for the session and logs one
 line explaining this, then resumes automatically once the proxy accepts it).
 Every other namespace is unaffected, because the pull sweep logs and continues
