@@ -265,18 +265,88 @@ test("a cloud apply merges, and only a push apply schedules a push", () => {
   assert.deepEqual(events, [M.ANILIST_MATCHES_CHANGED_EVENT]);
 });
 
-test("a reload re-reads storage (backup restore)", () => {
-  M.setAnilistMatchesScope("user-eeeeeeeeeeee");
-  assert.equal(M.getAnilistPick("tt9", 1), null);
-  store.set("aura:anilist-matches:user-eeeeeeeeeeee", JSON.stringify({ v: 1, e: { "tt9:1": pick(9, 5) } }));
-  M.reloadAnilistMatchesFromStorage();
-  assert.equal(M.getAnilistPick("tt9", 1)?.a, 9);
-  let calls = 0;
-  const off = M.subscribeAnilistMatches(() => { calls++; });
-  M.reloadAnilistMatchesFromStorage();
-  off();
-  M.reloadAnilistMatchesFromStorage();
-  assert.equal(calls, 1);
+// ---- the store: backup restore merge --------------------------------------
+
+test("a restore merges a snapshot pick, and a newer live pick survives it", () => {
+  const scope = "user-eeeeeeeeeeee";
+  M.setAnilistMatchesScope(scope);
+  M.setAnilistPick("tt9", 1, { anilistId: 900, malId: null, title: "Live" });
+  events.length = 0;
+  // The snapshot holds an OLDER pick for the same key plus one the live map lacks.
+  M.mergeAnilistMatchesFromBackup({ v: 1, e: { "tt9:1": pick(9, 5), "tt8:1": pick(8, 5) } }, scope);
+  assert.equal(M.getAnilistPick("tt9", 1)?.a, 900, "the pick made after the snapshot wins");
+  assert.equal(M.getAnilistPick("tt8", 1)?.a, 8, "the snapshot pick merges in");
+  assert.deepEqual(events, [M.ANILIST_MATCHES_CHANGED_EVENT]);
+  // It is persisted under the active scope's key.
+  const stored = W.fromWire(JSON.parse(store.get(`aura:anilist-matches:${scope}`)));
+  assert.equal(stored["tt8:1"].a, 8);
+  assert.equal(stored["tt9:1"].a, 900);
+});
+
+test("a restore's older tombstone does not clear a live pick", () => {
+  const scope = "user-ffffffffffff";
+  M.setAnilistMatchesScope(scope);
+  M.setAnilistPick("tt7", 2, { anilistId: 700, malId: null, title: "Kept" });
+  events.length = 0;
+  // Recent enough to survive the 180 day prune, older than the live pick.
+  M.mergeAnilistMatchesFromBackup({ v: 1, e: { "tt7:2": { cleared: Date.now() - 60_000 } } }, scope);
+  assert.equal(M.getAnilistPick("tt7", 2)?.a, 700);
+  assert.deepEqual(events, [], "nothing changed, so no event");
+});
+
+test("an empty or invalid snapshot emits nothing", () => {
+  const scope = "user-ffffffffffff";
+  M.setAnilistMatchesScope(scope);
+  const v0 = M.getAnilistMatchesVersion();
+  const before = JSON.stringify(M.getAnilistMatchesWire());
+  events.length = 0;
+  for (const bad of [null, undefined, "garbage", 5, [], {}, { v: 1 }, { v: 1, e: {} }, { v: 1, e: { "x:1": "bad" } }]) {
+    M.mergeAnilistMatchesFromBackup(bad, scope);
+  }
+  assert.deepEqual(events, []);
+  assert.equal(M.getAnilistMatchesVersion(), v0);
+  assert.equal(JSON.stringify(M.getAnilistMatchesWire()), before);
+});
+
+test("a restore that adds emits the change event once; a repeat emits nothing", () => {
+  const scope = "user-ffffffffffff";
+  M.setAnilistMatchesScope(scope);
+  const snap = { v: 1, e: { "tt6:1": pick(6, 5, "Six") } };
+  events.length = 0;
+  M.mergeAnilistMatchesFromBackup(snap, scope);
+  assert.deepEqual(events, [M.ANILIST_MATCHES_CHANGED_EVENT]);
+  assert.equal(M.getAnilistPick("tt6", 1)?.a, 6);
+  events.length = 0;
+  const v1 = M.getAnilistMatchesVersion();
+  M.mergeAnilistMatchesFromBackup(snap, scope);
+  assert.deepEqual(events, []);
+  assert.equal(M.getAnilistMatchesVersion(), v1);
+});
+
+test("a restore for another scope touches only that scope's stored key", () => {
+  const active = "user-ffffffffffff";
+  const other = "user-999999999999";
+  M.setAnilistMatchesScope(active);
+  const otherKey = `aura:anilist-matches:${other}`;
+  store.set(otherKey, JSON.stringify({ v: 1, e: { "tt4:1": pick(4, 5) } }));
+  const activeKey = `aura:anilist-matches:${active}`;
+  const activeStored = store.get(activeKey);
+  const liveBefore = JSON.stringify(M.getAnilistMatchesWire());
+  const v0 = M.getAnilistMatchesVersion();
+  events.length = 0;
+  M.mergeAnilistMatchesFromBackup({ v: 1, e: { "tt3:1": pick(3, 5) } }, other);
+  assert.deepEqual(events, []);
+  assert.equal(M.getAnilistMatchesVersion(), v0);
+  assert.equal(JSON.stringify(M.getAnilistMatchesWire()), liveBefore);
+  assert.equal(M.getAnilistPick("tt3", 1), null, "the live map is untouched");
+  assert.equal(store.get(activeKey), activeStored);
+  const otherStored = W.fromWire(JSON.parse(store.get(otherKey)));
+  assert.equal(otherStored["tt3:1"].a, 3);
+  assert.equal(otherStored["tt4:1"].a, 4, "the other scope's own pick is kept");
+  // Switching to that account shows the merged picks.
+  M.setAnilistMatchesScope(other);
+  assert.equal(M.getAnilistPick("tt3", 1)?.a, 3);
+  assert.equal(M.getAnilistPick("tt4", 1)?.a, 4);
 });
 
 console.log(`anilistMatchWire: ${passed} cases passed`);
