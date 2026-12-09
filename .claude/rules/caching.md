@@ -15,12 +15,15 @@ paths:
   - "src/heroBackdrop.ts"
   - "src/sessionRoute.ts"
   - "src/views/AddonsView.tsx"
+  - "src/anilistMatches.ts"
+  - "src/anilistMatchWire.ts"
   - "src-tauri/src/history_store.rs"
   - "src-tauri/src/sync.rs"
   - "src-tauri/src/backup.rs"
   - "src-tauri/src/release_dates.rs"
   - "src-tauri/src/addons.rs"
   - "src-tauri/src/stremio.rs"
+  - "src-tauri/src/anilist_title_match.rs"
 ---
 
 # Caching boundaries (full)
@@ -243,6 +246,32 @@ Bound every cache (see "Performance and memory" in the root CLAUDE.md).
   an earlier Queue add created would otherwise be deleted by a later Queue removal). Both adds
   never move an entry that exists (`exists`, nothing sent). The Simkl snapshot rows keep Simkl's
   `slug` apart from their ids, for the row's simkl.com link.
+- **AniList Fix match picks** (`src/anilistMatches.ts` + the import-free `src/anilistMatchWire.ts`,
+  spec `docs/superpowers/specs/2026-12-08-anilist-title-match-and-fix-match-design.md`): USER DATA,
+  not a cache. Per account, `aura:anilist-matches:<scope>` in localStorage with an in-memory mirror,
+  swapped by `setAnilistMatchesScope` in App's `applySettingsScope` (an account switch never shows the
+  previous account's picks). Key `${seriesRootId}:${season}` (0 = a movie or the title level); value a
+  pick `{ a, m, t (capped 120 chars), at }` or a tombstone `{ cleared }` written by "Use automatic
+  match", so a clear syncs. Merge: newest entry per key wins, a clear wins a tie, two picks of the same
+  ms take the higher AniList id; a missing key never removes anything, so an empty or unreadable side
+  never erases the other's picks. Caps: 1000 live picks, 2000 entries in all, tombstones expire after
+  180 days and are evicted first, then the oldest picks; rows are validated on read. Synced as the
+  `anilist-matches` namespace (pulled after `anilist-id-map`, before `history`); an etag-less push is
+  held unless the last pull answered 404, and a proxy that does not know the namespace keeps it local
+  through the `unsupportedNamespaces` latch (the proxy allowlist needs it: `docs/AURA_PROXY_V2_SPEC.md`
+  section 5). Events: `aura:anilist-matches-changed` (pushes, schedules a backup) and
+  `aura:anilist-matches-rehydrated` (scope swap or pull, no push). Backups collect it, and a restore
+  MERGES the snapshot into the live map (`mergeAnilistMatchesFromBackup`), never replaces it: a
+  replace would drop picks made after the snapshot and the next push would publish that loss. Not in
+  `settingsTransfer.ts` and not in Settings > Storage.
+- **AniList strict title match** (Rust, `anilist_title_match.rs`, memory only): the answers of the
+  title match `anilist_list.rs` runs after a real miss, keyed by the normalized (title, year, episodes,
+  kind): cap 512, a match trusted 24 h, a no-match 6 h; at the cap expired answers go first, then the
+  oldest quarter. A failed request is NEVER cached (it starts a process-wide 60 s backoff instead,
+  answered `notReady` / `deferred`, never a miss). A second index by root id + season (`by_root`)
+  answers a hint-less title-level ref (the hover card) from fresh MATCHES only, never a request.
+  listSync's records carry a miss revision (`MISS_REV`): a record from before the title match drops its
+  AniList misses once on load, so those titles are asked again.
 - **EPG** (`src/iptv/epgStore.ts`): localStorage, ~4-week retention, parsed off-thread in a worker.
 - **Story arcs**: `aura:story-arcs:v8` (24 h TTL, cap 60) holds the joined arcs per series; the TTL is
   short deliberately because an ongoing show gains an episode weekly and a stale arc would be missing

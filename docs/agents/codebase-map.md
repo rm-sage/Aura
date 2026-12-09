@@ -70,9 +70,19 @@
   the per-row results back by index.
   AniList and Simkl LISTS (spec `docs/superpowers/specs/2026-12-02-anilist-lists-ratings-favourites.md`):
   `anilist_list.rs` is the one tagged command `anilist_list(scope, action)` (resolve, snapshot, media,
-  setScore, setFavourite, planSync, importLists). A title is matched to AniList ONLY through exact ids
-  (a per-video `anilistId`, `anilist:` / `kitsu:` / `mal:` / `anidb:` via yuna.moe, the Fribb map's
-  strict season lookup), never a title search. Writes go through `scrobble_anilist::save_entry`
+  setScore, setFavourite, planSync, importLists, searchMedia). A title is matched to AniList through
+  exact ids first (a per-video `anilistId`, which also carries the user's Fix match pick, `anilist:` /
+  `kitsu:` / `mal:` / `anidb:` via yuna.moe, the Fribb map's strict season lookup); only after a real
+  miss (never a not-ready answer) and only for a ref carrying title hints (`title`, `year`, `episodes`:
+  a movie, or a one-season show at title level or season 1, never a Fribb-split season or season 0)
+  does `title_fallback` run the STRICT title match of `anilist_title_match.rs` (spec
+  `docs/superpowers/specs/2026-12-08-anilist-title-match-and-fix-match-design.md`): exactly ONE public
+  search candidate passing every gate (normalized title equality, start year, format, episode count by
+  status), never containment or similarity, never the SEQUEL walk. Its answer carries `via: "title"`.
+  At most 6 lookups per call and a 60 s backoff after a failed one; an overflow or a failure answers
+  `notReady` (resolve) or the outcome `deferred` (planSync), never a miss. A title-level ref without
+  hints (the hover card) reads the title-match cache by root id + season only, never a request.
+  `searchMedia` is the Fix match search (paced, up to 10 results, nothing cached). Writes go through `scrobble_anilist::save_entry`
   (declares only the variables it sends: a JSON null clears a field), never demote a status, and
   delete only an entry Aura created that is still PLANNING. ToggleFavourite is a toggle: never retried,
   its outcome taken from its own payload (AniList's favourite reads lag a toggle), and an
@@ -101,7 +111,14 @@
   switch), `src/AnilistDetailBlock.tsx` (the AniList hero dock, the second
   tier of an anime's Detail hero meta plate under the title facts, `AnilistHeroDock`, and the Simkl
   row under it for any title, `SimklHeroRow`, both on one `.aura-al-tier` subgrid; `useSeasonPart`
-  holds a manual part pick in memory, 50 entries, per title + season), `src/simklStore.ts` (one title's
+  holds a manual part pick in memory, 50 entries, per title + season; its "Not matched" segment and
+  "By title" / "Your pick" chip open `src/FixMatchMenu.tsx`, the "Match on AniList" search popover),
+  `src/anilistMatches.ts` + `src/anilistMatchWire.ts` (the user's Fix match picks: per account,
+  keyed `${seriesRootId}:${season}`, synced as the `anilist-matches` namespace, backed up, and
+  honoured by the Detail AniList / Simkl rows, the hover card, Queue sync, scrobbling, AniSkip and
+  list import; the wire module is import-free, checked by `scripts/check-anilistMatchWire.mjs`),
+  `src/titleMatchHints.ts` (which titles may send title-match hints; `scripts/check-titleMatchHints.mjs`),
+  `src/simklStore.ts` (one title's
   Simkl list row for that row, keyed by season + episode: read once per Detail open, LRU 40 / TTL 3
   min, optimistic rating by the row's Simkl id, only for a title already on a Simkl list;
   `useSimklSeasons` for per-season counts, 20 entries / 3 min) and `src/styles/glass-anilist.css`. The hover card shows a one-line AniList

@@ -24,9 +24,18 @@ feature, not privacy: it would hide Planning entries from the user's own Plannin
 - **Only confident matches get written.** Title-level writes (score, favourite, plan, delete) resolve
   ONLY through exact sources: an `anilist:N` id, an AIOMetadata per-video `anilist_id` (all videos of
   the chosen season agree), `kitsu:` / `mal:` / `anidb:` via yuna.moe, or a Fribb row via the STRICT
-  `anime_id_map::lookup_for_season`. NEVER title search, never the SEQUEL walk. No match = no write,
-  and the UI says "not matched", never guesses. The UI names the AniList entry it writes to (its
+  `anime_id_map::lookup_for_season`. NEVER a loose title search, never the SEQUEL walk. No match = no
+  write, and the UI says "not matched", never guesses. The UI names the AniList entry it writes to (its
   title, which carries the season: "Sousou no Frieren 2nd Season").
+  **Amended 2026-12-08** (`docs/superpowers/specs/2026-12-08-anilist-title-match-and-fix-match-design.md`):
+  two more sources, both still exact or proven. (1) The user's "Fix match" pick (a synced per-title
+  and season store, `anilist-matches`), applied as the ref's `anilistId`; precedence is AIOMetadata's
+  season id > the pick > `anilist:` / yuna.moe / Fribb > the strict title match. (2) After a REAL miss
+  (never a not-ready answer), a STRICT title match (`anilist_title_match.rs`): exactly ONE AniList
+  candidate whose normalized title equals the Aura title AND whose start year, format and episode
+  count all agree; never containment or similarity, and only for a movie or a one-season show at
+  title level or season 1 (never a Fribb-split season, never season 0). It abstains rather than
+  guesses; a title it cannot prove stays "Not matched", which opens the Fix match search.
 - **Null vs omitted.** An AniList variable sent as JSON `null` CLEARS the field. Every mutation is
   built declaring ONLY the variables it sends (`save_entry` builder below). Never serialize a `None`.
 - **Never demote.** Queue sync writes PLANNING only when the title has NO list entry. Simkl
@@ -154,6 +163,14 @@ Result `Resolved { key, candidates: Vec<{ anilistId, season: Option<u32> }> }` (
 A FAILED yuna.moe lookup (offline, timeout, non-2xx, bad body) is not a miss and is not cached: it
 comes back like a Fribb map still loading (`notReady` from `resolve`, `"failed"` from `planSync`),
 so it is asked again rather than recorded "not matched" (1 h) or "unmatched" (7 days).
+
+Since 2026-12-08 (spec `2026-12-08-anilist-title-match-and-fix-match-design.md`): `anilistId` also
+carries the user's Fix match pick; `TitleRef` gains optional title hints (`title`, `year`,
+`episodes`), and a ref with hints whose answer is a real miss goes on to the strict title match
+(`title_fallback`, one paced public search, at most 6 per call, a 60 s backoff after a failure; an
+overflow or a failure is `notReady` from `resolve` and the outcome `deferred` from `planSync`, never a
+miss). A title-match answer carries `via: "title"`. A new action `searchMedia { query, mediaKind }` is the
+Fix match search.
 
 Actions:
 

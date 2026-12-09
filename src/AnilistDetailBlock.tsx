@@ -17,10 +17,19 @@
 // vocabulary (styles/glass-anilist-labels.css), the tier glass-anilist.css.
 //
 // What it shows is the AniList entry Aura would WRITE to: the selected season,
-// resolved only through exact sources (the season's shared AIOMetadata
-// `anilist_id`, an `anilist:` / `kitsu:` / `mal:` / `anidb:` id, or a strict
-// Fribb season row; anilistStore + Rust `resolve`). No match means no controls
-// and a plain "Not matched" segment, never a guess. The entry's own title names
+// resolved in this order (spec 2026-12-08, AniList strict title match and Fix
+// match): the season's shared AIOMetadata `anilist_id`, else the user's Fix
+// match pick (anilistMatches.ts, applied as the ref's `anilistId`), else an
+// exact source (an `anilist:` / `kitsu:` / `mal:` / `anidb:` id, or a strict
+// Fribb season row), and only after a real miss Rust's STRICT title match
+// (exactly one AniList candidate with the same normalized title, year, format
+// and episode count; `anilist_title_match.rs`, sent title hints only for a
+// movie or a one-season show at title level or season 1, never a split season
+// or Specials). Never containment or similarity, never the SEQUEL walk. No
+// match means no controls and a "Not matched" segment, which (where a pick can
+// apply: no AIOMetadata id, not split, not Specials) is a button opening
+// FixMatchMenu; a title or user match draws a "By title" / "Your pick" chip in
+// the tag column that opens the same menu. The entry's own title names
 // the season ("Sousou no Frieren 2nd Season"): it is the link segment's hover
 // and accessible name, and the score picker's header, so the user sees what a
 // score lands on at the moment they give one.
