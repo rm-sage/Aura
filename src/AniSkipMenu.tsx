@@ -232,6 +232,24 @@ export default function AniSkipMenu({
         }
         return;
       }
+      // The skip pipeline's split-season step (resolveSkipCour's Step 1.25):
+      // one IMDb season can be two MAL entries (Slime S2E13 is MAL 41487
+      // episode 1). For such a season the episode's own cour and LOCAL
+      // episode are the answer, for the vote arrows and a submission alike,
+      // and with no cour for the episode there is no AniSkip entry at all:
+      // the pick and the chain below would name one cour for every episode.
+      // Asked BEFORE the pick, as resolveSkipCour does: a pick never applies
+      // to a split season.
+      const splitQ = splitCourQuery(activeTarget);
+      const split = splitQ ? await resolveSplitCour(splitQ) : null;
+      if (cancelled) return;
+      if (split?.split) {
+        console.info(`[aniskip] menu: split season -> mal=${split.malId} ep=${split.episode}`);
+        setMalId(split.malId);
+        setPairEpisode(split.episode);
+        setMalResolving(false);
+        return;
+      }
       // The skip pipeline's Step 0.5: the user's AniList "Fix match" pick for
       // this title and season, its MAL id (else its AniList id resolved) with
       // the season's episode number.
@@ -252,22 +270,6 @@ export default function AniSkipMenu({
           setMalResolving(false);
           return;
         }
-      }
-      // The skip pipeline's split-season step (resolveSkipCour's Step 1.25):
-      // one IMDb season can be two MAL entries (Slime S2E13 is MAL 41487
-      // episode 1). For such a season the episode's own cour and LOCAL
-      // episode are the answer, for the vote arrows and a submission alike,
-      // and with no cour for the episode there is no AniSkip entry at all:
-      // the chain below would name the first cour.
-      const splitQ = splitCourQuery(activeTarget);
-      const split = splitQ ? await resolveSplitCour(splitQ) : null;
-      if (cancelled) return;
-      if (split?.split) {
-        console.info(`[aniskip] menu: split season -> mal=${split.malId} ep=${split.episode}`);
-        setMalId(split.malId);
-        setPairEpisode(split.episode);
-        setMalResolving(false);
-        return;
       }
       // Single server-side call walks the entire resolution chain
       // (anime-prefix → yuna.moe mal/anilist → Fribb mal/anilist →

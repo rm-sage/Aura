@@ -4703,17 +4703,26 @@ export default function App() {
       });
       return;
     }
+    // A season Fribb splits into cours never takes a pick (the Detail row
+    // offers none there, and the skip chain skips it): the pick names ONE
+    // AniList entry, and an episode of the other part would scrobble its
+    // season episode number to it (S1E13 as progress 13 on Part 1). Asked
+    // only for a series with a pick on an IMDb-keyed episode id.
+    const pickSplitQ = !isMovie && pickAid != null ? splitCourQuery(activeTarget) : null;
     let cancelled = false;
     (async () => {
-      const detail = await getMetaDetailFallback(addons, mediaType, seriesId)
-        .catch(() => null);
+      const [detail, pickSplit] = await Promise.all([
+        getMetaDetailFallback(addons, mediaType, seriesId).catch(() => null),
+        pickSplitQ ? resolveSplitCour({ ...pickSplitQ, episode: null }) : Promise.resolve(null),
+      ]);
       if (cancelled) return;
+      const usePick = pickSplit?.split === true ? null : pickAid;
       if (!detail?.videos || detail.videos.length === 0) {
         // No videos to read a pair from: the pick still applies.
-        if (needAnilist && pickAid != null && pickAep != null) {
+        if (needAnilist && usePick != null && pickAep != null) {
           setActiveTarget((prev) => {
             if (!prev || prev.id !== targetId || prev.anilist_id != null) return prev;
-            return { ...prev, anilist_id: pickAid, anilist_episode: pickAep };
+            return { ...prev, anilist_id: usePick, anilist_episode: pickAep };
           });
         }
         return;
@@ -4735,7 +4744,7 @@ export default function App() {
       // The video's own pair wins (AIOMetadata's per-season id beats a pick);
       // the pick fills in only when the video carries no pair.
       const vidPair = vid?.anilist_id != null && vid.anilist_episode != null;
-      const aid = needAnilist ? (vidPair ? vid!.anilist_id! : pickAid) : null;
+      const aid = needAnilist ? (vidPair ? vid!.anilist_id! : usePick) : null;
       const aep = needAnilist ? (vidPair ? vid!.anilist_episode! : pickAep) : null;
       const vidTitle = needAnilist ? (vid?.title || undefined) : undefined;
       // Patch via functional setState — if the user has already swapped to a

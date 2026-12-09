@@ -80,6 +80,7 @@ export interface SkipCour {
  *   0.5. The user's AniList "Fix match" pick for this title and season
  *      (`skipCourPick`): its MAL id (else its AniList id resolved) with the
  *      season's episode number. Before Step 2, so a wrong addon id never wins.
+ *      Never on a split season (Step 1.25 decides those).
  *   1. Anime-prefix video id (kitsu/mal/anidb/anilist): extract the
  *      cour-specific show id from target.id and resolve via yuna.moe.
  *      AIOMetadata's cour-aggregation patch encodes the cour-specific provider
@@ -143,15 +144,29 @@ export async function resolveSkipCour(
       `[aniskip] per-episode ids from the addon -> mal=${malId} ep=${courEpisode}`,
     );
   }
+  // The split-season answer (Step 1.25's `cour` query, with the episode),
+  // asked at most once per resolve: Step 0.5 needs it before a pick applies,
+  // Step 1.25 reads the same answer. Undefined = not asked yet.
+  const splitQ = splitCourQuery(target);
+  let splitAnswer: SplitCourAnswer | null | undefined;
+  const askSplit = async (): Promise<SplitCourAnswer | null> => {
+    if (splitAnswer === undefined) splitAnswer = splitQ ? await resolveSplitCour(splitQ) : null;
+    return splitAnswer;
+  };
   // Step 0.5: the user's "Fix match" pick for this title and season
   // (anilistMatches.ts). A deliberate choice, offered only where no exact
   // source matched, so it comes right after the addon's own pair and before
   // every other step: a wrong AniDB / Kitsu id from the addon (Step 2) never
   // beats it. Its MAL id, else its AniList id resolved, with the episode
-  // number of the season.
+  // number of the season. NEVER on a season Fribb splits into cours (the
+  // Detail row offers no pick there either): the pick names ONE entry, and
+  // an episode of the other part would take it with the season's episode
+  // number (Part 1's MAL id with S1E13). Step 1.25 decides such a season.
   if (!malId) {
     const pick = skipCourPick(target, detail?.videos);
-    if (pick) {
+    if (pick && (await askSplit())?.split) {
+      if (log) console.info(`[aniskip] user match skipped: season s${splitQ?.season} is split into cours`);
+    } else if (pick) {
       const viaPick = pick.m ?? await tryResolve("anilist", pick.a);
       if (viaPick) {
         malId = viaPick;
@@ -188,8 +203,8 @@ export async function resolveSkipCour(
   // cascade below runs exactly as before.
   let splitSeason = false;
   if (!malId) {
-    const q = splitCourQuery(target);
-    const split = q ? await resolveSplitCour(q) : null;
+    const q = splitQ;
+    const split = await askSplit();
     if (q && split?.split) {
       splitSeason = true;
       if (split.malId != null && split.episode != null) {
@@ -208,9 +223,10 @@ export async function resolveSkipCour(
     }
   } else {
     // Step 0 named the cour (an anime-provider id never has a query): the
-    // season is still split for the prefetch's next-episode shortcut.
-    const q = splitCourQuery(target);
-    if (q) splitSeason = (await resolveSplitCour({ ...q, episode: null }))?.split === true;
+    // season is still split for the prefetch's next-episode shortcut. A
+    // pick (Step 0.5) already asked, and applied only on a season not split.
+    if (splitAnswer !== undefined) splitSeason = splitAnswer?.split === true;
+    else if (splitQ) splitSeason = (await resolveSplitCour({ ...splitQ, episode: null }))?.split === true;
   }
   // Step 1.5: SEASON-AWARE resolver for IMDb-keyed multi-season
   // anime. `detail.mal_id` (Step 2) is the SERIES-ROOT entry, which
