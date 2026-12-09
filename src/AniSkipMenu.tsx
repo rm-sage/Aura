@@ -253,7 +253,7 @@ export default function AniSkipMenu({
       // The skip pipeline's Step 0.5: the user's AniList "Fix match" pick for
       // this title and season, its MAL id (else its AniList id resolved) with
       // the season's episode number.
-      const pick = skipCourPick(activeTarget, peekCachedDetailById(seriesKey)?.videos);
+      const pick = skipCourPick(activeTarget);
       if (pick) {
         let m: number | null = pick.m;
         if (m == null) {

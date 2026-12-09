@@ -4716,7 +4716,15 @@ export default function App() {
         pickSplitQ ? resolveSplitCour({ ...pickSplitQ, episode: null }) : Promise.resolve(null),
       ]);
       if (cancelled) return;
-      const usePick = pickSplit?.split === true ? null : pickAid;
+      // Only a REAL split refuses the pick. The id map not being loaded (the
+      // cour verb's `notReady` "no answer", after its bounded wait, or for a
+      // whole session whose map download failed) is not a split: the pick
+      // could only have been made on a season the Detail page saw unsplit,
+      // and refusing it here would hand progress to the scrobbler's fuzzy
+      // title search, the very wrong write the pick exists to prevent. (The
+      // skip paths still fail closed on it: a wrong-cour AniSkip submit
+      // cannot be undone.)
+      const usePick = pickSplit?.split === true && !pickSplit.notReady ? null : pickAid;
       if (!detail?.videos || detail.videos.length === 0) {
         // No videos to read a pair from: the pick still applies.
         if (needAnilist && usePick != null && pickAep != null) {

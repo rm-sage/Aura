@@ -119,8 +119,14 @@ export interface AnilistTitleRef {
   mediaType?: string;
   /** The Detail page's selected season; null = title level. */
   season?: number | null;
-  /** Exact id from AIOMetadata videos (all videos of the season agree). */
+  /** Exact id from AIOMetadata videos (all videos of the season agree), or
+   *  the user's Fix match pick (`pick`). */
   anilistId?: number | null;
+  /** `anilistId` is the user's pick. Rust then still checks the season
+   *  against Fribb: on a season split into cours the pick is ignored and the
+   *  answer carries `cours` / `parts`, so the Detail page learns the split
+   *  and drops the pick (`pickNeedsRust`). Part of the cache key. */
+  pick?: boolean;
   /** The season's current / next episode. Only a season Fribb splits into
    *  several entries reads it (Slime Season 2 Part 1 / Part 2: it picks the
    *  cour, and Rust answers `cours` so the key follows the cour, never the
@@ -1003,7 +1009,7 @@ function refHasHints(ref: AnilistRefInput): boolean {
  *  `episodes`) are deliberately NOT part of it: hints never split the cache
  *  (a hint-less miss is asked again by a hinted ref instead, `ResolveEntry`). */
 function anilistBaseKey(ref: AnilistRefInput): string {
-  const aid = ref.anilistId && ref.anilistId > 0 ? ref.anilistId : "";
+  const aid = ref.anilistId && ref.anilistId > 0 ? `${ref.anilistId}${ref.pick ? "p" : ""}` : "";
   const season = ref.season == null ? "t" : String(ref.season);
   return `${ref.id}|${(ref.mediaType ?? "").toLowerCase()}|${season}|${aid}`;
 }
@@ -1072,8 +1078,19 @@ function parseCours(raw: unknown): number[] | null {
   return out.sort((a, b) => a - b);
 }
 
+/** A pick a split could concern (Rust's `pick_split_root`): a series on an
+ *  IMDb id at title level or a season above 0. Rust answers it (it checks
+ *  the season against Fribb), never `localCandidates`. */
+function pickNeedsRust(ref: AnilistRefInput): boolean {
+  return ref.pick === true
+    && (ref.mediaType ?? "").toLowerCase() !== "movie"
+    && ref.season !== 0
+    && /^tt\d+/.test(ref.id.trim());
+}
+
 /** Exact answers that need no Rust call. */
 function localCandidates(ref: AnilistRefInput): AnilistCandidate[] | null {
+  if (pickNeedsRust(ref)) return null;
   if (ref.anilistId && ref.anilistId > 0) {
     return [{ anilistId: ref.anilistId, season: ref.season ?? null, part: null }];
   }
@@ -1098,6 +1115,22 @@ function setResolved(key: string, candidates: AnilistCandidate[] | null, hinted 
     const oldest = resolveCache.keys().next().value;
     if (oldest === undefined) break;
     resolveCache.delete(oldest);
+  }
+}
+
+/** A title match just answered for `id`: every cached hint-less MISS of the
+ *  same id at title level or season 1 with no exact id (the hover card's
+ *  title-level ref and the Detail page's season-1 ref are separate keys) is
+ *  made stale, so the next ask goes to Rust, which answers it from its title
+ *  match cache (`by_root`) with no AniList request. Kept (stale) rather than
+ *  deleted, so a surface showing it keeps its state until the re-ask lands. */
+function staleHintlessMisses(id: string, except: string): void {
+  for (const [key, e] of resolveCache) {
+    if (key === except || e.hinted || !e.candidates || e.candidates.length !== 0) continue;
+    const parts = key.split("|");
+    if (parts.length < 4 || parts[0] !== id || parts[3] !== "") continue;
+    if (parts[2] !== "t" && parts[2] !== "1") continue;
+    e.ts = 0;
   }
 }
 
@@ -1177,8 +1210,10 @@ async function flushResolve(): Promise<void> {
             noteSplitCours(base, cours, parseCourParts(r.parts));
             storeKey = anilistRefKey(sent);
           }
-          setResolved(storeKey, parseCandidates(r.candidates), sent ? refHasHints(sent) : false);
+          const candidates = parseCandidates(r.candidates);
+          setResolved(storeKey, candidates, sent ? refHasHints(sent) : false);
           resolveRetry.delete(r.key);
+          if (sent && candidates.some((c) => c.via === "title")) staleHintlessMisses(sent.id, storeKey);
         }
       }
       for (const r of refs) {
@@ -1248,6 +1283,7 @@ function wireRef(key: string, ref: AnilistRefInput): AnilistTitleRef {
     ...(ref.mediaType ? { mediaType: ref.mediaType } : {}),
     season: ref.season ?? null,
     ...(ref.anilistId && ref.anilistId > 0 ? { anilistId: ref.anilistId } : {}),
+    ...(ref.pick && ref.anilistId && ref.anilistId > 0 ? { pick: true } : {}),
     ...(ref.episode != null && ref.episode > 0 ? { episode: ref.episode } : {}),
     ...(hinted ? { title: (ref.title as string).trim(), year: ref.year as number } : {}),
     ...(hinted && ref.episodes != null && ref.episodes > 0 ? { episodes: ref.episodes } : {}),

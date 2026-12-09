@@ -551,6 +551,37 @@ pub(crate) async fn post_public_paced(
     }
 }
 
+/// Why `post_public_paced_if` sent nothing, or the transport error.
+pub(crate) enum PublicPostError {
+    /// A live 429 timeout: nothing was sent.
+    Blocked,
+    /// `still_wanted` answered false once the pacer let the request go.
+    Superseded,
+    /// The transport error (log it through `stremio::reqwest_err_for_log`).
+    Http(reqwest::Error),
+}
+
+/// `post_public_paced` for a request a newer one can make pointless (the Fix
+/// match search as the user types): `still_wanted` runs right before it would
+/// leave, after any pacer wait, and `false` sends nothing, so a queue of
+/// superseded searches never spends the shared per-IP budget.
+pub(crate) async fn post_public_paced_if(
+    body: &serde_json::Value,
+    still_wanted: &(dyn Fn() -> bool + Sync),
+) -> Result<reqwest::Response, PublicPostError> {
+    let rb = client()
+        .post(ANILIST_API)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .json(body);
+    match send_paced(rb, Duration::from_secs(1), Some(still_wanted)).await {
+        Ok(r) => Ok(r),
+        Err(PacedError::Http(e)) => Err(PublicPostError::Http(e)),
+        Err(PacedError::Blocked) => Err(PublicPostError::Blocked),
+        Err(PacedError::Refused) => Err(PublicPostError::Superseded),
+    }
+}
+
 /// The window-close flush of the playing session's progress (the
 /// `Push::Shutdown` arm of `scrobble::dispatch`): `save_progress` with the
 /// pacer's spacing skipped (fetch and save go back to back), under

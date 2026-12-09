@@ -1580,6 +1580,12 @@ pub struct SkipCourAnswer {
     pub mal_id: Option<u64>,
     /// The episode LOCAL to that cour (AniSkip, its submit, the theme match).
     pub episode: Option<u32>,
+    /// The "no answer" above came from the id map NOT being loaded (after the
+    /// bounded wait), not from Fribb splitting the season. The skip paths
+    /// still fail closed on it; the scrobble enrichment does not refuse the
+    /// user's Fix match pick for it (a pick is only ever made on a season the
+    /// Detail page saw unsplit).
+    pub not_ready: bool,
 }
 
 /// Resolve [`SkipCourAnswer`]: Fribb's exact rows only (`anime_id_map::
@@ -1603,7 +1609,7 @@ pub async fn resolve_skip_cour(imdb_id: &str, season: Option<u32>, episode: Opti
                 "{imdb_id}/{season:?}: the anime id map is not loaded, so a split season cannot be \
                  told apart; no cour (no season-level id may stand in)",
             );
-            SkipCourAnswer { split: true, ..Default::default() }
+            SkipCourAnswer { split: true, not_ready: true, ..Default::default() }
         }
         SkipCour::Unresolved => SkipCourAnswer { split: true, ..Default::default() },
         SkipCour::Cour { mal_id, anilist_id, local } => {
@@ -1612,7 +1618,7 @@ pub async fn resolve_skip_cour(imdb_id: &str, season: Option<u32>, episode: Opti
                 (None, Some(a)) => resolve_anilist_to_mal(a).await,
                 (None, None) => None,
             };
-            SkipCourAnswer { split: true, mal_id: mal, episode: mal.map(|_| local) }
+            SkipCourAnswer { split: true, mal_id: mal, episode: mal.map(|_| local), not_ready: false }
         }
     };
     if answer.split {

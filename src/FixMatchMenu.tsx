@@ -146,8 +146,12 @@ function rowFacts(r: SearchRow): string {
 }
 
 /** The short error a failed search shows inline. */
+function errorCode(e: unknown): string {
+  return (typeof e === "string" ? e : e instanceof Error ? e.message : String(e)).trim();
+}
+
 function errorText(e: unknown): string {
-  const code = (typeof e === "string" ? e : e instanceof Error ? e.message : String(e)).trim();
+  const code = errorCode(e);
   if (code === "rate_limited") return "AniList is busy. Try again in a moment.";
   if (code === "signed_out" || code === "not_connected") return "Reconnect AniList in Settings.";
   return "Could not search AniList. Try again.";
@@ -184,6 +188,12 @@ function Panel({
   // an older one is dropped.
   const seq = useRef(0);
   const timer = useRef<number | null>(null);
+  // The query of the newest search while it runs, and the query whose rows
+  // are shown: asking either again (a held Enter, Enter after the debounce
+  // already ran it) sends nothing, since every search spends the AniList
+  // budget the scrobbler and the list commands share.
+  const inflightQ = useRef<string | null>(null);
+  const shownQ = useRef<string | null>(null);
   const clearTimer = () => {
     if (timer.current != null) {
       window.clearTimeout(timer.current);
@@ -193,11 +203,15 @@ function Panel({
   const run = useCallback((raw: string) => {
     clearTimer();
     const q = raw.trim();
+    if (q && (q === inflightQ.current || (inflightQ.current == null && q === shownQ.current))) return;
     const my = ++seq.current;
+    shownQ.current = null;
     if (!q) {
+      inflightQ.current = null;
       setSearch({ kind: "idle" });
       return;
     }
+    inflightQ.current = q;
     setSearch((s) => ({ kind: "loading", rows: s.kind === "done" || s.kind === "loading" ? s.rows : [] }));
     invoke<{ results?: unknown }>("anilist_list", {
       scope,
@@ -205,15 +219,32 @@ function Panel({
     })
       .then((res) => {
         if (!alive.current || my !== seq.current) return;
+        inflightQ.current = null;
+        shownQ.current = q;
         setHi(0);
         setSearch({ kind: "done", rows: parseRows(res?.results) });
       })
       .catch((e) => {
         if (!alive.current || my !== seq.current) return;
+        inflightQ.current = null;
+        // Rust refuses a search a newer one replaced before it was sent; the
+        // newer one (another panel's, if not this one's) answers instead.
+        if (errorCode(e) === "superseded") {
+          setSearch({ kind: "idle" });
+          return;
+        }
         setSearch({ kind: "error", message: errorText(e) });
       });
   }, [scope, isMovie]);
   useEffect(() => () => clearTimer(), []);
+  // Closing (the panel stays mounted through its exit fade): a pending
+  // debounce never fires, and an answer still on its way is dropped.
+  useEffect(() => {
+    if (shown) return;
+    clearTimer();
+    seq.current++;
+    inflightQ.current = null;
+  }, [shown]);
 
   // The prefilled title is searched once when the panel mounts (opens).
   const ranInitial = useRef(false);
@@ -354,6 +385,7 @@ function Panel({
   const onInputKey = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === "Enter") {
       e.preventDefault();
+      if (e.repeat) return;
       run(query);
     } else if (e.key === "ArrowDown" && rows.length > 0) {
       e.preventDefault();

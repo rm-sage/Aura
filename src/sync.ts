@@ -207,7 +207,14 @@ function loadEtagsForActiveScope(): void {
  *  within a single session. */
 function persistEtags(): void {
   const obj: Record<string, string> = {};
-  for (const [ns, etag] of lastEtag) obj[etagField(ns)] = etag;
+  // The anilist-matches etag stays in memory only while this scope's stored
+  // picks are behind the live map (their write failed): stored, the next
+  // launch would answer 304 over picks that live only in the cloud.
+  const matchesBehind = anilistMatchesStoreBehind.has(activeScope());
+  for (const [ns, etag] of lastEtag) {
+    if (ns === "anilist-matches" && matchesBehind) continue;
+    obj[etagField(ns)] = etag;
+  }
   if (Object.keys(obj).length === 0) {
     try { localStorage.removeItem(etagStorageKey()); } catch { /* ignore */ }
     return;
@@ -230,6 +237,7 @@ function dropStoredScopeState(): void {
   try {
     localStorage.removeItem(etagStorageKey());
     localStorage.removeItem(settingsUnpushedKey());
+    localStorage.removeItem(anilistMatchesUnpushedKey());
   } catch {}
   clearSettingsUpdatedAt();
 }
@@ -1234,6 +1242,7 @@ export function syncPullAll(): Promise<void> {
               if (!(await pullHistory(blob.data, historyScope))) continue;
             } else {
               const seenSettingsEdit = ns === "settings" ? readSettingsUnpushed() : null;
+              const seenMatchesEdit = ns === "anilist-matches" ? readAnilistMatchesUnpushed() : null;
               const local  = await readLocal(ns);
               if (gen !== accountGen) break;
               const merger = MERGERS[ns];
@@ -1244,6 +1253,9 @@ export function syncPullAll(): Promise<void> {
               const merged = ns === "settings" && !lastEtag.has("settings")
                 ? blob.data
                 : merger(local, blob.data);
+              // Read before writeLocal resets it: the merge held nothing the
+              // cloud lacks, so an edit still marked is in the cloud already.
+              const matchesCloudHasAll = ns === "anilist-matches" && !anilistMatchesMergeDiffers;
               // A kept local blob has nothing to apply, and writing it back would
               // revert an edit made during the read: the blob's stamp is read last,
               // so it carries that edit's stamp over the values from before it.
@@ -1258,6 +1270,8 @@ export function syncPullAll(): Promise<void> {
                 if (merged === local) debouncedPush("settings");
                 else clearSettingsUnpushed(seenSettingsEdit);
               }
+              // A merge that kept a local pick pushes on its own (writeLocal).
+              if (matchesCloudHasAll) clearAnilistMatchesUnpushed(seenMatchesEdit);
             }
             if (lastEtag.get(ns) !== blob.etag) {
               lastEtag.set(ns, blob.etag);
@@ -1284,6 +1298,11 @@ export function syncPullAll(): Promise<void> {
             settingsPulledThisSession = true;
             if (readSettingsUnpushed() !== null) debouncedPush("settings");
           }
+          // Same hole for the Fix match picks: a pick whose push never landed
+          // (closed inside the debounce, a failed push) has no other way out.
+          if (ns === "anilist-matches" && readAnilistMatchesUnpushed() !== null) {
+            debouncedPush("anilist-matches");
+          }
         } else if (outcome.status === "missing") {
           // 404 — server has no blob for this namespace. Drop any
           // local etag pointing at a vanished blob so the next pull
@@ -1306,8 +1325,9 @@ export function syncPullAll(): Promise<void> {
           if (ns === "anilist-matches") {
             try {
               const m = await import("./anilistMatches");
-              if (gen === accountGen && Object.keys(m.getAnilistMatchesWire().e).length > 0) {
-                debouncedPush("anilist-matches");
+              if (gen === accountGen) {
+                if (Object.keys(m.getAnilistMatchesWire().e).length > 0) debouncedPush("anilist-matches");
+                else clearAnilistMatchesUnpushed(readAnilistMatchesUnpushed());
               }
             } catch { /* the next local change pushes */ }
           }
@@ -1450,6 +1470,7 @@ export async function syncPushNow(namespace: SyncNamespace): Promise<void> {
   // Read BEFORE the blob: an edit after this point changes the marker, so a
   // successful push of the older blob does not clear it.
   const seenSettingsEdit = namespace === "settings" ? readSettingsUnpushed() : null;
+  const seenMatchesEdit = namespace === "anilist-matches" ? readAnilistMatchesUnpushed() : null;
   const local = await readLocal(namespace);
   if (local == null || gen !== accountGen) return; // nothing to push yet
   const ifMatch = lastEtag.get(namespace) ?? null;
@@ -1463,6 +1484,7 @@ export async function syncPushNow(namespace: SyncNamespace): Promise<void> {
     lastEtag.set(namespace, result.etag);
     persistEtags();
     if (namespace === "settings") noteSettingsPushLanded(seenSettingsEdit);
+    if (namespace === "anilist-matches") clearAnilistMatchesUnpushed(seenMatchesEdit);
     return;
   }
   // 412 conflict: merge server into local, retry push with the
@@ -1489,6 +1511,7 @@ export async function syncPushNow(namespace: SyncNamespace): Promise<void> {
     lastEtag.set(namespace, retry.etag);
     persistEtags();
     if (namespace === "settings") noteSettingsPushLanded(seenSettingsEdit);
+    if (namespace === "anilist-matches") clearAnilistMatchesUnpushed(seenMatchesEdit);
   } else if (namespace === "settings") {
     // Keep the etag of the copy just merged, as history does: the next pull takes
     // a 200 and the merge decides, with the edit still marked. No etag would hold
@@ -1536,6 +1559,71 @@ function clearSettingsUnpushed(seen: string | null): void {
   try {
     if (localStorage.getItem(settingsUnpushedKey()) === seen) localStorage.removeItem(settingsUnpushedKey());
   } catch { /* best effort */ }
+}
+
+// ── AniList Fix match picks: unpublished-change marker ────────────────────
+//
+// The settings marker's hole, for the picks: a pick whose push never landed
+// (app closed inside the 5 s debounce, a push that failed or was held) had no
+// way out once the next pull is a 304. Set on every change event (a local
+// pick or clear, a pull or restore merge that kept something the cloud lacks),
+// from launch on, not only once the triggers are installed; cleared by a push
+// that landed with no edit after it, or by a 200 whose merge held nothing the
+// cloud lacks; a 304 publishes while it is set. One key per scope, dropped on
+// an account change (the first pull after a return is a 200 that merges and
+// re-publishes anyway), so it stays bounded. A guest never marks.
+
+const ANILIST_MATCHES_UNPUSHED_PREFIX = "aura:sync:anilist-matches-unpushed:";
+let anilistMatchesMarkSeq = 0;
+
+function anilistMatchesUnpushedKey(): string {
+  return `${ANILIST_MATCHES_UNPUSHED_PREFIX}${activeScope()}`;
+}
+
+function readAnilistMatchesUnpushed(): string | null {
+  try { return localStorage.getItem(anilistMatchesUnpushedKey()); } catch { return null; }
+}
+
+function markAnilistMatchesUnpushed(): void {
+  if (activeScope() === "guest") return;
+  // Unique per mark, so a mark in the same millisecond as a push's read still
+  // keeps the marker.
+  anilistMatchesMarkSeq++;
+  try {
+    localStorage.setItem(anilistMatchesUnpushedKey(), `${Date.now()}.${anilistMatchesMarkSeq}`);
+  } catch { /* best effort */ }
+}
+
+/** Cleared only when no edit came after `seen`, so one made mid-push stays marked. */
+function clearAnilistMatchesUnpushed(seen: string | null): void {
+  if (seen === null) return;
+  try {
+    if (localStorage.getItem(anilistMatchesUnpushedKey()) === seen) {
+      localStorage.removeItem(anilistMatchesUnpushedKey());
+    }
+  } catch { /* best effort */ }
+}
+
+/** Scopes whose stored picks are behind the live map: anilistMatches.ts could
+ *  not write them (the origin full) and says so through
+ *  `aura:anilist-matches-persist` ({ scope, ok }). While a scope is listed its
+ *  anilist-matches etag is kept out of the persisted etags (persistEtags), so
+ *  the next launch pulls the cloud copy in full and merges back the picks the
+ *  failed write lost instead of a 304 past them. At most one entry per scope
+ *  used this session. */
+const anilistMatchesStoreBehind = new Set<string>();
+
+if (typeof window !== "undefined") {
+  window.addEventListener("aura:anilist-matches-changed", markAnilistMatchesUnpushed);
+  window.addEventListener("aura:anilist-matches-persist", (e) => {
+    const d = (e as CustomEvent<{ scope?: string; ok?: boolean }>).detail;
+    if (!d || typeof d.scope !== "string") return;
+    const was = anilistMatchesStoreBehind.has(d.scope);
+    if (d.ok) anilistMatchesStoreBehind.delete(d.scope);
+    else anilistMatchesStoreBehind.add(d.scope);
+    // Rewrite the stored etags of the active scope when that changed.
+    if (was !== !d.ok && d.scope === activeScope() && lastEtag.size > 0) persistEtags();
+  });
 }
 
 /** Last pull's answer for settings was 404. With no etag held, the only state

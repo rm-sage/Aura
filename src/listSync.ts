@@ -139,6 +139,12 @@ const RATE_LIMIT_RETRY_MS = 2 * 60 * 1000;
 const FAILED_RETRY_MS = 10 * 60 * 1000;
 const QUOTA_RETRY_MS = 60 * 60 * 1000;
 const MISS_RETRY_MS = 7 * 24 * 60 * 60 * 1000;
+/** A miss for an add sent with NO title-match hints because its detail was
+ *  not cached (`nh`): it says nothing about the title match, so it is asked
+ *  again after this, or at once on a pass that finds the detail cached (the
+ *  hinted ask then decides, and its miss is an ordinary one). A hint-less
+ *  ask costs no AniList request (Rust answers it from the id maps). */
+const MISS_NOHINT_RETRY_MS = 60 * 60 * 1000;
 /** The record's miss revision. A record without it (written before the strict
  *  title match) drops its AniList misses once on load, so those titles are
  *  asked again under the new rules; the next save stamps it. */
@@ -162,7 +168,9 @@ const GONE_CAP = 1000;
 const SCOPES_KEY = "aura:list-sync-scopes:v1";
 const MAX_SCOPES = 2;
 
-interface AnilistRec { aid?: number; eid?: number; created?: true; t: number; miss?: true }
+/** `nh`: the miss came from an add sent without hints for want of a cached
+ *  detail (MISS_NOHINT_RETRY_MS). */
+interface AnilistRec { aid?: number; eid?: number; created?: true; t: number; miss?: true; nh?: true }
 /** `s`: the Simkl id of the entry the add created or found. */
 interface SimklRec { created?: true; t: number; miss?: true; k?: SimklKind; s?: string }
 interface SyncRecord {
@@ -229,6 +237,7 @@ function loadRecord(scope: string): SyncRecord {
         if (typeof v.eid === "number" && v.eid > 0) rec.eid = v.eid;
         if (v.created === true) rec.created = true;
         if (v.miss === true) rec.miss = true;
+        if (v.miss === true && v.nh === true) rec.nh = true;
         out.anilist[id] = rec;
       }
     }
@@ -461,7 +470,8 @@ interface Disowns {
 const pendingDisowns = new Map<string, Disowns>();
 const DISOWN_CAP = 200;
 /** scope -> Aura ids the user just matched by hand (a Fix match pick): their
- *  AniList `miss` goes, so the next pass adds them with the pick. Merged like
+ *  AniList `miss` goes, and a record naming another entry is re-targeted
+ *  (`retargetForPick`), so the next pass adds them with the pick. Merged like
  *  the seeds, capped at CAP_PER_SERVICE per scope. */
 const pendingUnmiss = new Map<string, Set<string>>();
 /** Consecutive passes that left AniList adds `deferred` (0: the last did not). */
@@ -573,9 +583,7 @@ function mergeSeeds(scope: string, rec: SyncRecord): boolean {
   const unmiss = pendingUnmiss.get(scope);
   if (unmiss) {
     pendingUnmiss.delete(scope);
-    for (const id of unmiss) {
-      if (rec.anilist[id]?.miss) { delete rec.anilist[id]; changed = true; }
-    }
+    for (const id of unmiss) changed = retargetForPick(rec, id) || changed;
   }
   const marks = pendingMarks.get(scope);
   if (marks) {
@@ -596,6 +604,37 @@ function mergeSeeds(scope: string, rec: SyncRecord): boolean {
     changed = true;
   }
   return changed;
+}
+
+/** The record key a re-targeted entry's removal rides under (never an Aura
+ *  id: no Queue state, no library row, so the ordinary removal path deletes
+ *  it once its grace has run, still only while it is PLANNING). */
+function retargetKey(id: string): string {
+  return `${id}#retarget`;
+}
+
+/** A Fix match pick changed for `id`: its AniList record must follow it.
+ *  A miss goes (the next pass adds the pick). A record naming ANOTHER entry
+ *  than the add would now name (a wrong automatic "By title" match, or an
+ *  earlier pick) goes too, so the next pass adds the pick's entry: when the
+ *  Queue sync created that other entry and the title is still queued and not
+ *  started, its removal is queued under `retargetKey` (the old title must not
+ *  stay on the user's Planning list); one it only found ("exists") is the
+ *  user's own and is left alone. A title no longer queued keeps its record
+ *  (the ordinary removal handles it). Returns whether `rec` changed. */
+function retargetForPick(rec: SyncRecord, id: string): boolean {
+  const r = rec.anilist[id];
+  if (!r) return false;
+  if (r.miss) { delete rec.anilist[id]; return true; }
+  const want = anilistAddRef(id).anilistId;
+  if (want == null || r.aid === undefined || r.aid === want) return false;
+  if (getManualWatchedState(id) !== "planned") return false;
+  if (r.created && r.eid !== undefined && !libraryHasProgress(id)) {
+    rec.anilist[retargetKey(id)] = { t: Date.now(), aid: r.aid, eid: r.eid, created: true };
+  }
+  delete rec.anilist[id];
+  missingSince.delete(id);
+  return true;
 }
 
 /** Save, unless a reset happened since the pass that holds `rec` began. */
@@ -663,6 +702,13 @@ function nextWorkAt(rec: SyncRecord, planned: Set<string>): number {
     const id = key.slice(i + 1);
     if (!services.includes(s)) continue;
     if (planned.has(id) && !rec[s][id]) consider(Math.max(b.until, holdUntil[s]));
+  }
+  // A hint-less AniList miss is asked again within the hour.
+  if (services.includes("anilist")) {
+    for (const id of planned) {
+      const r = rec.anilist[id];
+      if (r?.miss && r.nh) consider(Math.max(r.t + MISS_NOHINT_RETRY_MS, holdUntil.anilist));
+    }
   }
   return at;
 }
@@ -927,7 +973,7 @@ async function passAnilist(
   const adds = planned.filter((id) => {
     const r = recs[id];
     if (isGone(rec, id, now)) return false;
-    if (r && !(r.miss === true && now - r.t > MISS_RETRY_MS)) return false;
+    if (r && !(r.miss === true && missDue(r, id, now))) return false;
     return !tallyBackoff("anilist", id, now, tally);
   });
   const removeIds = splitRemovals("anilist", recs, plannedSet, (r) => !!r.aid && !!r.eid, tally);
@@ -983,6 +1029,13 @@ async function passAnilist(
     if (addBatch.length === 0 && removeBatch.length === 0 && !probe) continue;
     probe = false;
     const add: AnilistTitleRef[] = addBatch.map((id) => anilistAddRef(id));
+    // Adds that went out with no pick and no hints for want of a cached
+    // detail: their miss is recorded `nh` (asked again soon), never the
+    // week-long miss a judged title gets.
+    const hintless = new Set<string>();
+    for (const r of add) {
+      if (r.anilistId == null && r.title == null && peekCachedDetailById(r.key) == null) hintless.add(r.key);
+    }
     const remove = removeBatch.map((id) => ({
       key: id, anilistId: recs[id].aid as number, entryId: recs[id].eid as number,
     }));
@@ -1031,7 +1084,7 @@ async function passAnilist(
           recs[row.key] = { t, ...(row.anilistId ? { aid: row.anilistId } : {}) };
           break;
         case "unmatched":
-          recs[row.key] = { t, miss: true };
+          recs[row.key] = hintless.has(row.key) ? { t, miss: true, nh: true } : { t, miss: true };
           break;
         case "deleted":
           delete recs[row.key];
@@ -1066,6 +1119,15 @@ async function passAnilist(
   };
 }
 
+/** Whether an AniList miss is due to be asked again: a judged miss after
+ *  MISS_RETRY_MS; a hint-less one (`nh`) after MISS_NOHINT_RETRY_MS, or at
+ *  once when the detail is cached now (the add then carries its hints, or
+ *  is judged without them for good). */
+function missDue(r: AnilistRec, id: string, now: number): boolean {
+  if (!r.nh) return now - r.t > MISS_RETRY_MS;
+  return now - r.t > MISS_NOHINT_RETRY_MS || peekCachedDetailById(id) != null;
+}
+
 /** Whether every season-1 video of a cached detail carries the same
  *  AIOMetadata `anilist_id` (the Detail row's exact season id, which beats a
  *  pick). */
@@ -1093,7 +1155,8 @@ function anilistAddRef(id: string): AnilistTitleRef {
     ? getAnilistPick(id, null) ?? (isMovie ? null : getAnilistPick(id, 1))
     : null;
   const ref: AnilistTitleRef = { key: id, id, ...(mediaType ? { mediaType } : {}), season: null };
-  if (pick) return { ...ref, anilistId: pick.a };
+  // `pick`: Rust ignores it on a season Fribb splits into cours.
+  if (pick) return { ...ref, anilistId: pick.a, pick: true };
   const hints = titleMatchHints(detail, detail?.videos, null, isMovie);
   if (!hints) return ref;
   return {
@@ -1442,9 +1505,10 @@ function onListEntryAdded(ev: Event): void {
 }
 
 /** The match store changed (a pick, a clear, a pull, an account swap): every
- *  title with a NEW or changed pick loses its AniList `miss` (now when no pass
- *  holds the record, else by that pass's save) and a pass is nudged, so the
- *  Queue adds it with the pick. A clear changes nothing here. */
+ *  title with a NEW or changed pick loses its AniList `miss` or its record of
+ *  another entry (`retargetForPick`; now when no pass holds the record, else
+ *  by that pass's save) and a pass is nudged, so the Queue adds it with the
+ *  pick. A clear changes nothing here. */
 function onMatchesChange(): void {
   const wire = getAnilistMatchesWire();
   const cur = new Map<string, number>();

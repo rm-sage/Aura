@@ -22,6 +22,7 @@
 // ---------------------------------------------------------------------------
 
 import { useSyncExternalStore } from "react";
+import { safeSetItem } from "./storageQuota";
 import {
   fromWire, isPick, matchKey, mergeEntries, pruneEntries, sameEntries, splitMatchKey, toWire,
   TITLE_MAX_CHARS, type MatchEntry, type MatchPick, type MatchWire,
@@ -33,6 +34,9 @@ const STORAGE_KEY_PREFIX = "aura:anilist-matches:";
 export const ANILIST_MATCHES_CHANGED_EVENT = "aura:anilist-matches-changed";
 /** UI refresh with no cloud push (a scope swap, a pull). */
 export const ANILIST_MATCHES_REHYDRATED_EVENT = "aura:anilist-matches-rehydrated";
+/** Whether the active map reached localStorage (`{ scope, ok }`): sync.ts keeps
+ *  the namespace's etag out of the stored etags while it did not. */
+export const ANILIST_MATCHES_PERSIST_EVENT = "aura:anilist-matches-persist";
 
 let _scope = "guest";
 let _entries: Record<string, MatchEntry> = {};
@@ -67,10 +71,17 @@ function ensureHydrated(): void {
   _hydrated = true;
 }
 
+/** Writes the active map. Through safeSetItem, so a full origin first gives
+ *  up its disposable caches. A write that still fails leaves the in-memory
+ *  copy (and the cloud, once its push lands) holding what the stored copy
+ *  lacks: sync.ts is told, and stops storing this namespace's etag until a
+ *  write lands, so the next launch's pull merges the cloud copy back in. */
 function persist(): void {
-  try {
-    localStorage.setItem(anilistMatchesStorageKey(_scope), JSON.stringify(toWire(_entries)));
-  } catch { /* quota / private mode: the in-memory copy still holds it */ }
+  let json: string;
+  try { json = JSON.stringify(toWire(_entries)); } catch { return; }
+  const ok = safeSetItem(anilistMatchesStorageKey(_scope), json);
+  if (!ok) console.warn("[anilist] Fix match picks could not be saved locally; the cloud copy restores them");
+  window.dispatchEvent(new CustomEvent(ANILIST_MATCHES_PERSIST_EVENT, { detail: { scope: _scope, ok } }));
 }
 
 function emit(push: boolean): void {
@@ -216,9 +227,13 @@ export function mergeAnilistMatchesFromBackup(v: unknown, scope: string): void {
     const stored = loadFromStorage(target);
     const merged = pruneEntries(mergeEntries(stored, incoming), now);
     if (sameEntries(merged, stored)) return;
-    try {
-      localStorage.setItem(anilistMatchesStorageKey(target), JSON.stringify(toWire(merged)));
-    } catch { /* quota / private mode: nothing else to keep it in */ }
+    // Another account's stored map: nothing but this snapshot holds these
+    // picks, so a full origin gives up its disposable caches first.
+    let json: string;
+    try { json = JSON.stringify(toWire(merged)); } catch { return; }
+    if (!safeSetItem(anilistMatchesStorageKey(target), json)) {
+      console.warn("[anilist] restored Fix match picks for another account could not be saved");
+    }
     return;
   }
   ensureHydrated();

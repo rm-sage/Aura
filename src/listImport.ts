@@ -533,21 +533,26 @@ function anilistOwnImdb(e: AnilistEntry): string | null {
 function mapAnilist(e: AnilistEntry): MappedEntry {
   const imdb = anilistOwnImdb(e);
   const exact = imdb ?? (e.ids.kitsu ? `kitsu:${e.ids.kitsu}` : e.ids.mal ? `mal:${e.ids.mal}` : null);
-  // No exact id: the user's "Fix match" pick naming this AniList entry fills
-  // it in (the title's root id; the Library and Queue records are keyed at the
-  // root, so the pick's season has nowhere to ride and only decides the type).
-  const reverse = exact === null ? findPickByAnilistId(e.anilistId) : null;
-  const id = exact ?? reverse?.rootId ?? null;
+  // The user's "Fix match" pick naming this AniList entry beats every other
+  // id (spec precedence: pick > Fribb / yuna), whether or not the entry has
+  // one: Fribb or AniList's own idMal nearly always give it a kitsu / mal id,
+  // and a pick read only without one wrote the picked title a second time
+  // under that id. The title's root id; the Library and Queue records are
+  // keyed at the root, so the pick's season has nowhere to ride and only
+  // decides the type. It leads the candidates, so "already have it" sees the
+  // user's own title first.
+  const reverse = findPickByAnilistId(e.anilistId);
+  const id = reverse?.rootId ?? exact ?? null;
   // "movie" only for a MOVIE that maps to its own id (its own tt from a movie
   // row, its own kitsu / mal id, or a title-level pick); everything else is
   // "series".
   const type: "movie" | "series" =
     e.format === "MOVIE" && id !== null && (reverse === null || reverse.season === 0) ? "movie" : "series";
   const candidates: string[] = [];
-  if (imdb) candidates.push(imdb);
+  if (reverse) candidates.push(reverse.rootId);
+  if (imdb && imdb !== reverse?.rootId) candidates.push(imdb);
   if (e.ids.kitsu) candidates.push(`kitsu:${e.ids.kitsu}`);
   if (e.ids.mal) candidates.push(`mal:${e.ids.mal}`);
-  if (reverse) candidates.push(reverse.rootId);
   candidates.push(`anilist:${e.anilistId}`);
   return {
     list: e.status === "CURRENT" ? "library" : "queue",

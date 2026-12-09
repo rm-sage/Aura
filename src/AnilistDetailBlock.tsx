@@ -92,6 +92,7 @@ import {
   useAnilistMedia,
   useAnilistTitle,
   type AnilistRefInput,
+  type AnilistTitleState,
   type CourPart,
   type ScoreFormat,
   type SimklItemRef,
@@ -418,6 +419,44 @@ function pickMalIds(pick: MatchPick | null): { mal: number } | Record<string, ne
   return pick && pick.m != null && pick.m > 0 ? { mal: pick.m } : {};
 }
 
+/** The strict title match the AniList row's resolve made for this title, as
+ *  Simkl ids (`anilist`, plus `mal` when AniList knows one), or null. Only
+ *  where the title match may answer: no exact or picked id, a movie or a
+ *  series at title level or season 1, no known split. */
+function titleMatchSimklIds(
+  t: AnilistTitleState,
+): { anilist: number; mal?: number } | null {
+  if (t.state !== "ready" || t.matchVia !== "title" || t.anilistId == null) return null;
+  const c = t.candidates.find((x) => x.anilistId === t.anilistId && x.via === "title");
+  if (!c) return null;
+  return c.malId != null && c.malId > 0 ? { anilist: c.anilistId, mal: c.malId } : { anilist: c.anilistId };
+}
+
+/** The AniList row's resolve state for a title the strict title match may
+ *  answer (no exact or picked id, a movie or a series at title level or
+ *  season 1, no known split), read through the shared resolve cache with
+ *  the AniList row's own cache key (hints are not part of it), so it costs
+ *  no extra request. Null ref (OFF) everywhere else. */
+function useTitleMatchFor(
+  metaId: string,
+  mediaType: string | null | undefined,
+  isMovie: boolean,
+  season: number | null,
+  hasMatch: boolean,
+  split: boolean,
+  enabled: boolean,
+): AnilistTitleState {
+  const eligible = enabled && !hasMatch && !split
+    && (isMovie || season == null || season === 1) && /^tt\d+/i.test(metaId.trim());
+  const ref = useMemo<AnilistRefInput | null>(
+    () => (eligible
+      ? { id: metaId, ...(mediaType ? { mediaType } : {}), season: isMovie ? null : season, anilistId: null }
+      : null),
+    [eligible, metaId, mediaType, isMovie, season],
+  );
+  return useAnilistTitle(ref);
+}
+
 /** Whether the AniList entry being rated stands for the WHOLE Simkl item, the
  *  only case a score may be mirrored there. Simkl keeps one rating per title
  *  (no seasons), while AniList keeps one per season: mirroring a per-season
@@ -639,14 +678,19 @@ export function useAnilistDetailEntry({
   // (`anilistRefKey`), so marking an episode watched re-resolves nothing on an
   // unsplit season and only a cour change on a split one. A part the user
   // picked is asked for with its own first episode (offset + 1).
-  const autoEpisode = useAutoEpisode(metaId, isMovie, season, videos, seasonAnilistId);
+  // A pick still gets the episode (it is checked against Fribb's split).
+  const autoEpisode = useAutoEpisode(metaId, isMovie, season, videos, seasonMatch.exact);
   const sp = useSeasonPart(metaId, seasonForRef, autoEpisode);
   const shownPart = sp.parts && sp.index != null ? sp.parts[sp.index] : null;
   // An exact AIOMetadata season id that names one cour while the other row
   // has learnt the split: a picked part's own exact id replaces it.
   const refAnilistId = seasonAnilistId != null && shownPart?.anilistId != null
     ? shownPart.anilistId : seasonAnilistId;
-  const courEpisode = refAnilistId != null ? null : sp.episode;
+  // The ref's id is the user's pick: Rust still checks the season against
+  // Fribb (a split Fribb added after the pick comes back as `parts`, and
+  // useSeasonMatch then drops the pick), so it gets the episode as well.
+  const refIsPick = seasonMatch.exact == null && matchPick != null && refAnilistId === matchPick.a;
+  const courEpisode = refAnilistId != null && !refIsPick ? null : sp.episode;
   // The strict title match's hints, only where it may run: no exact id (an
   // AIOMetadata id or a pick answers locally) and no known split.
   const hints = useMemo(
@@ -662,12 +706,13 @@ export function useAnilistDetailEntry({
       ...(mediaType ? { mediaType } : {}),
       season: seasonForRef,
       anilistId: refAnilistId,
+      ...(refIsPick ? { pick: true } : {}),
       ...(courEpisode != null ? { episode: courEpisode } : {}),
       ...(hintTitle != null && hintYear != null
         ? { title: hintTitle, year: hintYear, ...(hintEpisodes != null ? { episodes: hintEpisodes } : {}) }
         : {}),
     }),
-    [waiting, conn.anilist, metaId, mediaType, seasonForRef, refAnilistId, courEpisode, hintTitle, hintYear, hintEpisodes],
+    [waiting, conn.anilist, metaId, mediaType, seasonForRef, refAnilistId, refIsPick, courEpisode, hintTitle, hintYear, hintEpisodes],
   );
   const title = useAnilistTitle(ref);
   // Report what the answer says about the season's parts (the Simkl row reads
@@ -789,14 +834,26 @@ export function useAnilistDetailEntry({
   // No listed row (or still loading, or a held answer for another scope, or a
   // row Rust only guessed as the latest of several cours): the score stays on
   // AniList alone.
+  // The strict title match this row's own resolve made (shown "By title"),
+  // which names the Simkl row too when nothing exact or picked does.
+  const titleIds = matchVia === "title" && seasonAnilistId == null ? titleMatchSimklIds(title) : null;
+  const titleAid = titleIds?.anilist ?? null;
+  const titleMal = titleIds?.mal ?? null;
   const mirrorRef = useMemo<SimklItemRef | null>(() => {
     if (waiting || !conn.simkl || !mirrorsWhole) return null;
     const base = simklItemFor(metaId, isMovie ? "movie" : "anime");
-    if (!base || isMovie || seasonAnilistId == null) return base;
-    // The same ids the Simkl row builds (a pick adds its MAL id), so the
-    // store shares the one read.
-    return { kind: base.kind, ids: { ...base.ids, anilist: seasonAnilistId, ...pickMalIds(matchPick) } };
-  }, [waiting, conn.simkl, mirrorsWhole, metaId, isMovie, seasonAnilistId, matchPick]);
+    if (!base) return base;
+    // The same ids the Simkl row builds (a pick adds its MAL id, a movie's
+    // pick too; a title match its AniList and MAL ids), so the store shares
+    // the one read.
+    if (seasonAnilistId != null) {
+      return { kind: base.kind, ids: { ...base.ids, anilist: seasonAnilistId, ...pickMalIds(matchPick) } };
+    }
+    if (titleAid != null) {
+      return { kind: base.kind, ids: { ...base.ids, anilist: titleAid, ...(titleMal != null ? { mal: titleMal } : {}) } };
+    }
+    return base;
+  }, [waiting, conn.simkl, mirrorsWhole, metaId, isMovie, seasonAnilistId, matchPick, titleAid, titleMal]);
   const mirrorScope = useMemo<SimklSeasonScope | null>(
     () => (mirrorRef && !isMovie && season != null && /^tt\d+/i.test(metaId.trim())
       ? { season, episode: sp.episode, cour: sp.simklCour }
@@ -1568,11 +1625,24 @@ export function SimklHeroRow({ metaId, mediaType, detail, season, videos, titleN
   const prefixRoot = /^(anilist|kitsu|mal|anidb):/i.test(metaId.trim());
   // The season's AniList id: AIOMetadata's (shared by every video), else the
   // user's Fix match pick (useSeasonMatch, the AniList row's own rule).
+  // A movie's pick applies too (simklItemFor files an anime movie as kind
+  // "movie", so `isAnime` is false for it).
   const seasonMatch = useSeasonMatch(metaId, isMovie, videos, season);
-  const seasonAnilistId = isMovie || !isAnime ? null : seasonMatch.seasonAnilistId;
-  const matchPick = isMovie || !isAnime ? null : seasonMatch.pick;
-  const autoEpisode = useAutoEpisode(metaId, isMovie || !isAnime, season, videos, seasonAnilistId);
+  const seasonAnilistId = isMovie || isAnime ? seasonMatch.seasonAnilistId : null;
+  const matchPick = isMovie || isAnime ? seasonMatch.pick : null;
+  // The exact id only, as the AniList row: a pick on a season Fribb splits is
+  // ignored there, so the cour still follows the episode (same key, one read).
+  const autoEpisode = useAutoEpisode(metaId, isMovie || !isAnime, season, videos, seasonMatch.exact);
   const sp = useSeasonPart(metaId, isAnime && !isMovie ? season : null, autoEpisode);
+  // With no exact or picked id, the AniList row's strict title match (the
+  // shared resolve answer, no extra request) names the row ("By title").
+  const titleMatch = useTitleMatchFor(
+    metaId, mediaType, isMovie, season, seasonAnilistId != null, sp.parts != null,
+    !waiting && (isMovie || isAnime),
+  );
+  const titleIds = seasonAnilistId == null ? titleMatchSimklIds(titleMatch) : null;
+  const titleAid = titleIds?.anilist ?? null;
+  const titleMal = titleIds?.mal ?? null;
   // An anime-database root names ONE cour (the meta's own, season 1): any
   // other season, Specials (season 0) included, is named only by an exact
   // season id, else "Not matched" (never the root's row: a score picked on
@@ -1581,11 +1651,15 @@ export function SimklHeroRow({ metaId, mediaType, detail, season, videos, titleN
   const localUnmatched = isAnime && prefixRoot && laterSeason && seasonAnilistId == null;
   const ref = useMemo<SimklItemRef | null>(() => {
     if (!base || localUnmatched) return null;
-    if (!isAnime || seasonAnilistId == null) return base;
+    if (!isAnime && !isMovie) return base;
+    if (seasonAnilistId == null) {
+      if (titleAid == null) return base;
+      return { kind: base.kind, ids: { ...base.ids, anilist: titleAid, ...(titleMal != null ? { mal: titleMal } : {}) } };
+    }
     const picked = pickMalIds(matchPick);
     if (prefixRoot && laterSeason) return { kind: base.kind, ids: { anilist: seasonAnilistId, ...picked } };
     return { kind: base.kind, ids: { ...base.ids, anilist: seasonAnilistId, ...picked } };
-  }, [base, localUnmatched, isAnime, seasonAnilistId, matchPick, prefixRoot, laterSeason]);
+  }, [base, localUnmatched, isAnime, isMovie, seasonAnilistId, matchPick, prefixRoot, laterSeason, titleAid, titleMal]);
   // An IMDb-rooted anime is narrowed in Rust to the selected season's cour
   // (and a split season's shown part), by the AniList row's exact Fribb rules.
   const scope = useMemo<SimklSeasonScope | null>(

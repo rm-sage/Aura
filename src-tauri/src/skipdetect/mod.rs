@@ -227,11 +227,13 @@ pub enum SkipDetectReply {
     /// `{result: "cour", split, mal_id, episode}` (`aniskip::SkipCourAnswer`):
     /// `split` false = Fribb does not split the season (the caller's own
     /// cascade applies); `split` true with a null `mal_id` = no answer, and no
-    /// season-level id may stand in.
+    /// season-level id may stand in. `not_ready` marks that "no answer" as
+    /// the id map not being loaded rather than a real split.
     Cour {
         split: bool,
         mal_id: Option<u64>,
         episode: Option<u32>,
+        not_ready: bool,
     },
 }
 
@@ -296,7 +298,7 @@ async fn cour(req: CourRequest) -> SkipDetectReply {
     } else {
         crate::aniskip::SkipCourAnswer::default()
     };
-    SkipDetectReply::Cour { split: answer.split, mal_id: answer.mal_id, episode: answer.episode }
+    SkipDetectReply::Cour { split: answer.split, mal_id: answer.mal_id, episode: answer.episode, not_ready: answer.not_ready }
 }
 
 // -- next-episode pre-scan slot ----------------------------------------------
@@ -809,7 +811,7 @@ mod tests {
         let reply = rt().block_on(cour(CourRequest { imdb_id: "kitsu:41487".into(), season: Some(2), episode: Some(13) }));
         assert_eq!(
             serde_json::to_value(&reply).unwrap(),
-            serde_json::json!({"result": "cour", "split": false, "mal_id": null, "episode": null})
+            serde_json::json!({"result": "cour", "split": false, "mal_id": null, "episode": null, "not_ready": false})
         );
     }
 

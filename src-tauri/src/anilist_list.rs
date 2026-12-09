@@ -39,6 +39,7 @@
 //!     devlog under `[anilist]`, counts and ids only.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -132,9 +133,17 @@ pub struct TitleRef {
     #[serde(default)]
     pub season: Option<u32>,
     /// The exact AniList id from AIOMetadata's videos, when every video of the
-    /// season agrees.
+    /// season agrees, or the user's Fix match pick (`pick`).
     #[serde(default)]
     pub anilist_id: Option<u64>,
+    /// `anilist_id` is the user's Fix match pick, not AIOMetadata's id. A pick
+    /// never speaks for a season Fribb splits into cours (the Part switch is
+    /// the only tool there): on such a season it is ignored, the exact sources
+    /// answer and `cours` / `parts` go back, so the frontend learns the split
+    /// and drops the pick (`pick_ignored`). Without this flag a stored pick
+    /// hid a split Fribb added later in every session that started with it.
+    #[serde(default)]
+    pub pick: bool,
     /// The season's own episode number the answer is for (the Detail page's
     /// current / next episode). It only matters for a season Fribb splits into
     /// several entries (Slime Season 2 Part 1 / Part 2): it picks the cour by
@@ -212,6 +221,8 @@ const E_NOT_CONNECTED: &str = "not_connected";
 const E_SIGNED_OUT: &str = "signed_out";
 const E_RATE_LIMITED: &str = "rate_limited";
 const E_FAILED: &str = "failed";
+/// searchMedia only: a newer search started first; nothing was sent.
+const E_SUPERSEDED: &str = "superseded";
 /// A media read AniList answered with no such title (a stale or deleted id from
 /// an id map): an answer about that title, never an outage, so the frontend does
 /// not count it as the service failing.
@@ -398,9 +409,21 @@ fn resolve_local(r: &TitleRef) -> Local {
 
 /// `resolve_local` with the "is the Fribb map loaded" check injected (tests).
 fn resolve_local_with(r: &TitleRef, map_ready: impl Fn() -> bool) -> Local {
-    // 1. AIOMetadata's exact per-season id.
+    // 1. AIOMetadata's exact per-season id, or the user's pick. A pick on an
+    //    IMDb series season stands only once the map says Fribb does not
+    //    split that season (an empty map cannot tell): on a split season it
+    //    is ignored and the steps below answer, as for no id at all.
     if let Some(aid) = r.anilist_id.filter(|n| *n > 0) {
-        return Local::Done(vec![Candidate { anilist_id: aid, season: r.season, part: None, via: None, mal_id: None }]);
+        let exact = || Local::Done(vec![Candidate { anilist_id: aid, season: r.season, part: None, via: None, mal_id: None }]);
+        if !r.pick || pick_split_root(r).is_none() {
+            return exact();
+        }
+        if !map_ready() {
+            return Local::NotReady;
+        }
+        if !title_ref_split(r) {
+            return exact();
+        }
     }
     let Some(root) = al::parse_show_id(r.id.trim()) else { return Local::Done(Vec::new()) };
     // 2. An anime-database id names one entry: the meta's ROOT, which is one
@@ -875,6 +898,9 @@ enum SearchFail {
     RateLimited,
     /// Transport, HTTP, GraphQL or decode error.
     Failed,
+    /// A newer Fix match search started while this one waited for the pacer:
+    /// nothing was sent.
+    Superseded,
 }
 
 #[derive(Deserialize)]
@@ -911,14 +937,36 @@ fn parse_search(resp: SearchResp) -> Result<Vec<tm::SearchMedia>, SearchFail> {
 /// client and pacer, no retry. `what` names the caller in the log; neither
 /// the search text nor the URL is logged.
 async fn search_public(q: &str, what: &str) -> Result<Vec<tm::SearchMedia>, SearchFail> {
+    search_public_if(q, what, None).await
+}
+
+/// `search_public` with an optional `still_wanted` guard (see
+/// `al::post_public_paced_if`): false once the pacer lets the request go
+/// sends nothing and answers `Superseded`.
+async fn search_public_if(
+    q: &str,
+    what: &str,
+    still_wanted: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<Vec<tm::SearchMedia>, SearchFail> {
     let body = json!({ "query": tm::SEARCH_QUERY, "variables": { "q": q } });
-    let resp = match al::post_public_paced(&body).await {
+    let sent = match still_wanted {
+        Some(f) => al::post_public_paced_if(&body, f).await,
+        None => al::post_public_paced(&body).await.map_err(|e| match e {
+            None => al::PublicPostError::Blocked,
+            Some(e) => al::PublicPostError::Http(e),
+        }),
+    };
+    let resp = match sent {
         Ok(r) => r,
-        Err(None) => {
+        Err(al::PublicPostError::Blocked) => {
             crate::devlog!(warn, LOG, "{what}: AniList rate limit, not sent");
             return Err(SearchFail::RateLimited);
         }
-        Err(Some(e)) => {
+        Err(al::PublicPostError::Superseded) => {
+            crate::devlog!(debug, LOG, "{what}: superseded by a newer search, not sent");
+            return Err(SearchFail::Superseded);
+        }
+        Err(al::PublicPostError::Http(e)) => {
             crate::devlog!(warn, LOG, "{what} request failed: {}", crate::stremio::reqwest_err_for_log(&e));
             return Err(SearchFail::Failed);
         }
@@ -1699,9 +1747,25 @@ fn split_offsets_for(r: &TitleRef) -> Option<Vec<u32>> {
     crate::anime_id_map::split_season_offsets(&crate::anime_id_map::rows_for_imdb(root), s)
 }
 
-/// The IMDb root and season of a ref whose season a split can concern.
+/// The IMDb root of a pick ref whose season a split can concern: a series
+/// (not a movie) on an IMDb id, at title level or a season above 0.
+fn pick_split_root(r: &TitleRef) -> Option<&str> {
+    if r.media_type.as_deref() == Some("movie") || r.season == Some(0) {
+        return None;
+    }
+    let root = al::parse_show_id(r.id.trim())?;
+    (!root.contains(':')).then_some(root)
+}
+
+/// Whether the ref's pick is ignored: Fribb splits its season into cours.
+fn pick_ignored(r: &TitleRef) -> bool {
+    r.pick && r.anilist_id.is_some_and(|n| n > 0) && pick_split_root(r).is_some() && title_ref_split(r)
+}
+
+/// The IMDb root and season of a ref whose season a split can concern. A
+/// user's pick does not hide the split (`TitleRef::pick`).
 fn split_scope(r: &TitleRef) -> Option<(&str, u32)> {
-    if r.anilist_id.is_some_and(|n| n > 0) || r.media_type.as_deref() == Some("movie") {
+    if (!r.pick && r.anilist_id.is_some_and(|n| n > 0)) || r.media_type.as_deref() == Some("movie") {
         return None;
     }
     let s = r.season.filter(|s| *s > 0)?;
@@ -1814,6 +1878,10 @@ async fn action_resolve(refs: Vec<TitleRef>) -> Result<Value, String> {
     }
     if lookup_failed > 0 {
         crate::devlog!(info, LOG, "resolve: yuna.moe lookup failed; {lookup_failed} ref(s) answered not_ready");
+    }
+    let ignored = refs.iter().filter(|r| pick_ignored(r)).count();
+    if ignored > 0 {
+        crate::devlog!(info, LOG, "resolve: {ignored} Fix match pick(s) ignored on a season Fribb splits into cours");
     }
     crate::devlog!(debug, LOG, "resolve: {} ref(s), {matched} matched", refs.len());
     Ok(json!({ "results": results }))
@@ -3118,7 +3186,13 @@ async fn action_search_media(query: &str, kind: Option<&str>) -> Result<Value, S
     let Some(q) = search_query(query) else {
         return Err(E_FAILED.to_string());
     };
-    match search_public(&q, "searchMedia").await {
+    // Only the newest search may leave: one still waiting for the pacer when
+    // a newer one starts (the user typing) sends nothing and answers
+    // `superseded`, which the menu drops (its own latest-wins check already
+    // ignores an older answer).
+    let mine = SEARCH_MEDIA_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let still_wanted = move || SEARCH_MEDIA_GEN.load(Ordering::SeqCst) == mine;
+    match search_public_if(&q, "searchMedia", Some(&still_wanted)).await {
         Ok(media) => {
             let rows = search_rows(media, kind);
             crate::devlog!(debug, LOG, "searchMedia: {} result(s)", rows.len());
@@ -3126,8 +3200,12 @@ async fn action_search_media(query: &str, kind: Option<&str>) -> Result<Value, S
         }
         Err(SearchFail::RateLimited) => Err(E_RATE_LIMITED.to_string()),
         Err(SearchFail::Failed) => Err(E_FAILED.to_string()),
+        Err(SearchFail::Superseded) => Err(E_SUPERSEDED.to_string()),
     }
 }
+
+/// Bumped by every Fix match search (process-wide: one menu is open at a time).
+static SEARCH_MEDIA_GEN: AtomicU64 = AtomicU64::new(0);
 
 // ---------------------------------------------------------------------------
 // The command
@@ -3659,6 +3737,7 @@ mod tests {
             media_type: media_type.map(String::from),
             season,
             anilist_id,
+            pick: false,
             episode: None,
             title: None,
             year: None,
@@ -3762,6 +3841,39 @@ mod tests {
         assert_eq!(split_offsets_for(&tref("tt9000001", Some("series"), Some(2), None)), None);
         assert_eq!(split_offsets_for(&tref("tt9000006", Some("series"), Some(2), Some(5))), None, "exact id");
         assert_eq!(split_offsets_for(&tref("tt9000006", Some("series"), None, None)), None, "title level");
+
+        // A user's pick (`pick: true`) stands on an unsplit season and on
+        // anything a split cannot concern, but never on a split season: there
+        // the exact sources answer and the split still goes back, so the
+        // frontend learns it and drops the pick.
+        let picked = |id: &str, mt: &str, s: Option<u32>, e: Option<u32>| TitleRef {
+            pick: true,
+            episode: e,
+            ..tref(id, Some(mt), s, Some(777))
+        };
+        assert_eq!(done(picked("tt9000001", "series", Some(2), None)), vec![c(777, Some(2))], "unsplit season");
+        assert_eq!(done(picked("tt9000002", "movie", None, None)), vec![c(777, None)], "movie");
+        assert_eq!(done(picked("kitsu:46474", "series", Some(1), None)), vec![c(777, Some(1))], "prefix id");
+        assert_eq!(done(picked("tt9000006", "series", Some(2), Some(13))), vec![part(602, 2)], "split season: ignored");
+        assert!(done(picked("tt9000006", "series", Some(2), None)).is_empty(), "split season, no episode: ignored");
+        assert!(pick_ignored(&picked("tt9000006", "series", Some(2), Some(3))));
+        assert!(!pick_ignored(&picked("tt9000001", "series", Some(2), None)));
+        assert!(!pick_ignored(&tref("tt9000006", Some("series"), Some(2), Some(5))), "an exact AIOMetadata id is never a pick");
+        assert_eq!(split_offsets_for(&picked("tt9000006", "series", Some(2), Some(3))), Some(vec![0, 12]));
+        assert_eq!(split_parts_for(&picked("tt9000006", "series", Some(2), None)), want);
+        assert_eq!(split_offsets_for(&picked("tt9000001", "series", Some(2), None)), None, "unsplit pick");
+        let wire_pick: TitleRef = serde_json::from_value(json!({
+            "key": "k", "id": "tt9000006", "mediaType": "series", "season": 2, "anilistId": 777, "pick": true, "episode": 2
+        }))
+        .unwrap();
+        assert_eq!(done(wire_pick), vec![part(601, 1)]);
+        // With no map a pick on an IMDb series waits for it (a split cannot
+        // be told yet); an exact AIOMetadata id never waits.
+        assert_eq!(resolve_local_with(&picked("tt9000001", "series", Some(2), None), || false), Local::NotReady);
+        assert_eq!(
+            resolve_local_with(&tref("tt9000001", Some("series"), Some(2), Some(5)), || false),
+            Local::Done(vec![c(5, Some(2))]),
+        );
         let unsplit_ep = TitleRef { episode: Some(7), ..tref("tt9000001", Some("series"), Some(2), None) };
         assert_eq!(done(unsplit_ep), vec![c(103, Some(2))]);
 

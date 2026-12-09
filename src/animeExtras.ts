@@ -29,7 +29,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { PersistentCache } from "./persistentCache";
 import { dedupedInvoke } from "./invokeDedupe";
 import { parseSplitMalParts, splitSeasonCourLabels } from "./splitCours";
-import { skipCourPick } from "./skipCour";
+import { resolveSplitCour, skipCourPick } from "./skipCour";
 import type { MetaDetail, VideoEntry } from "./types";
 
 // ── Wire types. Field names mirror the RUST field names, not wire names:
@@ -240,8 +240,9 @@ export async function fetchExtras<T>(
  * with no season structure still works.
  *
  * The user's AniList "Fix match" pick (anilistMatches.ts) comes first where it
- * applies (`skipCourPick`, the skip chain's Step 0.5: title level, season 1 or
- * a one-season show): its MAL id, else its AniList id resolved.
+ * applies (`skipCourPick`, the skip chain's Step 0.5: title level or any
+ * season above 0, never a season Fribb splits into cours): its MAL id, else
+ * its AniList id resolved.
  */
 export async function resolveCourMalIds(
   detail: MetaDetail | null,
@@ -250,9 +251,17 @@ export async function resolveCourMalIds(
 ): Promise<CourRef[]> {
   const rootMal = typeof detail?.mal_id === "number" ? detail.mal_id : null;
   const rootId = detail?.id ?? null;
+  const pickImdb = rootId?.startsWith("tt") ? rootId.split(":")[0] : null;
   const pickMal = async (season: number | undefined): Promise<number | null> => {
-    const pick = rootId ? skipCourPick({ id: rootId, season }, videos) : null;
+    const pick = rootId ? skipCourPick({ id: rootId, season }) : null;
     if (!pick) return null;
+    // The skip chain's split guard: a season Fribb splits into cours never
+    // takes a pick (it names ONE entry); the split listing below decides it.
+    // Fail closed while the id map is not loaded, as the chain does.
+    if (pickImdb && season != null && season > 0) {
+      const split = await resolveSplitCour({ imdb: pickImdb, season, episode: null });
+      if (split?.split) return null;
+    }
     if (pick.m != null) return pick.m;
     try {
       const m = await invoke<number | null>("resolve_mal_id", { source: "anilist", id: pick.a });

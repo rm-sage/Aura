@@ -9,7 +9,7 @@
 // skipCourRef the theme prefetch reads) stay at the live call site.
 
 import { invoke } from "@tauri-apps/api/core";
-import type { MetaDetail, VideoEntry } from "./types";
+import type { MetaDetail } from "./types";
 import { getAnilistPick, type MatchPick } from "./anilistMatches";
 import { readSplitCour, splitCourQuery, type SplitCourAnswer, type SplitCourQuery } from "./skipCourSplit";
 
@@ -163,7 +163,7 @@ export async function resolveSkipCour(
   // an episode of the other part would take it with the season's episode
   // number (Part 1's MAL id with S1E13). Step 1.25 decides such a season.
   if (!malId) {
-    const pick = skipCourPick(target, detail?.videos);
+    const pick = skipCourPick(target);
     if (pick && (await askSplit())?.split) {
       if (log) console.info(`[aniskip] user match skipped: season s${splitQ?.season} is split into cours`);
     } else if (pick) {
@@ -306,20 +306,16 @@ export async function resolveSkipCour(
 }
 
 /** The user's AniList pick that names this target's cour: the pick for the
- *  title's root and the target's season, used for season 1 (or a target with
- *  no season above 1) or a show with one season above 0. Season 0 never: a
- *  pick there is the title-level one (a movie). Shared by the skip chain, the
- *  AniSkip menu and the Details tabs (animeExtras.ts). */
-export function skipCourPick(
-  target: SkipCourTarget,
-  videos: VideoEntry[] | null | undefined,
-): MatchPick | null {
+ *  title's root and the target's season. A pick is keyed per season, so it
+ *  names that season's cour on any season above 0 (season 2 of a show whose
+ *  later season Fribb does not list yet included). Season 0 never: a pick
+ *  there is the title-level one (a movie). A season Fribb splits into cours
+ *  never takes it: every caller asks the split step first (`askSplit` here,
+ *  the AniSkip menu's split query, animeExtras' `pickMal`). Shared by the
+ *  skip chain, the AniSkip menu and the Details tabs (animeExtras.ts). */
+export function skipCourPick(target: SkipCourTarget): MatchPick | null {
   const season = Number.isFinite(target.season as number) ? (target.season as number) : null;
   if (season === 0) return null;
-  const oneSeason = new Set(
-    (videos ?? []).map((v) => v.season).filter((n): n is number => typeof n === "number" && n > 0),
-  ).size === 1;
-  if (season != null && season > 1 && !oneSeason) return null;
   return getAnilistPick(target.series_id ?? target.id, season);
 }
 

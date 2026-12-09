@@ -1169,7 +1169,7 @@ function HoverPanel({
   const hoverPickId = (hoverIsMovie ? titlePick : seasonOnePick ?? titlePick)?.a ?? null;
   const anilistTitle = useAnilistTitle(
     anilistAnime
-      ? { id: meta.id, mediaType: meta.media_type, season: null, ...(hoverPickId != null ? { anilistId: hoverPickId } : {}) }
+      ? { id: meta.id, mediaType: meta.media_type, season: null, ...(hoverPickId != null ? { anilistId: hoverPickId, pick: true } : {}) }
       : null,
   );
   const anilistDone = !anilistAnime || anilistTitle.state !== "loading";

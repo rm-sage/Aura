@@ -22,11 +22,15 @@ export interface SplitCourQuery {
 
 /** The verb's answer. `split` false: Fribb does not split the season, the
  *  cascade runs as before. `split` true with `malId` null: no answer, and no
- *  season-level id may be used. `malId` and `episode` are set together. */
+ *  season-level id may be used. `malId` and `episode` are set together.
+ *  `notReady`: that "no answer" is the id map not being loaded, not a real
+ *  split (the skip paths still fail closed on it; the scrobble enrichment
+ *  keeps the user's pick). */
 export interface SplitCourAnswer {
   split: boolean;
   malId: number | null;
   episode: number | null;
+  notReady: boolean;
 }
 
 interface CourTarget {
@@ -58,12 +62,12 @@ export function splitCourQuery(target: CourTarget): SplitCourQuery | null {
  *  episode is no answer: a pair is used only whole. */
 export function readSplitCour(reply: unknown): SplitCourAnswer | null {
   if (!reply || typeof reply !== "object") return null;
-  const r = reply as { result?: unknown; split?: unknown; mal_id?: unknown; episode?: unknown };
+  const r = reply as { result?: unknown; split?: unknown; mal_id?: unknown; episode?: unknown; not_ready?: unknown };
   if (r.result !== "cour" || typeof r.split !== "boolean") return null;
-  if (!r.split) return { split: false, malId: null, episode: null };
+  if (!r.split) return { split: false, malId: null, episode: null, notReady: false };
   const malId = posInt(r.mal_id);
   const episode = posInt(r.episode);
   return malId != null && episode != null
-    ? { split: true, malId, episode }
-    : { split: true, malId: null, episode: null };
+    ? { split: true, malId, episode, notReady: false }
+    : { split: true, malId: null, episode: null, notReady: r.not_ready === true };
 }

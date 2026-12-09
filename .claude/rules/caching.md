@@ -259,7 +259,13 @@ Bound every cache (see "Performance and memory" in the root CLAUDE.md).
   `anilist-matches` namespace (pulled after `anilist-id-map`, before `history`); an etag-less push is
   held unless the last pull answered 404, and a proxy that does not know the namespace keeps it local
   through the `unsupportedNamespaces` latch (the proxy allowlist needs it: `docs/AURA_PROXY_V2_SPEC.md`
-  section 5). Events: `aura:anilist-matches-changed` (pushes, schedules a backup) and
+  section 5). `aura:sync:anilist-matches-unpushed:<scope>` marks a change the cloud has not taken
+  (set on every change event from launch on, cleared by a landed push with no later edit or a 200
+  whose merge held nothing the cloud lacks; a 304 publishes while it is set), as settings' marker. A
+  pick write that fails even after `safeSetItem` reclaims space fires `aura:anilist-matches-persist`
+  (`{ scope, ok: false }`) and sync.ts keeps that scope's anilist-matches etag out of the stored
+  etags until a write lands, so the next launch pulls in full instead of a 304 past the lost picks.
+  Events: `aura:anilist-matches-changed` (pushes, schedules a backup) and
   `aura:anilist-matches-rehydrated` (scope swap or pull, no push). Backups collect it, and a restore
   MERGES the snapshot into the live map (`mergeAnilistMatchesFromBackup`), never replaces it: a
   replace would drop picks made after the snapshot and the next push would publish that loss. Not in
