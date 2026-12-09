@@ -66,6 +66,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react";
 import ScorePicker, { SmileyGlyph, type ScorePickerPart } from "./ScorePicker";
 import ListAddMenu, { type ListAddOption } from "./ListAddMenu";
+import FixMatchMenu, { type FixMatchPick } from "./FixMatchMenu";
 import { isAnilistStatus, type AnilistStatus } from "./anilistScore";
 import {
   addAnilistEntry,
@@ -104,7 +105,7 @@ import {
   type SimklStatus,
 } from "./simklStore";
 import { useScrobbleConnections } from "./scrobbleConn";
-import { useAnilistPick, type MatchPick } from "./anilistMatches";
+import { clearAnilistPick, setAnilistPick, useAnilistPick, type MatchPick } from "./anilistMatches";
 import { useLibraryMap } from "./LibraryContext";
 import { getManualWatchedState, useManualWatchedVersion } from "./manualWatched";
 import { isSkipped, useSkipMarksVersion } from "./skipMarks";
@@ -898,6 +899,43 @@ export function useAnilistDetailEntry({
   useLayoutEffect(() => {
     landFocusAfterAdd(focusAfterAdd, slot, rateable, rateRef.current, linkRef.current, tagRef.current);
   }, [rateable, slot]);
+
+  // Fix match (spec 2026-12-08): "Not matched", or the "By title" / "Your
+  // pick" chip, opens FixMatchMenu. Offered only where a pick can apply: no
+  // AIOMetadata season id (it wins over any pick), a season that is not split
+  // into cours (the Part switch is the only tool there), never Specials. The
+  // menu is keyed on the slot like the add menu (a season switch closes it).
+  const pickable = isMovie || season == null || season > 0;
+  const fixable = pickable && !waiting && seasonMatch.exact == null && sp.parts == null;
+  const fixOffered = fixable
+    && (title.state === "unmatched" || (title.state === "ready" && matchVia !== "exact"));
+  const [fixFor, setFixFor] = useState<string | null>(null);
+  /** The menu's trigger: the "Not matched" segment or the match chip (one
+   *  is drawn at a time). */
+  const fixRef = useRef<HTMLButtonElement>(null);
+  const fixOpen = fixOffered && fixFor === slot;
+  useLayoutEffect(() => {
+    if (fixFor !== null && !fixOpen) setFixFor(null);
+  }, [fixFor, fixOpen]);
+  const toggleFix = useCallback(() => setFixFor((o) => (o === slot ? null : slot)), [slot]);
+  const closeFix = useCallback(() => setFixFor(null), []);
+  // After a pick (or "Use automatic match") the row re-resolves; once it has
+  // settled, focus lands on its link segment (as after an add).
+  const focusAfterPick = useRef<FocusAfterAdd | null>(null);
+  const pickMatch = useCallback((r: FixMatchPick) => {
+    focusAfterPick.current = { slot, until: performance.now() + FOCUS_AFTER_ADD_MS };
+    setAnilistPick(metaId, seasonForRef, r);
+  }, [metaId, seasonForRef, slot]);
+  const clearMatchPick = useCallback(() => {
+    focusAfterPick.current = { slot, until: performance.now() + FOCUS_AFTER_ADD_MS };
+    clearAnilistPick(metaId, seasonForRef);
+  }, [metaId, seasonForRef, slot]);
+  const matchSettled = !waiting && title.pending !== true
+    && (title.state === "ready" || title.state === "unmatched");
+  useLayoutEffect(() => {
+    landFocusAfterPick(focusAfterPick, slot, matchSettled, linkRef.current, fixRef.current);
+  }, [matchSettled, slot, anilistId]);
+  const fixSubject = isMovie || season == null ? titleName : `${titleName} · Season ${season}`;
   return {
     canAdd,
     addOpen,
@@ -949,6 +987,17 @@ export function useAnilistDetailEntry({
     matchVia,
     /** The user's pick, when it is the one applied (null otherwise). */
     matchPick,
+    /** Fix match is offered on this row now (the trigger is drawn). */
+    fixOffered,
+    fixOpen,
+    fixRef,
+    toggleFix,
+    closeFix,
+    pickMatch,
+    clearMatchPick,
+    fixSubject,
+    /** The AniList account scope (the Fix match search runs under it). */
+    scope: conn.scope,
   };
 }
 
@@ -1109,6 +1158,32 @@ function landFocusAfterAdd(
   target?.focus({ preventScroll: true });
 }
 
+/** Run once the row has settled after a Fix match pick or clear: focus its
+ *  link segment (else the "Not matched" segment), but only while focus is
+ *  still the row's (on `<body>`, the closing menu, or that segment): a user
+ *  who moved on is never pulled back. A mark for another slot, or past its
+ *  time, is dropped. */
+function landFocusAfterPick(
+  mark: { current: FocusAfterAdd | null },
+  slot: string,
+  settled: boolean,
+  link: HTMLElement | null,
+  trigger: HTMLElement | null,
+) {
+  const m = mark.current;
+  if (!m) return;
+  if (m.slot !== slot || performance.now() > m.until) { mark.current = null; return; }
+  if (!settled) return;
+  mark.current = null;
+  const active = document.activeElement;
+  const ours = !active || active === document.body
+    || !!active.closest("[data-fix-match-menu]")
+    || [link, trigger].some((el) => !!el && el.contains(active));
+  if (!ours) return;
+  const target = [link, trigger].find((el) => el?.isConnected && !el.matches(":disabled"));
+  target?.focus({ preventScroll: true });
+}
+
 /** The "Add" segment of an unlisted row, in the tier's add column. */
 function AddSegment({ service, open, onClick, addRef }: {
   service: string;
@@ -1162,6 +1237,25 @@ export default function AnilistHeroDock(props: Props) {
   // so a check that changes the branch (Not on list to listed, Unavailable
   // to a row) keeps the one ring node: its focus and open tip survive.
   const ring = <FreshnessRing key="fresh-ring" service="anilist" size="row" className="aura-al-c-ring" />;
+  // Fix match: portalled, so it draws nothing in the row. Keyed and placed
+  // before the ring in every branch that can follow a pick (loading,
+  // unmatched, listed), so a pick that re-resolves the row keeps the one
+  // menu through its exit.
+  const fixMenu = (
+    <FixMatchMenu
+      key="fix-match"
+      anchorRef={d.fixRef}
+      open={d.fixOpen && !closing}
+      onClose={d.closeFix}
+      scope={d.scope}
+      initialQuery={titleName}
+      subject={d.fixSubject}
+      isMovie={d.isMovie}
+      hasPick={d.matchPick != null}
+      onPick={d.pickMatch}
+      onUseAutomatic={d.clearMatchPick}
+    />
+  );
   if (showUnavailable) {
     return (
       <div role="group" aria-label="Your AniList: could not be read"
@@ -1185,6 +1279,7 @@ export default function AnilistHeroDock(props: Props) {
           <span className="aura-al-ph aura-al-c-status" style={{ width: 56 }} aria-hidden />
           <span className="aura-al-ph aura-al-c-ep" style={{ width: 40 }} aria-hidden />
         </span>
+        {fixMenu}
       </div>
     );
   }
@@ -1195,13 +1290,31 @@ export default function AnilistHeroDock(props: Props) {
     return (
       <div role="group" aria-label={`Your AniList: ${scope.toLowerCase()} is not matched`}
            className="aura-al-dock" data-state="unmatched">
-        <span className="aura-al-seg is-static is-link" title={`${scope} is not matched to an AniList entry`}>
-          <AnilistMark />
-          <span className="aura-al-unset is-static aura-al-c-status">Not matched</span>
-        </span>
+        {d.fixOffered ? (
+          // Fix match: the segment opens the AniList search to pick the entry.
+          <button
+            ref={d.fixRef}
+            type="button"
+            className="aura-al-seg is-link"
+            aria-haspopup="dialog"
+            aria-expanded={d.fixOpen}
+            aria-label={`${scope} is not matched on AniList. Match it on AniList`}
+            title={`${scope} is not matched to an AniList entry. Click to match it`}
+            onClick={d.toggleFix}
+          >
+            <AnilistMark />
+            <span className="aura-al-unset aura-al-fm-unset aura-al-c-status">Not matched</span>
+          </button>
+        ) : (
+          <span className="aura-al-seg is-static is-link" title={`${scope} is not matched to an AniList entry`}>
+            <AnilistMark />
+            <span className="aura-al-unset is-static aura-al-c-status">Not matched</span>
+          </span>
+        )}
         {/* The tag keeps `tagRef`: a part picked in the score menu that has no
             AniList entry lands here, and the closing menu returns focus to it. */}
         <SeasonTag season={season} sp={sp} plain={null} service="AniList" onOpenPicker={null} tagRef={d.tagRef} />
+        {fixMenu}
         {ring}
       </div>
     );
@@ -1231,6 +1344,38 @@ export default function AnilistHeroDock(props: Props) {
   const favouriteNote = d.favouriteBlocked
     ? "AniList does not allow this entry as a favourite"
     : null;
+  const seasonTag = (
+    <SeasonTag
+      season={season}
+      sp={sp}
+      plain={plainTag}
+      service="AniList"
+      onOpenPicker={d.rateable ? d.openPartPicker : null}
+      tagRef={d.tagRef}
+      expanded={d.pickerOpen && d.pickerFocus === "parts"}
+    />
+  );
+  // "By title" (Rust's strict title match) or "Your pick" (the user's Fix
+  // match pick): opens the same menu. Never for an exact match (an
+  // AIOMetadata id beats a pick, so no chip is drawn then).
+  const matchLabel = d.matchVia === "pick" ? "Your pick" : d.matchVia === "title" ? "By title" : null;
+  const matchChip = d.fixOffered && matchLabel ? (
+    <button
+      ref={d.fixRef}
+      type="button"
+      className={`aura-al-seg is-tag${plainTag ? "" : " aura-al-c-tag"}`}
+      data-manual=""
+      aria-haspopup="dialog"
+      aria-expanded={d.fixOpen}
+      aria-label={`${d.matchVia === "pick" ? "Matched by your pick" : "Matched by title"}. Change the AniList match`}
+      title={d.matchVia === "pick"
+        ? "You picked this AniList entry. Click to change it"
+        : "Matched to AniList by its title. Click to change it"}
+      onClick={d.toggleFix}
+    >
+      <span className="aura-al-tag">{matchLabel}</span>
+    </button>
+  ) : null;
 
   return (
     <div ref={dockRef} role="group" aria-label={summary}
@@ -1268,15 +1413,13 @@ export default function AnilistHeroDock(props: Props) {
         <ExtGlyph className="aura-al-ext" />
       </button>
 
-      <SeasonTag
-        season={season}
-        sp={sp}
-        plain={plainTag}
-        service="AniList"
-        onOpenPicker={d.rateable ? d.openPartPicker : null}
-        tagRef={d.tagRef}
-        expanded={d.pickerOpen && d.pickerFocus === "parts"}
-      />
+      {matchChip && plainTag ? (
+        // The season tag and the match chip share the tag column.
+        <span className="aura-al-c-tag aura-al-tagpair">
+          {seasonTag}
+          {matchChip}
+        </span>
+      ) : matchChip ?? seasonTag}
 
       {d.canAdd && (
         <AddSegment service="AniList" open={d.addOpen} onClick={d.toggleAdd} addRef={d.addRef} />
@@ -1294,6 +1437,7 @@ export default function AnilistHeroDock(props: Props) {
         onClose={d.closeAdd}
         closing={closing}
       />
+      {fixMenu}
 
       {d.rateable ? (
         <>

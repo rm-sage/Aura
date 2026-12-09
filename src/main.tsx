@@ -39,6 +39,7 @@ import "./styles/glass-pages.css";
 import "./styles/glass-detail.css";
 import "./styles/glass-player.css";
 import "./styles/glass-anilist.css";
+import "./styles/glass-anilist-fixmatch.css";
 import "./styles/freshness-ring.css";
 import "./styles/glass-anilist-labels.css";
 import "./styles/swap-label.css";

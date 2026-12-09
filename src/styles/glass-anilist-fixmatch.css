@@ -1,0 +1,72 @@
+/* Aura - (c) 2026 rm-sage. AGPL-3.0-or-later. See LICENSE for full notice. */
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+
+/* Fix match (spec 2026-12-08): the "Match on AniList" popover
+   (FixMatchMenu.tsx) and its triggers on the Detail page AniList row
+   (AnilistDetailBlock.tsx: the "Not matched" segment, the "By title" /
+   "Your pick" chip). Loaded after glass-anilist.css (main.tsx). Layout only:
+   the panel is `.aura-float-glass`, the field `.aura-glass-field`, the list
+   the Part list's well (`.aura-al-partlist`) with `.aura-glass-row` options
+   and the chip the Part pick's `.is-tag[data-manual]`, so Matte and Clear
+   draw it from the shared classes. */
+
+/* The results list: about five rows, then it scrolls inside its well. */
+.aura-al-fm-list {
+  max-height: 292px;
+  overscroll-behavior: contain;
+  transition: opacity 150ms ease;
+}
+/* A newer search in flight: the last rows stay, dimmed. */
+.aura-al-fm-list.is-loading { opacity: 0.55; }
+.aura-al-fm-list:focus-visible {
+  outline: 1px solid rgb(255 255 255 / 0.45);
+  outline-offset: 1px;
+}
+.aura-al-fm-row { border-radius: 8px; margin: 0 4px; }
+
+/* The cover: 32 x 46 (a poster's ratio), an empty plate while it loads or
+   when AniList has none. */
+.aura-al-fm-cover {
+  flex: none;
+  width: 32px;
+  height: 46px;
+  border-radius: 4px;
+  overflow: hidden;
+  background: rgb(255 255 255 / 0.06);
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.08);
+}
+.aura-al-fm-cover > img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+/* The hairline over "Use automatic match". */
+.aura-al-fm-sep {
+  height: 1px;
+  background: rgb(255 255 255 / 0.10);
+}
+
+/* "Not matched" as a button (the shared segment capsule on hover, focus
+   and while the menu is open): its label lights in the accent TEXT token,
+   the way "Not rated" invites a score. */
+button.aura-al-seg.is-link:is(:hover, :focus-visible, [aria-expanded="true"]) .aura-al-unset.aura-al-fm-unset {
+  color: var(--ln-accent-mark-text);
+  text-decoration-color: color-mix(in srgb, var(--ln-accent-mark) 60%, transparent);
+}
+
+/* The tag column holding the season tag AND the match chip ("S2" plus
+   "Your pick"): one cell of the shared grid, the two side by side. */
+.aura-al-tagpair {
+  display: inline-flex;
+  align-items: center;
+  gap: 0;
+  flex: none;
+}
+/* The hairline beside a hovered / open chip inside the pair fades, as it
+   does beside any segment (glass-anilist.css "Segment hover"). */
+.aura-al-tagpair:has(> button.aura-al-seg:is(:hover, :focus-visible), > .aura-al-seg[aria-expanded="true"])
+  + .aura-al-dock-sep {
+  opacity: 0;
+}
