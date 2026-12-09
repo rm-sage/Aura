@@ -46,6 +46,7 @@ mod history_store;
 mod log_export;
 mod manga_chapters;
 mod anilist_list;
+mod anilist_title_match;
 mod anime_id_map;
 mod api_keyring;
 mod media_controls;

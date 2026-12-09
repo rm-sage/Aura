@@ -117,6 +117,10 @@ ring = "0.17"
 # transitively via reqwest/tauri, so promoting it to a direct dep costs no
 # extra compile time.
 url = "2"
+# NFKD + combining-mark test for the AniList strict title match
+# (anilist_title_match.rs): a real Unicode decomposition, never a hand-made
+# fold table.
+unicode-normalization = "0.1"
 # UUID v4 — used by aniskip.rs to mint the per-install submitterId
 # AniSkip wants stamped on every POST /v2/skip-times submission. The
 # id is persisted to <app_data>/aniskip-submitter-id.txt and reused
