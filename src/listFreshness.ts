@@ -55,7 +55,8 @@
 //     1 to 3 min (`quotaSchedule`), the ring drains toward it, and a click is
 //     gated until the reset itself (`holdUntil` names why). A due check the
 //     low-budget reserve answered from the snapshot (`reserveAt`) counts as a
-//     read; `lowBudget` tells the surfaces. The scheduler's own check is sent
+//     read for the schedule (never for the manual gate: a click must still
+//     go); `lowBudget` tells the surfaces. The scheduler's own check is sent
 //     `automatic` (a click is not).
 //   - Every stamp is wall clock. One ahead of the present (the clock stepped
 //     back since it was taken) counts as unknown (`pastStamp`), so a step can
@@ -344,8 +345,10 @@ function manualAt(service: ListService): number {
   const f = storeFreshness(service);
   const st = states[service];
   const now = Date.now();
+  // From real reads only: a reserve answer checked nothing, and a click must
+  // still go while the budget is low.
   const gap = manualAllowedAt(
-    effectiveRead(f),
+    f.readAt,
     Math.max(f.failedAt, pastStamp(st.stallAt, now)),
     pastStamp(st.lastForcedAt, now),
   );

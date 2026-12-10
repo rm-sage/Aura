@@ -132,6 +132,7 @@ const FRESHNESS_KEYWORDS = " Freshness, last checked, refresh.";
 
 const HOLD_COPY: Record<ListSyncHoldReason, string> = {
   rate_limited: "rate limited",
+  daily_limit: "daily limit reached",
   quota: "daily limit reached",
   failed: "failed",
 };
@@ -179,9 +180,10 @@ function queueLine(s: ListSyncStatus, now: number): string {
   // An expired hold keeps its reason until the next pass: past its time it
   // is no hold.
   if (s.holdReason && s.holdUntil > now) {
-    // The daily limit's hold ends at Simkl's reset: said as words, never a
-    // clock time or a ticking countdown.
-    const when = s.holdReason === "quota"
+    // Simkl's daily limit ends at the reset Rust named: said as words, never
+    // a clock time or a ticking countdown. A quota stop with no reset time
+    // (the 1 h fallback) is only the next try, never called a reset.
+    const when = s.holdReason === "daily_limit"
       ? `resets in ${formatResetIn(s.holdUntil - now)}`
       : `retrying in ${formatCheckCountdown(s.holdUntil - now)}`;
     return `${head} (${HOLD_COPY[s.holdReason]}, ${when})`;

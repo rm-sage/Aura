@@ -348,7 +348,10 @@ const missingSince = new Map<string, number>();
 // Status (read by Settings through useListSyncStatus)
 // ---------------------------------------------------------------------------
 
-export type ListSyncHoldReason = "rate_limited" | "quota" | "failed";
+/** "daily_limit": Simkl's daily limit, held until the reset Rust named
+ *  (`quotaUntil`). "quota": a quota stop with no reset time (AniList's, or
+ *  Aura's own Simkl lookup budget), retried after `QUOTA_RETRY_MS`. */
+export type ListSyncHoldReason = "rate_limited" | "daily_limit" | "quota" | "failed";
 
 export interface ListSyncStatus {
   /** Connected, its Queue sync switch on, and signed in to Stremio. */
@@ -925,8 +928,10 @@ function errCode(e: unknown): string {
  *  when Simkl's daily limit resets (0: unknown, the fixed hold applies). */
 function handleError(service: Service, code: string, quotaUntil = 0): void {
   if (code === "rate_limited") setHold(service, Date.now() + RATE_LIMIT_RETRY_MS, "rate_limited");
-  else if (code === "quota") setHold(service, quotaUntil > Date.now() ? quotaUntil : Date.now() + QUOTA_RETRY_MS, "quota");
-  else if (code === "signed_out" || code === "not_connected" || code === "not_configured") stopped[service] = true;
+  else if (code === "quota") {
+    if (quotaUntil > Date.now()) setHold(service, quotaUntil, "daily_limit");
+    else setHold(service, Date.now() + QUOTA_RETRY_MS, "quota");
+  } else if (code === "signed_out" || code === "not_connected" || code === "not_configured") stopped[service] = true;
   else setHold(service, Date.now() + FAILED_RETRY_MS, "failed");
   console.debug(`[list-sync] ${service} stopped: ${code}`);
 }
@@ -1412,7 +1417,7 @@ async function runPass(): Promise<void> {
   // Simkl's daily limit, learned anywhere (a list read, a scrobble's reply
   // seen by the scheduler): no pass is attempted until the reset.
   const quotaUntil = conn.simkl ? simklQuotaUntil(conn.scope) : 0;
-  if (quotaUntil > holdUntil.simkl) setHold("simkl", quotaUntil, "quota");
+  if (quotaUntil > holdUntil.simkl) setHold("simkl", quotaUntil, "daily_limit");
   const useAnilist = conn.anilist && conn.anilistQueueSync && !stopped.anilist && holdUntil.anilist <= Date.now();
   const useSimkl = conn.simkl && conn.simklQueueSync && !stopped.simkl && holdUntil.simkl <= Date.now();
   // Only a hold's own wake here: pending removals for a service that cannot

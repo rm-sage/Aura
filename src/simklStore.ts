@@ -33,9 +33,10 @@
 // docs/superpowers/specs/2026-12-10-simkl-daily-limit-design.md): a "quota"
 // answer is NOT a failure (no 2 min retry, no amber ring): it is the hold,
 // whose reset (`quotaUntil`, from Rust through simklBudget.ts) the scheduler
-// waits for. A read the reserve answered from the snapshot (`reserved`)
-// stamps `reserveAt`, which the scheduler counts as a read. Every read nobody
-// clicked is sent `automatic: true`.
+// waits for. The scheduler's own check that the reserve answered from the
+// snapshot (`reserved`) stamps `reserveAt`, which the scheduler counts as a
+// read; a row or hover read the reserve answered stamps nothing. Every read
+// nobody clicked is sent `automatic: true`.
 //   simklLinkFor(state, title, kind?) -> string | null
 //       Where the Simkl row links: the matched row's own page
 //       (`row.url`: simkl.com/{movies|tv|anime}/{id}/{slug}), else for a title
@@ -259,18 +260,22 @@ const cache = new Map<string, Cached>();
  *  items), and the last time a status read failed. Both cleared by `drop()`. */
 let lastCheckedAt = 0;
 let lastFailAt = 0;
-/** When Rust's low-budget reserve last answered a due check from the
- *  snapshot (`reserved`): the scheduler counts it as a read. */
+/** When Rust's low-budget reserve last answered the scheduler's own due
+ *  check from the snapshot (`reserved` on a forced `automatic` read): the
+ *  scheduler counts it as a read. A row or hover read the reserve answered
+ *  never stamps it (nothing was checked, and it must not close the manual
+ *  gate or hide a failure). */
 let lastReservedAt = 0;
 
 function errCodeOf(e: unknown): string {
   return (typeof e === "string" ? e : e instanceof Error ? e.message : String(e)).trim();
 }
 
-/** Note a status reply's budget fields and its `reserved` flag. */
-function noteReply(scope: string, res: unknown): void {
+/** Note a status reply's budget fields and, for the scheduler's own check
+ *  (`schedulerCheck`: forced and automatic), its `reserved` flag. */
+function noteReply(scope: string, res: unknown, schedulerCheck: boolean): void {
   noteSimklBudget(scope, res);
-  if (res && typeof res === "object" && (res as Record<string, unknown>).reserved === true) {
+  if (schedulerCheck && res && typeof res === "object" && (res as Record<string, unknown>).reserved === true) {
     lastReservedAt = Date.now();
   }
 }
@@ -533,7 +538,7 @@ function load(
       const readAt = checkedAtOf(res);
       if (myGen === gen) {
         noteCheckedAt(readAt);
-        noteReply(scope, res);
+        noteReply(scope, res, force && automatic);
       }
       const first = Array.isArray(res?.results) ? res.results[0] : null;
       const rec = first && typeof first === "object" ? first as Record<string, unknown> : null;
@@ -717,8 +722,11 @@ export function useSimklSeasons(simklId: string | null): SimklSeasonsState {
   // of the counts read alone (no status failure standing) keeps the 30 s.
   const sf = hit?.state === "error" ? simklFreshness() : null;
   // The daily-limit hold holds a failed counts read too, until the reset
-  // (its re-read would be refused in Rust without reaching Simkl anyway).
-  const errorHeld = !!sf && ((sf.failedAt > 0 && sf.readAt <= hit!.ts) || simklQuotaUntil(conn.scope) > 0);
+  // (its re-read would be refused in Rust without reaching Simkl anyway), and
+  // so does the low-budget reserve: Rust sends no counts read inside it (it
+  // answers "reserved"), so a retry would only ask Rust again.
+  const errorHeld = !!sf && ((sf.failedAt > 0 && sf.readAt <= hit!.ts) || simklQuotaUntil(conn.scope) > 0
+    || sf.lowBudget);
   const fresh = errorHeld || isFresh(hit, ERROR_TTL_MS, sf?.readAt ?? 0);
   useErrorExpiry(hit, fresh && !errorHeld);
   useEffect(() => {
@@ -748,7 +756,7 @@ export function useSimklSeasons(simklId: string | null): SimklSeasonsState {
       } catch (e) {
         const code = errCodeOf(e);
         console.debug("[simkl] season counts failed:", code);
-        if (code === "quota") await refreshSimklBudget(scope);
+        if (code === "quota" || code === "reserved") await refreshSimklBudget(scope);
         next = { state: "error", seasons: null, ts: Date.now() };
       }
       if (myGen !== gen) return;
@@ -842,7 +850,8 @@ export interface SimklFreshness {
   quotaUntil: number;
   /** When that hold was first seen. */
   quotaFrom: number;
-  /** When Rust's reserve last answered a due check from the snapshot. */
+  /** When Rust's reserve last answered the scheduler's own due check from
+   *  the snapshot. */
   reserveAt: number;
   /** At or below Rust's reserve today. */
   lowBudget: boolean;
@@ -854,8 +863,7 @@ const NO_FRESHNESS: SimklFreshness = Object.freeze({
 
 /** When Rust last checked Simkl (the latest `checkedAtMs` of any status reply,
  *  or of a cached answer of the current scope), and when a status read last
- *  failed, 0 when a read (or a reserve answer) has landed since or there is
- *  none; plus the daily budget (see `SimklFreshness`). All 0 when Simkl is not
+ *  failed, 0 when a read has landed since or there is none; plus the daily budget (see `SimklFreshness`). All 0 when Simkl is not
  *  connected and after a drop. */
 export function simklFreshness(): SimklFreshness {
   ensureInstalled();
@@ -873,7 +881,9 @@ export function simklFreshness(): SimklFreshness {
   const budget = simklBudgetState(conn.scope);
   return {
     readAt,
-    failedAt: failAt > Math.max(readAt, reserveAt) ? failAt : 0,
+    // Only a real read ends a failure here; the scheduler weighs the reserve
+    // answer itself (`effectiveRead`).
+    failedAt: failAt > readAt ? failAt : 0,
     quotaUntil: budget.quotaUntil,
     quotaFrom: budget.quotaFrom,
     reserveAt,
@@ -938,7 +948,7 @@ function bareForce(scope: string, automatic: boolean): Promise<void> {
       });
       if (myGen !== gen) return;
       noteCheckedAt(checkedAtOf(res));
-      noteReply(scope, res);
+      noteReply(scope, res, automatic);
     } catch (e) {
       const code = errCodeOf(e);
       console.debug("[simkl] forced check failed:", code);

@@ -186,15 +186,22 @@ paths:
   sign-out or another account). A `429 user_limit_exceeded` (or a success with `Remaining: 0`) arms the
   HOLD: until `Retry-After` (capped at `QUOTA_HOLD_MAX_MS`, 25 h), else the next Eastern midnight
   (`next_midnight_eastern_ms`, DST by hand, no crate), every counted request answers `quota` without
-  being sent and a status read answers from the snapshot. At or below `RESERVE` (50) left, AUTOMATIC
-  reads (`automatic: true`: the scheduler's 5 min check, hover and Detail background reads; never a
-  click, a scrobble, a list write, Queue sync or import) answer from the snapshot (`reserved: true`).
+  being sent and a status read answers from the snapshot. A write's DECISION read (`ReadFor::Write`:
+  `simkl_add`'s and planSync's `WRITE_FRESH` re-checks) is never answered from the snapshot while held:
+  it answers `quota`, so no add is settled `exists` (or a removal `kept`) on old rows. At or below
+  `RESERVE` (50) left, AUTOMATIC reads (`automatic: true` -> `ReadFor::Background`: the scheduler's 5 min
+  check, hover and Detail background reads; never a click, a scrobble, a list write, Queue sync or
+  import) answer from the snapshot (`reserved: true`), and a Detail season-counts miss (a counted POST)
+  is not sent (`reserved` error; the EP hides and the read is held while `lowBudget`). Only the
+  scheduler's own forced automatic check stamps `reserveAt`; it moves the schedule, never the manual
+  gate (a click must still go) and never hides a failure in `simklFreshness`.
   Replies carry `quotaUntil` / `budget` / `lowBudget`; a `quota` error is a bare code, so the frontend
   then asks the local `budget` action (`src/simklBudget.ts`). A quota answer is never a failure on the
   frontend: the ring drains toward the reset (`is-held`), the next check is the reset plus a random 1 to
   3 min (`quotaSchedule`, `QUOTA_SPREAD_*`, freshnessRules.ts), a click is gated until the reset, Queue
-  sync holds until `quotaUntil` (`QUOTA_RETRY_MS` 1 h only when none came back), and every copy says the
-  reset as words (`formatResetIn`: "Resets in 6 h 12 min"), never a clock time. Never ship
+  sync holds until `quotaUntil` (hold reason `daily_limit`, "resets in"; `QUOTA_RETRY_MS` 1 h with
+  reason `quota`, "retrying in", only when none came back, e.g. Aura's own lookup budget), and every
+  copy says the reset as words (`formatResetIn`: "Resets in 6 h 12 min"), never a clock time. Never ship
   `?debug_limit=user` (it fakes a refusal; local manual testing only).
 - Discord RPC uses application ID `1499651271357890610` (`window_logic.rs`). Browse states are gated
   on the `discord_rpc_browse_states` setting; playback states honor `discord_rpc_show_titles` + the
