@@ -62,6 +62,17 @@ export interface ImageLoaderProps {
  *  jarring", everywhere catalogs load). */
 const CATALOG_FADE_MS = 1000;
 
+/** The catalog fade for an image that loads DURING a user-driven scroll
+ *  (`<html data-aura-scrolling>`, scrollPause.ts). Home's rows load their art
+ *  as they come into view, so a wheel scroll keeps about 16 fades running at
+ *  once, and each one is restyled every frame and joins and leaves the
+ *  compositor's layer list (a full relayerization, about 2.3 ms, on every
+ *  frame). Measured 2026-12-09, Home 3440 x 1392 at 240 Hz, smooth-wheel
+ *  scroll, one page load, three runs each: 1000 ms 185 to 186 fps (a quarter
+ *  of frames missed), 200 ms 210 to 230, no fade 232. Page switches (the
+ *  user's reason for the fade) keep the full one. */
+const CATALOG_FADE_SCROLL_MS = 200;
+
 /** Map an `api.ratingposterdb.com/.../imdb/poster-default/<tt…>.jpg` URL to
  *  the equivalent metahub poster URL. Returns null for any non-RPDB or
  *  non-IMDb path. RPDB serves posters via per-user `t3-<token>` API keys
@@ -183,7 +194,11 @@ export default function ImageLoader({
     const img = ref.current;
     const reduced = document.documentElement.getAttribute("data-reduced-motion") === "true";
     if (!img || reduced || typeof img.animate !== "function") { setSettled(true); return; }
-    const timing: KeyframeAnimationOptions = { duration: CATALOG_FADE_MS, easing: "ease-out" };
+    const scrolling = document.documentElement.hasAttribute("data-aura-scrolling");
+    const timing: KeyframeAnimationOptions = {
+      duration: scrolling ? CATALOG_FADE_SCROLL_MS : CATALOG_FADE_MS,
+      easing: "ease-out",
+    };
     const a = img.animate([{ opacity: 0 }, { opacity: 1 }], timing);
     const s = skeletonRef.current?.animate([{ opacity: 1 }, { opacity: 0 }], { ...timing, fill: "forwards" });
     a.onfinish = () => setSettled(true);

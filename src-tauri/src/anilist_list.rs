@@ -1106,9 +1106,15 @@ fn plan_target(candidates: &[Candidate], asked: Option<u32>) -> Option<u64> {
 
 const VIEWER_QUERY: &str = "query { Viewer { id name mediaListOptions { scoreFormat } } }";
 
-const SNAPSHOT_COLLECTION_QUERY: &str = "
-query ($userId: Int, $chunk: Int) {
-  MediaListCollection(userId: $userId, type: ANIME, perChunk: 500, chunk: $chunk, forceSingleCompletedList: true) {
+/// The snapshot's `MediaListCollection` field, `$userId` and `$chunk` left to
+/// the document it sits in. One text for `SNAPSHOT_COLLECTION_QUERY` and the
+/// combined first read (`snapshot_first_query`), so the two never drift.
+macro_rules! snapshot_collection_field {
+    ($chunk:literal) => {
+        concat!(
+            "MediaListCollection(userId: $userId, type: ANIME, perChunk: 500, chunk: ",
+            $chunk,
+            ", forceSingleCompletedList: true) {
     hasNextChunk
     lists {
       isCustomList
@@ -1120,9 +1126,33 @@ query ($userId: Int, $chunk: Int) {
         media { episodes }
       }
     }
-  }
+  }"
+        )
+    };
 }
-";
+
+const SNAPSHOT_COLLECTION_QUERY: &str =
+    concat!("query ($userId: Int, $chunk: Int) {\n  ", snapshot_collection_field!("$chunk"), "\n}\n");
+
+/// The snapshot's first request: the Viewer (id, name, score format) with
+/// the first `FAV_READ_PAGES` favourite pages, plus, when the account id is
+/// already known (`with_collection`), the list's first chunk. AniList allows
+/// about 30 requests a minute and the pacer spaces them 2 s apart, so the
+/// three reads a snapshot used to send one after another (Viewer, list,
+/// favourites) took 4 to 8 s; a list of up to 500 titles and 200 favourites
+/// is now ONE request, and all of it comes from the same server read.
+/// Checked against AniList 2026-12-09: the combined document validates (its
+/// complexity is under the cap of 500; the favourite pages stay at 8 response
+/// keys, AniList's limit on one field).
+fn snapshot_first_query(with_collection: bool) -> String {
+    let fav = fav_pages_selection(&(1..=FAV_READ_PAGES).collect::<Vec<u32>>());
+    let viewer = format!("Viewer {{ id name mediaListOptions {{ scoreFormat }} favourites {{ {fav}}} }}");
+    if with_collection {
+        format!("query ($userId: Int) {{\n  {viewer}\n  {}\n}}\n", snapshot_collection_field!("1"))
+    } else {
+        format!("query {{ {viewer} }}")
+    }
+}
 
 const IMPORT_COLLECTION_QUERY: &str = "
 query ($userId: Int, $chunk: Int) {
@@ -1344,6 +1374,28 @@ impl FavouritesResp {
     fn pages(self) -> Vec<FavPage> {
         fav_pages_from(self.viewer.and_then(|v| v.favourites).unwrap_or_default())
     }
+}
+
+/// What `snapshot_first_query` answers.
+#[derive(Deserialize)]
+struct SnapshotFirstResp {
+    #[serde(rename = "Viewer", default)]
+    viewer: Option<SnapshotViewer>,
+    /// Present only when the query asked for it (`with_collection`).
+    #[serde(rename = "MediaListCollection", default = "Option::default")]
+    collection: Option<Collection<SnapEntry>>,
+}
+
+#[derive(Deserialize)]
+struct SnapshotViewer {
+    id: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    name: String,
+    #[serde(rename = "mediaListOptions", default)]
+    options: Option<ListOptions>,
+    /// The aliased favourite pages (`p<page>`), as `FavViewer` reads them.
+    #[serde(default)]
+    favourites: Option<HashMap<String, Option<FavConnection>>>,
 }
 
 #[derive(Deserialize)]
@@ -1580,26 +1632,53 @@ async fn read_collection<E: DeserializeOwned>(
     query: &str,
     user_id: u64,
 ) -> Result<Vec<E>, AnilistError> {
+    read_collection_after(token, query, user_id, None).await
+}
+
+/// `read_collection`, with chunk 1 already read (`first`, from the combined
+/// first request): only chunks 2 onward are asked for, and only while
+/// `hasNextChunk` says there are more. `None` reads from chunk 1.
+async fn read_collection_after<E: DeserializeOwned>(
+    token: &str,
+    query: &str,
+    user_id: u64,
+    first: Option<Collection<E>>,
+) -> Result<Vec<E>, AnilistError> {
     let mut out = Vec::new();
     let mut custom = Vec::new();
-    for chunk in 1..=MAX_CHUNKS {
+    let mut chunk = 1;
+    if let Some(coll) = first {
+        if !fold_collection_chunk(coll, &mut out, &mut custom) {
+            out.append(&mut custom);
+            return Ok(out);
+        }
+        chunk = 2;
+    }
+    while chunk <= MAX_CHUNKS {
         let resp: CollectionResp<E> =
             al::graphql_post(token, query, json!({ "userId": user_id, "chunk": chunk })).await?;
         let Some(coll) = resp.collection else { break };
-        for group in coll.lists.unwrap_or_default().into_iter().flatten() {
-            let entries = group.entries.unwrap_or_default().into_iter().flatten();
-            if group.is_custom_list == Some(true) {
-                custom.extend(entries);
-            } else {
-                out.extend(entries);
-            }
-        }
-        if coll.has_next_chunk != Some(true) {
+        if !fold_collection_chunk(coll, &mut out, &mut custom) {
             break;
         }
+        chunk += 1;
     }
     out.append(&mut custom);
     Ok(out)
+}
+
+/// One chunk's entries into `out` (status lists) and `custom` (custom lists).
+/// `true`: AniList has a next chunk.
+fn fold_collection_chunk<E>(coll: Collection<E>, out: &mut Vec<E>, custom: &mut Vec<E>) -> bool {
+    for group in coll.lists.unwrap_or_default().into_iter().flatten() {
+        let entries = group.entries.unwrap_or_default().into_iter().flatten();
+        if group.is_custom_list == Some(true) {
+            custom.extend(entries);
+        } else {
+            out.extend(entries);
+        }
+    }
+    coll.has_next_chunk == Some(true)
 }
 
 /// What one aliased batch of favourite pages showed.
@@ -1646,15 +1725,27 @@ fn fav_fold(ids: &mut Vec<u64>, overlap: Option<&FavPage>, got: &[FavPage], page
 
 /// One pass over the favourites list, `FAV_READ_PAGES` pages a request.
 /// `None`: a strict pass saw the list move between its requests.
-async fn read_favourites_pass(token: &str, strict: bool) -> Result<Option<Vec<u64>>, AnilistError> {
+/// `first`: pages 1 to `FAV_READ_PAGES` already read (the combined first
+/// request), used in place of the pass's first request.
+async fn read_favourites_pass(
+    token: &str,
+    strict: bool,
+    mut first: Option<Vec<FavPage>>,
+) -> Result<Option<Vec<u64>>, AnilistError> {
     let mut ids = Vec::new();
     let mut overlap: Option<FavPage> = None;
     let mut start = 1;
     loop {
         let end = (start + FAV_READ_PAGES - 1).min(MAX_FAV_PAGES);
         let pages: Vec<u32> = (start..=end).collect();
-        let resp: FavouritesResp = al::graphql_post(token, &favourites_read_query(&pages), json!({})).await?;
-        let got = resp.pages();
+        let got = match first.take() {
+            Some(got) if start == 1 => got,
+            _ => {
+                let resp: FavouritesResp =
+                    al::graphql_post(token, &favourites_read_query(&pages), json!({})).await?;
+                resp.pages()
+            }
+        };
         match fav_fold(&mut ids, overlap.as_ref(), &got, &pages, strict) {
             FavFold::Shifted => return Ok(None),
             FavFold::Done => break,
@@ -1678,14 +1769,16 @@ async fn read_favourites_pass(token: &str, strict: bool) -> Result<Option<Vec<u6
 /// reported it as not a favourite. A longer list overlaps its requests by a
 /// page and is read again when that page moved; the last pass keeps every
 /// title it saw.
-async fn read_favourites(token: &str) -> Result<Vec<u64>, AnilistError> {
+/// `first`: the first request's pages, already read (the combined snapshot
+/// read); only the first pass uses them, a re-read asks again.
+async fn read_favourites(token: &str, mut first: Option<Vec<FavPage>>) -> Result<Vec<u64>, AnilistError> {
     for attempt in 1..FAV_READ_ATTEMPTS {
-        if let Some(ids) = read_favourites_pass(token, true).await? {
+        if let Some(ids) = read_favourites_pass(token, true, first.take()).await? {
             return Ok(ids);
         }
         crate::devlog!(debug, LOG, "favourites: the list changed between requests (pass {attempt}); reading it again");
     }
-    let ids = read_favourites_pass(token, false).await?;
+    let ids = read_favourites_pass(token, false, first.take()).await?;
     Ok(ids.unwrap_or_default())
 }
 
@@ -1887,13 +1980,93 @@ async fn action_resolve(refs: Vec<TitleRef>) -> Result<Value, String> {
     Ok(json!({ "results": results }))
 }
 
-async fn action_snapshot(token: &str, scope: &str) -> Result<Value, String> {
+/// Set once AniList refuses the combined first read's document (a GraphQL
+/// validation error, a 400): every later snapshot in this run goes back to
+/// the separate reads instead of spending a request on a refusal each time.
+static SNAPSHOT_COMBINED_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What a failed combined first read means. `Fallback`: read the snapshot the
+/// old way (Viewer, list, favourites, one request each) right now; `refused`
+/// also stops trying the combined read for the rest of the run. Every other
+/// error (a refused token, a 429, the network) is the snapshot's error, as it
+/// was for the separate reads.
+#[derive(Debug, PartialEq)]
+enum FirstReadFail {
+    Fallback { refused: bool },
+    Fail,
+}
+
+fn first_read_fail(e: &AnilistError) -> FirstReadFail {
+    match e {
+        AnilistError::GraphQL(_) | AnilistError::HttpStatus(400) => FirstReadFail::Fallback { refused: true },
+        // A 404: the cached account id no longer names a user (AniList
+        // answers "User not found" on the list field). The Viewer read of the
+        // old path re-learns it.
+        AnilistError::NotFound | AnilistError::MissingData | AnilistError::Decode(_) => {
+            FirstReadFail::Fallback { refused: false }
+        }
+        _ => FirstReadFail::Fail,
+    }
+}
+
+/// The Viewer, the whole list and the favourite ids: one request for most
+/// accounts (`snapshot_first_query`), more only for a list past 500 titles or
+/// past 200 favourites. The account id comes from the cache; on the first
+/// snapshot of a grant it is not known yet, so that one read takes the
+/// Viewer and favourites together and the list after it (two requests).
+async fn snapshot_reads(token: &str, scope: &str) -> Result<(ViewerData, Vec<SnapEntry>, Vec<u64>), String> {
+    use std::sync::atomic::Ordering as AtomicOrdering;
+    if !SNAPSHOT_COMBINED_REFUSED.load(AtomicOrdering::Relaxed) {
+        let cached = viewer_id_cached(token);
+        let query = snapshot_first_query(cached.is_some());
+        let vars = cached.map_or_else(|| json!({}), |id| json!({ "userId": id }));
+        match al::graphql_post::<_, SnapshotFirstResp>(token, &query, vars).await {
+            Ok(resp) => {
+                let Some(v) = resp.viewer else {
+                    return Err(err_code(AnilistError::MissingData, token, scope, "snapshot viewer"));
+                };
+                viewer_id_remember(token, v.id);
+                // A token belongs to one account for its whole life, so the
+                // cached id matches; a list read for any other id is dropped.
+                let first_chunk = resp.collection.filter(|_| cached == Some(v.id));
+                let first_favs = fav_pages_from(v.favourites.unwrap_or_default());
+                let viewer = ViewerData { id: v.id, name: v.name, options: v.options };
+                let entries: Vec<SnapEntry> =
+                    read_collection_after(token, SNAPSHOT_COLLECTION_QUERY, viewer.id, first_chunk)
+                        .await
+                        .map_err(|e| err_code(e, token, scope, "snapshot list"))?;
+                let favourites = read_favourites(token, Some(first_favs))
+                    .await
+                    .map_err(|e| err_code(e, token, scope, "snapshot favourites"))?;
+                return Ok((viewer, entries, favourites));
+            }
+            Err(e) => match first_read_fail(&e) {
+                FirstReadFail::Fail => return Err(err_code(e, token, scope, "snapshot")),
+                FirstReadFail::Fallback { refused } => {
+                    if refused {
+                        SNAPSHOT_COMBINED_REFUSED.store(true, AtomicOrdering::Relaxed);
+                    }
+                    crate::devlog!(
+                        warn, LOG,
+                        "snapshot: the combined read failed ({}); reading the list the separate way{}",
+                        err_text(&e),
+                        if refused { " from now on" } else { "" },
+                    );
+                }
+            },
+        }
+    }
     let viewer = read_viewer(token).await.map_err(|e| err_code(e, token, scope, "snapshot viewer"))?;
     let entries: Vec<SnapEntry> = read_collection(token, SNAPSHOT_COLLECTION_QUERY, viewer.id)
         .await
         .map_err(|e| err_code(e, token, scope, "snapshot list"))?;
     viewer_id_remember(token, viewer.id);
-    let mut favourites = read_favourites(token).await.map_err(|e| err_code(e, token, scope, "snapshot favourites"))?;
+    let favourites = read_favourites(token, None).await.map_err(|e| err_code(e, token, scope, "snapshot favourites"))?;
+    Ok((viewer, entries, favourites))
+}
+
+async fn action_snapshot(token: &str, scope: &str) -> Result<Value, String> {
+    let (viewer, entries, mut favourites) = snapshot_reads(token, scope).await?;
     // The list's length as AniList served it (followed by `hasNextPage`):
     // where a toggle payload looks for the end of a long list.
     fav_len_set(&fav_account(viewer.id), favourites.len() as u64);
@@ -3250,6 +3423,100 @@ mod tests {
     }
 
     use FavMark::{Known, Unknown};
+
+    #[test]
+    fn the_snapshot_first_read_asks_for_the_list_only_with_a_known_account() {
+        let with = snapshot_first_query(true);
+        assert!(with.starts_with("query ($userId: Int)"));
+        assert!(with.contains("MediaListCollection(userId: $userId, type: ANIME, perChunk: 500, chunk: 1, forceSingleCompletedList: true)"));
+        assert!(with.contains("Viewer { id name mediaListOptions { scoreFormat } favourites {"));
+        let without = snapshot_first_query(false);
+        assert!(!without.contains("MediaListCollection"));
+        assert!(!without.contains("$userId"), "an unused variable fails validation");
+        for q in [&with, &without] {
+            // Exactly FAV_READ_PAGES aliased pages: AniList refuses a 9th key.
+            for p in 1..=FAV_READ_PAGES {
+                assert!(q.contains(&format!("p{p}: anime(page: {p}, perPage: {FAV_PAGE_SIZE})")));
+            }
+            assert!(!q.contains(&format!("p{}:", FAV_READ_PAGES + 1)));
+        }
+        // The chunked read keeps the same field with its chunk variable.
+        assert!(SNAPSHOT_COLLECTION_QUERY.starts_with("query ($userId: Int, $chunk: Int)"));
+        assert!(SNAPSHOT_COLLECTION_QUERY.contains("perChunk: 500, chunk: $chunk, forceSingleCompletedList: true"));
+        assert!(SNAPSHOT_COLLECTION_QUERY.contains("score(format: POINT_100)"));
+    }
+
+    #[test]
+    fn a_refused_combined_read_falls_back_and_a_real_failure_does_not() {
+        use FirstReadFail::{Fail, Fallback};
+        assert_eq!(first_read_fail(&AnilistError::GraphQL("Max query complexity".into())), Fallback { refused: true });
+        assert_eq!(first_read_fail(&AnilistError::HttpStatus(400)), Fallback { refused: true });
+        assert_eq!(first_read_fail(&AnilistError::NotFound), Fallback { refused: false });
+        assert_eq!(first_read_fail(&AnilistError::MissingData), Fallback { refused: false });
+        assert_eq!(first_read_fail(&AnilistError::Decode("x".into())), Fallback { refused: false });
+        // These would fail the separate reads too: the snapshot fails as before.
+        assert_eq!(first_read_fail(&AnilistError::Unauthorized), Fail);
+        assert_eq!(first_read_fail(&AnilistError::RateLimited), Fail);
+        assert_eq!(first_read_fail(&AnilistError::Network("t".into())), Fail);
+        assert_eq!(first_read_fail(&AnilistError::NotSent("t".into())), Fail);
+        assert_eq!(first_read_fail(&AnilistError::HttpStatus(500)), Fail);
+    }
+
+    #[test]
+    fn the_combined_answer_reads_into_viewer_list_and_favourites() {
+        let body = json!({
+            "Viewer": {
+                "id": 42, "name": null, "mediaListOptions": { "scoreFormat": "POINT_10" },
+                "favourites": {
+                    "p2": { "pageInfo": { "hasNextPage": false }, "nodes": [{ "id": 9 }] },
+                    "p1": { "pageInfo": { "hasNextPage": true }, "nodes": [{ "id": 7 }, null, { "id": 8 }] },
+                    "p3": null
+                }
+            },
+            "MediaListCollection": {
+                "hasNextChunk": false,
+                "lists": [
+                    { "isCustomList": true, "entries": [{ "id": 3, "mediaId": 30, "status": "CURRENT" }] },
+                    { "isCustomList": false, "entries": [
+                        { "id": 1, "mediaId": 10, "status": "COMPLETED", "progress": 12, "score": 80 },
+                        null
+                    ] },
+                    null
+                ]
+            }
+        });
+        let resp: SnapshotFirstResp = serde_json::from_value(body).unwrap();
+        let v = resp.viewer.unwrap();
+        assert_eq!(v.id, 42);
+        assert_eq!(v.name, "");
+        assert_eq!(v.options.and_then(|o| o.score_format).as_deref(), Some("POINT_10"));
+        let favs = fav_pages_from(v.favourites.unwrap_or_default());
+        assert_eq!(favs, vec![fav_page(1, Some(true), &[7, 8]), fav_page(2, Some(false), &[9])]);
+        let mut out = Vec::new();
+        let mut custom = Vec::new();
+        let more = fold_collection_chunk(resp.collection.unwrap(), &mut out, &mut custom);
+        assert!(!more);
+        assert_eq!(out.iter().map(|e| e.media_id).collect::<Vec<_>>(), vec![10]);
+        assert_eq!(custom.iter().map(|e| e.media_id).collect::<Vec<_>>(), vec![30]);
+
+        // Without the list field (the account id was not known yet).
+        let resp: SnapshotFirstResp =
+            serde_json::from_value(json!({ "Viewer": { "id": 5, "name": "a", "favourites": {} } })).unwrap();
+        assert!(resp.collection.is_none());
+        assert_eq!(resp.viewer.unwrap().id, 5);
+    }
+
+    #[tokio::test]
+    async fn prefetched_favourites_that_end_in_the_batch_send_nothing() {
+        // `has_next` false inside the first batch: the pass is done without a
+        // request (an empty token would fail any send).
+        let first = vec![fav_page(1, Some(true), &[1, 2]), fav_page(2, Some(false), &[3])];
+        let ids = read_favourites("", Some(first)).await.unwrap();
+        assert_eq!(ids, vec![1, 2, 3]);
+        // An empty list (page 1 with no next page) is also complete.
+        let ids = read_favourites("", Some(vec![fav_page(1, Some(false), &[])])).await.unwrap();
+        assert!(ids.is_empty());
+    }
 
     #[test]
     fn a_media_read_of_no_such_title_is_not_found_not_failed() {

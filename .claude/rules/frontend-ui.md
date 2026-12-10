@@ -1874,6 +1874,26 @@ worked (a layer per lit bezel) resamples the scaled bezel (see "Measured and rej
 light"); a next attempt would need the bezel off the scaled card or a cheaper idle rim than a
 worklet image.
 
+### The catalog fade during a scroll (2026-12-09)
+
+The user: Home "scrolling ... dropping a considerable amount of FPS (~100-150)" (their recording:
+240 at rest, 118 to 160 while wheel scrolling, GPU about 19%). Measured in the REAL dev app over
+CDP (3440 x 1392, 240 Hz, Liquid, Cursor glow on, a scripted smooth-wheel scroll of about 6000 px
+in 4 s; scratchpad `perf/trace.mjs`, `ab*.mjs`, `an*.mjs`): 166 to 194 fps, a quarter to a third of
+frames at 8.3 ms. The renderer MAIN thread was the limit (83% busy; GPU process idle), and its
+largest item was Layerize (`PaintArtifactCompositor::Update`), about 2.3 ms on EVERY frame, with a
+style recalc every frame whose invalidations were "Animation" on catalog `<img>` and skeleton
+elements: ImageLoader's catalog fade (a 1 s WAAPI opacity animation per image and its skeleton,
+which runs for cached images too). Rows load their art as they enter view (580 of 580 fades
+started on visible images: prefetching further ahead would not hide them), so a scroll keeps about
+16 running; each is restyled every frame and joins and leaves the layer list. A/B in one page load,
+three runs each: 1 s 185 to 186 fps, 400 ms 206 to 224, 200 ms 210 to 230, none 232. FIX: a fade
+that STARTS during a user-driven scroll (`<html data-aura-scrolling>`) runs 200 ms
+(`CATALOG_FADE_SCROLL_MS`, ImageLoader.tsx); page switches keep 1 s. After: 225 to 229 fps, 4 to 6%
+of frames missed. Never lengthen a per-image animation that rows start while scrolling without
+re-measuring this. Smaller items left as they are: HeroBleed's scroll handler (`offsetHeight` and
+rect reads, about 0.2 ms a scroll event), `useRowWindow` compute and its React commits.
+
 ## Containment (CSS `contain` / `content-visibility`, 2026-12-04)
 
 A containment pass for layout and paint work. NOT A RASTER FIX: `contain: paint` is a clip and a
