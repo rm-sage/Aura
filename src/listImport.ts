@@ -71,6 +71,8 @@ import { showAppToast } from "./AppToast";
 import { markAnimeIds as markAnimeIdsBulk } from "./aiometadata";
 import { seedListSyncExists } from "./listSync";
 import { findPickByAnilistId } from "./anilistMatches";
+import { peekCachedDetailById } from "./metaCache";
+import { pickOverriddenByExactId } from "./pickOverride";
 import { safeSetItem } from "./storageQuota";
 
 export type ListImportService = "anilist" | "simkl";
@@ -540,14 +542,25 @@ function mapAnilist(e: AnilistEntry): MappedEntry {
   // under that id. The title's root id; the Library and Queue records are
   // keyed at the root, so the pick's season has nowhere to ride and only
   // decides the type. It leads the candidates, so "already have it" sees the
-  // user's own title first.
-  const reverse = findPickByAnilistId(e.anilistId);
+  // user's own title first. Not a pick AIOMetadata's exact season id now
+  // overrides (pickOverride.ts): the rest of the app ignores it, and the
+  // Detail row offers no Fix match to clear it.
+  const rawReverse = findPickByAnilistId(e.anilistId);
+  const pickedDetail = rawReverse ? peekCachedDetailById(rawReverse.rootId) : null;
+  const reverse = rawReverse && !pickOverriddenByExactId(pickedDetail, rawReverse.season) ? rawReverse : null;
   const id = reverse?.rootId ?? exact ?? null;
-  // "movie" only for a MOVIE that maps to its own id (its own tt from a movie
-  // row, its own kitsu / mal id, or a title-level pick); everything else is
-  // "series".
-  const type: "movie" | "series" =
-    e.format === "MOVIE" && id !== null && (reverse === null || reverse.season === 0) ? "movie" : "series";
+  // A pick's type is the picked TITLE's, not AniList's format (a film AniList
+  // files as ONA, or a MOVIE entry picked for a series with no season
+  // numbers): a season above 0 is a series; a title-level pick takes the
+  // cached detail's type, else the format rule below. Otherwise "movie" only
+  // for a MOVIE that maps to its own id (its own tt from a movie row, its own
+  // kitsu / mal id); everything else is "series".
+  const pickedType = (pickedDetail?.media_type ?? "").toLowerCase();
+  const type: "movie" | "series" = reverse && reverse.season > 0
+    ? "series"
+    : reverse && (pickedType === "movie" || pickedType === "series")
+      ? pickedType
+      : e.format === "MOVIE" && id !== null ? "movie" : "series";
   const candidates: string[] = [];
   if (reverse) candidates.push(reverse.rootId);
   if (imdb && imdb !== reverse?.rootId) candidates.push(imdb);

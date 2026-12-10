@@ -211,7 +211,8 @@ export default function AniSkipMenu({
       // as a whole pair. Without this the menu and the stamped windows could
       // name different AniSkip entries for a tt-keyed later season.
       const seriesKey = activeTarget.series_id ?? activeTarget.id;
-      const video = peekCachedDetailById(seriesKey)?.videos?.find((v) => v.id === activeTarget.id) ?? null;
+      const cachedVideos = peekCachedDetailById(seriesKey)?.videos ?? null;
+      const video = cachedVideos?.find((v) => v.id === activeTarget.id) ?? null;
       // A pick App stamped on the target is not the video's pair: it waits
       // for the split check below (App keeps a pick while the id map is not
       // loaded; a wrong-cour submit cannot be undone).
@@ -256,8 +257,10 @@ export default function AniSkipMenu({
       }
       // The skip pipeline's Step 0.5: the user's AniList "Fix match" pick for
       // this title and season, its MAL id (else its AniList id resolved) with
-      // the season's episode number.
-      const pick = skipCourPick(activeTarget);
+      // the season's episode number. Never over AIOMetadata's exact season id
+      // (its pair can miss above when that entry has no MAL id yet): a submit
+      // to the overridden pick's entry cannot be undone.
+      const pick = skipCourPick(activeTarget, cachedVideos);
       if (pick) {
         let m: number | null = pick.m;
         if (m == null) {

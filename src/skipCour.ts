@@ -9,8 +9,9 @@
 // skipCourRef the theme prefetch reads) stay at the live call site.
 
 import { invoke } from "@tauri-apps/api/core";
-import type { MetaDetail } from "./types";
+import type { MetaDetail, VideoEntry } from "./types";
 import { getAnilistPick, type MatchPick } from "./anilistMatches";
+import { seasonHasSharedAnilistId } from "./pickOverride";
 import { readSplitCour, splitCourQuery, type SplitCourAnswer, type SplitCourQuery } from "./skipCourSplit";
 
 /** The split-season step (`skip_detect` `cour`, skipCourSplit.ts): the cour
@@ -163,7 +164,7 @@ export async function resolveSkipCour(
   // an episode of the other part would take it with the season's episode
   // number (Part 1's MAL id with S1E13). Step 1.25 decides such a season.
   if (!malId) {
-    const pick = skipCourPick(target);
+    const pick = skipCourPick(target, detail?.videos);
     if (pick && (await askSplit())?.split) {
       if (log) console.info(`[aniskip] user match skipped: season s${splitQ?.season} is split into cours`);
     } else if (pick) {
@@ -311,11 +312,19 @@ export async function resolveSkipCour(
  *  later season Fribb does not list yet included). Season 0 never: a pick
  *  there is the title-level one (a movie). A season Fribb splits into cours
  *  never takes it: every caller asks the split step first (`askSplit` here,
- *  the AniSkip menu's split query, animeExtras' `pickMal`). Shared by the
- *  skip chain, the AniSkip menu and the Details tabs (animeExtras.ts). */
-export function skipCourPick(target: SkipCourTarget): MatchPick | null {
+ *  the AniSkip menu's split query, animeExtras' `pickMal`). Nor a season whose
+ *  `videos` all carry AIOMetadata's same `anilist_id`: that exact id beats a
+ *  pick, as on the Detail row, which then offers no Fix match to clear it
+ *  (Step 0 can still miss it when that AniList entry has no MAL id yet).
+ *  Shared by the skip chain, the AniSkip menu and the Details tabs
+ *  (animeExtras.ts). */
+export function skipCourPick(
+  target: SkipCourTarget,
+  videos?: readonly VideoEntry[] | null,
+): MatchPick | null {
   const season = Number.isFinite(target.season as number) ? (target.season as number) : null;
   if (season === 0) return null;
+  if (season != null && seasonHasSharedAnilistId(videos, season)) return null;
   return getAnilistPick(target.series_id ?? target.id, season);
 }
 

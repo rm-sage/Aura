@@ -116,7 +116,11 @@
   `src/anilistMatches.ts` + `src/anilistMatchWire.ts` (the user's Fix match picks: per account,
   keyed `${seriesRootId}:${season}`, synced as the `anilist-matches` namespace, backed up, and
   honoured by the Detail AniList / Simkl rows, the hover card, Queue sync, scrobbling, AniSkip and
-  list import; the wire module is import-free, checked by `scripts/check-anilistMatchWire.mjs`),
+  list import; the wire module is import-free, checked by `scripts/check-anilistMatchWire.mjs`;
+  a pick never applies where AIOMetadata gives the season one shared `anilist_id`, and every
+  consumer refuses it (the skip chain, AniSkip menu, Details tabs and list import through the
+  import-free `src/pickOverride.ts`, checked by `scripts/check-pickOverride.mjs`);
+  History rows never store a pick's pair),
   `src/titleMatchHints.ts` (which titles may send title-match hints; `scripts/check-titleMatchHints.mjs`),
   `src/simklStore.ts` (one title's
   Simkl list row for that row, keyed by season + episode: read once per Detail open, LRU 40 / TTL 3

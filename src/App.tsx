@@ -2225,9 +2225,12 @@ export default function App() {
           // Capture the addon's AniList mapping NOW, while we still have the
           // VideoEntry. A History row scrobbled later has no way to recover it,
           // and without it AniList mis-resolves split-cour anime — see the field
-          // docs in historyStore.ts.
-          anilist_id:      activeTarget.anilist_id ?? null,
-          anilist_episode: activeTarget.anilist_episode ?? null,
+          // docs in historyStore.ts. Never a Fix match pick's pair
+          // (`anilist_from_pick`): a pick can be changed or cleared later, and
+          // a row would keep scrobbling the entry the user rejected; without
+          // a pair the History scrobble resolves the title afresh.
+          anilist_id:      activeTarget.anilist_from_pick ? null : activeTarget.anilist_id ?? null,
+          anilist_episode: activeTarget.anilist_from_pick ? null : activeTarget.anilist_episode ?? null,
         });
         // Claim the guard so handleExitPlayback (and a same-play onAdvance)
         // won't re-log this episode. Released when another episode loads.
@@ -3566,8 +3569,9 @@ export default function App() {
           played_at:     playedAt,
           duration:      dur || undefined,
           watched_seconds: watched || undefined,
-          anilist_id:      at.anilist_id ?? null,
-          anilist_episode: at.anilist_episode ?? null,
+          // Not a pick's pair (see the 80 % path's write).
+          anilist_id:      at.anilist_from_pick ? null : at.anilist_id ?? null,
+          anilist_episode: at.anilist_from_pick ? null : at.anilist_episode ?? null,
         });
         autoHistoryWrittenId.current = detail.episodeId;
         autoHistoryPlayedAt.current = playedAt;
@@ -5907,8 +5911,9 @@ export default function App() {
           played_at:     new Date().toISOString(),
           duration:      dur || undefined,
           watched_seconds: watched,
-          anilist_id:      activeTarget.anilist_id ?? null,
-          anilist_episode: activeTarget.anilist_episode ?? null,
+          // Not a pick's pair (see the 80 % path's write).
+          anilist_id:      activeTarget.anilist_from_pick ? null : activeTarget.anilist_id ?? null,
+          anilist_episode: activeTarget.anilist_from_pick ? null : activeTarget.anilist_episode ?? null,
         });
       } else if (playedEpisodeId && autoHistoryWrittenId.current === playedEpisodeId
           && autoHistoryPlayedAt.current && posTrusted) {

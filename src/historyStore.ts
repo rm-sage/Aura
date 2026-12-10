@@ -117,7 +117,9 @@ export interface HistoryEntry {
    *  rebuilt a session without them and took the broken guessing path.
    *
    *  Absent on rows written before this field existed, and on non-anime; the
-   *  resolver's title-search fallback still covers those. */
+   *  resolver's title-search fallback still covers those. Never the user's
+   *  Fix match pick (`anilist_from_pick` on the target): a pick can change,
+   *  and a row would keep the entry the user rejected. */
   anilist_id?: number | null;
   anilist_episode?: number | null;
   /** True when this row records a SKIP rather than a play.
