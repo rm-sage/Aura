@@ -1794,9 +1794,13 @@ export function SimklHeroRow({ metaId, mediaType, detail, season, videos, titleN
   // own row landing would bounce them).
   const shownValues = !hiddenRow && !loadingRow && t.state !== "error" && !unmatchedRow
     && !t.pending && !(perSeason && counts.state === "loading");
+  // The ref's ids are in the key (as the AniList dock keys on its
+  // anilistId): a Fix match pick, "Use automatic match" or a landing title
+  // match moves the row to another Simkl entry, which is never a bounce.
+  const refKey = ref ? `${ref.kind}:${JSON.stringify(ref.ids)}` : "-";
   useValueBounce(
     dockRef,
-    `${slot}|${sp.index ?? "-"}`,
+    `${slot}|${sp.index ?? "-"}|${refKey}`,
     shownValues
       ? {
         status: row?.status ?? "NONE",

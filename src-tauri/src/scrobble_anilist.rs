@@ -375,6 +375,16 @@ fn block_mirror() -> &'static Mutex<Option<Instant>> {
     BLOCK.get_or_init(|| Mutex::new(None))
 }
 
+/// A copy of `spent_until` readable without the pacer lock, so a
+/// `PaceWait::NoPark` / `Within` request gives up on a spent window at once
+/// even while an ordinary caller holds the pacer and sleeps it out. Only
+/// `observe` (under the pacer) moves `spent_until`, so this is set, never
+/// raised.
+fn spent_mirror() -> &'static Mutex<Option<Instant>> {
+    static SPENT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+    SPENT.get_or_init(|| Mutex::new(None))
+}
+
 /// The spacing between two requests: the reported budget spread over its
 /// minute (2 s at 30/min, about 667 ms at 90/min), never under `PACE`, and
 /// never under `PACE_LOW` while the remaining budget is low. An unknown limit
@@ -453,6 +463,22 @@ fn block_mirror_until() -> Option<Instant> {
     block_mirror().lock().ok().and_then(|g| *g)
 }
 
+fn set_spent_mirror(until: Option<Instant>) {
+    if let Ok(mut g) = spent_mirror().lock() {
+        *g = until;
+    }
+}
+
+/// Whether the lock-free mirrors show a live 429 timeout or a spent window.
+fn parked_by_mirror(now: Instant) -> bool {
+    let spent = spent_mirror().lock().ok().and_then(|g| *g);
+    [block_mirror_until(), spent].into_iter().flatten().any(|t| t > now)
+}
+
+/// How often a `NoPark` / `Within` request waiting for the pacer lock
+/// re-reads the lock-free mirrors (and its `Within` bound).
+const PARK_POLL: Duration = Duration::from_millis(250);
+
 tokio::task_local! {
     /// Set for the window-close flush only (`flush_on_shutdown`).
     static URGENT: ();
@@ -478,24 +504,40 @@ pub(crate) enum PaceWait {
     Within(Duration),
 }
 
+/// Why a `NoPark` / `Within` request gave up without sending.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum GiveUp {
+    /// A live 429 timeout or a spent window (AniList's own limit).
+    Parked,
+    /// Only the local queue and its spacing: it could not leave within its
+    /// `Within` bound. AniList refused nothing.
+    Busy,
+}
+
 /// Whether a request with this wait policy must give up at once rather
 /// than sleep until `ready` (`now` is when it took the pacer, `deadline` its
-/// `Within` bound).
-fn gives_up(p: &PacerState, now: Instant, ready: Instant, wait: PaceWait, deadline: Option<Instant>) -> bool {
+/// `Within` bound), and why.
+fn gives_up(p: &PacerState, now: Instant, ready: Instant, wait: PaceWait, deadline: Option<Instant>) -> Option<GiveUp> {
     if wait == PaceWait::Queue {
-        return false;
+        return None;
     }
-    let parked = [p.blocked_until, p.spent_until].into_iter().flatten().any(|t| t > now);
-    parked || deadline.is_some_and(|d| ready > d)
+    if [p.blocked_until, p.spent_until].into_iter().flatten().any(|t| t > now) {
+        return Some(GiveUp::Parked);
+    }
+    deadline.is_some_and(|d| ready > d).then_some(GiveUp::Busy)
 }
 
 /// Why `send_paced` sent nothing, or the transport error.
 enum PacedError {
     Http(reqwest::Error),
     /// An urgent request met a live 429 timeout, or a `PaceWait::NoPark` /
-    /// `Within` request would have had to wait (a 429 timeout, a spent
-    /// window, or past its bound).
+    /// `Within` request would have had to wait out a 429 timeout or a spent
+    /// window.
     Blocked,
+    /// A `PaceWait::Within` request could not leave within its bound for the
+    /// pacer queue and its spacing alone (nothing parked, AniList refused
+    /// nothing).
+    Busy,
     /// The `before_send` hook refused (a guarded write was superseded).
     Refused,
 }
@@ -520,7 +562,11 @@ async fn send_paced(
 ) -> Result<reqwest::Response, PacedError> {
     let urgent = is_urgent();
     let no_park = !urgent && wait != PaceWait::Queue;
-    if (urgent || no_park) && block_mirror_until().is_some_and(|u| u > Instant::now()) {
+    // The urgent flush skips a spent window, so only a 429 stops it here.
+    if urgent && block_mirror_until().is_some_and(|u| u > Instant::now()) {
+        return Err(PacedError::Blocked);
+    }
+    if no_park && parked_by_mirror(Instant::now()) {
         return Err(PacedError::Blocked);
     }
     let deadline = match wait {
@@ -529,12 +575,8 @@ async fn send_paced(
     };
     let mut guard = if urgent {
         pacer().try_lock().ok()
-    } else if let Some(d) = deadline {
-        // The pacer is held across every send: a long queue is a wait too.
-        match tokio::time::timeout(d.saturating_duration_since(Instant::now()), pacer().lock()).await {
-            Ok(g) => Some(g),
-            Err(_) => return Err(PacedError::Blocked),
-        }
+    } else if no_park {
+        Some(lock_unparked(deadline).await?)
     } else {
         Some(pacer().lock().await)
     };
@@ -548,8 +590,10 @@ async fn send_paced(
         }
         let now = Instant::now();
         let Some(ready) = ready_at(p, now, urgent) else { return Err(PacedError::Blocked) };
-        if !urgent && gives_up(p, now, ready, wait, deadline) {
-            return Err(PacedError::Blocked);
+        match if urgent { None } else { gives_up(p, now, ready, wait, deadline) } {
+            Some(GiveUp::Parked) => return Err(PacedError::Blocked),
+            Some(GiveUp::Busy) => return Err(PacedError::Busy),
+            None => {}
         }
         if ready > now {
             tokio::time::sleep(ready - now).await;
@@ -564,6 +608,7 @@ async fn send_paced(
         (Some(p), Ok(resp)) => {
             observe(p, sent, &RateHeaders::read(resp), backoff);
             raise_block_mirror(p.blocked_until);
+            set_spent_mirror(p.spent_until);
         }
         (Some(p), Err(_)) => p.last_send = Some(sent),
         // An urgent request sent without the pacer still records a 429, so
@@ -577,6 +622,36 @@ async fn send_paced(
         (None, Err(_)) => {}
     }
     res.map_err(PacedError::Http)
+}
+
+/// Take the pacer for a `NoPark` / `Within` request. The pacer is held across
+/// every send, and an ordinary caller sleeps out a spent window while it holds
+/// it, so the wait re-reads the lock-free mirrors every `PARK_POLL` (keeping
+/// its place in the queue) and answers `Blocked` once they show a park, or
+/// `Busy` past the `Within` deadline.
+async fn lock_unparked(
+    deadline: Option<Instant>,
+) -> Result<tokio::sync::MutexGuard<'static, PacerState>, PacedError> {
+    let lock = pacer().lock();
+    tokio::pin!(lock);
+    loop {
+        let tick = match deadline {
+            Some(d) => {
+                let left = d.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(PacedError::Busy);
+                }
+                left.min(PARK_POLL)
+            }
+            None => PARK_POLL,
+        };
+        if let Ok(g) = tokio::time::timeout(tick, lock.as_mut()).await {
+            return Ok(g);
+        }
+        if parked_by_mirror(Instant::now()) {
+            return Err(PacedError::Blocked);
+        }
+    }
 }
 
 /// One unauthenticated AniList GraphQL POST (a public read such as the skip
@@ -596,14 +671,17 @@ pub(crate) async fn post_public_paced(
     match send_paced(rb, Duration::from_secs(1), None, PaceWait::Queue).await {
         Ok(r) => Ok(r),
         Err(PacedError::Http(e)) => Err(Some(e)),
-        Err(PacedError::Blocked) | Err(PacedError::Refused) => Err(None),
+        Err(PacedError::Blocked) | Err(PacedError::Busy) | Err(PacedError::Refused) => Err(None),
     }
 }
 
 /// Why `post_public_paced_if` sent nothing, or the transport error.
 pub(crate) enum PublicPostError {
-    /// A live 429 timeout: nothing was sent.
+    /// A live 429 timeout or a spent window: nothing was sent.
     Blocked,
+    /// A `PaceWait::Within` request could not leave within its bound for the
+    /// pacer queue alone: nothing was sent and AniList refused nothing.
+    Busy,
     /// `still_wanted` answered false once the pacer let the request go.
     Superseded,
     /// The transport error (log it through `stremio::reqwest_err_for_log`).
@@ -630,6 +708,7 @@ pub(crate) async fn post_public_paced_if(
         Ok(r) => Ok(r),
         Err(PacedError::Http(e)) => Err(PublicPostError::Http(e)),
         Err(PacedError::Blocked) => Err(PublicPostError::Blocked),
+        Err(PacedError::Busy) => Err(PublicPostError::Busy),
         Err(PacedError::Refused) => Err(PublicPostError::Superseded),
     }
 }
@@ -816,7 +895,7 @@ async fn graphql_send<V: Serialize, T>(
             .json(&body);
         let resp = match send_paced(rb, backoff, before_send, PaceWait::Queue).await {
             Ok(r) => r,
-            Err(PacedError::Blocked) => return Err(AnilistError::RateLimited),
+            Err(PacedError::Blocked) | Err(PacedError::Busy) => return Err(AnilistError::RateLimited),
             Err(PacedError::Refused) => return Err(AnilistError::Superseded),
             Err(PacedError::Http(e)) => {
                 let connect = e.is_connect();
@@ -2473,30 +2552,50 @@ mod tests {
         let free = PacerState::default();
         let ready = ready_at(&free, t0, false).unwrap();
         // A free pacer: every policy sends.
-        assert!(!gives_up(&free, t0, ready, PaceWait::Queue, None));
-        assert!(!gives_up(&free, t0, ready, PaceWait::NoPark, None));
-        assert!(!gives_up(&free, t0, ready, PaceWait::Within(Duration::from_secs(3)), Some(t0 + Duration::from_secs(3))));
+        assert_eq!(gives_up(&free, t0, ready, PaceWait::Queue, None), None);
+        assert_eq!(gives_up(&free, t0, ready, PaceWait::NoPark, None), None);
+        assert_eq!(gives_up(&free, t0, ready, PaceWait::Within(Duration::from_secs(3)), Some(t0 + Duration::from_secs(3))), None);
         // A live 429 timeout: only Queue waits it out.
         let parked = PacerState { blocked_until: Some(t0 + Duration::from_secs(60)), ..Default::default() };
         let ready = ready_at(&parked, t0, false).unwrap();
-        assert!(!gives_up(&parked, t0, ready, PaceWait::Queue, None));
-        assert!(gives_up(&parked, t0, ready, PaceWait::NoPark, None));
-        assert!(gives_up(&parked, t0, ready, PaceWait::Within(Duration::from_secs(3)), Some(t0 + Duration::from_secs(3))));
+        assert_eq!(gives_up(&parked, t0, ready, PaceWait::Queue, None), None);
+        assert_eq!(gives_up(&parked, t0, ready, PaceWait::NoPark, None), Some(GiveUp::Parked));
+        assert_eq!(gives_up(&parked, t0, ready, PaceWait::Within(Duration::from_secs(3)), Some(t0 + Duration::from_secs(3))), Some(GiveUp::Parked));
+        // A park beats the bound: it is AniList's limit, not the queue.
+        assert_eq!(gives_up(&parked, t0, ready, PaceWait::Within(Duration::from_secs(1)), Some(t0)), Some(GiveUp::Parked));
         // A spent window parks the same way.
         let spent = PacerState { spent_until: Some(t0 + Duration::from_secs(40)), ..Default::default() };
         let ready = ready_at(&spent, t0, false).unwrap();
-        assert!(gives_up(&spent, t0, ready, PaceWait::NoPark, None));
+        assert_eq!(gives_up(&spent, t0, ready, PaceWait::NoPark, None), Some(GiveUp::Parked));
         // An expired park no longer counts.
         let old = PacerState { blocked_until: Some(t0), spent_until: Some(t0), ..Default::default() };
         let ready = ready_at(&old, t0, false).unwrap();
-        assert!(!gives_up(&old, t0, ready, PaceWait::NoPark, None));
+        assert_eq!(gives_up(&old, t0, ready, PaceWait::NoPark, None), None);
         // Only the spacing: NoPark waits it, Within gives up past its bound.
         let spaced = PacerState { last_send: Some(t0), ..Default::default() };
         let ready = ready_at(&spaced, t0, false).unwrap();
         assert_eq!(ready, t0 + Duration::from_secs(2));
-        assert!(!gives_up(&spaced, t0, ready, PaceWait::NoPark, None));
-        assert!(!gives_up(&spaced, t0, ready, PaceWait::Within(Duration::from_secs(3)), Some(t0 + Duration::from_secs(3))));
-        assert!(gives_up(&spaced, t0, ready, PaceWait::Within(Duration::from_secs(1)), Some(t0 + Duration::from_secs(1))));
+        assert_eq!(gives_up(&spaced, t0, ready, PaceWait::NoPark, None), None);
+        assert_eq!(gives_up(&spaced, t0, ready, PaceWait::Within(Duration::from_secs(3)), Some(t0 + Duration::from_secs(3))), None);
+        assert_eq!(gives_up(&spaced, t0, ready, PaceWait::Within(Duration::from_secs(1)), Some(t0 + Duration::from_secs(1))), Some(GiveUp::Busy));
+    }
+
+    #[tokio::test]
+    async fn no_park_wait_for_the_pacer_reads_the_park_mirrors() {
+        // Another caller holds the pacer and sleeps out a spent window.
+        let held = pacer().lock().await;
+        set_spent_mirror(Some(Instant::now() + Duration::from_secs(50)));
+        let r = tokio::time::timeout(Duration::from_secs(5), lock_unparked(None))
+            .await
+            .expect("a NoPark wait gives up on a spent window instead of sitting it out");
+        assert!(matches!(r, Err(PacedError::Blocked)));
+        // Nothing parked: a Within wait gives up past its bound as Busy.
+        set_spent_mirror(None);
+        let r = lock_unparked(Some(Instant::now() + Duration::from_millis(300))).await;
+        assert!(matches!(r, Err(PacedError::Busy)));
+        drop(held);
+        // A free pacer is taken.
+        assert!(lock_unparked(Some(Instant::now() + Duration::from_secs(1))).await.is_ok());
     }
 
     #[test]

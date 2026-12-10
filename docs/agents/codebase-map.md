@@ -79,7 +79,8 @@
   `docs/superpowers/specs/2026-12-08-anilist-title-match-and-fix-match-design.md`): exactly ONE public
   search candidate passing every gate (normalized title equality, start year, format, episode count by
   status), never containment or similarity, never the SEQUEL walk. Its answer carries `via: "title"`.
-  At most 6 lookups per call and a 60 s backoff after a failed one; an overflow or a failure answers
+  At most 6 lookups per call and a 60 s backoff after a failed one (never after one the pacer only
+  held back past 3 s, which defers without a backoff); an overflow or a failure answers
   `notReady` (resolve) or the outcome `deferred` (planSync), never a miss. A title-level ref without
   hints (the hover card) reads the title-match cache by root id + season only, never a request.
   `searchMedia` is the Fix match search (paced, up to 10 results, nothing cached). Writes go through `scrobble_anilist::save_entry`

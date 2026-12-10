@@ -16,8 +16,10 @@
   overscroll-behavior: contain;
   transition: opacity 150ms ease;
 }
-/* A newer search in flight: the last rows stay, dimmed. */
-.aura-al-fm-list.is-loading { opacity: 0.55; }
+/* A newer search in flight: the last rows stay, lightly dimmed. They stay
+   pickable, so their text keeps the 0.55 floor for text on glass: the
+   facts line (white 0.70) lands near 0.60 at this opacity. */
+.aura-al-fm-list.is-loading { opacity: 0.85; }
 .aura-al-fm-list:focus-visible {
   outline: 1px solid rgb(255 255 255 / 0.45);
   outline-offset: 1px;

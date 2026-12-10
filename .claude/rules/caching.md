@@ -274,7 +274,9 @@ Bound every cache (see "Performance and memory" in the root CLAUDE.md).
   title match `anilist_list.rs` runs after a real miss, keyed by the normalized (title, year, episodes,
   kind): cap 512, a match trusted 24 h, a no-match 6 h; at the cap expired answers go first, then the
   oldest quarter. A failed request is NEVER cached (it starts a process-wide 60 s backoff instead,
-  answered `notReady` / `deferred`, never a miss). A second index by root id + season (`by_root`)
+  answered `notReady` / `deferred`, never a miss). A lookup the local pacer could not let go within
+  3 s (its own queue and spacing, nothing sent, nothing refused) is deferred the same way but starts
+  NO backoff: only a 429, a spent window or a real error does. A second index by root id + season (`by_root`)
   answers a hint-less title-level ref (the hover card) from fresh MATCHES only, never a request.
   listSync's records carry a miss revision (`MISS_REV`): a record from before the title match drops its
   AniList misses once on load, so those titles are asked again.

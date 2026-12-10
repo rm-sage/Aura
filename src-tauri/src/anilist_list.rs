@@ -806,7 +806,7 @@ async fn title_fallback<F, Fut>(
     search: F,
 ) where
     F: Fn(String) -> Fut,
-    Fut: std::future::Future<Output = Result<Vec<tm::SearchMedia>, ()>>,
+    Fut: std::future::Future<Output = Result<Vec<tm::SearchMedia>, SearchFail>>,
 {
     let mut waiting: Vec<(usize, tm::TitleHints, String)> = Vec::new();
     {
@@ -838,6 +838,10 @@ async fn title_fallback<F, Fut>(
     let mut asked: HashMap<tm::TitleHints, Option<tm::TitleHit>> = HashMap::new();
     let (mut lookups, mut matched, mut deferred) = (0usize, 0usize, 0usize);
     let mut failed = false;
+    // The pacer could not let a lookup go in time (its own queue and
+    // spacing): the rest of the call is deferred, but nothing failed, so no
+    // backoff starts and the next call asks again.
+    let mut busy = false;
     let started = Instant::now();
     for (i, hints, root_key) in waiting {
         // Every answer of the call waits on these lookups: past the call's
@@ -845,7 +849,7 @@ async fn title_fallback<F, Fut>(
         let over_budget = lookups > 0 && started.elapsed() >= TITLE_CALL_BUDGET;
         let answer = if let Some(a) = asked.get(&hints) {
             Some(*a)
-        } else if blocked || failed || over_budget || lookups >= tm::MAX_LOOKUPS_PER_CALL {
+        } else if blocked || failed || busy || over_budget || lookups >= tm::MAX_LOOKUPS_PER_CALL {
             None
         } else {
             lookups += 1;
@@ -858,7 +862,11 @@ async fn title_fallback<F, Fut>(
                     asked.insert(hints, hit);
                     Some(hit)
                 }
-                Err(()) => {
+                Err(SearchFail::Busy | SearchFail::Superseded) => {
+                    busy = true;
+                    None
+                }
+                Err(SearchFail::RateLimited | SearchFail::Failed) => {
                     failed = true;
                     (env.start_backoff)();
                     None
@@ -882,7 +890,15 @@ async fn title_fallback<F, Fut>(
         info, LOG,
         "{}: title match: {lookups} lookup(s), {matched} matched, {deferred} deferred{}",
         mode.label(),
-        if blocked { " (backing off)" } else if failed { " (a lookup failed; backing off)" } else { "" },
+        if blocked {
+            " (backing off)"
+        } else if failed {
+            " (a lookup failed; backing off)"
+        } else if busy {
+            " (the AniList queue was busy)"
+        } else {
+            ""
+        },
     );
 }
 
@@ -898,10 +914,14 @@ const SEARCH_RESULTS_MAX: usize = 10;
 const SEARCH_TEXT_MAX: usize = 200;
 
 /// Why a public search gave no answer.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum SearchFail {
-    /// A live 429 park, or AniList answered 429: nothing was read.
+    /// A live 429 park or a spent window, or AniList answered 429: nothing
+    /// was read.
     RateLimited,
+    /// A `PaceWait::Within` search could not leave in time for the pacer's
+    /// own queue and spacing: nothing was sent and AniList refused nothing.
+    Busy,
     /// Transport, HTTP, GraphQL or decode error.
     Failed,
     /// A newer Fix match search started while this one waited for the pacer:
@@ -948,13 +968,14 @@ const TITLE_CALL_BUDGET: std::time::Duration = std::time::Duration::from_secs(4)
 /// Longest a title-match lookup inside `resolve` / `planSync` may wait on the
 /// AniList pacer (its queue and spacing; one gap at the degraded 30/min is
 /// 2 s): every other ref of the call waits on it, so past this it is
-/// deferred (and the title backoff starts) instead of queued.
+/// deferred instead of queued. Only the queue held it back, so no title
+/// backoff starts (a 429 or a spent window does start one).
 const TITLE_LOOKUP_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// One title-match search (`tm::SEARCH_QUERY`, no token) through the shared
-/// AniList client and pacer, no retry. A live 429 timeout or a spent window,
-/// or a pacer that cannot let it go within `TITLE_LOOKUP_MAX_WAIT`, answers
-/// `RateLimited` at once with nothing sent. `what` names the caller in the
+/// AniList client and pacer, no retry. A live 429 timeout or a spent window
+/// answers `RateLimited` at once, and a pacer that cannot let it go within
+/// `TITLE_LOOKUP_MAX_WAIT` answers `Busy`, both with nothing sent. `what` names the caller in the
 /// log; neither the search text nor the URL is logged.
 async fn search_public(q: &str, what: &str) -> Result<Vec<tm::SearchMedia>, SearchFail> {
     search_public_if(q, what, None, al::PaceWait::Within(TITLE_LOOKUP_MAX_WAIT)).await
@@ -975,8 +996,12 @@ async fn search_public_if(
     let resp = match sent {
         Ok(r) => r,
         Err(al::PublicPostError::Blocked) => {
-            crate::devlog!(warn, LOG, "{what}: AniList rate limit or busy pacer, not sent");
+            crate::devlog!(warn, LOG, "{what}: AniList rate limit, not sent");
             return Err(SearchFail::RateLimited);
+        }
+        Err(al::PublicPostError::Busy) => {
+            crate::devlog!(debug, LOG, "{what}: AniList queue busy, not sent");
+            return Err(SearchFail::Busy);
         }
         Err(al::PublicPostError::Superseded) => {
             crate::devlog!(debug, LOG, "{what}: superseded by a newer search, not sent");
@@ -1958,7 +1983,7 @@ async fn action_resolve(refs: Vec<TitleRef>) -> Result<Value, String> {
     let (mut not_ready, mut lookup_failed) = (0usize, 0usize);
     let mut answers = resolve_refs(&refs).await;
     title_fallback(&refs, &mut answers, FallbackMode::Resolve, &live_title_env(), |q| async move {
-        search_public(&q, "resolve title search").await.map_err(|_| ())
+        search_public(&q, "resolve title search").await
     })
     .await;
     for (r, answer) in refs.iter().zip(answers) {
@@ -3004,7 +3029,7 @@ async fn action_plan_sync(
     // target first so an entry on it is the one reported.
     let mut answers = resolve_refs(&add).await;
     title_fallback(&add, &mut answers, FallbackMode::PlanSync, &live_title_env(), |q| async move {
-        search_public(&q, "planSync title search").await.map_err(|_| ())
+        search_public(&q, "planSync title search").await
     })
     .await;
     let plans: Vec<AddPlan> = add.iter().zip(answers).map(|(r, answer)| add_plan(r, answer)).collect();
@@ -3456,7 +3481,8 @@ async fn action_search_media(query: &str, kind: Option<&str>) -> Result<Value, S
             crate::devlog!(debug, LOG, "searchMedia: {} result(s)", rows.len());
             Ok(json!({ "results": rows }))
         }
-        Err(SearchFail::RateLimited) => Err(E_RATE_LIMITED.to_string()),
+        // `Busy` needs a `Within` bound; a NoPark search never answers it.
+        Err(SearchFail::RateLimited | SearchFail::Busy) => Err(E_RATE_LIMITED.to_string()),
         Err(SearchFail::Failed) => Err(E_FAILED.to_string()),
         Err(SearchFail::Superseded) => Err(E_SUPERSEDED.to_string()),
     }
@@ -4640,7 +4666,7 @@ mod tests {
         refs: &[TitleRef],
         answers: &mut [Result<Vec<Candidate>, NotReady>],
         mode: FallbackMode,
-        reply: Result<Vec<tm::SearchMedia>, ()>,
+        reply: Result<Vec<tm::SearchMedia>, SearchFail>,
     ) -> Vec<String> {
         use std::sync::atomic::Ordering;
         let backing_off = || b.backoff.load(Ordering::SeqCst);
@@ -4771,7 +4797,7 @@ mod tests {
         let b = bench();
         let refs = [hinted("tt9400001", Some(1), "Down One", 2026, 8), hinted("tt9400002", Some(1), "Down Two", 2026, 8)];
         let mut answers = misses(2);
-        let asked = run_fallback(&b, &refs, &mut answers, FallbackMode::Resolve, Err(())).await;
+        let asked = run_fallback(&b, &refs, &mut answers, FallbackMode::Resolve, Err(SearchFail::Failed)).await;
         // The first failure stops the call: one request, both not ready.
         assert_eq!(asked.len(), 1);
         assert_eq!(answers, vec![Err(NotReady::TitleDeferred), Err(NotReady::TitleDeferred)]);
@@ -4801,6 +4827,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn busy_pacer_defers_without_backoff() {
+        use std::sync::atomic::Ordering;
+        let b = bench();
+        let refs = [hinted("tt9450001", Some(1), "Queued One", 2026, 8), hinted("tt9450002", Some(1), "Queued Two", 2026, 8)];
+        let mut answers = misses(2);
+        let asked = run_fallback(&b, &refs, &mut answers, FallbackMode::Resolve, Err(SearchFail::Busy)).await;
+        // Nothing was sent: the call stops starting lookups and defers both.
+        assert_eq!(asked.len(), 1);
+        assert_eq!(answers, vec![Err(NotReady::TitleDeferred), Err(NotReady::TitleDeferred)]);
+        // AniList refused nothing: no backoff, nothing cached.
+        assert!(!b.backoff.load(Ordering::SeqCst), "a busy pacer starts no backoff");
+        assert_eq!(b.cache.lock().unwrap().get(&title_hints(&refs[0]).unwrap(), Instant::now()), None);
+        // The next call asks again at once.
+        let witch = found(137662, None, "TV", "FINISHED", Some(8), 2026, "Queued One");
+        let mut answers = misses(2);
+        let asked = run_fallback(&b, &refs[..1], &mut answers[..1], FallbackMode::Resolve, Ok(vec![witch])).await;
+        assert_eq!(asked, vec!["Queued One".to_string()]);
+        assert_eq!(answers[0].as_ref().unwrap()[0].anilist_id, 137662);
+    }
+
+    #[tokio::test]
     async fn plan_sync_overflow_is_deferred_not_failed() {
         let b = bench();
         let refs: Vec<TitleRef> = (0..8).map(|i| hinted(&format!("tt95000{i:02}"), None, &format!("Plan {i}"), 2026, 8)).collect();
@@ -4821,7 +4868,7 @@ mod tests {
         let b = bench();
         let refs = [hinted("tt9500100", Some(1), "Plan Down", 2026, 8)];
         let mut answers = misses(1);
-        run_fallback(&b, &refs, &mut answers, FallbackMode::PlanSync, Err(())).await;
+        run_fallback(&b, &refs, &mut answers, FallbackMode::PlanSync, Err(SearchFail::Failed)).await;
         let plan = add_plan(&refs[0], answers.pop().unwrap());
         assert_eq!(unresolved_plan_row("p", &plan).map(|r| r.outcome), Some("deferred"));
         // A map still loading stays `failed` (listSync's per-id backoff).
@@ -4851,7 +4898,7 @@ mod tests {
         // index answers it, and a search that would fail is never made.
         let hover = [tref("tt40370555", Some("series"), None, None)];
         let mut answers = misses(1);
-        let asked = run_fallback(&b, &hover, &mut answers, FallbackMode::Resolve, Err(())).await;
+        let asked = run_fallback(&b, &hover, &mut answers, FallbackMode::Resolve, Err(SearchFail::Failed)).await;
         assert!(asked.is_empty());
         assert_eq!(
             resolve_row("tt40370555", answers.pop().unwrap()),
@@ -4860,7 +4907,7 @@ mod tests {
         // A hintless ref for a root never judged stays a miss, with no request.
         let other = [tref("tt40370556", Some("series"), None, None)];
         let mut answers = misses(1);
-        let asked = run_fallback(&b, &other, &mut answers, FallbackMode::Resolve, Err(())).await;
+        let asked = run_fallback(&b, &other, &mut answers, FallbackMode::Resolve, Err(SearchFail::Failed)).await;
         assert!(asked.is_empty());
         assert_eq!(answers[0], Ok(Vec::new()));
     }

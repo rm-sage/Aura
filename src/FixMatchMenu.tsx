@@ -527,7 +527,7 @@ function Panel({
                 </span>
                 <span className="flex flex-col min-w-0 gap-0.5">
                   <span className="text-[12.5px] text-white/90 truncate">{r.title}</span>
-                  {rowFacts(r) && <span className="text-[11px] text-white/60 truncate">{rowFacts(r)}</span>}
+                  {rowFacts(r) && <span className="text-[11px] text-white/70 truncate">{rowFacts(r)}</span>}
                 </span>
               </div>
             ))}
