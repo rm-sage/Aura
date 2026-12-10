@@ -2036,6 +2036,9 @@ pub fn run() {
             // every cache miss in scrobble_anilist::save_progress. Empty /
             // missing file is fine (just an empty cache).
             scrobble_anilist::init_cache(app.handle());
+            // The AniList account id per grant, so a launch's first list
+            // snapshot is one request (anilist_list.rs `ViewerIds`).
+            anilist_list::init_viewer_ids(app.handle());
 
 
             // ── Vibrancy ───────────────────────────────────────────────────

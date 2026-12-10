@@ -2379,11 +2379,73 @@ fn fav_account(viewer_id: u64) -> String {
 /// Grant hash (`plan_account`) -> (AniList Viewer id, last used). A token
 /// belongs to one account for its whole life, so an entry never goes stale;
 /// it is bounded by `VIEWER_IDS_CAP`.
+///
+/// Kept on disk too (`VIEWER_IDS_FILE`, loaded by `init_viewer_ids` at
+/// startup): without it the first snapshot of every launch did not know the
+/// account and was TWO requests (the Viewer, then the list), paced 2 s apart
+/// at AniList's 30/min, and every 5 min re-check, timed from its own read,
+/// kept that 2 s offset behind Simkl for the whole session. The file holds
+/// only the 16-hex grant hash and the account's public numeric id.
 type ViewerIds = HashMap<String, (u64, Instant)>;
+
+const VIEWER_IDS_FILE: &str = "anilist-viewer-ids.json";
 
 fn viewer_ids() -> &'static Mutex<ViewerIds> {
     static MAP: OnceLock<Mutex<ViewerIds>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn viewer_ids_path() -> &'static OnceLock<std::path::PathBuf> {
+    static PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
+    &PATH
+}
+
+/// Load the persisted grant -> account ids. Silent on a missing or unreadable
+/// file (the next snapshot reads the Viewer, as before).
+pub fn init_viewer_ids<R: Runtime>(app: &AppHandle<R>) {
+    use tauri::Manager;
+    let Ok(dir) = app.path().app_data_dir() else { return };
+    let path = dir.join(VIEWER_IDS_FILE);
+    let loaded: HashMap<String, u64> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let _ = viewer_ids_path().set(path);
+    if let Ok(mut m) = viewer_ids().lock() {
+        let now = Instant::now();
+        for (grant, id) in viewer_ids_on_disk(loaded) {
+            if !m.contains_key(&grant) {
+                viewer_ids_insert(&mut m, grant, id, now);
+            }
+        }
+    }
+}
+
+/// The entries of a loaded file worth keeping: a 16-hex grant hash and a
+/// nonzero id, at most `VIEWER_IDS_CAP` of them.
+fn viewer_ids_on_disk(loaded: HashMap<String, u64>) -> Vec<(String, u64)> {
+    let mut out: Vec<(String, u64)> = loaded
+        .into_iter()
+        .filter(|(g, id)| *id > 0 && g.len() == 16 && g.chars().all(|c| c.is_ascii_hexdigit()))
+        .collect();
+    out.sort();
+    out.truncate(VIEWER_IDS_CAP);
+    out
+}
+
+/// Write the map through (temp file, then rename). Called only when an entry
+/// is new or changed, so at most once per grant.
+fn viewer_ids_save(map: &ViewerIds) {
+    let Some(path) = viewer_ids_path().get() else { return };
+    let plain: HashMap<&String, u64> = map.iter().map(|(k, (id, _))| (k, *id)).collect();
+    let Ok(json) = serde_json::to_string(&plain) else { return };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
 }
 
 fn viewer_ids_insert(map: &mut ViewerIds, grant: String, id: u64, now: Instant) {
@@ -2396,7 +2458,12 @@ fn viewer_ids_insert(map: &mut ViewerIds, grant: String, id: u64, now: Instant) 
 
 fn viewer_id_remember(token: &str, id: u64) {
     if let Ok(mut m) = viewer_ids().lock() {
-        viewer_ids_insert(&mut m, plan_account(token), id, Instant::now());
+        let grant = plan_account(token);
+        let changed = m.get(&grant).map_or(true, |(known, _)| *known != id);
+        viewer_ids_insert(&mut m, grant, id, Instant::now());
+        if changed {
+            viewer_ids_save(&m);
+        }
     }
 }
 
@@ -3985,6 +4052,19 @@ mod tests {
         let short = [fav_page(1, Some(true), &[1]), fav_page(2, Some(true), &[2])];
         assert_eq!(payload_membership(&short, 3), None);
         assert_eq!(payload_membership(&[], 1), None);
+    }
+
+    #[test]
+    fn the_persisted_viewer_ids_keep_only_well_formed_entries() {
+        let mut loaded = HashMap::new();
+        loaded.insert("0123456789abcdef".to_string(), 42u64);
+        loaded.insert("not-a-grant-hash".to_string(), 7);
+        loaded.insert("fedcba9876543210".to_string(), 0);
+        loaded.insert("0123456789ABCDEF".to_string(), 9);
+        let kept = viewer_ids_on_disk(loaded);
+        assert_eq!(kept, vec![("0123456789ABCDEF".to_string(), 9), ("0123456789abcdef".to_string(), 42)]);
+        let many: HashMap<String, u64> = (0..20u64).map(|i| (format!("{i:016x}"), i + 1)).collect();
+        assert_eq!(viewer_ids_on_disk(many).len(), VIEWER_IDS_CAP);
     }
 
     #[test]
