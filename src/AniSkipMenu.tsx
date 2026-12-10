@@ -212,8 +212,12 @@ export default function AniSkipMenu({
       // name different AniSkip entries for a tt-keyed later season.
       const seriesKey = activeTarget.series_id ?? activeTarget.id;
       const video = peekCachedDetailById(seriesKey)?.videos?.find((v) => v.id === activeTarget.id) ?? null;
-      const anilistId = video?.anilist_id ?? activeTarget.anilist_id ?? null;
-      const anilistEpisode = video?.anilist_episode ?? activeTarget.anilist_episode ?? null;
+      // A pick App stamped on the target is not the video's pair: it waits
+      // for the split check below (App keeps a pick while the id map is not
+      // loaded; a wrong-cour submit cannot be undone).
+      const stamped = activeTarget.anilist_from_pick ? null : activeTarget;
+      const anilistId = video?.anilist_id ?? stamped?.anilist_id ?? null;
+      const anilistEpisode = video?.anilist_episode ?? stamped?.anilist_episode ?? null;
       let pair: { mal: number; episode: number } | null = null;
       if (video?.mal_id && video.mal_episode) {
         pair = { mal: video.mal_id, episode: video.mal_episode };

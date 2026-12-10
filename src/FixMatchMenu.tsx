@@ -254,6 +254,22 @@ function Panel({
     run(query);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+  // Reopened during the exit fade: usePopPresence keeps this instance mounted,
+  // so the open search above does not run again, and the close dropped any
+  // answer still on its way (the panel would sit on "Searching..." with
+  // nothing out). Search again as a fresh open would; `run` sends nothing
+  // when the rows shown already answer the field.
+  const wasShown = useRef(shown);
+  useEffect(() => {
+    if (!shown) {
+      wasShown.current = false;
+      return;
+    }
+    if (wasShown.current) return;
+    wasShown.current = true;
+    if (ranInitial.current && inflightQ.current == null) run(query);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shown]);
 
   const onQueryChange = (v: string) => {
     setQuery(v);
@@ -265,6 +281,18 @@ function Panel({
   };
 
   const rows = search.kind === "done" || search.kind === "loading" ? search.rows : [];
+  // The list unmounts when an answer leaves no rows (none found, an error):
+  // focus on it would fall to <body>, outside the panel's Tab cycle. It goes
+  // back to the field instead.
+  const hadRows = useRef(rows.length > 0);
+  useLayoutEffect(() => {
+    const has = rows.length > 0;
+    const lost = hadRows.current && !has;
+    hadRows.current = has;
+    if (!lost || !shown) return;
+    const active = document.activeElement;
+    if (!active || active === document.body) inputRef.current?.focus({ preventScroll: true });
+  }, [rows.length, shown, inputRef]);
 
   const place = useCallback(() => {
     const a = anchorRef.current?.getBoundingClientRect();

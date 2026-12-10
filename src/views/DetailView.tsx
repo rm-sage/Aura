@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { episodeDayMs, titleDayMs } from "../calendarDay";
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactElement } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactElement } from "react";
 import { createPortal, flushSync } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import type {
@@ -46,6 +46,7 @@ import { getMetaDetail, keptWithoutStreams, peekRichestCachedDetailById, TTL_EMB
 import DetailHud from "../DetailHud";
 import DetailFacts from "../DetailFacts";
 import { resolveCourMalIds, type CourRef } from "../animeExtras";
+import { getAnilistMatchesVersion, getAnilistPick, subscribeAnilistMatches } from "../anilistMatches";
 import { PersistentCache } from "../persistentCache";
 import { BarTooltip, episodeTag, formatProgressPct, type BarTip } from "../progressBar";
 import PersonGrid from "../PersonGrid";
@@ -1360,6 +1361,24 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
     }),
     [meta, detail],
   );
+  // The user's Fix match picks for this title (resolveCourMalIds puts them
+  // first): a pick or a "Use automatic match" made on this page, or pulled
+  // from another device, re-resolves the cours, so the tabs follow the
+  // AniList row. A signature string, so a pick of another title (the store
+  // version moves for any) re-runs nothing.
+  const matchesVersion = useSyncExternalStore(subscribeAnilistMatches, getAnilistMatchesVersion);
+  const pickSig = useMemo(() => {
+    void matchesVersion;
+    if (!isAnimeDetail || !detail) return "";
+    const seasons = new Set<number>();
+    for (const v of detail.videos ?? []) if (typeof v.season === "number" && v.season > 0) seasons.add(v.season);
+    const parts: string[] = [];
+    for (const s of [null, ...Array.from(seasons).sort((a, b) => a - b)]) {
+      const p = getAnilistPick(detail.id, s);
+      if (p) parts.push(`${s ?? "t"}:${p.a}:${p.m ?? ""}`);
+    }
+    return parts.join(",");
+  }, [matchesVersion, isAnimeDetail, detail]);
   useEffect(() => {
     if (!isAnimeDetail || !detail) { setExtrasCours([]); setCoursReady(false); return; }
     let cancelled = false;
@@ -1373,7 +1392,7 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
       }
     })();
     return () => { cancelled = true; };
-  }, [isAnimeDetail, detail, meta.name]);
+  }, [isAnimeDetail, detail, meta.name, pickSig]);
   // "Continue in the manga", from MangaUpdates (mangaChapters.ts). Anime
   // series only (the hook re-checks isAnimeMeta), and only once MAL has
   // settled so the lookup can name the source manga.

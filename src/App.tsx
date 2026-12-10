@@ -4699,7 +4699,7 @@ export default function App() {
     if (!needAbsolute && isMovie && pickAid != null) {
       setActiveTarget((prev) => {
         if (!prev || prev.id !== targetId || prev.anilist_id != null) return prev;
-        return { ...prev, anilist_id: pickAid, anilist_episode: pickAep };
+        return { ...prev, anilist_id: pickAid, anilist_episode: pickAep, anilist_from_pick: true };
       });
       return;
     }
@@ -4730,7 +4730,7 @@ export default function App() {
         if (needAnilist && usePick != null && pickAep != null) {
           setActiveTarget((prev) => {
             if (!prev || prev.id !== targetId || prev.anilist_id != null) return prev;
-            return { ...prev, anilist_id: usePick, anilist_episode: pickAep };
+            return { ...prev, anilist_id: usePick, anilist_episode: pickAep, anilist_from_pick: true };
           });
         }
         return;
@@ -4768,7 +4768,7 @@ export default function App() {
           aid != null && aep != null &&
           (prev.anilist_id !== aid || prev.anilist_episode !== aep)
         ) {
-          next = { ...next, anilist_id: aid, anilist_episode: aep };
+          next = { ...next, anilist_id: aid, anilist_episode: aep, anilist_from_pick: vidPair ? undefined : true };
         }
         if (!prev.episode_title && vidTitle) {
           next = { ...next, episode_title: vidTitle };

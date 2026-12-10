@@ -187,6 +187,13 @@ export function useAnilistPick(rootId: string | null, season: number | null): Ma
   return rootId ? getAnilistPick(rootId, season) : null;
 }
 
+/** The account scope the active map belongs to (listSync tells a scope swap
+ *  from a cleared pick with it). */
+export function getAnilistMatchesScope(): string {
+  ensureHydrated();
+  return _scope;
+}
+
 /** The active account's map in its cloud shape (sync.ts readLocal). */
 export function getAnilistMatchesWire(): MatchWire {
   ensureHydrated();

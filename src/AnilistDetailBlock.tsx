@@ -115,6 +115,7 @@ import {
   type SimklStatus,
 } from "./simklStore";
 import { useScrobbleConnections } from "./scrobbleConn";
+import { isAnimeMeta } from "./aiometadata";
 import { clearAnilistPick, setAnilistPick, useAnilistPick, type MatchPick } from "./anilistMatches";
 import { useLibraryMap } from "./LibraryContext";
 import { getManualWatchedState, useManualWatchedVersion } from "./manualWatched";
@@ -1635,10 +1636,16 @@ export function SimklHeroRow({ metaId, mediaType, detail, season, videos, titleN
   const autoEpisode = useAutoEpisode(metaId, isMovie || !isAnime, season, videos, seasonMatch.exact);
   const sp = useSeasonPart(metaId, isAnime && !isMovie ? season : null, autoEpisode);
   // With no exact or picked id, the AniList row's strict title match (the
-  // shared resolve answer, no extra request) names the row ("By title").
+  // shared resolve answer, no extra request where the AniList row shows the
+  // same title) names the row ("By title"). Only where the answer can be
+  // used: Simkl connected (else no row is drawn) and an anime (a movie only
+  // when it is one, DetailView's `isAnimeDetail` rule: simklItemFor files every
+  // movie as kind "movie"), so a live-action film never pulls the AniList
+  // snapshot or sends a resolve with no AniList surface on screen.
+  const isAnimeMovie = isMovie && detail != null && isAnimeMeta(detail);
   const titleMatch = useTitleMatchFor(
     metaId, mediaType, isMovie, season, seasonAnilistId != null, sp.parts != null,
-    !waiting && (isMovie || isAnime),
+    !waiting && conn.simkl && conn.scope !== "guest" && (isAnime || isAnimeMovie),
   );
   const titleIds = seasonAnilistId == null ? titleMatchSimklIds(titleMatch) : null;
   const titleAid = titleIds?.anilist ?? null;

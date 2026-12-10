@@ -332,6 +332,12 @@ const seasonsInFlight = new Set<string>();
  *  may hold the pre-check snapshot, so it is stored stale (ts 0), never fresh. */
 let seasonsEpoch = 0;
 const inFlight = new Map<string, Promise<void>>();
+/** Keys whose read in `inFlight` was sent with `force`. A forced call that
+ *  finds an UNFORCED read out chains a forced one after it instead of joining
+ *  it: Rust may answer the unforced read from its snapshot (its 5 min
+ *  activities gap), so joining it could send no check at all (a 2 min retry
+ *  that never reached Simkl). Bounded by `inFlight`. */
+const forcedInFlight = new Set<string>();
 /** Rating writes by cache key (`rateSimklTitle`): a status read that overlaps
  *  one may carry the rating from before it (Rust patches its snapshot only
  *  once Simkl answers the POST, and a forced read can reach the snapshot
@@ -353,6 +359,7 @@ function drop(): void {
   gen += 1;
   cache.clear();
   inFlight.clear();
+  forcedInFlight.clear();
   ratingWrites.clear();
   seasonsCache.clear();
   seasonsInFlight.clear();
@@ -456,7 +463,13 @@ function load(
   force = false,
 ): Promise<void> {
   const running = inFlight.get(key);
-  if (running) return running;
+  if (running) {
+    if (!force || forcedInFlight.has(key)) return running;
+    // An unforced read is out: let it land, then send the forced one (it
+    // joins any forced read another caller started meanwhile).
+    const chainGen = gen;
+    return running.then(() => (chainGen === gen ? load(scope, ref, key, season, true) : undefined));
+  }
   const myGen = gen;
   const startSeq = ratingSeq;
   const p = (async () => {
@@ -512,6 +525,7 @@ function load(
     }
     if (myGen !== gen) return;
     inFlight.delete(key);
+    forcedInFlight.delete(key);
     // A rating write for this key that was out during the read (still out,
     // or ended after the read began): the answer may predate it. It keeps the
     // written rating while the write is out or after it saved, and is stored
@@ -541,6 +555,7 @@ function load(
     if (next.notReady) armNotReadyRetry();
   })();
   inFlight.set(key, p);
+  if (force) forcedInFlight.add(key); else forcedInFlight.delete(key);
   return p;
 }
 
@@ -790,8 +805,8 @@ const BARE_FORCE_KEY = "|force";
  *  own 30 s floor still answers from the snapshot). Every cached answer goes
  *  stale (the `noteSimklRated` pattern) and each row on screen re-reads with
  *  `force`; with no row on screen, one forced status call with no items still
- *  refreshes the Rust snapshot. Reads already out for a key are joined, never
- *  doubled. Resolves when the reads land (a failure is recorded, not thrown). */
+ *  refreshes the Rust snapshot. A forced read already out for a key is joined,
+ *  never doubled; an unforced one is let land first, then the forced read goes. Resolves when the reads land (a failure is recorded, not thrown). */
 export function forceSimklCheck(): Promise<void> {
   ensureInstalled();
   const conn = getScrobbleConnections();

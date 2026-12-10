@@ -65,7 +65,9 @@ title qualifies:
 `title: Option<String>` (capped 200 chars), `year: Option<u32>`, `episodes: Option<u32>` (the season's video count,
 series only).
 
-**The query.** One public, paced AniList request per uncached ref through `post_public_paced` (no token needed):
+**The query.** One public, paced AniList request per uncached ref through `post_public_paced_if` with
+`PaceWait::Within(3 s)` (no token needed; a live 429 park, a spent window or a pacer that cannot let it go within 3 s
+sends nothing and counts as a failed lookup, and a call stops starting lookups after 4 s, deferring the rest):
 `Page(perPage: 10) { media(search: $q, type: ANIME) { id idMal format status episodes seasonYear startDate { year }
 countryOfOrigin title { romaji english native } synonyms } }`.
 

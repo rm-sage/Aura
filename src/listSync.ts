@@ -127,7 +127,7 @@ import {
   type ListEntryAddedDetail,
   type SimklKind,
 } from "./anilistStore";
-import { getAnilistMatchesWire, getAnilistPick, subscribeAnilistMatches } from "./anilistMatches";
+import { getAnilistMatchesScope, getAnilistMatchesWire, getAnilistPick, subscribeAnilistMatches } from "./anilistMatches";
 import { isPick, splitMatchKey } from "./anilistMatchWire";
 import type { MetaDetail } from "./types";
 
@@ -474,11 +474,20 @@ const DISOWN_CAP = 200;
  *  (`retargetForPick`), so the next pass adds them with the pick. Merged like
  *  the seeds, capped at CAP_PER_SERVICE per scope. */
 const pendingUnmiss = new Map<string, Set<string>>();
+/** scope -> Aura id -> AniList ids of Fix match picks the user just cleared
+ *  ("Use automatic match", or a clear pulled from another device): a record
+ *  naming one of them goes (`retargetForClear`), so the next pass asks the
+ *  automatic match. Merged like the seeds, capped at CAP_PER_SERVICE per
+ *  scope. */
+const pendingUnpick = new Map<string, Map<string, Set<number>>>();
 /** Consecutive passes that left AniList adds `deferred` (0: the last did not). */
 let deferredStreak = 0;
 /** Each matched key's AniList id as last seen (`onMatchesChange` diffs it),
  *  null until the first look. Bounded by the match store's own caps. */
 let lastPicks: Map<string, number> | null = null;
+/** The match store's scope when `lastPicks` was taken: a pick missing after a
+ *  scope swap belongs to the other account, never a clear. */
+let lastPicksScope = "";
 let lastConnKey = "";
 /** Simkl was connected again while running (possibly another account, and a
  *  new grant either way): the next Simkl pass makes one call even with
@@ -580,6 +589,11 @@ function mergeSeeds(scope: string, rec: SyncRecord): boolean {
       }
     }
   }
+  const unpick = pendingUnpick.get(scope);
+  if (unpick) {
+    pendingUnpick.delete(scope);
+    for (const [id, aids] of unpick) changed = retargetForClear(rec, id, aids) || changed;
+  }
   const unmiss = pendingUnmiss.get(scope);
   if (unmiss) {
     pendingUnmiss.delete(scope);
@@ -608,9 +622,32 @@ function mergeSeeds(scope: string, rec: SyncRecord): boolean {
 
 /** The record key a re-targeted entry's removal rides under (never an Aura
  *  id: no Queue state, no library row, so the ordinary removal path deletes
- *  it once its grace has run, still only while it is PLANNING). */
-function retargetKey(id: string): string {
-  return `${id}#retarget`;
+ *  it once its grace has run, still only while it is PLANNING). One key per
+ *  entry: a second re-target inside the grace (a pick of a pick) must not
+ *  overwrite the first entry's pending removal. Bounded with the record. */
+function retargetKey(id: string, aid: number): string {
+  return `${id}#retarget:${aid}`;
+}
+
+/** Queue the removal of the entry `id`'s record names when the Queue sync
+ *  created it and the title is still queued and not started (a found entry,
+ *  "exists", is the user's own and is left alone), then drop the record so
+ *  the next pass adds the title's current answer. A pending removal of the
+ *  entry the title now wants (`want`, a pick back to an earlier one) is
+ *  called off. Returns whether `rec` changed. */
+function dropRecordFor(rec: SyncRecord, id: string, want: number | null): boolean {
+  const r = rec.anilist[id];
+  if (!r || r.aid === undefined) return false;
+  if (r.created && r.eid !== undefined && !libraryHasProgress(id)) {
+    rec.anilist[retargetKey(id, r.aid)] = { t: Date.now(), aid: r.aid, eid: r.eid, created: true };
+  }
+  if (want != null) {
+    const k = retargetKey(id, want);
+    if (rec.anilist[k]) { delete rec.anilist[k]; missingSince.delete(k); }
+  }
+  delete rec.anilist[id];
+  missingSince.delete(id);
+  return true;
 }
 
 /** A Fix match pick changed for `id`: its AniList record must follow it.
@@ -629,12 +666,22 @@ function retargetForPick(rec: SyncRecord, id: string): boolean {
   const want = anilistAddRef(id).anilistId;
   if (want == null || r.aid === undefined || r.aid === want) return false;
   if (getManualWatchedState(id) !== "planned") return false;
-  if (r.created && r.eid !== undefined && !libraryHasProgress(id)) {
-    rec.anilist[retargetKey(id)] = { t: Date.now(), aid: r.aid, eid: r.eid, created: true };
-  }
-  delete rec.anilist[id];
-  missingSince.delete(id);
-  return true;
+  return dropRecordFor(rec, id, want);
+}
+
+/** A Fix match pick for `id` was cleared ("Use automatic match"): a record
+ *  naming one of the cleared picks (`aids`) is dropped by
+ *  `retargetForPick`'s rules (the entry goes when the Queue sync created it),
+ *  so the next pass asks the automatic match instead of keeping the entry
+ *  the user rejected. A record naming any other entry (the automatic answer
+ *  already) is left. Returns whether `rec` changed. */
+function retargetForClear(rec: SyncRecord, id: string, aids: ReadonlySet<number>): boolean {
+  const r = rec.anilist[id];
+  if (!r || r.miss || r.aid === undefined || !aids.has(r.aid)) return false;
+  // A newer pick of the same title is retargetForPick's.
+  if (anilistAddRef(id).anilistId != null) return false;
+  if (getManualWatchedState(id) !== "planned") return false;
+  return dropRecordFor(rec, id, null);
 }
 
 /** Save, unless a reset happened since the pass that holds `rec` began. */
@@ -1508,13 +1555,18 @@ function onListEntryAdded(ev: Event): void {
  *  title with a NEW or changed pick loses its AniList `miss` or its record of
  *  another entry (`retargetForPick`; now when no pass holds the record, else
  *  by that pass's save) and a pass is nudged, so the Queue adds it with the
- *  pick. A clear changes nothing here. */
+ *  pick. A CLEARED pick (same scope only: after a swap a missing pick is the
+ *  other account's) drops a record naming it (`retargetForClear`), so the
+ *  next pass asks the automatic match. */
 function onMatchesChange(): void {
   const wire = getAnilistMatchesWire();
+  const pickScope = getAnilistMatchesScope();
   const cur = new Map<string, number>();
   for (const [k, e] of Object.entries(wire.e)) if (isPick(e)) cur.set(k, e.a);
   const prev = lastPicks;
+  const sameScope = pickScope === lastPicksScope;
   lastPicks = cur;
+  lastPicksScope = pickScope;
   if (prev === null) return;
   const ids: string[] = [];
   for (const [k, a] of cur) {
@@ -1522,16 +1574,43 @@ function onMatchesChange(): void {
     const root = splitMatchKey(k)?.rootId;
     if (root) ids.push(root);
   }
-  if (ids.length === 0) return;
+  const cleared = new Map<string, Set<number>>();
+  if (sameScope) {
+    for (const [k, a] of prev) {
+      if (cur.has(k)) continue;
+      const root = splitMatchKey(k)?.rootId;
+      if (!root) continue;
+      const aids = cleared.get(root) ?? new Set<number>();
+      aids.add(a);
+      cleared.set(root, aids);
+    }
+  }
+  if (ids.length === 0 && cleared.size === 0) return;
   const scope = activeScope();
   if (!scope) return;
-  const set = pendingUnmiss.get(scope) ?? new Set<string>();
-  pendingUnmiss.set(scope, set);
-  for (const id of ids) { set.delete(id); set.add(id); }
-  while (set.size > CAP_PER_SERVICE) {
-    const oldest = set.values().next().value;
-    if (oldest === undefined) break;
-    set.delete(oldest);
+  if (ids.length > 0) {
+    const set = pendingUnmiss.get(scope) ?? new Set<string>();
+    pendingUnmiss.set(scope, set);
+    for (const id of ids) { set.delete(id); set.add(id); }
+    while (set.size > CAP_PER_SERVICE) {
+      const oldest = set.values().next().value;
+      if (oldest === undefined) break;
+      set.delete(oldest);
+    }
+  }
+  if (cleared.size > 0) {
+    const map = pendingUnpick.get(scope) ?? new Map<string, Set<number>>();
+    pendingUnpick.set(scope, map);
+    for (const [id, aids] of cleared) {
+      const had = map.get(id);
+      map.delete(id);
+      map.set(id, had ? new Set([...had, ...aids]) : aids);
+    }
+    while (map.size > CAP_PER_SERVICE) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
   }
   if (!running) {
     const rec = loadRecord(scope);
@@ -1568,6 +1647,7 @@ export function resetListSyncRecords(): void {
   pendingPauses.clear();
   pendingDisowns.clear();
   pendingUnmiss.clear();
+  pendingUnpick.clear();
   const keys: string[] = [];
   try {
     for (let i = 0; i < localStorage.length; i += 1) {
@@ -1635,8 +1715,10 @@ export function startListSync(options: ListSyncOptions = {}): () => void {
     pendingPauses.clear();
     pendingDisowns.clear();
     pendingUnmiss.clear();
+    pendingUnpick.clear();
     deferredStreak = 0;
     lastPicks = null;
+    lastPicksScope = "";
     lastConnKey = "";
     simklProbe = false;
     anilistProbeSeq = 0;

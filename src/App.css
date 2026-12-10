@@ -871,9 +871,10 @@ select,
      * every move, and with the poster cache cleared a page holds about 30 of
      * them for seconds. Measured 2026-12-09 (dev app, 3440 x 1392 at 240 Hz,
      * cache cleared, at rest while posters load): linear 85 to 168 fps
-     * (Queue the worst), stepped 191 to 199, no shimmer 203 to 217. It stays
-     * paused during a scroll (data-aura-scrolling): running, even stepped,
-     * took a cold Home scroll from 207 to 215 fps down to 144 to 161. */
+     * (Queue the worst), stepped 174 to 187 (Queue 85 to 174), no shimmer
+     * 203 to 217. It stays paused during a scroll (data-aura-scrolling):
+     * running, even stepped, took a cold Home scroll from 207 to 215 fps
+     * down to 144 to 161. */
     animation: image-skeleton-shimmer 1.6s steps(48) infinite;
   }
 

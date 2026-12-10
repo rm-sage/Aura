@@ -788,8 +788,10 @@ fn title_candidate(r: &TitleRef, hit: tm::TitleHit) -> Candidate {
 /// touched (`title_root_key`):
 ///   * with hints: the cached answer, else one `search` (at most
 ///     `MAX_LOOKUPS_PER_CALL` per call, deduplicated by hints, one at a time
-///     through the AniList pacer) judged by `tm::accept` and cached; a ref
-///     over the cap, whose lookup failed, or met during the backoff is
+///     through the AniList pacer, never waiting out a 429 timeout, a spent
+///     window or a long queue) judged by `tm::accept` and cached; a ref
+///     over the cap or `TITLE_CALL_BUDGET`, whose lookup failed, or met
+///     during the backoff is
 ///     `NotReady::TitleDeferred`, never a miss. A failure starts the backoff
 ///     and stops the call's remaining lookups.
 ///   * without hints (the hover card): the cache's root index only, never a
@@ -836,10 +838,14 @@ async fn title_fallback<F, Fut>(
     let mut asked: HashMap<tm::TitleHints, Option<tm::TitleHit>> = HashMap::new();
     let (mut lookups, mut matched, mut deferred) = (0usize, 0usize, 0usize);
     let mut failed = false;
+    let started = Instant::now();
     for (i, hints, root_key) in waiting {
+        // Every answer of the call waits on these lookups: past the call's
+        // budget the rest are deferred (no backoff: nothing failed).
+        let over_budget = lookups > 0 && started.elapsed() >= TITLE_CALL_BUDGET;
         let answer = if let Some(a) = asked.get(&hints) {
             Some(*a)
-        } else if blocked || failed || lookups >= tm::MAX_LOOKUPS_PER_CALL {
+        } else if blocked || failed || over_budget || lookups >= tm::MAX_LOOKUPS_PER_CALL {
             None
         } else {
             lookups += 1;
@@ -933,33 +939,43 @@ fn parse_search(resp: SearchResp) -> Result<Vec<tm::SearchMedia>, SearchFail> {
     Ok(page.media.into_iter().flatten().collect())
 }
 
-/// One public search (`tm::SEARCH_QUERY`, no token) through the shared AniList
-/// client and pacer, no retry. `what` names the caller in the log; neither
-/// the search text nor the URL is logged.
+/// How long one `resolve` / `planSync` call keeps starting title lookups (one
+/// at a time at the pacer's spacing): a ref left after it is deferred like
+/// one over `MAX_LOOKUPS_PER_CALL`, so the call's other answers are not held
+/// for six paced lookups.
+const TITLE_CALL_BUDGET: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// Longest a title-match lookup inside `resolve` / `planSync` may wait on the
+/// AniList pacer (its queue and spacing; one gap at the degraded 30/min is
+/// 2 s): every other ref of the call waits on it, so past this it is
+/// deferred (and the title backoff starts) instead of queued.
+const TITLE_LOOKUP_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// One title-match search (`tm::SEARCH_QUERY`, no token) through the shared
+/// AniList client and pacer, no retry. A live 429 timeout or a spent window,
+/// or a pacer that cannot let it go within `TITLE_LOOKUP_MAX_WAIT`, answers
+/// `RateLimited` at once with nothing sent. `what` names the caller in the
+/// log; neither the search text nor the URL is logged.
 async fn search_public(q: &str, what: &str) -> Result<Vec<tm::SearchMedia>, SearchFail> {
-    search_public_if(q, what, None).await
+    search_public_if(q, what, None, al::PaceWait::Within(TITLE_LOOKUP_MAX_WAIT)).await
 }
 
 /// `search_public` with an optional `still_wanted` guard (see
 /// `al::post_public_paced_if`): false once the pacer lets the request go
-/// sends nothing and answers `Superseded`.
+/// sends nothing and answers `Superseded`. `wait` bounds the pacer wait (a
+/// 429 timeout or a spent window always answers `RateLimited` at once).
 async fn search_public_if(
     q: &str,
     what: &str,
     still_wanted: Option<&(dyn Fn() -> bool + Sync)>,
+    wait: al::PaceWait,
 ) -> Result<Vec<tm::SearchMedia>, SearchFail> {
     let body = json!({ "query": tm::SEARCH_QUERY, "variables": { "q": q } });
-    let sent = match still_wanted {
-        Some(f) => al::post_public_paced_if(&body, f).await,
-        None => al::post_public_paced(&body).await.map_err(|e| match e {
-            None => al::PublicPostError::Blocked,
-            Some(e) => al::PublicPostError::Http(e),
-        }),
-    };
+    let sent = al::post_public_paced_if(&body, still_wanted, wait).await;
     let resp = match sent {
         Ok(r) => r,
         Err(al::PublicPostError::Blocked) => {
-            crate::devlog!(warn, LOG, "{what}: AniList rate limit, not sent");
+            crate::devlog!(warn, LOG, "{what}: AniList rate limit or busy pacer, not sent");
             return Err(SearchFail::RateLimited);
         }
         Err(al::PublicPostError::Superseded) => {
@@ -3432,7 +3448,9 @@ async fn action_search_media(query: &str, kind: Option<&str>) -> Result<Value, S
     // ignores an older answer).
     let mine = SEARCH_MEDIA_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let still_wanted = move || SEARCH_MEDIA_GEN.load(Ordering::SeqCst) == mine;
-    match search_public_if(&q, "searchMedia", Some(&still_wanted)).await {
+    // A live 429 timeout answers `rate_limited` at once instead of a spinner
+    // for up to a minute; a busy pacer is waited on (the user asked).
+    match search_public_if(&q, "searchMedia", Some(&still_wanted), al::PaceWait::NoPark).await {
         Ok(media) => {
             let rows = search_rows(media, kind);
             crate::devlog!(debug, LOG, "searchMedia: {} result(s)", rows.len());

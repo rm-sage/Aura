@@ -111,8 +111,8 @@ optional but nice.
   home, and **per addon search** that fans out in parallel and fills in results as they arrive.
 - **Mini meta hover panel** (Kai style) that surfaces synopsis, ratings, cast, runtime, genres, and
   release countdowns when you hover a poster, plus, for anime on your AniList, your status, episode
-  progress while watching, score, and favourite, with hover, button, and press and hold activation
-  modes.
+  progress while watching, score, and favourite, and your Simkl status, progress and score for any
+  title on your Simkl lists, with hover, button, and press and hold activation modes.
 - **Continue Watching** with per season segmented progress bars and a View all button that opens
   every title in progress when they do not fit on one row, plus a **Calendar** of upcoming and
   recent releases, a drag to reorder **Queue**, a day grouped **History** view, and an **Airing** page
@@ -267,9 +267,11 @@ ring if you can trigger auto-advance). The dark scrim over a paused frame looks 
   title so the season is clear, with its status, progress, and your score. A Rate button scores it in
   your own AniList score format (the same score goes to Simkl when it is connected), a heart adds it
   to or removes it from your AniList favourites, and the first episode you watch stamps the entry's
-  start date when it has none. Titles are matched only through exact ids, never a title search, so
-  an unmatched season says so instead of guessing. The catalog hover panel shows the same status,
-  score, and favourite at a glance.
+  start date when it has none. Titles are matched through exact ids first; a new title no id list
+  links yet matches by title only when exactly one AniList entry has the same title, year and type
+  and a fitting episode count (tagged "By title"), so an unclear season says "Not matched" instead of
+  guessing. "Not matched" opens Fix match, a search of AniList where you pick the entry yourself. The
+  catalog hover panel shows the same status, score, and favourite at a glance.
 - **Queue to planning lists**: titles in your Queue go to AniList Planning (anime) and Simkl Plan to
   Watch, including everything already queued. Entries already on those lists are left as they are,
   and removing a title from the Queue removes only an entry Aura added that you have not started.

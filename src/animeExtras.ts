@@ -244,6 +244,21 @@ export async function fetchExtras<T>(
  * season above 0, never a season Fribb splits into cours): its MAL id, else
  * its AniList id resolved.
  */
+/** Whether every video of `season` carries the same AniList id (AIOMetadata's
+ *  exact season id): the Detail row's `sharedSeasonAnilistId` rule, which
+ *  lets no pick apply there. */
+export function seasonHasSharedAnilistId(videos: VideoEntry[], season: number): boolean {
+  let id: number | null = null;
+  for (const v of videos) {
+    if ((v.season ?? 0) !== season) continue;
+    const a = v.anilist_id;
+    if (typeof a !== "number" || !(a > 0)) return false;
+    if (id === null) id = a;
+    else if (id !== a) return false;
+  }
+  return id !== null;
+}
+
 export async function resolveCourMalIds(
   detail: MetaDetail | null,
   videos: VideoEntry[],
@@ -253,6 +268,10 @@ export async function resolveCourMalIds(
   const rootId = detail?.id ?? null;
   const pickImdb = rootId?.startsWith("tt") ? rootId.split(":")[0] : null;
   const pickMal = async (season: number | undefined): Promise<number | null> => {
+    // AIOMetadata's exact season id beats a pick, as on the Detail row
+    // (useSeasonMatch), which then offers no Fix match to clear it: the tabs
+    // must name the entry that row names.
+    if (season != null && seasonHasSharedAnilistId(videos, season)) return null;
     const pick = rootId ? skipCourPick({ id: rootId, season }) : null;
     if (!pick) return null;
     // The skip chain's split guard: a season Fribb splits into cours never

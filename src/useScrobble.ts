@@ -125,6 +125,11 @@ export interface ActiveScrobbleTarget {
    *  otherwise. */
   anilist_id?: number | null;
   anilist_episode?: number | null;
+  /** True when `anilist_id` / `anilist_episode` came from the user's Fix match
+   *  pick rather than the video's own pair. App keeps a pick even while the id
+   *  map is not loaded (for scrobbling); the skip paths must not read it as an
+   *  exact per-episode pair (the AniSkip menu runs its split check first). */
+  anilist_from_pick?: boolean;
 }
 
 export function activeTargetFromMeta(
