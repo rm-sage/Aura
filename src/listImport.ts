@@ -544,10 +544,17 @@ function mapAnilist(e: AnilistEntry): MappedEntry {
   // decides the type. It leads the candidates, so "already have it" sees the
   // user's own title first. Not a pick AIOMetadata's exact season id now
   // overrides (pickOverride.ts): the rest of the app ignores it, and the
-  // Detail row offers no Fix match to clear it.
+  // Detail row offers no Fix match to clear it. Nor a series' title-level
+  // pick once the series lists a numeric season (as Queue sync and the hover
+  // card read it): the Detail row then reads and writes only the selected
+  // season, so that pick is out of sight there and cannot be cleared.
   const rawReverse = findPickByAnilistId(e.anilistId);
   const pickedDetail = rawReverse ? peekCachedDetailById(rawReverse.rootId) : null;
-  const reverse = rawReverse && !pickOverriddenByExactId(pickedDetail, rawReverse.season) ? rawReverse : null;
+  const staleTitlePick = rawReverse != null && rawReverse.season === 0
+    && pickedDetail != null
+    && (pickedDetail.media_type ?? "").toLowerCase() !== "movie"
+    && (pickedDetail.videos ?? []).some((v) => typeof v.season === "number");
+  const reverse = rawReverse && !staleTitlePick && !pickOverriddenByExactId(pickedDetail, rawReverse.season) ? rawReverse : null;
   const id = reverse?.rootId ?? exact ?? null;
   // A pick's type is the picked TITLE's, not AniList's format (a film AniList
   // files as ONA, or a MOVIE entry picked for a series with no season

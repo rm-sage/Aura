@@ -1150,8 +1150,8 @@ function HoverPanel({
   );
   // The user's Fix match pick answers this title-level ref as its exact id:
   // a movie's (title level), or the season-1 pick of a show with exactly one
-  // season above 0 (else the title-level one, only while the show lists no
-  // numeric season). Never over AIOMetadata's own
+  // season above 0 or none at all (else the title-level one, only while the
+  // show lists no numeric season). Never over AIOMetadata's own
   // season-1 id (it beats a pick). No title-match hints are sent from here:
   // a title match reaches the card only from Rust's cache (no request).
   const hoverIsMovie = (meta.media_type ?? "").toLowerCase() === "movie";
@@ -1174,7 +1174,11 @@ function HoverPanel({
     [hoverIsMovie, hoverVideos],
   );
   const titlePick = useAnilistPick(anilistAnime && (hoverIsMovie || noSeasonShow) ? meta.id : null, null);
-  const seasonOnePick = useAnilistPick(anilistAnime && oneSeasonShow ? meta.id : null, 1);
+  // A show that lists no numeric season (an unaired one with no episodes
+  // included) is on season 1 on the Detail row (EpisodesPanel's fallback), so
+  // its Fix match pick is saved under season 1: read that key first, as Queue
+  // sync does. No video sits in season 1 there, so no AIOMetadata id beats it.
+  const seasonOnePick = useAnilistPick(anilistAnime && (oneSeasonShow || noSeasonShow) ? meta.id : null, 1);
   const hoverPick = (hoverIsMovie ? titlePick : seasonOnePick ?? titlePick) ?? null;
   const hoverPickId = hoverPick?.a ?? null;
   const hoverPickMal = hoverPick?.m != null && hoverPick.m > 0 ? hoverPick.m : null;

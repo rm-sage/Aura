@@ -1372,6 +1372,10 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
     if (!isAnimeDetail || !detail) return "";
     const seasons = new Set<number>();
     for (const v of detail.videos ?? []) if (typeof v.season === "number" && v.season > 0) seasons.add(v.season);
+    // A series that lists no numeric season keeps its pick under season 1
+    // (the season EpisodesPanel falls back to), which resolveCourMalIds reads.
+    if ((detail.media_type ?? "").toLowerCase() !== "movie"
+      && !(detail.videos ?? []).some((v) => typeof v.season === "number")) seasons.add(1);
     const parts: string[] = [];
     for (const s of [null, ...Array.from(seasons).sort((a, b) => a - b)]) {
       const p = getAnilistPick(detail.id, s);

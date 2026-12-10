@@ -284,7 +284,12 @@ export async function resolveCourMalIds(
   ).sort((a, b) => a - b);
 
   if (seasons.length === 0) {
-    const malId = (await pickMal(undefined)) ?? rootMal;
+    // A series that lists no numeric season is on season 1 on the Detail row
+    // (EpisodesPanel's fallback), which saves its Fix match pick there: that
+    // key first, then the title-level one, as Queue sync reads them.
+    const seasonOne = (detail?.media_type ?? "").toLowerCase() !== "movie"
+      && !videos.some((v) => typeof v.season === "number");
+    const malId = (seasonOne ? await pickMal(1) : null) ?? (await pickMal(undefined)) ?? rootMal;
     return malId ? [{ malId, label: seriesName }] : [];
   }
 
