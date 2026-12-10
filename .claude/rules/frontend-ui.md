@@ -1894,6 +1894,21 @@ of frames missed. Never lengthen a per-image animation that rows start while scr
 re-measuring this. Smaller items left as they are: HeroBleed's scroll handler (`offsetHeight` and
 rect reads, about 0.2 ms a scroll event), `useRowWindow` compute and its React commits.
 
+Every page, cache CLEARED too (the user's ask: test with the poster cache cleared, since loads from
+outside the cache behave differently; scratchpad `perf/cold.mjs` clears it the way Settings > Storage
+does, `clear_storage_item("image-cache")` plus `bumpImageEpoch`, then scrolls or rests). Warm, every
+page scrolls at 205 to 240 fps. Cold, a page holds about 30 visible loading skeletons for seconds, and
+the cost was the SHIMMER, not the scroll: a background-position animation repaints each skeleton and
+re-rasters its tiles on every move. At rest while posters loaded: Home 151, Library 168, Queue 85 fps
+(about 30 shimmering); no shimmer 203 to 217. Queue's cold "scroll" looked slow only because the page
+is short: the scroll hit the bottom, `data-aura-scrolling` cleared and the shimmer restarted under a
+still-turning wheel. FIX: `steps(48)` over the 1.6 s (30 moves a second, App.css `.image-loader-skeleton`):
+at rest 174 to 187 (Queue 85 to 174). The scroll PAUSE stays (the user asked whether it is intended: yes):
+running, even stepped, a cold Home scroll fell from 207 to 215 fps to 144 to 161. Rejected, measured: a
+transform-driven shimmer (a 400% `::after` translated, compositor only): fine on Queue, but on Home 86 to
+90 fps while scrolling, since moving layers under the frost badges and glass force their backdrop passes
+every frame.
+
 ## Containment (CSS `contain` / `content-visibility`, 2026-12-04)
 
 A containment pass for layout and paint work. NOT A RASTER FIX: `contain: paint` is a clip and a
