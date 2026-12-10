@@ -776,7 +776,7 @@ fn parse_uint(bytes: &[u8]) -> Option<i64> {
 }
 
 /// Howard Hinnant's days_from_civil: proleptic Gregorian calendar, day 0 == 1970-01-01.
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+pub(crate) fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     // March-based year: January and February belong to the previous year.
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;
