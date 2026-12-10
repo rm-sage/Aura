@@ -18,6 +18,7 @@ paths:
   - "src/libraryActions.ts"
   - "src/ThemeEngine.tsx"
   - "src/sync.ts"
+  - "src/simklBudget.ts"
   - "src-tauri/src/perf_monitor.rs"
   - "src-tauri/src/settings.rs"
 ---
@@ -160,7 +161,7 @@ paths:
   `[meta]`, `[catalog]`, `[search]`, `[subtitles]`, `[ratings]`, `[rpc]`, `[win32]`, `[smtc]`,
   `[scrobble]`, `[publicmetadb]`, `[mpv]` (the playback engine), `[cast]`, `[iptv]`, `[sync]`,
   `[aniskip]`, `[introdb]`, `[skipdetect]` (the layered OP/ED detector), `[arcs]`, `[release-dates]` (movie digital / theatrical dates), `[subsync]`, `[downloads]`, `[history]` (the watch-history store), `[status]` (the service status probes),
-  `[anilist]` (AniList lists, scores, favourites and import: `anilist_list.rs`, counts and ids only; the frontend logs `[anilist]`, `[simkl]` and `[list-sync]` to the console), `[backup]` (the user-data snapshot ledger), `[perf]` (the Performance Monitor's GPU counters), `[tenrai]` (the MyAnimeList client), `[simkl]` (Rust: the Simkl activities call counter, one line per `/sync/activities` call and one warn a day past 400; the rest of `scrobble_simkl.rs` logs `[scrobble]`), `[manga]` (manga chapters: MangaUpdates + Fandom), `[airing-check]` (frontend, the stream check for an
+  `[anilist]` (AniList lists, scores, favourites and import: `anilist_list.rs`, counts and ids only; the frontend logs `[anilist]`, `[simkl]` and `[list-sync]` to the console), `[backup]` (the user-data snapshot ledger), `[perf]` (the Performance Monitor's GPU counters), `[tenrai]` (the MyAnimeList client), `[simkl]` (Rust: the Simkl activities call counter, one line per `/sync/activities` call with Simkl's own `remaining/limit` when known, one warn when `remaining` first drops to the reserve, and one warn per daily-limit hold when it is armed; the rest of `scrobble_simkl.rs` logs `[scrobble]`), `[manga]` (manga chapters: MangaUpdates + Fandom), `[airing-check]` (frontend, the stream check for an
   airing show's next episode), `[extras]` (frontend,
   the anime metadata tabs on the detail page), `[next-up]` (frontend, the Next-Up card's timing
   inputs: the elected ending with its source and level, trusted end, preview, media end).
@@ -178,6 +179,23 @@ paths:
   while its service is not connected, never unmounted, so Settings search still finds it. Queue sync
   and Import are also disabled for a guest (no Stremio sign-in: they need the account's Library and
   Queue), with a sentence saying so; a guest can still connect and scrobble.
+- Simkl's DAILY limit (spec `docs/superpowers/specs/2026-12-10-simkl-daily-limit-design.md`): the quota
+  is per Simkl user (about 500 requests a day free, 1,000 PRO, shared by every app the user connected)
+  and resets at midnight US Eastern. `scrobble_simkl.rs` reads every response's `X-RateLimit-*` headers
+  in `send_call` into a per-scope `SimklBudget` (in memory, at most `BUDGET_SCOPES` 8, cleared on
+  sign-out or another account). A `429 user_limit_exceeded` (or a success with `Remaining: 0`) arms the
+  HOLD: until `Retry-After` (capped at `QUOTA_HOLD_MAX_MS`, 25 h), else the next Eastern midnight
+  (`next_midnight_eastern_ms`, DST by hand, no crate), every counted request answers `quota` without
+  being sent and a status read answers from the snapshot. At or below `RESERVE` (50) left, AUTOMATIC
+  reads (`automatic: true`: the scheduler's 5 min check, hover and Detail background reads; never a
+  click, a scrobble, a list write, Queue sync or import) answer from the snapshot (`reserved: true`).
+  Replies carry `quotaUntil` / `budget` / `lowBudget`; a `quota` error is a bare code, so the frontend
+  then asks the local `budget` action (`src/simklBudget.ts`). A quota answer is never a failure on the
+  frontend: the ring drains toward the reset (`is-held`), the next check is the reset plus a random 1 to
+  3 min (`quotaSchedule`, `QUOTA_SPREAD_*`, freshnessRules.ts), a click is gated until the reset, Queue
+  sync holds until `quotaUntil` (`QUOTA_RETRY_MS` 1 h only when none came back), and every copy says the
+  reset as words (`formatResetIn`: "Resets in 6 h 12 min"), never a clock time. Never ship
+  `?debug_limit=user` (it fakes a refusal; local manual testing only).
 - Discord RPC uses application ID `1499651271357890610` (`window_logic.rs`). Browse states are gated
   on the `discord_rpc_browse_states` setting; playback states honor `discord_rpc_show_titles` + the
   per-title blocklist.

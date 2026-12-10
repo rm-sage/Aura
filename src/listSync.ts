@@ -76,7 +76,9 @@
 //     nothing more.
 //   - A bulk reload of the Queue (Settings > Storage clear, backup restore)
 //     resets the records first, so it never reads as a removal.
-//   - Failures back off: a quota refusal holds the service 1 h, a rate limit
+//   - Failures back off: a quota refusal holds the service until Simkl's
+//     reset when Rust names it (`quotaUntil`, simklBudget.ts; a hold known
+//     before a pass skips the pass), else 1 h; a rate limit
 //     2 min, a "failed" row 10 min for the service and an exponential per-id
 //     backoff (10 min doubling to 6 h) so one id that always fails cannot
 //     re-hit the service every pass.
@@ -130,6 +132,7 @@ import {
 } from "./anilistStore";
 import { getAnilistMatchesScope, getAnilistMatchesWire, getAnilistPick, subscribeAnilistMatches } from "./anilistMatches";
 import { isPick, splitMatchKey } from "./anilistMatchWire";
+import { noteSimklBudget, refreshSimklBudget, simklQuotaUntil } from "./simklBudget";
 import type { MetaDetail } from "./types";
 
 const STORAGE_PREFIX = "aura:list-sync:v1:";
@@ -138,6 +141,8 @@ const START_DELAY_MS = 8_000;
 const DEBOUNCE_MS = 4_000;
 const RATE_LIMIT_RETRY_MS = 2 * 60 * 1000;
 const FAILED_RETRY_MS = 10 * 60 * 1000;
+/** A quota hold with no reset time from Rust (AniList's, or Simkl's own
+ *  lookup budget). Simkl's daily limit holds until its `quotaUntil`. */
 const QUOTA_RETRY_MS = 60 * 60 * 1000;
 const MISS_RETRY_MS = 7 * 24 * 60 * 60 * 1000;
 /** A miss for an add sent with NO title-match hints because its detail was
@@ -916,10 +921,11 @@ function errCode(e: unknown): string {
   return (typeof e === "string" ? e : e instanceof Error ? e.message : String(e)).trim();
 }
 
-/** What an error means for the rest of this service's pass. */
-function handleError(service: Service, code: string): void {
+/** What an error means for the rest of this service's pass. `quotaUntil`:
+ *  when Simkl's daily limit resets (0: unknown, the fixed hold applies). */
+function handleError(service: Service, code: string, quotaUntil = 0): void {
   if (code === "rate_limited") setHold(service, Date.now() + RATE_LIMIT_RETRY_MS, "rate_limited");
-  else if (code === "quota") setHold(service, Date.now() + QUOTA_RETRY_MS, "quota");
+  else if (code === "quota") setHold(service, quotaUntil > Date.now() ? quotaUntil : Date.now() + QUOTA_RETRY_MS, "quota");
   else if (code === "signed_out" || code === "not_connected" || code === "not_configured") stopped[service] = true;
   else setHold(service, Date.now() + FAILED_RETRY_MS, "failed");
   console.debug(`[list-sync] ${service} stopped: ${code}`);
@@ -940,13 +946,15 @@ interface ParsedResults {
   rateLimited: boolean;
   /** Simkl: the daily allowance refused a write; rows not sent are "failed". */
   quota: boolean;
+  /** Simkl: when its daily limit resets (ms epoch, 0 when not held). */
+  quotaUntil: number;
   /** Simkl: the account the reply was made for (an opaque key). */
   account?: string;
 }
 
 function parseResults(res: unknown): ParsedResults {
   const rows: ResultRow[] = [];
-  if (!isObj(res)) return { rows, rateLimited: false, quota: false };
+  if (!isObj(res)) return { rows, rateLimited: false, quota: false, quotaUntil: 0 };
   if (Array.isArray(res.results)) {
     for (const r of res.results) {
       if (!isObj(r) || typeof r.key !== "string" || typeof r.outcome !== "string") continue;
@@ -963,6 +971,7 @@ function parseResults(res: unknown): ParsedResults {
     rows,
     rateLimited: res.rateLimited === true,
     quota: res.quota === true,
+    quotaUntil: typeof res.quotaUntil === "number" && Number.isFinite(res.quotaUntil) ? res.quotaUntil : 0,
     ...(isToken(res.account) ? { account: res.account } : {}),
   };
 }
@@ -989,7 +998,7 @@ function settleBatch(
   // A row the reply left out was not done either.
   for (const id of sent) if (!answered.has(id) && !deferred.has(id)) failed.add(id);
   for (const id of answered) noteAnswered(service, id);
-  if (parsed.quota) { handleError(service, "quota"); return { stop: true, failed: failed.size }; }
+  if (parsed.quota) { handleError(service, "quota", parsed.quotaUntil); return { stop: true, failed: failed.size }; }
   if (parsed.rateLimited) { handleError(service, "rate_limited"); return { stop: true, failed: failed.size }; }
   if (failed.size > 0) {
     for (const id of failed) noteFailed(service, id);
@@ -1318,11 +1327,14 @@ async function passSimkl(
         action: { kind: "planSync", add: addBatch, remove, ...(rec.sa ? { account: rec.sa } : {}) },
       });
     } catch (e) {
-      handleError("simkl", errCode(e));
+      const code = errCode(e);
+      if (code === "quota") await refreshSimklBudget(scope);
+      handleError("simkl", code, code === "quota" ? simklQuotaUntil(scope) : 0);
       unsent += addBatch.length + remove.length;
       break;
     }
     if (gen !== resetGen) break;
+    noteSimklBudget(scope, res);
     const parsed = parseResults(res);
     simklProbe = false;
     if (parsed.account && parsed.account !== rec.sa) {
@@ -1397,6 +1409,10 @@ async function runPass(): Promise<void> {
   // created entries read as removed.
   const manualScope = opts.getManualScope?.() ?? null;
   if (manualScope !== `user-${conn.scope}`) return;
+  // Simkl's daily limit, learned anywhere (a list read, a scrobble's reply
+  // seen by the scheduler): no pass is attempted until the reset.
+  const quotaUntil = conn.simkl ? simklQuotaUntil(conn.scope) : 0;
+  if (quotaUntil > holdUntil.simkl) setHold("simkl", quotaUntil, "quota");
   const useAnilist = conn.anilist && conn.anilistQueueSync && !stopped.anilist && holdUntil.anilist <= Date.now();
   const useSimkl = conn.simkl && conn.simklQueueSync && !stopped.simkl && holdUntil.simkl <= Date.now();
   // Only a hold's own wake here: pending removals for a service that cannot

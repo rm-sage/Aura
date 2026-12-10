@@ -35,8 +35,10 @@
 //     mark clearing re-render with nothing new, and only moved the seconds.
 //
 // States, from useListFreshness: busy (accent spinner), justRead (check mark,
-// then the ring springs back full), failed (amber), else draining. Never read
-// yet (readAt 0): full and still. Reduced motion: no spin, no spring.
+// then the ring springs back full), failed (amber), held (Simkl's daily limit
+// is used up: a dimmer arc draining toward the reset, and the tip's last line,
+// the one a gated click lights, says when it resets), else draining. Never
+// read yet (readAt 0): full and still. Reduced motion: no spin, no spring.
 //
 // The ring does NOT register itself as a scheduler consumer: the surface that
 // shows the list data does (useFreshnessConsumer), so a ring never arms checks
@@ -46,7 +48,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from "react";
 import Tooltip from "./Tooltip";
 import { checkListNow, useListFreshness, type ListFreshness, type ListService } from "./listFreshness";
-import { formatCheckCountdown, formatReadAgo, formatShortWait } from "./freshTime";
+import { formatCheckCountdown, formatReadAgo, formatResetIn, formatShortWait } from "./freshTime";
 import { motionReduced } from "./reducedMotion";
 import { isWindowHidden, subscribeWindowVisibility } from "./windowVisibility";
 
@@ -59,13 +61,18 @@ const SERVICE_LABEL: Record<ListService, string> = {
 function tipLines(service: ListService, f: ListFreshness, now: number): [string, string, string] {
   const label = SERVICE_LABEL[service];
   const read = f.readAt > 0 ? `read ${formatReadAgo(now - f.readAt)}` : "not read yet";
+  const held = !f.busy && f.holdUntil > now;
   let next: string;
   if (f.busy) next = "Checking now";
+  else if (held) next = "Checks paused until the reset";
   else if (f.failed) next = `Couldn't reach ${label}. Next try in ${formatCheckCountdown(f.nextAt - now)}`;
+  else if (f.lowBudget) next = `Low on ${label} requests today: background checks paused until the reset`;
   else next = `Next check in ${formatCheckCountdown(f.nextAt - now)}`;
-  const hint = !f.busy && f.manualAt > now
-    ? `You can check again in ${formatShortWait(f.manualAt - now)}`
-    : "Click to check now";
+  const hint = held
+    ? `${label}'s daily limit is used up. Resets in ${formatResetIn(f.holdUntil - now)}.`
+    : !f.busy && f.manualAt > now
+      ? `You can check again in ${formatShortWait(f.manualAt - now)}`
+      : "Click to check now";
   return [`${label} · ${read}`, next, hint];
 }
 
@@ -73,7 +80,9 @@ function tipLines(service: ListService, f: ListFreshness, now: number): [string,
 function ariaLabel(service: ListService, f: ListFreshness, now: number): string {
   const [head, next, hint] = tipLines(service, f, now);
   const lead = head.replace(" · ", ", ");
-  const nextPart = f.busy || f.failed ? `. ${next}` : `, ${next.charAt(0).toLowerCase()}${next.slice(1)}`;
+  const nextPart = f.busy || f.failed || f.lowBudget || f.holdUntil > now
+    ? `. ${next}`
+    : `, ${next.charAt(0).toLowerCase()}${next.slice(1)}`;
   return `${lead}${nextPart}. ${hint}`;
 }
 
@@ -190,7 +199,10 @@ export default function FreshnessRing(props: {
   // Only while the gate is really open: a backstop for any render between the
   // gate ending and the timer above.
   const nudged = nudge > 0 && !f.busy && f.manualAt > Date.now();
-  const state = f.busy ? "is-busy" : f.justRead ? "is-done" : f.failed ? "is-warn" : "";
+  const state = f.busy ? "is-busy"
+    : f.justRead ? "is-done"
+      : f.holdUntil > Date.now() ? "is-held"
+        : f.failed ? "is-warn" : "";
   // The attribute covers Settings' choice; motionReduced() also reads the OS
   // preference when the attribute is absent.
   const still = motionReduced();
@@ -221,7 +233,7 @@ export default function FreshnessRing(props: {
   const labelAtRef = useRef(0);
   const labelKeyRef = useRef("");
   const gateOpen = !f.busy && f.manualAt > Date.now();
-  const labelKey = `${f.readAt}|${f.spanFrom}|${f.nextAt}|${f.manualAt}|${f.busy}|${f.failed}|${gateOpen}`;
+  const labelKey = `${f.readAt}|${f.spanFrom}|${f.nextAt}|${f.manualAt}|${f.busy}|${f.failed}|${f.holdUntil}|${f.lowBudget}|${gateOpen}`;
   const hasFocus = buttonRef.current !== null && document.activeElement === buttonRef.current;
   if (!hasFocus || labelKey !== labelKeyRef.current || labelAtRef.current === 0) {
     labelAtRef.current = Date.now();
@@ -283,7 +295,11 @@ export default function FreshnessRing(props: {
         </span>
       </button>
       <span className="sr-only" aria-live="polite">
-        {nudged ? `${SERVICE_LABEL[service]}: you can check again in ${formatShortWait(f.manualAt - Date.now())}` : ""}
+        {nudged
+          ? f.holdUntil > Date.now()
+            ? `${SERVICE_LABEL[service]}'s daily limit is used up. Resets in ${formatResetIn(f.holdUntil - Date.now())}.`
+            : `${SERVICE_LABEL[service]}: you can check again in ${formatShortWait(f.manualAt - Date.now())}`
+          : ""}
       </span>
     </Tooltip>
   );

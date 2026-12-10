@@ -86,6 +86,7 @@ import {
 } from "./anilistScore";
 import { isAnimeMeta } from "./aiometadata";
 import { pastStamp } from "./freshnessRules";
+import { refreshSimklBudget, simklQuotaSentence, simklQuotaUntil } from "./simklBudget";
 import type { MetaDetail } from "./types";
 
 export {
@@ -2370,10 +2371,13 @@ export async function setSimklRating(
     console.debug("[simkl] rate failed:", code);
     if (code !== "signed_out" && code !== "not_connected" && code !== "not_configured") {
       const name = opts?.title || "this title";
+      if (code === "quota") await refreshSimklBudget(conn.scope);
       showAppToast(
         code === "not_found"
           ? `Simkl does not know "${name}", so the rating was not saved there`
-          : `Could not save your Simkl rating for "${name}"`,
+          : code === "quota"
+            ? `Your Simkl rating for "${name}" was not saved. ${simklQuotaSentence(simklQuotaUntil(conn.scope))}`
+            : `Could not save your Simkl rating for "${name}"`,
         { tone: "danger" },
       );
     }

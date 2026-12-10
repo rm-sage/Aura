@@ -28,7 +28,7 @@ import {
 } from "./listFreshness";
 import { useListSyncStatus, type ListSyncHoldReason, type ListSyncStatus } from "./listSync";
 import { lastRunFor, useListImportLastRun } from "./listImport";
-import { formatAgo, formatCheckCountdown, formatReadAgo, formatShortWait } from "./freshTime";
+import { formatAgo, formatCheckCountdown, formatReadAgo, formatResetIn, formatShortWait } from "./freshTime";
 
 // ---------------------------------------------------------------------------
 // ScrobbleAuthRow - one row in the Scrobbling section (AniList, Simkl), also
@@ -162,8 +162,12 @@ function Ticker({ render }: { render: (now: number) => string }) {
 function listLine(service: ScrobbleService, f: ListFreshness, now: number): string {
   const label = SCROBBLE_LABELS[service];
   if (f.busy) return f.readAt > 0 ? `read ${formatReadAgo(now - f.readAt)} · checking now` : "checking now";
+  // Simkl's daily limit: what was last read stays shown on the rows; this
+  // line says why nothing is checked and when that ends.
+  if (f.holdUntil > now) return `${label}'s daily limit is used up. Resets in ${formatResetIn(f.holdUntil - now)}.`;
   if (f.failed) return `couldn't reach ${label} · next try in ${formatCheckCountdown(f.nextAt - now)}`;
   const read = f.readAt > 0 ? `read ${formatReadAgo(now - f.readAt)}` : "not read yet";
+  if (f.lowBudget) return `${read} · Low on ${label} requests today: background checks paused until the reset`;
   return `${read} · next check in ${formatCheckCountdown(f.nextAt - now)}`;
 }
 
@@ -175,7 +179,12 @@ function queueLine(s: ListSyncStatus, now: number): string {
   // An expired hold keeps its reason until the next pass: past its time it
   // is no hold.
   if (s.holdReason && s.holdUntil > now) {
-    return `${head} (${HOLD_COPY[s.holdReason]}, retrying in ${formatCheckCountdown(s.holdUntil - now)})`;
+    // The daily limit's hold ends at Simkl's reset: said as words, never a
+    // clock time or a ticking countdown.
+    const when = s.holdReason === "quota"
+      ? `resets in ${formatResetIn(s.holdUntil - now)}`
+      : `retrying in ${formatCheckCountdown(s.holdUntil - now)}`;
+    return `${head} (${HOLD_COPY[s.holdReason]}, ${when})`;
   }
   return head;
 }
@@ -210,6 +219,8 @@ function FreshnessWell({ service, account }: { service: ScrobbleService; account
   const [, bump] = useState(0);
   const gateLeft = f.manualAt - Date.now();
   const gated = !f.busy && gateLeft > 0;
+  // Gated by Simkl's daily limit (until the reset), not the 30 s gap.
+  const held = !f.busy && f.holdUntil > Date.now();
   useEffect(() => {
     if (!gated) return;
     const id = window.setTimeout(() => bump((n) => n + 1), gateLeft + 50);
@@ -250,7 +261,11 @@ function FreshnessWell({ service, account }: { service: ScrobbleService; account
             onClick={onCheckNow}
             aria-disabled={unavailable || undefined}
             aria-busy={f.busy || undefined}
-            aria-label={f.busy ? "Checking" : gated ? "Check now, available again in a few seconds" : "Check now"}
+            aria-label={f.busy
+              ? "Checking"
+              : held
+                ? `Check now, paused until ${SCROBBLE_LABELS[service]}'s daily limit resets`
+                : gated ? "Check now, available again in a few seconds" : "Check now"}
             className={`aura-glass-flat aura-glass-press px-3 py-1 rounded-lg min-w-[6.5rem]
                        text-center tabular-nums text-[11px] font-medium tracking-wide
                        ${unavailable ? "text-white/60 cursor-default" : "text-white/75 hover:text-white"}`}
@@ -258,7 +273,9 @@ function FreshnessWell({ service, account }: { service: ScrobbleService; account
             <span aria-hidden>
               {f.busy
                 ? "Checking"
-                : gated
+                : held
+                  ? "Paused"
+                  : gated
                   ? live((now) => `Check in ${formatShortWait(f.manualAt - now)}`)
                   : "Check now"}
             </span>

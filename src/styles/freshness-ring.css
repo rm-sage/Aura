@@ -94,6 +94,11 @@ html:not([data-glass="liquid"]) .aura-fresh-ring.is-busy {
 .aura-fresh-ring.is-warn .aura-fresh-track { stroke: rgb(var(--aura-warn-rgb) / 0.22); }
 .aura-fresh-ring.is-warn .aura-fresh-arc { stroke: rgb(var(--aura-warn-rgb)); }
 
+/* Held (Simkl's daily limit is used up): the same drain, toward the reset,
+   in a dimmer white. Not amber: nothing failed, the service said "not today".
+   A colour change only, so it reads the same in Matte and Clear. */
+.aura-fresh-ring.is-held .aura-fresh-arc { stroke: rgb(255 255 255 / 0.40); }
+
 /* Done: the check mark springs in over the hidden ring; when it goes the ring
    (full again, the new read) springs back to size. */
 .aura-fresh-ok {

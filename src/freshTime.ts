@@ -60,3 +60,15 @@ export function ringProgress(readAt: number, nextAt: number, now: number): numbe
   const f = (nextAt - now) / (nextAt - readAt);
   return Math.min(1, Math.max(0, f));
 }
+
+/** Time until a reset as words ("6 h 12 min", "12 min", "under a minute"),
+ *  minutes rounded UP (Rust's `reset_in_text`, scrobble_simkl.rs). Never a
+ *  clock time: Simkl's reset is midnight US Eastern, which is no one's local
+ *  midnight but the East Coast's. */
+export function formatResetIn(ms: number): string {
+  const mins = Math.max(0, Math.ceil(ms / 60_000));
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  if (h === 0) return m === 0 ? "under a minute" : `${m} min`;
+  return m === 0 ? `${h} h` : `${h} h ${m} min`;
+}

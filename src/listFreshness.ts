@@ -50,6 +50,13 @@
 //     a failure at the time it landed, never earlier than the rule's own due
 //     time, so it cannot loop. An older failure still standing does not count
 //     as this check's: its retry time is the one that just fired.
+//   - Simkl's daily limit (2026-12-10): while a hold stands (`quotaUntil`,
+//     from Rust) nothing is sent; the next check is the reset plus a random
+//     1 to 3 min (`quotaSchedule`), the ring drains toward it, and a click is
+//     gated until the reset itself (`holdUntil` names why). A due check the
+//     low-budget reserve answered from the snapshot (`reserveAt`) counts as a
+//     read; `lowBudget` tells the surfaces. The scheduler's own check is sent
+//     `automatic` (a click is not).
 //   - Every stamp is wall clock. One ahead of the present (the clock stepped
 //     back since it was taken) counts as unknown (`pastStamp`), so a step can
 //     never hold the next check or the manual gate off for its length.
@@ -64,6 +71,8 @@ import {
   manualAllowedAt,
   nextCheckAt,
   pastStamp,
+  quotaSchedule,
+  quotaSpreadMs,
   spanStartAt,
 } from "./freshnessRules";
 import {
@@ -95,6 +104,12 @@ export interface ListFreshness {
   failed: boolean;
   /** True for JUST_READ_MS after a read the user started lands. */
   justRead: boolean;
+  /** The daily limit is used up until this ms epoch (Simkl); 0 with no hold.
+   *  Compare with the present: the object is not re-made when it passes. */
+  holdUntil: number;
+  /** Few requests left today (Simkl): background checks answer from the
+   *  snapshot until the reset. */
+  lowBudget: boolean;
 }
 
 /** How long the ring shows its check mark after a user-started read. */
@@ -202,16 +217,49 @@ function ensureAuthListener(): void {
 // Freshness reads
 // ---------------------------------------------------------------------------
 
-function storeFreshness(service: ListService): { readAt: number; failedAt: number } {
-  return service === "anilist" ? anilistSnapshotFreshness() : simklFreshness();
+interface StoreFreshness {
+  readAt: number;
+  failedAt: number;
+  quotaUntil: number;
+  quotaFrom: number;
+  reserveAt: number;
+  lowBudget: boolean;
+}
+
+function storeFreshness(service: ListService): StoreFreshness {
+  if (service === "simkl") return simklFreshness();
+  return { ...anilistSnapshotFreshness(), quotaUntil: 0, quotaFrom: 0, reserveAt: 0, lowBudget: false };
+}
+
+/** The read the schedule counts from: the last read, or a due check the
+ *  reserve answered from the snapshot, whichever is later. */
+function effectiveRead(f: StoreFreshness): number {
+  return Math.max(f.readAt, f.reserveAt);
+}
+
+/** The random spread past a hold's reset, picked once per hold. */
+let spread = { until: 0, ms: 0 };
+function spreadFor(until: number): number {
+  if (spread.until !== until) spread = { until, ms: quotaSpreadMs(Math.random()) };
+  return spread.ms;
+}
+
+/** The daily-limit hold's schedule for `service`, null with none standing. */
+function holdSchedule(service: ListService, f: StoreFreshness, now: number) {
+  if (service !== "simkl" || f.quotaUntil <= 0 || f.readAt > f.quotaUntil) return null;
+  return quotaSchedule({ quotaUntil: f.quotaUntil, quotaFrom: f.quotaFrom, spreadMs: spreadFor(f.quotaUntil) }, now);
 }
 
 /** When the scheduler next checks `service` (`due`) and the instant that
- *  counts from (`from`, where the ring's drain starts): the rule over the
- *  store's freshness, pushed later (never earlier) by a stalled check, which
- *  counts as a failure at the time it landed. */
+ *  counts from (`from`, where the ring's drain starts): the hold's schedule
+ *  while one stands, else the rule over the store's freshness, pushed later
+ *  (never earlier) by a stalled check, which counts as a failure at the time
+ *  it landed. */
 function schedule(service: ListService): { due: number; from: number } {
-  const f = storeFreshness(service);
+  const raw = storeFreshness(service);
+  const held = holdSchedule(service, raw, Date.now());
+  if (held) return { due: held.due, from: held.from };
+  const f = { readAt: effectiveRead(raw), failedAt: raw.failedAt };
   const due = nextCheckAt(f);
   const from = spanStartAt(f);
   const stall = pastStamp(states[service].stallAt, Date.now());
@@ -243,11 +291,14 @@ function runCheck(service: ListService, user: boolean): void {
     if (user) st.userWaiting = true;
     return;
   }
+  // Nothing is sent while the daily limit is used up (the timer waits for
+  // the reset; a click is gated).
+  if (heldUntil(service, Date.now()) > 0) return;
   const gen = st.gen;
-  const before = storeFreshness(service).readAt;
+  const before = effectiveRead(storeFreshness(service));
   const startedAt = Date.now();
   st.userWaiting = user;
-  const work = service === "anilist" ? checkAnilist() : forceSimklCheck();
+  const work = service === "anilist" ? checkAnilist() : forceSimklCheck({ automatic: !user });
   st.inFlight = work
     .catch(() => {})
     .then(() => {
@@ -255,11 +306,14 @@ function runCheck(service: ListService, user: boolean): void {
       st.inFlight = null;
       const f = storeFreshness(service);
       // THIS check's outcome: a failure recorded since it started, a newer
-      // read, or neither (a stall). A failure from before it is not its own.
-      const failed = f.failedAt >= startedAt && f.failedAt > f.readAt;
-      const moved = f.readAt !== before;
+      // read (a reserve answer counts), or neither (a stall). A failure from
+      // before it is not its own. A daily-limit refusal is neither: the hold
+      // schedules the next check.
+      const read = effectiveRead(f);
+      const failed = f.failedAt >= startedAt && f.failedAt > read;
+      const moved = read !== before;
       st.stallAt = !moved && !failed ? Date.now() : 0;
-      if (st.userWaiting && !(f.failedAt > f.readAt)) {
+      if (st.userWaiting && !(f.failedAt > read) && heldUntil(service, Date.now()) === 0) {
         st.justRead = true;
         if (st.justReadTimer) clearTimeout(st.justReadTimer);
         st.justReadTimer = setTimeout(() => {
@@ -278,17 +332,25 @@ function runCheck(service: ListService, user: boolean): void {
 
 export type ManualCheckResult = "started" | "joined" | "gated" | "off";
 
+/** When the daily-limit hold standing for `service` ends, 0 with none. */
+function heldUntil(service: ListService, now: number): number {
+  const f = storeFreshness(service);
+  return holdSchedule(service, f, now) && f.quotaUntil > now ? f.quotaUntil : 0;
+}
+
 /** When a manual check of `service` is next allowed (ms epoch; at or before
- *  now: now). */
+ *  now: now): the reset while a hold stands, else the manual gap. */
 function manualAt(service: ListService): number {
   const f = storeFreshness(service);
   const st = states[service];
   const now = Date.now();
-  return manualAllowedAt(
-    f.readAt,
+  const gap = manualAllowedAt(
+    effectiveRead(f),
     Math.max(f.failedAt, pastStamp(st.stallAt, now)),
     pastStamp(st.lastForcedAt, now),
   );
+  const held = heldUntil(service, now);
+  return held > gap ? held : gap;
 }
 
 /** A user's forced read. While a check is out it joins that one ("joined":
@@ -429,6 +491,7 @@ export function useFreshnessConsumer(service: ListService, enabled: boolean): vo
 
 const IDLE: ListFreshness = Object.freeze({
   readAt: 0, spanFrom: 0, nextAt: 0, manualAt: 0, busy: false, failed: false, justRead: false,
+  holdUntil: 0, lowBudget: false,
 });
 
 function subscribeAll(cb: () => void): () => void {
@@ -450,14 +513,17 @@ function compute(service: ListService): ListFreshness | null {
   const st = states[service];
   const f = storeFreshness(service);
   const sched = schedule(service);
+  const holdUntil = heldUntil(service, Date.now());
   return {
     readAt: f.readAt,
     spanFrom: sched.from,
     nextAt: sched.due,
     manualAt: manualAt(service),
     busy: st.inFlight !== null,
-    failed: f.failedAt > f.readAt,
+    failed: holdUntil === 0 && f.failedAt > effectiveRead(f),
     justRead: st.justRead,
+    holdUntil,
+    lowBudget: holdUntil === 0 && f.lowBudget,
   };
 }
 
@@ -474,7 +540,8 @@ export function useListFreshness(service: ListService): ListFreshness {
     const p = last.current;
     if (p.readAt === next.readAt && p.spanFrom === next.spanFrom && p.nextAt === next.nextAt
         && p.manualAt === next.manualAt && p.busy === next.busy
-        && p.failed === next.failed && p.justRead === next.justRead) {
+        && p.failed === next.failed && p.justRead === next.justRead
+        && p.holdUntil === next.holdUntil && p.lowBudget === next.lowBudget) {
       return p;
     }
     last.current = next;

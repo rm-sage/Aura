@@ -60,3 +60,32 @@ export const CLOCK_SLACK_MS = 5_000;
 export function pastStamp(stamp: number, now: number): number {
   return stamp > now + CLOCK_SLACK_MS ? 0 : stamp;
 }
+
+/** A daily-limit hold (Simkl) is checked again this long past the reset, plus
+ *  up to `QUOTA_SPREAD_SPAN_MS` more picked at random per hold, so every client
+ *  does not ask Simkl at the same instant (the reset is the same moment for
+ *  everyone: midnight US Eastern). */
+export const QUOTA_SPREAD_MIN_MS = 60_000;
+export const QUOTA_SPREAD_SPAN_MS = 120_000;
+
+/** The spread for a random `seed` in [0, 1): 1 to 3 min. */
+export function quotaSpreadMs(seed: number): number {
+  const s = Number.isFinite(seed) ? Math.min(Math.max(seed, 0), 0.999999) : 0;
+  return QUOTA_SPREAD_MIN_MS + Math.floor(s * QUOTA_SPREAD_SPAN_MS);
+}
+
+/** The schedule while a daily-limit hold stands, null with none (or once the
+ *  reset and its spread have passed): the next check is due at the reset plus
+ *  the spread, the ring drains from when the hold was first seen
+ *  (`quotaFrom`), and a manual check waits for the reset itself
+ *  (`manualAt`). Nothing is sent before then: Rust would refuse it anyway. */
+export function quotaSchedule(
+  q: { quotaUntil: number; quotaFrom: number; spreadMs: number },
+  now: number,
+): { due: number; from: number; manualAt: number } | null {
+  if (q.quotaUntil <= 0) return null;
+  const due = q.quotaUntil + Math.max(0, q.spreadMs);
+  if (now >= due) return null;
+  const from = q.quotaFrom > 0 && q.quotaFrom < due ? q.quotaFrom : Math.min(now, due - 1);
+  return { due, from, manualAt: q.quotaUntil };
+}

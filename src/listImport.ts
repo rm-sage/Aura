@@ -74,6 +74,7 @@ import { findPickByAnilistId } from "./anilistMatches";
 import { peekCachedDetailById } from "./metaCache";
 import { pickOverriddenByExactId } from "./pickOverride";
 import { safeSetItem } from "./storageQuota";
+import { refreshSimklBudget, simklQuotaSentence, simklQuotaUntil } from "./simklBudget";
 
 export type ListImportService = "anilist" | "simkl";
 
@@ -777,8 +778,10 @@ function plural(n: number, one: string, many: string): string {
   return `${n} ${n === 1 ? one : many}`;
 }
 
-function errorSentence(service: ListImportService, code: string): string {
+/** `quotaUntil`: when Simkl's daily limit resets (0: unknown). */
+function errorSentence(service: ListImportService, code: string, quotaUntil = 0): string {
   const name = LIST_IMPORT_SERVICE_LABEL[service];
+  if (code === "quota" && service === "simkl" && quotaUntil > Date.now()) return simklQuotaSentence(quotaUntil);
   switch (code) {
     case "not_connected": return `${name} is not connected.`;
     case "signed_out": return `${name} signed you out. Reconnect it, then try again.`;
@@ -874,11 +877,16 @@ async function runInner(service: ListImportService): Promise<void> {
     raw = Array.isArray(lib) ? lib.filter((i) => i && typeof i.id === "string") : [];
   } catch (e) {
     const msg = errCode(e);
+    let quotaUntil = 0;
+    if (service === "simkl" && msg === "list:quota") {
+      await refreshSimklBudget(conn.scope);
+      quotaUntil = simklQuotaUntil(conn.scope);
+    }
     fail(msg.startsWith("library:")
       ? (msg === "library:SESSION_EXPIRED"
         ? "Your Stremio session expired. Sign in again, then try again."
         : "Could not read your Stremio library. Try again later.")
-      : errorSentence(service, msg.replace(/^list:/, "")));
+      : errorSentence(service, msg.replace(/^list:/, ""), quotaUntil));
     return;
   }
 

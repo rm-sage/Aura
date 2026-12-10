@@ -114,7 +114,8 @@ import {
   type SimklSeasonScope,
   type SimklStatus,
 } from "./simklStore";
-import { useScrobbleConnections } from "./scrobbleConn";
+import { getScrobbleConnections, useScrobbleConnections } from "./scrobbleConn";
+import { simklQuotaSentence, simklQuotaUntil } from "./simklBudget";
 import { isAnimeMeta } from "./aiometadata";
 import { clearAnilistPick, setAnilistPick, useAnilistPick, type MatchPick } from "./anilistMatches";
 import { useLibraryMap } from "./LibraryContext";
@@ -1757,7 +1758,7 @@ export function SimklHeroRow({ metaId, mediaType, detail, season, videos, titleN
     if (!("error" in res)) return null;
     focusAfterAdd.current = null;
     switch (res.error) {
-      case "quota": return "Simkl's daily limit is used up: try again tomorrow.";
+      case "quota": return simklQuotaSentence(simklQuotaUntil(getScrobbleConnections().scope));
       case "unmatched": return "Simkl could not find this title.";
       case "signed_out": return "Reconnect Simkl in Settings.";
       default: return "Could not add it to your Simkl list. Try again.";
