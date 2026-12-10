@@ -2228,7 +2228,8 @@ export default function App() {
           // docs in historyStore.ts. Never a Fix match pick's pair
           // (`anilist_from_pick`): a pick can be changed or cleared later, and
           // a row would keep scrobbling the entry the user rejected; without
-          // a pair the History scrobble resolves the title afresh.
+          // a pair the History scrobble reads the CURRENT pick when it sends
+          // (pickSend.ts), else resolves the title afresh.
           anilist_id:      activeTarget.anilist_from_pick ? null : activeTarget.anilist_id ?? null,
           anilist_episode: activeTarget.anilist_from_pick ? null : activeTarget.anilist_episode ?? null,
         });

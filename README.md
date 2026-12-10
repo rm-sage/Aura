@@ -270,7 +270,8 @@ ring if you can trigger auto-advance). The dark scrim over a paused frame looks 
   start date when it has none. Titles are matched through exact ids first; a new title no id list
   links yet matches by title only when exactly one AniList entry has the same title, year and type
   and a fitting episode count (tagged "By title"), so an unclear season says "Not matched" instead of
-  guessing. "Not matched" opens Fix match, a search of AniList where you pick the entry yourself. The
+  guessing. "Not matched" opens Fix match, a search of AniList where you pick the entry yourself
+  (not on Specials or on a season split into parts, where the Part switch picks the entry). The
   catalog hover panel shows the same status, score, and favourite at a glance.
 - **Queue to planning lists**: titles in your Queue go to AniList Planning (anime) and Simkl Plan to
   Watch, including everything already queued. Entries already on those lists are left as they are,

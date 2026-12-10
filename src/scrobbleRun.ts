@@ -12,6 +12,7 @@ import {
   type ScrobbleService,
 } from "./scrobbleConn";
 import { pushSimklHistory, simklItemFromEntry } from "./scrobbleSimkl";
+import { historyEntryForSend, type SplitMemo } from "./pickSend";
 import type { HistoryEntry } from "./historyStore";
 
 // ---------------------------------------------------------------------------
@@ -228,10 +229,14 @@ export async function startScrobbleRun(
   };
 
   let cancelled = false;
+  /** Each split season asked once for the whole run (pickSend.ts). */
+  const splitMemo: SplitMemo = new Map();
   try {
     for (let i = 0; i < rowWork.length; i++) {
       if (cancelRequested) break;
-      const { entry, service } = rowWork[i];
+      const { entry: storedEntry, service } = rowWork[i];
+      // The user's Fix match pick, read now (a row never stores its pair).
+      const entry = await historyEntryForSend(storedEntry, splitMemo);
 
       for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
         if (cancelRequested) break;
@@ -251,8 +256,9 @@ export async function startScrobbleRun(
               playedAt:  entry.played_at,
               // The row's local day, for AniList's completedAt (calendarDay.ts).
               playedOn:  localIsoDay(entry.played_at),
-              // The addon's AniList mapping, captured when the row was written.
-              // Without it, split-cour anime resolve to the wrong entry.
+              // The addon's AniList mapping, captured when the row was written
+              // (else the current Fix match pick's, filled in above). Without
+              // it, split-cour anime resolve to the wrong entry.
               anilistId:      entry.anilist_id ?? null,
               anilistEpisode: entry.anilist_episode ?? null,
             },
@@ -312,9 +318,8 @@ export async function startScrobbleRun(
       const n = simklWork.length;
       setState({ step: `Simkl: sending ${n} item${n === 1 ? "" : "s"}` });
       try {
-        const results = await pushSimklHistory(
-          scope, simklWork.map((w) => simklItemFromEntry(w.entry)),
-        );
+        const sendEntries = await Promise.all(simklWork.map((w) => historyEntryForSend(w.entry, splitMemo)));
+        const results = await pushSimklHistory(scope, sendEntries.map(simklItemFromEntry));
         const refused: string[] = [];
         results.forEach((r, i) => {
           const { entry } = simklWork[i];

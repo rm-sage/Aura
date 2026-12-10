@@ -39,6 +39,7 @@ import { addHistoryEntries, type HistoryEntry } from "./historyStore";
 import { markScrobbled, markScrobbledMany } from "./scrobbledStore";
 import { HISTORY_COMMAND, type RowHistoryService, type ScrobbleService } from "./scrobbleConn";
 import { pushSimklHistory, simklCanIdentify, type SimklHistoryItem } from "./scrobbleSimkl";
+import { sendPickPair, type SplitMemo } from "./pickSend";
 
 /** One episode being marked skipped, with everything History and the scrobble
  *  services need. Callers assemble these from a VideoEntry plus the series. */
@@ -170,6 +171,16 @@ export async function markEpisodesSkipped(
       || !opts.scrobbleScope || services.length === 0) {
     return;
   }
+
+  // The user's Fix match pick, read at push time for a target with no pair
+  // of its own (pickSend.ts: the live stamp's rules). Only the PUSH carries
+  // it: the History rows above keep no pick pair, so a later change or clear
+  // of the pick still applies to them.
+  const splitMemo: SplitMemo = new Map();
+  targets = await Promise.all(targets.map(async (t) => {
+    const pair = await sendPickPair(t, null, splitMemo);
+    return pair ? { ...t, anilistId: pair.anilistId, anilistEpisode: pair.anilistEpisode } : t;
+  }));
 
   const push = async (t: SkipTarget, service: RowHistoryService) => {
     try {

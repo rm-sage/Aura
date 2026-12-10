@@ -120,7 +120,8 @@
   a pick never applies where AIOMetadata gives the season one shared `anilist_id`, and every
   consumer refuses it (the skip chain, AniSkip menu, Details tabs and list import through the
   import-free `src/pickOverride.ts`, checked by `scripts/check-pickOverride.mjs`);
-  History rows never store a pick's pair),
+  History rows never store a pick's pair: manual skip pushes and History sends read the current
+  pick at send time through `src/pickSend.ts`, by the live stamp's rules),
   `src/titleMatchHints.ts` (which titles may send title-match hints; `scripts/check-titleMatchHints.mjs`),
   `src/simklStore.ts` (one title's
   Simkl list row for that row, keyed by season + episode: read once per Detail open, LRU 40 / TTL 3

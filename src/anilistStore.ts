@@ -449,6 +449,7 @@ function dropAccountData(): void {
   if (carryRereadTimer) { clearTimeout(carryRereadTimer); carryRereadTimer = null; }
   mediaCache.clear();
   mediaInFlight.clear();
+  forcedMediaInFlight.clear();
   mediaFailAt.clear();
   forcedMediaFailAt.clear();
   // A write still out for the dropped account finds no marker of its own when
@@ -1508,6 +1509,10 @@ const MEDIA_FAIL_BACKOFF_MS = 30 * 1000;
  *  has replaced the value it patched. */
 const mediaCache = new Map<number, { media: AnilistMedia; ts: number; read: number }>();
 const mediaInFlight = new Map<number, Promise<AnilistMedia | null>>();
+/** The ids whose read in `mediaInFlight` was FORCED. A forced caller never
+ *  joins an unforced read: that read's failure would not stamp
+ *  `forcedMediaFailAt`, so a check's held-id re-read could fail unseen. */
+const forcedMediaInFlight = new Set<number>();
 const mediaFailAt = new Map<number, number>();
 /** When a FORCED media read of an id last failed (a check's or an
  *  invalidation's re-read: the shown copy is now known to be behind), until a
@@ -1579,7 +1584,13 @@ export function ensureAnilistMedia(anilistId: number, force = false): Promise<An
   const hit = mediaCache.get(anilistId);
   if (hit && !force && Date.now() - hit.ts < MEDIA_TTL_MS) return Promise.resolve(hit.media);
   const inflight = mediaInFlight.get(anilistId);
-  if (inflight) return inflight;
+  if (inflight) {
+    if (!force || forcedMediaInFlight.has(anilistId)) return inflight;
+    // An unforced read is out: let it land, then send the forced one (it
+    // joins any forced read another caller started meanwhile).
+    const chainGen = accountGen;
+    return inflight.then(() => (chainGen === accountGen ? ensureAnilistMedia(anilistId, true) : null));
+  }
   const failAt = mediaFailAt.get(anilistId) ?? 0;
   if (!force && Date.now() - failAt < MEDIA_FAIL_BACKOFF_MS) return Promise.resolve(hit?.media ?? null);
   const gen = accountGen;
@@ -1668,6 +1679,7 @@ export function ensureAnilistMedia(anilistId: number, force = false): Promise<An
     .finally(() => {
       if (gen === accountGen && mediaInFlight.get(anilistId) === p) {
         mediaInFlight.delete(anilistId);
+        forcedMediaInFlight.delete(anilistId);
         // Started before the emit, so a watching surface stays on "loading"
         // (or on the kept copy) instead of reading as failed.
         if ((readAgain && listeners.size > 0) || (invalidated && mountedMedia.has(anilistId))) {
@@ -1677,6 +1689,7 @@ export function ensureAnilistMedia(anilistId: number, force = false): Promise<An
       }
     });
   mediaInFlight.set(anilistId, p);
+  if (force) forcedMediaInFlight.add(anilistId); else forcedMediaInFlight.delete(anilistId);
   return p;
 }
 

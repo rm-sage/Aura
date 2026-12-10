@@ -19,6 +19,7 @@ import {
   type ScrobbleService,
 } from "../scrobbleConn";
 import { pushSimklHistory, simklCanIdentify, simklItemFromEntry } from "../scrobbleSimkl";
+import { historyEntryForSend } from "../pickSend";
 import type { MetaPreview } from "../types";
 import {
   getHistory,
@@ -1960,6 +1961,8 @@ const HistoryCard = memo(function HistoryCard({
     try {
       // Tauri maps these camelCase keys onto the Rust command's
       // snake_case params (parent_id, media_type, played_at, ...).
+      // The user's Fix match pick, read now (a row never stores its pair).
+      const sendEntry = await historyEntryForSend(entry);
       const message = await invoke<string>(HISTORY_COMMAND[service], {
         id:        entry.id,
         parentId:  entry.parent_id ?? null,
@@ -1970,8 +1973,8 @@ const HistoryCard = memo(function HistoryCard({
         scope:     conn.scope,
         playedAt:  entry.played_at,
         playedOn:  localIsoDay(entry.played_at),
-        anilistId:      entry.anilist_id ?? null,
-        anilistEpisode: entry.anilist_episode ?? null,
+        anilistId:      sendEntry.anilist_id ?? null,
+        anilistEpisode: sendEntry.anilist_episode ?? null,
       });
       markScrobbled(conn.scope, service, entry.id, entry.played_at);
       showAppToast(message, { tone: "success" });
@@ -2000,7 +2003,7 @@ const HistoryCard = memo(function HistoryCard({
     if (rowPushes.has(pushKey)) return;
     setBusy("simkl");
     try {
-      const [result] = await pushSimklHistory(conn.scope, [simklItemFromEntry(entry)]);
+      const [result] = await pushSimklHistory(conn.scope, [simklItemFromEntry(await historyEntryForSend(entry))]);
       if (result.status === "added") {
         markScrobbled(conn.scope, "simkl", entry.id, entry.played_at);
         showAppToast(result.message, { tone: "success" });

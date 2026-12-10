@@ -1166,7 +1166,9 @@ function HoverPanel({
   }, [hoverIsMovie, hoverVideos]);
   const titlePick = useAnilistPick(anilistAnime && (hoverIsMovie || oneSeasonShow) ? meta.id : null, null);
   const seasonOnePick = useAnilistPick(anilistAnime && oneSeasonShow ? meta.id : null, 1);
-  const hoverPickId = (hoverIsMovie ? titlePick : seasonOnePick ?? titlePick)?.a ?? null;
+  const hoverPick = (hoverIsMovie ? titlePick : seasonOnePick ?? titlePick) ?? null;
+  const hoverPickId = hoverPick?.a ?? null;
+  const hoverPickMal = hoverPick?.m != null && hoverPick.m > 0 ? hoverPick.m : null;
   const anilistTitle = useAnilistTitle(
     anilistAnime
       ? { id: meta.id, mediaType: meta.media_type, season: null, ...(hoverPickId != null ? { anilistId: hoverPickId, pick: true } : {}) }
@@ -1181,19 +1183,20 @@ function HoverPanel({
   const conn = useScrobbleConnections();
   const simklConnected = conn.simkl && conn.scope !== "guest";
   const anilistConnected = conn.anilist && conn.scope !== "guest";
-  const simklRef = useMemo(
-    () => (simklConnected && detailReady ? simklItemFor(meta.id, meta.media_type, liveDetail) : null),
-    [simklConnected, detailReady, meta.id, meta.media_type, liveDetail],
-  );
+  // A Fix match pick adds its ids to an anime (or movie) ref, as the Detail
+  // Simkl row does (its AniList id, plus its MAL id when AniList knows one),
+  // so both surfaces ask Simkl about the same picked entry.
+  const simklRef = useMemo(() => {
+    if (!simklConnected || !detailReady) return null;
+    const base = simklItemFor(meta.id, meta.media_type, liveDetail);
+    if (!base || hoverPickId == null || (base.kind !== "anime" && base.kind !== "movie")) return base;
+    return {
+      kind: base.kind,
+      ids: { ...base.ids, anilist: hoverPickId, ...(hoverPickMal != null ? { mal: hoverPickMal } : {}) },
+    };
+  }, [simklConnected, detailReady, meta.id, meta.media_type, liveDetail, hoverPickId, hoverPickMal]);
   const simklTitle = useSimklTitle(simklRef);
   const simklDone = !simklRef || simklTitle.state !== "loading";
-  // While the card can show a service's list line, the shared scheduler keeps
-  // re-checking it (the rings count down to that), so a check that falls due
-  // runs while such a card is open. Only then: a movie or TV card never draws
-  // the AniList line, and a card with no Simkl ref never draws the Simkl one,
-  // so neither arms that service's checks (Detail's "never a hidden row").
-  useFreshnessConsumer("anilist", !exiting && anilistConnected && anilistAnime);
-  useFreshnessConsumer("simkl", !exiting && simklConnected && !!simklRef);
 
   // The switch timers (the ratings grace, the hold cap), scoped to ONE visit
   // of a card and reset during render the moment the card changes. An id
@@ -1287,6 +1290,16 @@ function HoverPanel({
   }
   const shown = lastShownRef.current;
   const pending = shown != null && shown.meta.id !== meta.id;
+  // While the card DRAWS a service's list line, the shared scheduler keeps
+  // re-checking it (the ring counts down to that), so a check that falls due
+  // runs while such a card is open. Only then: a title on no list of that
+  // service (most catalog cards), an unmatched one, one still loading with no
+  // held line, or another card's held content draws nothing, so it arms none
+  // of that service's checks (Detail's "never a hidden row"). A re-read of
+  // this card keeps its held line (above), so its own check does not disarm it.
+  const ownShown = shown != null && !pending && !exiting ? shown : null;
+  useFreshnessConsumer("anilist", anilistConnected && !!ownShown?.anilist);
+  useFreshnessConsumer("simkl", simklConnected && !!ownShown?.simkl);
   const capMinH = shown == null && capHeldRef.current != null ? capHeldRef.current : 0;
   // The loading badge names the card being loaded, and keeps that name while
   // it fades out after the swap rather than blanking mid-fade.
