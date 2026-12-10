@@ -909,13 +909,6 @@ mod tests {
             .collect()
     }
 
-    /// Sort a list into broadcast (air-date) order, mirroring what arcs.rs does
-    /// before it calls `align`. Undated episodes sort last.
-    fn by_date(mut v: Vec<AlignEpisode>) -> Vec<AlignEpisode> {
-        v.sort_by_key(|e| (e.day.unwrap_or(i64::MAX), e.key.clone()));
-        v
-    }
-
     // ---------------------------------------------------------------- parse_day
 
     #[test]
