@@ -84,7 +84,8 @@
 // AniList matching (2026-12-08, spec
 // docs/superpowers/specs/2026-12-08-anilist-title-match-and-fix-match-design.md):
 // each AniList add carries the user's Fix match pick as its exact `anilistId`
-// (`getAnilistPick(id, null) ?? getAnilistPick(id, 1)`, never over
+// (a movie's title-level pick; a series' season-1 pick, else its title-level
+// one only while the series lists no numeric season, never over
 // AIOMetadata's own season-1 id), else the strict title match's hints from
 // the CACHED detail only (`peekCachedDetailById`, never a meta fetch). A
 // `deferred` row (the title match could not ask this pass: over Rust's
@@ -1190,17 +1191,30 @@ function seasonOneHasExactId(detail: MetaDetail | null): boolean {
   return id !== null;
 }
 
+/** Whether a cached detail lists any video with a numeric season. Only a
+ *  series WITHOUT one keeps a title-level Fix match pick: that is the only
+ *  place the Detail row writes one (with seasons it reads and writes only the
+ *  selected season, so an older title-level pick is out of sight and can no
+ *  longer be cleared there). No cached detail counts as none. */
+function hasNumericSeason(detail: MetaDetail | null): boolean {
+  return (detail?.videos ?? []).some((v) => typeof v.season === "number");
+}
+
 /** One AniList Planning add: title level (Planning a series is its first
- *  season). The user's Fix match pick is its exact `anilistId` (title level,
- *  else season 1), unless AIOMetadata names the season itself; with no pick,
- *  the strict title match's hints from the CACHED detail (no meta fetch). */
+ *  season). The user's Fix match pick is its exact `anilistId` (a movie's
+ *  title-level one; a series' season-1 one, else its title-level one only
+ *  while it lists no numeric season), unless AIOMetadata names the season
+ *  itself; with no pick, the strict title match's hints from the CACHED
+ *  detail (no meta fetch). */
 function anilistAddRef(id: string): AnilistTitleRef {
   const detail = peekCachedDetailById(id);
   const mediaType = detail?.media_type;
   const isMovie = (mediaType ?? "").toLowerCase() === "movie";
-  const pick = isMovie || !seasonOneHasExactId(detail)
-    ? getAnilistPick(id, null) ?? (isMovie ? null : getAnilistPick(id, 1))
-    : null;
+  const pick = isMovie
+    ? getAnilistPick(id, null)
+    : !seasonOneHasExactId(detail)
+      ? getAnilistPick(id, 1) ?? (hasNumericSeason(detail) ? null : getAnilistPick(id, null))
+      : null;
   const ref: AnilistTitleRef = { key: id, id, ...(mediaType ? { mediaType } : {}), season: null };
   // `pick`: Rust ignores it on a season Fribb splits into cours.
   if (pick) return { ...ref, anilistId: pick.a, pick: true };

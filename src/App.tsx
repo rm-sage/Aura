@@ -4694,7 +4694,12 @@ export default function App() {
     const needAnilist = activeTarget.anilist_id == null && (isMovie || e != null);
     const targetId = activeTarget.id;
     const seriesId = activeTarget.series_id ?? targetId;
-    const pick = needAnilist ? getAnilistPick(seriesId, isMovie ? null : s ?? null) : null;
+    // Specials (season 0) never take a pick, as pickSend and skipCourPick
+    // refuse them: season 0 reads the title-level key, so a series'
+    // title-level pick would scrobble a special's number to the main entry.
+    const pick = needAnilist && (isMovie || s !== 0)
+      ? getAnilistPick(seriesId, isMovie ? null : s ?? null)
+      : null;
     const pickAid = pick?.a ?? null;
     const pickAep = isMovie ? 1 : e;
     // A movie can only take a pick, so with no pick there is nothing to do.
