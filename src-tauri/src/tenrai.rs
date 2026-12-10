@@ -507,7 +507,7 @@ struct ImageSet {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-struct ImageUrls {
+pub struct ImageUrls {
     #[serde(default)]
     image_url: Option<String>,
 }
@@ -611,7 +611,7 @@ struct NamedEntity {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-struct CharImages {
+pub struct CharImages {
     #[serde(default)]
     jpg: Option<ImageUrls>,
     #[serde(default)]

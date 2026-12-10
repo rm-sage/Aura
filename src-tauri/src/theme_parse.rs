@@ -169,7 +169,10 @@ fn parse_spans(inner: &str) -> Vec<EpisodeSpan> {
 /// Does this theme cover the given episode?
 ///
 /// Returns FALSE for an empty span list. That is the whole contract: unknown
-/// coverage must never read as universal coverage.
+/// coverage must never read as universal coverage. Only the tests call it
+/// (they pin the parsed spans through it); a caller that needs it drops the
+/// `cfg(test)`.
+#[cfg(test)]
 pub fn covers(theme: &AnimeTheme, episode: u32) -> bool {
     theme.episodes.iter().any(|s| episode >= s.start && episode <= s.end)
 }
