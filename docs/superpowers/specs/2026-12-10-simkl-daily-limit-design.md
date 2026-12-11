@@ -66,7 +66,9 @@ hold across restarts (one refused request after a restart is cheap and re-arms t
   (the 5 min list freshness re-check and the hover / Detail background reads; NOT a forced read the
   user clicked, NOT scrobbles, NOT list writes, NOT Queue sync writes, NOT import) answer from the
   snapshot without asking `/sync/activities`. The frontend tells Rust which reads are automatic (it
-  already distinguishes forced reads).
+  already distinguishes forced reads). A Detail season-counts read (a counted POST) is not sent
+  inside the reserve, except to replace counts already shown that the user's own write or a Check now
+  click outdated (review round 4: `counts_reserved`, the snapshot's `owed` stamps).
 - The status / snapshot answers the frontend reads gain `quotaUntil` (epoch ms, 0 when none) and
   `budget: { limit, remaining } | null`, so the frontend never computes the reset itself. A refused
   read answers the existing `quota` code PLUS `quotaUntil`.

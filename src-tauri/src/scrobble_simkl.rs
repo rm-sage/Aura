@@ -2724,6 +2724,47 @@ struct ListSnapshot {
     /// Ask activities on the next read, inside the gap too (a write whose
     /// reply could not be read, a rating of a title not in the library).
     stale: bool,
+    /// Earlier `all` stamps a move the USER caused went past (`owed_after`):
+    /// season counts cached under one of them are re-read inside the reserve
+    /// (`counts_reserved`). Bounded by `OWED_CAP`.
+    owed: Vec<String>,
+}
+
+/// `all` stamps kept in a snapshot's `owed` list.
+const OWED_CAP: usize = 8;
+
+/// Whether a snapshot read that asks activities was caused by the user: the
+/// snapshot is `stale` (their own write: a scrobble, a backfill, an Add or a
+/// rating Rust could not patch in), or it is a forced read they clicked
+/// (Check now: `FORCED_MIN_GAP`, not automatic).
+fn user_caused_read(stale: bool, max_age: Duration, read: ReadFor) -> bool {
+    stale || (read == ReadFor::User && max_age == FORCED_MIN_GAP)
+}
+
+/// The next snapshot's `owed` list: the one before, plus the stamp a
+/// user-caused move left (`old_all`, when `all` really moved). A move nobody
+/// caused adds nothing (the counts it outdates are not the user's own
+/// change), but keeps what is owed already. The oldest go past `OWED_CAP`.
+fn owed_after(prev: &[String], old_all: Option<&str>, new_all: Option<&str>, user_caused: bool) -> Vec<String> {
+    let mut out = prev.to_vec();
+    if let Some(old) = old_all.filter(|o| user_caused && Some(*o) != new_all) {
+        out.retain(|s| s != old);
+        out.push(old.to_string());
+    }
+    if out.len() > OWED_CAP {
+        out.drain(..out.len() - OWED_CAP);
+    }
+    out
+}
+
+/// Whether a season-counts miss is refused (`reserved`): inside the reserve,
+/// unless the counts cached for the title (under `cached_all`) were outdated
+/// by a move the user caused (`owed`): their own scrobble, or a Check now
+/// they clicked. Those are re-read once (the result caches under the new
+/// stamp), or the EP would show the user's own watch undone until the reset.
+/// A title with no cached counts (a plain Detail open) stays refused.
+fn counts_reserved(reserve: bool, cached_all: Option<&str>, owed: &[String]) -> bool {
+    reserve && !cached_all.is_some_and(|a| owed.iter().any(|o| o == a))
 }
 
 fn snapshots() -> &'static tokio::sync::Mutex<Vec<ListSnapshot>> {
@@ -3076,7 +3117,8 @@ async fn refresh_snapshot(
         return Err(ListFail::Failed);
     }
     note_activities_attempt(scope);
-    let res = fetch_snapshot(g, client_id, scope, account, token, cached).await.map(|(i, w)| (i, w, None));
+    let user_caused = user_caused_read(stale, max_age, read);
+    let res = fetch_snapshot(g, client_id, scope, account, token, cached, user_caused).await.map(|(i, w)| (i, w, None));
     // A failure is stamped again as it ends: a slow one (a 5xx, the retry
     // delay, a read timeout) would otherwise leave the next serialised forced
     // read outside the floor and asking again at once.
@@ -3095,6 +3137,7 @@ async fn fetch_snapshot(
     account: &str,
     token: &mut ScrobbleAuthToken,
     cached: Option<(Value, Arc<Vec<SimklItem>>, bool, Instant, u64)>,
+    user_caused: bool,
 ) -> Result<(Arc<Vec<SimklItem>>, u64), ListFail> {
     // Read the activities BEFORE the pulls they anchor (a change made while
     // the rows download then moves `all` past what is saved). Counted per
@@ -3105,10 +3148,11 @@ async fn fetch_snapshot(
         return Err(ListFail::Failed);
     };
     let new_all = acts.get("all").and_then(id_text);
+    let old_all = cached.as_ref().and_then(|c| c.0.get("all").and_then(id_text));
+    let prev_owed = g.iter().find(|s| s.scope == scope).map(|s| s.owed.clone()).unwrap_or_default();
     let items = match cached {
         Some((old_acts, items, _, _, _)) => {
             // A null `all` (a fresh account) matching a null is "unchanged".
-            let old_all = old_acts.get("all").and_then(id_text);
             if old_all == new_all {
                 let now_ms = wall_ms();
                 if let Some(s) = g.iter_mut().find(|s| s.scope == scope) {
@@ -3118,8 +3162,8 @@ async fn fetch_snapshot(
                 }
                 return Ok((items, now_ms));
             }
-            match (old_all, &new_all) {
-                (Some(from), Some(_)) => apply_delta(client_id, scope, token, &old_acts, &acts, &from, &items).await?,
+            match (&old_all, &new_all) {
+                (Some(from), Some(_)) => apply_delta(client_id, scope, token, &old_acts, &acts, from, &items).await?,
                 _ => full_pull(client_id, scope, token).await?,
             }
         }
@@ -3129,6 +3173,7 @@ async fn fetch_snapshot(
     // activities, so the next check asks for the same delta again.
     let items = Arc::new(items);
     let now_ms = wall_ms();
+    let owed = owed_after(&prev_owed, old_all.as_deref(), new_all.as_deref(), user_caused);
     g.retain(|s| s.scope != scope);
     g.push(ListSnapshot {
         scope: scope.to_string(),
@@ -3138,6 +3183,7 @@ async fn fetch_snapshot(
         checked: Instant::now(),
         checked_wall_ms: now_ms,
         stale: false,
+        owed,
     });
     while g.len() > SNAPSHOT_SCOPES {
         g.remove(0);
@@ -4132,12 +4178,14 @@ fn parse_watched_counters(raw: &str) -> Option<Vec<SeasonCount>> {
     Some(out)
 }
 
-/// The scope's snapshot `all` activities stamp (what the counts cache keys on).
-async fn snapshot_all(scope: &str, account: &str) -> Option<String> {
+/// The scope's snapshot `all` activities stamp (what the counts cache keys
+/// on) and its `owed` stamps (`counts_reserved`).
+async fn snapshot_all(scope: &str, account: &str) -> (Option<String>, Vec<String>) {
     let g = snapshots().lock().await;
     g.iter()
         .find(|s| s.scope == scope && s.account == account)
-        .and_then(|s| s.activities.get("all").and_then(id_text))
+        .map(|s| (s.activities.get("all").and_then(id_text), s.owed.clone()))
+        .unwrap_or_default()
 }
 
 async fn simkl_season_counts(
@@ -4155,19 +4203,23 @@ async fn simkl_season_counts(
     // A background read (the Detail row's EP): the reserve answers the gate
     // from the snapshot.
     list_snapshot(client_id, scope, account, token, ACTIVITIES_MIN_GAP, ReadFor::Background).await.map_err(|f| f.code())?;
-    let all = snapshot_all(scope, account).await;
-    {
+    let (all, owed) = snapshot_all(scope, account).await;
+    let cached_all = {
         let g = season_counts_cache().lock().await;
-        if let Some(hit) = g.iter().find(|c| c.scope == scope && c.account == account && c.simkl == simkl) {
+        let hit = g.iter().find(|c| c.scope == scope && c.account == account && c.simkl == simkl);
+        if let Some(hit) = hit {
             if hit.all.is_some() && hit.all == all {
                 return Ok(json!({ "seasons": hit.seasons }));
             }
         }
-    }
-    // A counts-cache miss is a counted POST nobody clicked: inside the reserve
-    // it is not sent (what is left today goes to scrobbles and clicks). The
-    // frontend holds the "reserved" answer until the budget recovers.
-    if reserve_applies(scope) {
+        hit.and_then(|h| h.all.clone())
+    };
+    // A counts-cache miss is a counted POST: inside the reserve it is sent
+    // only when the user's own action outdated the counts shown (their
+    // scrobble, a Check now click: `counts_reserved`); otherwise what is left
+    // today goes to scrobbles and clicks, and the frontend holds the
+    // "reserved" answer until the budget recovers.
+    if counts_reserved(reserve_applies(scope), cached_all.as_deref(), &owed) {
         return Err("reserved".to_string());
     }
     let body = json!([{ "ids": { "simkl": simkl_json(simkl) } }]);
@@ -6594,6 +6646,7 @@ mod tests {
             checked: Instant::now() - Duration::from_secs(3 * 3600),
             checked_wall_ms: 1,
             stale: true,
+            owed: Vec::new(),
         }];
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         // An unroutable client id: were anything sent, the answer would differ.
@@ -6645,6 +6698,41 @@ mod tests {
     }
 
     #[test]
+    fn counts_the_user_outdated_are_read_through_the_reserve() {
+        let s = |v: &str| v.to_string();
+        // A stale snapshot (the user's own write) or a forced click is
+        // user-caused; a plain or automatic read is not.
+        assert!(user_caused_read(true, ACTIVITIES_MIN_GAP, ReadFor::Background));
+        assert!(user_caused_read(false, FORCED_MIN_GAP, ReadFor::User));
+        assert!(!user_caused_read(false, FORCED_MIN_GAP, ReadFor::Background));
+        assert!(!user_caused_read(false, ACTIVITIES_MIN_GAP, ReadFor::User));
+        assert!(!user_caused_read(false, WRITE_FRESH, ReadFor::Write));
+        // A user-caused move owes the stamp it left; an unmoved stamp or a
+        // move nobody caused owes nothing new, but keeps what is owed.
+        let owed = owed_after(&[], Some("A"), Some("B"), true);
+        assert_eq!(owed, vec![s("A")]);
+        assert_eq!(owed_after(&owed, Some("B"), Some("B"), true), vec![s("A")]);
+        assert_eq!(owed_after(&owed, Some("B"), Some("C"), false), vec![s("A")]);
+        assert_eq!(owed_after(&owed, Some("B"), Some("C"), true), vec![s("A"), s("B")]);
+        assert!(owed_after(&[], None, Some("A"), true).is_empty());
+        // Bounded, the oldest dropped first.
+        let mut many = Vec::new();
+        for n in 0..(OWED_CAP + 3) {
+            many = owed_after(&many, Some(&n.to_string()), Some("next"), true);
+        }
+        assert_eq!(many.len(), OWED_CAP);
+        assert_eq!(many[0], s("3"));
+        // The scenario: counts cached under A, the user's scrobble moved `all`
+        // to B inside the reserve. The miss is read; a title with no cached
+        // counts (a plain Detail open) or counts outdated by a move nobody
+        // caused stays refused; outside the reserve nothing is refused.
+        assert!(!counts_reserved(true, Some("A"), &owed));
+        assert!(counts_reserved(true, None, &owed));
+        assert!(counts_reserved(true, Some("Z"), &owed));
+        assert!(!counts_reserved(false, None, &[]));
+    }
+
+    #[test]
     fn a_standing_hold_reports_no_low_budget() {
         // A refusal stores `remaining = 0` (inside the reserve), but while the
         // hold stands the hold's own line covers it: `lowBudget` would
@@ -6682,6 +6770,7 @@ mod tests {
             checked: Instant::now() - Duration::from_secs(3 * 3600),
             checked_wall_ms: 1,
             stale: false,
+            owed: Vec::new(),
         }];
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         // Past the gap, not stale: the reserve answers without asking.

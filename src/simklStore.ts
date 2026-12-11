@@ -723,8 +723,10 @@ export function useSimklSeasons(simklId: string | null): SimklSeasonsState {
   const sf = hit?.state === "error" ? simklFreshness() : null;
   // The daily-limit hold holds a failed counts read too, until the reset
   // (its re-read would be refused in Rust without reaching Simkl anyway), and
-  // so does the low-budget reserve: Rust sends no counts read inside it (it
-  // answers "reserved"), so a retry would only ask Rust again.
+  // so does the low-budget reserve: Rust sends no counts read inside it for a
+  // title with no counts cached (it answers "reserved"), so a retry would
+  // only ask Rust again. Counts already shown that the user's own scrobble or
+  // Check now outdated are re-read through it (Rust's `counts_reserved`).
   const errorHeld = !!sf && ((sf.failedAt > 0 && sf.readAt <= hit!.ts) || simklQuotaUntil(conn.scope) > 0
     || sf.lowBudget);
   const fresh = errorHeld || isFresh(hit, ERROR_TTL_MS, sf?.readAt ?? 0);
