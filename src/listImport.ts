@@ -103,6 +103,11 @@ export interface ListImportState {
   /** Which lists the user picked (set once the dialog is answered). */
   chose?: ListImportChoice;
   error?: string;
+  /** Simkl's daily limit refused the run: when it resets (wall ms). The row
+   *  renders the "Resets in" sentence from this against the present (a
+   *  sentence stored at the failure would freeze its countdown); `error`
+   *  keeps the sentence as it read then, for the toast. */
+  quotaUntil?: number;
   /** The Library write failed (the Queue part may still have landed). */
   libraryFailed?: boolean;
   /** The account scope (scrobbleConn `scope`) the run belonged to. A result
@@ -835,8 +840,8 @@ async function runInner(service: ListImportService): Promise<void> {
   const conn = getScrobbleConnections();
   // The row's error line is a live region mounted WITH its text, which screen
   // readers often skip; the toast host's always-mounted alert region speaks it.
-  const fail = (error: string) => {
-    set(service, { phase: "error", counts: ZERO, unmatched: [], error, scope: conn.scope });
+  const fail = (error: string, quotaUntil?: number) => {
+    set(service, { phase: "error", counts: ZERO, unmatched: [], error, quotaUntil, scope: conn.scope });
     showAppToast(error, { tone: "danger" });
   };
   if (!conn[service]) {
@@ -886,7 +891,8 @@ async function runInner(service: ListImportService): Promise<void> {
       ? (msg === "library:SESSION_EXPIRED"
         ? "Your Stremio session expired. Sign in again, then try again."
         : "Could not read your Stremio library. Try again later.")
-      : errorSentence(service, msg.replace(/^list:/, ""), quotaUntil));
+      : errorSentence(service, msg.replace(/^list:/, ""), quotaUntil),
+      quotaUntil > Date.now() ? quotaUntil : undefined);
     return;
   }
 

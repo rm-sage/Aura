@@ -68,13 +68,17 @@ hold across restarts (one refused request after a restart is cheap and re-arms t
   snapshot without asking `/sync/activities`. The frontend tells Rust which reads are automatic (it
   already distinguishes forced reads). A Detail season-counts read (a counted POST) is not sent
   inside the reserve, except to replace counts already shown that the user's own write or a Check now
-  click outdated (review round 4: `counts_reserved`, the snapshot's `owed` stamps).
+  click outdated (review round 4: `counts_reserved`, the snapshot's `owed` stamps). After a FAILED
+  ask (a 5xx, a timeout), an automatic read with no snapshot or only a stale one asks again at most
+  once per activities gap (review round 5: `reserve_floors_failed_ask`), and a counts read that really
+  failed is retried after that gap, never held to the reset.
 - The status / snapshot answers the frontend reads gain `quotaUntil` (epoch ms, 0 when none) and
   `budget: { limit, remaining } | null`, so the frontend never computes the reset itself. A refused
   read answers the existing `quota` code PLUS `quotaUntil`.
 - The `activities calls today` in-memory counter stays as a log line, now also printing the real
   `remaining/limit` when known; its "passed 400" warn becomes a warn when `remaining` first drops
-  to `RESERVE` or below.
+  to `RESERVE` or below (once per stretch; a new Eastern day that starts already low is a new
+  stretch).
 
 ### Frontend
 

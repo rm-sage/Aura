@@ -195,14 +195,17 @@ paths:
   scrobble, an Add or a rating that Rust could not patch into the rows): that one asks, or the user's own
   change would read as undone until the reset (`budget_gate`'s `stale`). A Detail season-counts miss (a
   counted POST) is not sent (`reserved` error; a refused counts read, `reserved` or `quota`, keeps the
-  counts already shown, and only with none does the EP hide and the read hold while `lowBudget`),
+  counts already shown, and only with none does the EP hide and the read hold while `lowBudget`; a
+  counts read that really FAILED is never held to the reset: it is asked again after
+  `LOW_BUDGET_COUNTS_ERROR_TTL_MS` (5 min) inside the reserve, or at once on Check now),
   EXCEPT when the counts cached for that title were outdated by a move the USER caused: a refresh of a
   stale snapshot (their own write) or a Check now click (`user_caused_read`) records the `all` stamp it
   left in the snapshot's `owed` list (`owed_after`, at most `OWED_CAP` 8), and a miss whose cached
   counts sit under an owed stamp is sent (`counts_reserved`), or the EP would show the user's own watch
   undone until the reset. A title with no counts cached (a plain Detail open) stays refused. Inside
-  the reserve a background read with NO snapshot asks at most once per activities gap
-  (`reserve_floors_first_pull`: a failed first pull is not re-sent by every queued automatic read).
+  the reserve a background read with NO snapshot, or with only a STALE one, asks again at most once per
+  activities gap after a failed attempt (`reserve_floors_failed_ask`: a failed ask is not re-sent by every
+  queued automatic read, the ring's retry, hover or the Detail counts; it answers `failed`, never the stale rows).
   Only the scheduler's own forced automatic check stamps `reserveAt`; it moves the schedule, never the
   manual gate (a click must still go) and never hides a failure in `simklFreshness`. A click that JOINS
   that automatic check while the reserve answers it gets its own non-automatic read when it lands
@@ -215,7 +218,10 @@ paths:
   3 min (`quotaSchedule`, `QUOTA_SPREAD_*`, freshnessRules.ts), a click is gated until the reset, Queue
   sync holds until `quotaUntil` (hold reason `daily_limit`, "resets in"; `QUOTA_RETRY_MS` 1 h with
   reason `quota`, "retrying in", only when none came back, e.g. Aura's own lookup budget), and every
-  copy says the reset as words (`formatResetIn`: "Resets in 6 h 12 min"), never a clock time. Never ship
+  copy says the reset as words (`formatResetIn`: "Resets in 6 h 12 min"), never a clock time, computed
+  against the present when it is drawn: a stored state keeps the reset TIME (the Settings import error
+  keeps `quotaUntil` and renders the sentence on a 30 s tick), never a sentence. The reserve warn is
+  logged once per stretch, and a new Eastern day that starts already low is a new stretch. Never ship
   `?debug_limit=user` (it fakes a refusal; local manual testing only).
 - Discord RPC uses application ID `1499651271357890610` (`window_logic.rs`). Browse states are gated
   on the `discord_rpc_browse_states` setting; playback states honor `discord_rpc_show_titles` + the

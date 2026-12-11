@@ -392,6 +392,12 @@ fn note_budget_in(
     let quota_refusal = status == 429 && (code == "user_limit_exceeded" || code == "app_limit_exceeded");
     let remaining = if quota_refusal { Some(h.remaining.unwrap_or(0)) } else { h.remaining };
     if let Some(r) = remaining {
+        // A number from before today's Eastern midnight is gone (as
+        // `reserve_applies_in` reads it): a day that starts already low is a
+        // new stretch and logs the warn again.
+        if b.seen_at_ms > 0 && next_midnight_eastern_ms(b.seen_at_ms) <= now_ms {
+            b.reserve_warned = false;
+        }
         b.remaining = Some(r);
         b.seen_at_ms = now_ms;
         if r <= RESERVE {
@@ -3019,21 +3025,28 @@ fn budget_gate(held: bool, reserve: bool, stale: bool, read: ReadFor) -> Option<
     }
 }
 
-/// Inside the reserve, a background read with NO snapshot to answer from
-/// sends no first pull (activities plus the whole library, every request
-/// counted) while an attempt stands inside the activities gap: with no
-/// snapshot that attempt failed, and each queued automatic read (rows, hover,
-/// the Detail counts) asking again would spend the allowance the reserve
-/// keeps for scrobbles. It answers `failed`; a read the user asked for still
-/// asks (its own floor applies).
-fn reserve_floors_first_pull(
+/// Inside the reserve, a background read with NO snapshot to answer from, or
+/// only a STALE one (which `budget_gate` lets through to ask), sends no new
+/// activities call while the last attempt FAILED inside the activities gap:
+/// the attempt is newer than the snapshot's last successful check
+/// (`since_checked`, None with no snapshot; the same test as
+/// `within_attempt_floor`). Each queued automatic read (the scheduler's
+/// retry, rows, hover, the Detail counts) asking again during an outage would
+/// spend the allowance the reserve keeps for scrobbles, two counted requests
+/// per ask on a 5xx. It answers `failed` (a stale snapshot's rows are never
+/// served: they show the user's own write undone); a read the user asked for
+/// still asks (its own floor applies), and so does one after a successful
+/// check.
+fn reserve_floors_failed_ask(
     reserve: bool,
     read: ReadFor,
-    has_snapshot: bool,
+    has_fresh_snapshot: bool,
     since_attempt: Option<Duration>,
+    since_checked: Option<Duration>,
 ) -> bool {
-    reserve && read == ReadFor::Background && !has_snapshot
-        && since_attempt.is_some_and(|a| a < ACTIVITIES_MIN_GAP)
+    let Some(attempt) = since_attempt else { return false };
+    let failed = since_checked.map_or(true, |checked| attempt < checked);
+    reserve && read == ReadFor::Background && !has_fresh_snapshot && failed && attempt < ACTIVITIES_MIN_GAP
 }
 
 /// `list_snapshot` plus the wall-clock ms (`checked_wall_ms`) of the snapshot
@@ -3092,8 +3105,9 @@ async fn refresh_snapshot(
     // that is not stale (a stale one asks: it is what the reserve keeps
     // requests for). With no snapshot, and for a write decision, a held read
     // is refused at once (no attempt is noted, so the forced floor never
-    // turns it into `failed`); a reserve read with none asks at most once per
-    // activities gap (`reserve_floors_first_pull`).
+    // turns it into `failed`); a reserve read with none, or with a stale one,
+    // asks again at most once per activities gap after a failed attempt
+    // (`reserve_floors_failed_ask`).
     let held = quota_held(scope).is_some();
     let stale = cached.as_ref().is_some_and(|c| c.2);
     let reserve = reserve_applies(scope);
@@ -3105,14 +3119,15 @@ async fn refresh_snapshot(
     if held {
         return Err(ListFail::Quota);
     }
-    if reserve_floors_first_pull(reserve, read, cached.is_some(), since_activities_attempt(scope)) {
+    let since_checked = cached.as_ref().map(|c| c.3.elapsed());
+    let has_fresh_snapshot = cached.is_some() && !stale;
+    if reserve_floors_failed_ask(reserve, read, has_fresh_snapshot, since_activities_attempt(scope), since_checked) {
         return Err(ListFail::Failed);
     }
     // A forced read right after a FAILED attempt (any caller's) fails the
     // same way without asking again: answering the old rows would report a
     // check that never happened. A snapshot checked since that attempt is not
     // floored.
-    let since_checked = cached.as_ref().map(|c| c.3.elapsed());
     if within_attempt_floor(max_age, since_activities_attempt(scope), since_checked) {
         return Err(ListFail::Failed);
     }
@@ -6294,20 +6309,29 @@ mod tests {
     }
 
     #[test]
-    fn reserve_floors_a_repeated_first_pull() {
+    fn reserve_floors_a_repeated_failed_ask() {
         let s = Duration::from_secs;
+        let bg = ReadFor::Background;
         // Inside the reserve, no snapshot, an attempt inside the gap: floored.
-        assert!(reserve_floors_first_pull(true, ReadFor::Background, false, Some(s(1))));
-        assert!(reserve_floors_first_pull(true, ReadFor::Background, false, Some(s(299))));
+        assert!(reserve_floors_failed_ask(true, bg, false, Some(s(1)), None));
+        assert!(reserve_floors_failed_ask(true, bg, false, Some(s(299)), None));
         // The first attempt, or one past the gap: asks.
-        assert!(!reserve_floors_first_pull(true, ReadFor::Background, false, None));
-        assert!(!reserve_floors_first_pull(true, ReadFor::Background, false, Some(s(300))));
-        // A snapshot exists (the gate answers from it, or a stale one asks).
-        assert!(!reserve_floors_first_pull(true, ReadFor::Background, true, Some(s(1))));
+        assert!(!reserve_floors_failed_ask(true, bg, false, None, None));
+        assert!(!reserve_floors_failed_ask(true, bg, false, Some(s(300)), None));
+        // A stale snapshot whose last ask FAILED (the attempt is newer than its
+        // last check): floored, so an outage costs one ask per gap.
+        assert!(reserve_floors_failed_ask(true, bg, false, Some(s(1)), Some(s(600))));
+        assert!(reserve_floors_failed_ask(true, bg, false, Some(s(120)), Some(s(3600))));
+        assert!(!reserve_floors_failed_ask(true, bg, false, Some(s(300)), Some(s(3600))));
+        // A stale snapshot whose last ask succeeded (checked since, then a
+        // scrobble marked it stale): asks.
+        assert!(!reserve_floors_failed_ask(true, bg, false, Some(s(60)), Some(s(30))));
+        // A fresh snapshot (the gate answers from it): never floored here.
+        assert!(!reserve_floors_failed_ask(true, bg, true, Some(s(1)), Some(s(600))));
         // Outside the reserve, or a read someone asked for: never floored here.
-        assert!(!reserve_floors_first_pull(false, ReadFor::Background, false, Some(s(1))));
-        assert!(!reserve_floors_first_pull(true, ReadFor::User, false, Some(s(1))));
-        assert!(!reserve_floors_first_pull(true, ReadFor::Write, false, Some(s(1))));
+        assert!(!reserve_floors_failed_ask(false, bg, false, Some(s(1)), None));
+        assert!(!reserve_floors_failed_ask(true, ReadFor::User, false, Some(s(1)), None));
+        assert!(!reserve_floors_failed_ask(true, ReadFor::Write, false, Some(s(1)), Some(s(600))));
     }
 
     #[test]
@@ -6695,6 +6719,11 @@ mod tests {
         assert!(!reserve_applies_in(&v, "s", tomorrow));
         assert_eq!(budget_fields_in(&mut v, "s", tomorrow)["budget"], Value::Null);
         assert_eq!(budget_fields_in(&mut v, "s", tomorrow)["lowUntil"], json!(0));
+        // A day that starts already inside the reserve (no hold was armed, so
+        // nothing released the flag) logs the warn again, once.
+        let day2 = RateHeaders { remaining: Some(40), ..above };
+        assert_eq!(note_budget_in(&mut v, "s", 200, "", day2, tomorrow).reserve_reached, Some(40));
+        assert_eq!(note_budget_in(&mut v, "s", 200, "", lower, tomorrow + 60_000).reserve_reached, None);
     }
 
     #[test]

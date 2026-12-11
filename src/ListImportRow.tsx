@@ -1,8 +1,10 @@
 // Aura - © 2026 rm-sage. AGPL-3.0-or-later. See LICENSE for full notice.
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { useEffect, useId, useRef } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import ListImportDialog from "./ListImportDialog";
+import { simklQuotaSentence } from "./simklBudget";
+import { useIdleGatedInterval } from "./useIdleGate";
 import {
   LIST_IMPORT_SERVICE_LABEL,
   answerListImport,
@@ -37,12 +39,30 @@ const GUEST_NOTE = " Sign in to your Stremio account to use this.";
 /** How many unmatched titles the inline result names before "and N more". */
 const UNMATCHED_SHOWN = 12;
 
+/** A Simkl daily-limit refusal's line, read against the present: "Resets in"
+ *  counts down (the text has minute precision, so a 30 s tick), and once the
+ *  reset has passed the line says the import can run again. Not a live
+ *  region: the toast host already spoke the refusal, and a status region
+ *  would re-announce every minute. */
+function QuotaLine({ until }: { until: number }) {
+  // Reads the clock during render: opted out of the React Compiler trial,
+  // which would cache the text on `until` alone.
+  "use no memo";
+  const [, tick] = useState(0);
+  const now = Date.now();
+  useIdleGatedInterval(() => tick((n) => n + 1), 30_000, { runOnResume: true });
+  return until > now
+    ? <p className="text-[12px] text-rose-300/90">{simklQuotaSentence(until, now)}</p>
+    : <p className="text-[12px] text-white/70">Simkl's daily limit has reset. Try the import again.</p>;
+}
+
 /** The import's result, under its row: content text (white 0.55 or brighter),
  *  counts in mono tabular figures, the unmatched titles in a short wrapped
  *  list. Nothing while idle or before the lists are read. */
 function ListImportResult({ service, state }: { service: ListImportService; state: ListImportState }) {
   const name = LIST_IMPORT_SERVICE_LABEL[service];
   if (state.phase === "error") {
+    if (state.quotaUntil) return <QuotaLine until={state.quotaUntil} />;
     return (
       <p role="status" className="text-[12px] text-rose-300/90">
         {state.error ?? `Could not import your ${name} lists. Try again later.`}

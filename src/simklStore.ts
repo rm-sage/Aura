@@ -194,6 +194,11 @@ const TTL_MS = 3 * 60 * 1000;
 /** A failed read is asked again after this, not held for the answer TTL
  *  (anilistStore's RESOLVE_FAIL_TTL_MS rule). */
 const ERROR_TTL_MS = 30 * 1000;
+/** A season-counts read that really FAILED inside the low-budget reserve is
+ *  asked again after this (Rust's activities gap, past which its own floor on
+ *  a failed background ask lets one through), not every 30 s: a counts POST
+ *  is a counted request. A Check now still re-reads it at once. */
+const LOW_BUDGET_COUNTS_ERROR_TTL_MS = 5 * 60 * 1000;
 /** A failed TITLE read waits for the freshness scheduler's retry instead
  *  (2026-12-08): every row on screen is a consumer, so the scheduler re-reads
  *  it with `force` at the same moment and the row's own read joins that one.
@@ -365,7 +370,14 @@ export interface SimklSeasonsState {
 }
 
 const SEASONS_CAP = 20;
-const seasonsCache = new Map<string, { state: "ready" | "error"; seasons: Map<number, SimklSeasonCount> | null; ts: number }>();
+/** `reserved`: an error entry whose read the low-budget reserve refused (never
+ *  sent), held while the reserve stands; any other error keeps its expiry. */
+const seasonsCache = new Map<string, {
+  state: "ready" | "error";
+  seasons: Map<number, SimklSeasonCount> | null;
+  ts: number;
+  reserved?: boolean;
+}>();
 const seasonsInFlight = new Set<string>();
 /** Bumped when a forced check settles: a seasons read that started before it
  *  may hold the pre-check snapshot, so it is stored stale (ts 0), never fresh. */
@@ -723,14 +735,18 @@ export function useSimklSeasons(simklId: string | null): SimklSeasonsState {
   const sf = hit?.state === "error" ? simklFreshness() : null;
   // The daily-limit hold holds a failed counts read too, until the reset
   // (its re-read would be refused in Rust without reaching Simkl anyway), and
-  // so does the low-budget reserve: Rust sends no counts read inside it for a
-  // title with no counts cached (it answers "reserved"), so a retry would
-  // only ask Rust again. Counts already shown that the user's own scrobble or
-  // Check now outdated are re-read through it (Rust's `counts_reserved`).
+  // so does the low-budget reserve for a read IT refused: Rust sends no counts
+  // read inside it for a title with no counts cached (it answers "reserved"),
+  // so a retry would only ask Rust again. A read that really failed (a 5xx, a
+  // timeout) is not held to the reset: it is asked again after
+  // LOW_BUDGET_COUNTS_ERROR_TTL_MS, or at once on Check now, or counts the
+  // user's own scrobble outdated (Rust's `counts_reserved`, read through the
+  // reserve) would stay wrong for the rest of the day.
   const errorHeld = !!sf && ((sf.failedAt > 0 && sf.readAt <= hit!.ts) || simklQuotaUntil(conn.scope) > 0
-    || sf.lowBudget);
-  const fresh = errorHeld || isFresh(hit, ERROR_TTL_MS, sf?.readAt ?? 0);
-  useErrorExpiry(hit, fresh && !errorHeld);
+    || (sf.lowBudget && !!hit!.reserved));
+  const errorTtl = sf?.lowBudget ? LOW_BUDGET_COUNTS_ERROR_TTL_MS : ERROR_TTL_MS;
+  const fresh = errorHeld || isFresh(hit, errorTtl, sf?.readAt ?? 0);
+  useErrorExpiry(hit, fresh && !errorHeld, errorTtl);
   useEffect(() => {
     if (!key || !simklId || fresh || seasonsInFlight.has(key)) return;
     seasonsInFlight.add(key);
@@ -738,7 +754,7 @@ export function useSimklSeasons(simklId: string | null): SimklSeasonsState {
     const myEpoch = seasonsEpoch;
     const scope = conn.scope;
     void (async () => {
-      let next: { state: "ready" | "error"; seasons: Map<number, SimklSeasonCount> | null; ts: number };
+      let next: { state: "ready" | "error"; seasons: Map<number, SimklSeasonCount> | null; ts: number; reserved?: boolean };
       try {
         const res = await invoke<{ seasons?: unknown }>("simkl_list", {
           scope,
@@ -767,7 +783,7 @@ export function useSimklSeasons(simklId: string | null): SimklSeasonsState {
         const prev = refused ? seasonsCache.get(key) : undefined;
         next = prev && prev.state === "ready"
           ? { ...prev, ts: Date.now() }
-          : { state: "error", seasons: null, ts: Date.now() };
+          : { state: "error", seasons: null, ts: Date.now(), reserved: code === "reserved" };
       }
       if (myGen !== gen) return;
       if (myEpoch !== seasonsEpoch) next = { ...next, ts: 0 };
