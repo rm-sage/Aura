@@ -81,12 +81,11 @@ html:not([data-reduced-motion="true"]) .aura-logo[data-glint-lit] > .aura-logo-h
       rgb(255 255 255 / 0) 100%);
 }
 
-/* The boot splash's breath (AuraLogo `breathe`, BootSplash only): the bloom
+/* The breath (AuraLogo `breathe`; unused since the boot splash took the
+   prism sweep, 2026-12-11, kept for a future large use): the bloom
    swells from its resting 0.5 to 0.8 and back over 3.2 s, in steps(48) per
    half, so about 30 updates a second rather than one per display frame
-   (frontend-ui.md "Home performance"). It starts AT REST (0.5), so the React
-   splash takes over from the static index.html splash (no breath, bloom at
-   0.5) with no visible jump. Paused by App.css's scroll / idle lists, off
+   (frontend-ui.md "Home performance"). It starts AT REST (0.5). Paused by App.css's scroll / idle lists, off
    with reduced motion. While it runs it owns the bloom's opacity (the
    cursor's 0.5 to 0.65 swell yields to it; the lean and the white-hot light
    still apply). */
@@ -100,3 +99,183 @@ html:not([data-reduced-motion="true"]) .aura-logo[data-glint-lit] > .aura-logo-h
 html[data-reduced-motion="true"] .aura-logo-breathe .aura-logo-bloom-glow {
   animation: none;
 }
+
+/* ==========================================================================
+   IDLE MOTION (AuraLogo `idle`, every in-app logo, never the boot splash):
+   the aurora tide and, from 36 px, the spark. Driven ONLY by the shared JS
+   clock in src/logoIdle.ts, which writes inline opacity / transform on the
+   layers below; there is no CSS animation here on purpose (a running CSS
+   animation ticks the renderer and GPU at the display rate: 1100 to 1900
+   ms/s with the frame-rate limit off, against about 40 for the clock), so
+   the App.css pause lists do not name these classes: the clock stops
+   itself on the same attributes.
+
+   Without any inline write (before the clock registers, and whenever it is
+   STILL: data-logo-still, reduced motion, hardware acceleration off, High
+   Contrast) these defaults ARE today's mark: the base at full, the idle
+   group hidden. Every layer is pre-rasterised (will-change: opacity /
+   transform), so a write re-rasters nothing. While it moves the clock puts
+   the logo root on whole device pixels (an inline translate under one
+   device px: logoIdle.ts snap()), or the face's render surfaces would be
+   drawn resampled at 125 / 150 / 175% and the small marks read soft.
+   ========================================================================== */
+.aura-logo-face {
+  position: absolute;
+  inset: 0;
+  display: block;
+  /* The plus-lighter sum stays inside the logo: the face composites onto
+     the page normally. */
+  isolation: isolate;
+  pointer-events: none;
+}
+.aura-logo-face svg {
+  position: absolute;
+  inset: 0;
+  display: block;
+  overflow: hidden;
+}
+/* base x (1 - m) + idle x m, the idle group the copies' exact crossfade
+   (weights summing to 1): plus-lighter adds premultiplied colour, so the sum
+   is the weighted mix, alpha included, and the tile fill never brightens. */
+.aura-logo-base {
+  mix-blend-mode: plus-lighter;
+  will-change: opacity;
+}
+.aura-logo-idle {
+  position: absolute;
+  inset: 0;
+  display: block;
+  opacity: 0;
+  mix-blend-mode: plus-lighter;
+  will-change: opacity;
+}
+.aura-logo-tide {
+  mix-blend-mode: plus-lighter;
+  opacity: 0;
+  will-change: opacity;
+}
+
+/* The spark: two parts, both compositor-only (transform + opacity). A
+   WINDOW (a soft radial mask) travels the outline over a full-strength
+   bloom copy that counter-moves so it stays put, so the bloom swells in its
+   own colour where the spark is; and a white-hot CORE masked to the strokes
+   (the cursor light's own look). The window and dot boxes are the logo box
+   centred on its top-left corner, so translate(x%, y%) puts their centre on
+   the point (x, y) of the viewBox / 10.24. */
+.aura-logo-spark-win,
+.aura-logo-spark-dot {
+  position: absolute;
+  left: -50%;
+  top: -50%;
+  width: 100%;
+  height: 100%;
+  display: block;
+  opacity: 0;
+  will-change: transform, opacity;
+}
+.aura-logo-spark-win {
+  mix-blend-mode: plus-lighter;
+  -webkit-mask: radial-gradient(circle calc(var(--logo-spark-r) * 1.9) at 50% 50%,
+    #000 0%, rgb(0 0 0 / 0.55) 40%, rgb(0 0 0 / 0) 100%);
+  mask: radial-gradient(circle calc(var(--logo-spark-r) * 1.9) at 50% 50%,
+    #000 0%, rgb(0 0 0 / 0.55) 40%, rgb(0 0 0 / 0) 100%);
+}
+.aura-logo-spark-inner {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 100%;
+  height: 100%;
+  display: block;
+  will-change: transform;
+}
+.aura-logo-spark-core {
+  position: absolute;
+  inset: 0;
+  display: block;
+  overflow: hidden;
+  mix-blend-mode: plus-lighter;
+  -webkit-mask: var(--logo-mask) 0 0 / 100% 100% no-repeat;
+  mask: var(--logo-mask) 0 0 / 100% 100% no-repeat;
+}
+.aura-logo-spark-dot {
+  background: radial-gradient(circle var(--logo-spark-r) at 50% 50%,
+    rgb(255 255 255 / 0.95) 0%, rgb(255 255 255 / 0.6) 35%, rgb(255 255 255 / 0) 100%);
+}
+
+/* STILL: today's mark, whatever the clock last wrote. The clock sets
+   data-logo-still and clears its writes; these rules also hold the still
+   look on their own (reduced motion, hardware acceleration off, Windows High
+   Contrast), so no frame can show a moving layer there. The still also
+   drops the promotion, the blend and the isolation: a composited layer at a
+   fractional device origin (most positions at 125 / 150 / 175%) is drawn
+   resampled, and softened the 22 to 40 px marks by up to 100 levels on the
+   bevel highlights and outlines (review round 1). Without them the still
+   is the idle={false} DOM pixel for pixel. */
+.aura-logo[data-logo-still] .aura-logo-base,
+html[data-reduced-motion="true"] .aura-logo-base,
+html[data-glass-gpu="off"] .aura-logo-base {
+  opacity: 1 !important;
+  will-change: auto;
+  mix-blend-mode: normal;
+}
+.aura-logo[data-logo-still] .aura-logo-face,
+html[data-reduced-motion="true"] .aura-logo-face,
+html[data-glass-gpu="off"] .aura-logo-face {
+  isolation: auto;
+}
+.aura-logo[data-logo-still] .aura-logo-idle,
+html[data-reduced-motion="true"] .aura-logo-idle,
+html[data-glass-gpu="off"] .aura-logo-idle {
+  display: none;
+}
+@media (forced-colors: active) {
+  .aura-logo-base { opacity: 1 !important; will-change: auto; mix-blend-mode: normal; }
+  .aura-logo-face { isolation: auto; }
+  .aura-logo-idle { display: none; }
+}
+/* The OS query unless the in-app setting says "never" (the attribute is
+   always written once the app runs; this covers the moment before). */
+@media (prefers-reduced-motion: reduce) {
+  html:not([data-reduced-motion="false"]) .aura-logo-base {
+    opacity: 1 !important;
+    will-change: auto;
+    mix-blend-mode: normal;
+  }
+  html:not([data-reduced-motion="false"]) .aura-logo-face { isolation: auto; }
+  html:not([data-reduced-motion="false"]) .aura-logo-idle { display: none; }
+}
+
+/* ==========================================================================
+   BOOT SPLASH: the prism sweep (BootSplash.tsx; the static copy is in
+   index.html). A light band crosses the glass tile every 4 s and refracts in
+   the neon tubes, with a much fainter counter-sweep in the second half of
+   the loop. Transform-only strips under static masks built from the mark's
+   paths, so it runs on the compositor. The whole block between the markers
+   is GENERATED by scripts/logo/splash.mjs (its --check fails when it
+   drifts): never edit it by hand. Paused by App.css's scroll / idle lists
+   (`.aura-splash-band`), hidden with reduced motion.
+   ========================================================================== */
+/* aura-splash:css:begin */
+.aura-splash-logo{position:relative;display:block;flex:none;width:96px;height:96px;line-height:0}
+.aura-splash-logo>.aura-logo{display:block}
+.aura-splash-fx{position:absolute;inset:0;display:block;pointer-events:none;contain:strict}
+.aura-splash-m{position:absolute;inset:0;display:block}
+.aura-splash-band{position:absolute;display:block;will-change:transform;animation:aura-splash-a 4s linear infinite}
+.aura-splash-m-glass{mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1024 1024'%3E%3Crect x='10' y='10' width='1004' height='1004' rx='138' fill='%23fff'/%3E%3C/svg%3E") 0 0/100% 100% no-repeat}
+.aura-splash-m-halo{mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1024 1024'%3E%3Cfilter id='b' filterUnits='userSpaceOnUse' x='0' y='0' width='1024' height='1024'%3E%3CfeGaussianBlur stdDeviation='16'/%3E%3C/filter%3E%3Cg fill='none' stroke-width='34' stroke-linecap='round' stroke-linejoin='miter' stroke-miterlimit='8' stroke='%23fff' filter='url(%23b)'%3E%3Cpath d='M 431.2 164.5 L 592.1 164.5 Q 601.4 164.5 605 173.2 L 700.1 405 C 701.7 409 714.5 447.8 714.5 490 C 714.5 540.5 692.7 724.5 440 724.5 L 339.4 724.5 Q 332.6 724.5 330.1 730.9 L 282.8 851.4 Q 280.9 856.5 275.4 856.5 L 143.3 856.5 Q 131.3 856.5 135.9 845.4 L 418.3 173.1 Q 421.9 164.5 431.2 164.5 Z'/%3E%3Cpath d='M 204 856.5 L 261.2 722 C 285.9 663.8 335.6 671.5 360 671.5 L 470 671.5 C 609.9 671.5 693 556.2 693 445 C 693 422.4 684 365.9 682.4 362'/%3E%3Cpath d='M 592 164.5 C 552.4 164.5 529.8 220.4 523.6 236 L 373.6 610.9 Q 369.8 620.5 380.1 620.5 L 480 620.5 C 555.4 620.5 627.5 565.5 602 500 L 511.2 267.1'/%3E%3Cpath d='M 762.8 552 L 886.1 845.4 Q 890.7 856.5 878.7 856.5 L 746 856.5 Q 740.5 856.5 738.5 851.4 L 676.9 693.5 Q 674.5 687.3 679.3 682.6 C 739.4 624.3 731.6 623 762.8 552 Z'/%3E%3Crect x='10' y='10' width='1004' height='1004' rx='138'/%3E%3C/g%3E%3C/svg%3E") 0 0/100% 100% no-repeat}
+.aura-splash-m-tube{mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1024 1024'%3E%3CradialGradient id='k' gradientUnits='userSpaceOnUse' cx='300' cy='220' r='760'%3E%3Cstop offset='0' stop-color='%23fff' stop-opacity='.5'/%3E%3Cstop offset='.45' stop-color='%23fff' stop-opacity='.78'/%3E%3Cstop offset='.8' stop-color='%23fff'/%3E%3C/radialGradient%3E%3Cg fill='none' stroke-width='13' stroke-linecap='round' stroke-linejoin='miter' stroke-miterlimit='8' stroke='url(%23k)'%3E%3Cpath d='M 431.2 164.5 L 592.1 164.5 Q 601.4 164.5 605 173.2 L 700.1 405 C 701.7 409 714.5 447.8 714.5 490 C 714.5 540.5 692.7 724.5 440 724.5 L 339.4 724.5 Q 332.6 724.5 330.1 730.9 L 282.8 851.4 Q 280.9 856.5 275.4 856.5 L 143.3 856.5 Q 131.3 856.5 135.9 845.4 L 418.3 173.1 Q 421.9 164.5 431.2 164.5 Z'/%3E%3Cpath d='M 204 856.5 L 261.2 722 C 285.9 663.8 335.6 671.5 360 671.5 L 470 671.5 C 609.9 671.5 693 556.2 693 445 C 693 422.4 684 365.9 682.4 362'/%3E%3Cpath d='M 592 164.5 C 552.4 164.5 529.8 220.4 523.6 236 L 373.6 610.9 Q 369.8 620.5 380.1 620.5 L 480 620.5 C 555.4 620.5 627.5 565.5 602 500 L 511.2 267.1'/%3E%3Cpath d='M 762.8 552 L 886.1 845.4 Q 890.7 856.5 878.7 856.5 L 746 856.5 Q 740.5 856.5 738.5 851.4 L 676.9 693.5 Q 674.5 687.3 679.3 682.6 C 739.4 624.3 731.6 623 762.8 552 Z'/%3E%3Crect x='10' y='10' width='1004' height='1004' rx='138' stroke-width='22'/%3E%3C/g%3E%3C/svg%3E") 0 0/100% 100% no-repeat}
+.aura-splash-sheen,.aura-splash-halo,.aura-splash-tube{left:-12px;top:0px;width:120px;height:96px}
+.aura-splash-sheen2,.aura-splash-tube2{left:8px;top:-24px;width:80px;height:144px}
+.aura-splash-sheen{background:linear-gradient(100deg,transparent 40.4px,rgb(255 255 255/0.035) 52.4px,rgb(255 255 255/0.1) 64.4px,rgb(255 255 255/0.12) 67.4px,rgb(255 255 255/0.1) 70.4px,rgb(255 255 255/0.035) 82.4px,transparent 94.4px)}
+.aura-splash-halo{background:linear-gradient(110deg,transparent 42.8px,rgb(183 124 255/0) 48.8px,rgb(199 160 255/0.4) 63.8px,rgb(255 255 255/0.45) 72.8px,rgb(150 245 215/0.4) 81.8px,rgb(127 240 208/0) 96.8px,transparent 102.8px);animation-name:aura-splash-b}
+.aura-splash-tube{background:linear-gradient(110deg,transparent 36.8px,rgb(255 255 255/0) 39.8px,rgb(220 200 255/0.35) 43.8px,rgb(200 250 235/0.35) 46.8px,rgb(255 255 255/0) 50.8px,transparent 56.8px,rgb(183 124 255/0) 57.8px,rgb(183 124 255/0.95) 65.8px,rgb(238 224 255/0.78) 70.4px,rgb(248 244 255/0.7) 72.8px,rgb(224 255 244/0.78) 75.2px,rgb(127 240 208/0.95) 79.8px,rgb(127 240 208/0) 87.8px,transparent 88.8px);animation-name:aura-splash-b}
+.aura-splash-sheen2{background:linear-gradient(90deg,transparent 20px,rgb(255 255 255/0.015) 31px,rgb(255 255 255/0.04) 38px,rgb(255 255 255/0.045) 40px,rgb(255 255 255/0.04) 42px,rgb(255 255 255/0.015) 49px,transparent 60px);animation-name:aura-splash-c}
+.aura-splash-tube2{background:linear-gradient(100deg,transparent 37.9px,rgb(183 124 255/0) 38.9px,rgb(183 124 255/0.4) 45.9px,rgb(244 238 255/0.3) 51.9px,rgb(127 240 208/0.4) 57.9px,rgb(127 240 208/0) 64.9px,transparent 65.9px);animation-name:aura-splash-d}
+@keyframes aura-splash-a{0%{transform:translate3d(-80px,0,0);animation-timing-function:cubic-bezier(.33,.2,.6,.8)}66%,100%{transform:translate3d(92px,0,0)}}
+@keyframes aura-splash-b{0%{transform:translate3d(-83px,0,0);animation-timing-function:cubic-bezier(.33,.2,.6,.8)}66%,100%{transform:translate3d(102px,0,0)}}
+@keyframes aura-splash-c{0%,58%{transform:rotate(225deg) translate3d(-82px,0,0);animation-timing-function:cubic-bezier(.36,.18,.64,.82)}100%{transform:rotate(225deg) translate3d(82px,0,0)}}
+@keyframes aura-splash-d{0%,58%{transform:rotate(225deg) translate3d(-90px,0,0);animation-timing-function:cubic-bezier(.36,.18,.64,.82)}100%{transform:rotate(225deg) translate3d(92px,0,0)}}
+html[data-reduced-motion="true"] .aura-splash-fx{display:none}
+@media (prefers-reduced-motion:reduce){html:not([data-reduced-motion="false"]) .aura-splash-fx{display:none}}
+/* aura-splash:css:end */

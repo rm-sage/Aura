@@ -234,4 +234,28 @@ check("index.html inlines markSvg(BOOT_SPLASH_MARK) unchanged", () => {
     "stale splash logo: run node --experimental-strip-types scripts/logo/splash.mjs");
 });
 
+// ---- small icon geometry (scripts/logo/small.mjs) ----------------------------
+
+const { MARK_PARTS, MARK_FOLD, MARK_COUNTER_HOLE } = mark;
+check("MARK_PARTS names MARK_FULL in order", () => {
+  assert.deepEqual([MARK_PARTS.main, MARK_PARTS.band, MARK_PARTS.counter, MARK_PARTS.rightLeg], [...MARK_FULL]);
+});
+check("the fold is COUNTER's opening cubic", () => {
+  const cmds = parsePath(MARK_FOLD);
+  assert.deepEqual(cmds.map((c) => c.c), ["M", "C"]);
+  assert.ok(MARK_PARTS.counter.startsWith(MARK_FOLD + " L "), "COUNTER continues straight after the fold");
+  assertInside(MARK_FOLD);
+});
+check("the counter hole is COUNTER past the fold, closed", () => {
+  const fold = parsePath(MARK_FOLD);
+  const end = fold[fold.length - 1].args.slice(-2);
+  const hole = parsePath(MARK_COUNTER_HOLE);
+  assert.deepEqual(hole[0], { c: "M", args: end }, "starts where the fold ends");
+  assert.equal(hole[hole.length - 1].c, "Z", "closed");
+  assert.ok(!hole.slice(1, -1).some((c) => c.c === "M" || c.c === "Z"), "one subpath");
+  const rest = MARK_PARTS.counter.slice(MARK_FOLD.length).trim();
+  assert.ok(MARK_COUNTER_HOLE.includes(rest), "every COUNTER segment after the fold");
+  assertInside(MARK_COUNTER_HOLE);
+});
+
 console.log(`check-auraMark: ${cases} cases passed`);

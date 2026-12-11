@@ -11,7 +11,7 @@
   the opt-in OUTPUT-stage shader that blurs the video under the player bar and menus, its projection,
   state machine and the one `player_glass` command; driven by the engine, rules in `.claude/rules/mpv.md`;
   `mpv/glass_shader_tests.rs` is its ignored runtime test), `win32.rs` (native fullscreen, mpv-child resize, display-refresh
-  query, power-throttling opt-out, windowed MPO poison, `get_display_hdr_info`: Windows HDR supported / on for the window's monitor via DisplayConfig, loaded at runtime), `window_logic.rs` (window events, native
+  query, power-throttling opt-out, windowed MPO poison, the app icon frames for the tray and the window's ICON_SMALL / ICON_BIG per DPI (icon.ico embedded), `get_display_hdr_info`: Windows HDR supported / on for the window's monitor via DisplayConfig, loaded at runtime), `window_logic.rs` (window events, native
   fullscreen toggle, Discord RPC presence), `player.rs` (HDR mode resolution, audio passthrough,
   subtitle styling defaults), `cinema.rs` (GLSL shader profiles).
 - **Stremio + streaming**: `stremio.rs` (catalog / search / library / meta / stream aggregation /
@@ -212,7 +212,7 @@
   `gpu_acceleration` and the HDR trio live in `render.json`, read back over every scope), `api_keyring.rs`
   (user API keys in keyring), `backup.rs` (user-data export), `storage.rs`, `stats.rs` (lifetime counters `get_stats` / `bump_stat`, plus `save_stats_image`: the History Stats panel's share PNG, raw invoke body, into the screenshot folder; devlog `[stats]`),
   `crash_reporting.rs` (Sentry + minidump self-spawn), `runtime_deps.rs` (on-demand binary fetch; yt-dlp self-updates from signed upstream releases, state in `runtime/yt-dlp.state.json`),
-  `tray.rs`, `popup_nav.rs` (in-app browser webview nav), `devlog.rs`, `log_export.rs`.
+  `tray.rs` (tray icon built per hide from the icon.ico frame for the taskbar's DPI), `popup_nav.rs` (in-app browser webview nav), `devlog.rs`, `log_export.rs`.
 - **Watch history**: `history_store.rs` (one compact gzip file per scope under
   `app_data_dir()/history`, no entry cap, coalesced atomic writes, the cloud `history` blob's
   encode / decode; one tagged command `history_store`). A failed background write is retried with
@@ -325,15 +325,28 @@
   variants, tile, fixed neon stops, the key light, `BEVEL`, and `markSvg` for every static render),
   `AuraLogo.tsx` + `styles/aura-logo.css` (inline SVG, `data-glass-light="logo"` so the cursor is a
   second light; SMALL below 36 px, the tile at 40 px and up; `tier="bevel"` for the boot splash,
-  LandingView and Settings > About, `breathe` on the boot splash only; used by BootSplash,
-  LandingView, AccountButton (rail 22, popover 36) and Settings About). Generated, never hand-edited:
+  LandingView and Settings > About (`breathe`, a bloom swell, is no longer used); used by BootSplash,
+  LandingView, AccountButton (rail 22, popover 36) and Settings About). IDLE MOTION on every in-app
+  logo (`idle`, default on; BootSplash passes false): the aurora tide (pre-rendered copies of the mark,
+  the neon rotated, crossfaded with plus-lighter) and, from 36 px, the spark; `logoIdle.ts` is the ONE
+  shared JS clock (10 Hz, 30 Hz during a spark run; stops while scrolling, away, user-idle, hidden or
+  off screen; still under reduced motion, GPU off, High Contrast; never CSS keyframes; while moving it
+  snaps each logo root onto whole device pixels, `snap()`, or the composited layers read soft at
+  125 / 150%) and
+  `logoIdleMath.ts` the pure numbers (tide weights, the spark path baked from `MARK_PARTS`, the
+  cursor handover `idleMix`), checked by `scripts/check-logoIdle.mjs`. Generated, never hand-edited:
   `scripts/logo/render.mjs` writes `src-tauri/icons/*` (through `pnpm tauri icon`, then its own
-  `icon.ico` with SMALL 16 / 24 / 32 frames and every small PNG re-rendered at size) and
+  `icon.ico`: 32 first, then the TILE-LESS small icon of `scripts/logo/small.mjs` at 16 to 48 px (SOLID
+  at 16 / 20, INK BED from 24, drawn at 16x and box-filtered) and the tile at 64 / 256; every other
+  small PNG keeps the tile, re-rendered at size) and
   `src/assets/aura-icon.png` (FULL, 128) plus `aura-icon-small-26.png` / `-52.png` (SMALL, the Stats share
-  card's watermark at canvas scale 1 / 2); `scripts/logo/splash.mjs` writes index.html's pre-React splash between
-  the `aura-logo:begin` / `aura-logo:end` markers (`--check` and check-auraMark fail when it drifts);
+  card's watermark at canvas scale 1 / 2); `scripts/logo/splash.mjs` writes index.html's pre-React splash (the mark
+  between the `aura-logo:begin` / `aura-logo:end` markers, check-auraMark checks it) and the boot splash's PRISM
+  SWEEP: its CSS (masks from the paths) into index.html's `aura-splash:head` region and `styles/aura-logo.css`'s
+  `aura-splash:css` block, the overlay (`SPLASH_FX_MARKUP`, auraMark.ts, also drawn by BootSplash.tsx) and the
+  phase-lock script (`--check` fails when any of it drifts);
   `scripts/logo/overlay.mjs` compares the vector to the source artwork (stroke-mask IoU). The rules
-  (logo light tier, bevel, splash hand-off): `.claude/rules/frontend-ui.md` "Logo surfaces".
+  (logo light tier, bevel, splash hand-off, idle motion): `.claude/rules/frontend-ui.md` "Logo surfaces".
 - **Settings shared pieces** (used by Settings and the wizard): `settingsControls.tsx` (ToggleSwitch,
   SettingDropdown, SettingToggle, SettingText, AttachedSettings, SegmentedControl (the one glass
   segmented control: rim-lit track, thumb sprung on `--lg-springy`, a radiogroup), ChoiceList (radio

@@ -73,6 +73,17 @@ User decision (2026-12-10): 1 everywhere, 2 where the logo is large; app icon ch
 - Optional slow "breath" of the bloom on the boot splash only (replaces today's
   `boot-icon-pulse`), stepped at about 30 steps a second, silenced by reduced motion and listed in
   the `data-aura-scrolling` pause list.
+  SUPERSEDED 2026-12-11: the boot splash takes the "prism sweep" instead (a compositor-only light
+  band over the tile, refracted in the neon, with a faint counter-sweep; both splash layers,
+  phase-locked); BootSplash no longer passes `breathe`. Rules and measurements:
+  `.claude/rules/frontend-ui.md` "Logo surfaces".
+- ADDED 2026-12-11: idle motion on every in-app logo (not the boot splash): the "aurora tide" (the
+  neon turning round the A, pre-rendered copies crossfaded) and, from 36 px, a rare "spark" running
+  the outline, on one shared JS clock (10 Hz, 30 Hz during a spark run), handed over to the cursor
+  light as it nears. This amends "no per-frame loop while idle" under Constraints: the clock stops
+  while scrolling, away, user-idle, hidden or off screen, and the logo is still under reduced motion,
+  hardware acceleration off and High Contrast. Rules and measurements: `.claude/rules/frontend-ui.md`
+  "Logo surfaces" (IDLE MOTION).
 
 ### The cursor as a second light (different from the rest of the UI)
 
@@ -120,6 +131,12 @@ box so a repaint never grows.
 - `pnpm tauri icon <that png>` regenerates the larger `src-tauri/icons/*` (ico, png sizes, Square*Logo).
   `src/assets/aura-icon.png` is replaced by the same render (the Stats share card keeps using it).
 - The tray icon is generated from the same set.
+- Superseded for the small frames (2026-12-11, after review: the taskbar / tray icon looked jagged):
+  the `.ico` frames from 16 to 48 px are TILE-LESS (`scripts/logo/small.mjs`: a grid-snapped filled
+  A at 16 / 20, the A in the tile's ink with neon outlines and a halo from 24), drawn at 16x and
+  box-filtered; 64 / 256 and every large source keep the tile. The tray and the window icons take
+  the frame for their DPI from the embedded ico (`win32.rs`), not tauri's single 32 px default icon.
+  Current rules: `.claude/rules/frontend-ui.md` "Logo surfaces".
 
 ## Constraints
 

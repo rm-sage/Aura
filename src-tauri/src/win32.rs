@@ -1480,6 +1480,166 @@ pub fn set_high_timer_resolution(on: bool) {
         if on { "timeBeginPeriod" } else { "timeEndPeriod" }, r);
 }
 
+// ---------------------------------------------------------------------------
+// App icon: a size-matched frame for the tray and the window icons
+//
+// icon.ico (scripts/logo/render.mjs) carries a frame at every size Windows
+// draws at 100 to 200 % (tray / small icon 16 20 24 28 32, icon 32 40 48,
+// taskbar 24 30 36 48). But tauri-codegen takes only its FIRST frame (32 px)
+// as the default window icon, tao sets that as ICON_SMALL only, and the tray
+// was built from the same 32 px RGBA, so Windows rescaled 32 px down to 16 /
+// 20 / 24 with a nearest-neighbour scaler: the jagged tray and small window
+// icon. Here the ico is embedded whole and the frame for the size Windows
+// will actually draw is picked per DPI: the tray at build time (it is built
+// per hide, tray.rs), the window's ICON_SMALL / ICON_BIG at startup, on
+// WM_DPICHANGED (the minimized-frame subclass below) and on a tray restore.
+// The taskbar button itself is the exe's icon resource (the same ico), which
+// the shell picks a frame from by size on its own.
+// ---------------------------------------------------------------------------
+
+static APP_ICO: &[u8] = include_bytes!("../icons/icon.ico");
+
+/// The `(size, png)` frames of an .ico whose entries are PNGs, in file order.
+/// Square entries only; a BMP entry or one that runs past the file is skipped.
+fn ico_png_frames(ico: &[u8]) -> Vec<(u32, &[u8])> {
+    const PNG_SIG: &[u8] = b"\x89PNG\r\n\x1a\n";
+    let le16 = |o: usize| ico.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize);
+    let le32 = |o: usize| ico.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    let (Some(0), Some(1), Some(n)) = (le16(0), le16(2), le16(4)) else { return Vec::new() };
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let e = 6 + 16 * i;
+        let (Some(&w), Some(&h)) = (ico.get(e), ico.get(e + 1)) else { break };
+        let (Some(len), Some(at)) = (le32(e + 8), le32(e + 12)) else { break };
+        let Some(png) = at.checked_add(len).and_then(|end| ico.get(at..end)) else { continue };
+        let size = if w == 0 { 256 } else { w as u32 };
+        if w == h && png.starts_with(PNG_SIG) {
+            out.push((size, png));
+        }
+    }
+    out
+}
+
+/// The embedded icon.ico frame for `px`: the exact size, else the smallest
+/// larger one (scaling down loses far less than scaling up), else the largest.
+#[cfg(test)]
+fn app_icon_png(px: u32) -> Option<(u32, &'static [u8])> {
+    pick_frame(&ico_png_frames(APP_ICO), px)
+}
+
+/// The largest tile-less frame in icon.ico; 64 and 256 carry the tile.
+const TILELESS_MAX_PX: u32 = 48;
+
+/// Like `app_icon_png`, but only from the tile-less frames (16 to 48), for
+/// the tray and the window icons: past 48 px (ICON_BIG at 175 % and up) the
+/// 48 frame is scaled up a little rather than showing the boxed tile.
+pub fn app_icon_png_tileless(px: u32) -> Option<(u32, &'static [u8])> {
+    let frames: Vec<_> = ico_png_frames(APP_ICO).into_iter().filter(|f| f.0 <= TILELESS_MAX_PX).collect();
+    pick_frame(&frames, px)
+}
+
+fn pick_frame<'a>(frames: &[(u32, &'a [u8])], px: u32) -> Option<(u32, &'a [u8])> {
+    frames.iter().filter(|f| f.0 >= px).min_by_key(|f| f.0)
+        .or_else(|| frames.iter().max_by_key(|f| f.0))
+        .copied()
+}
+
+type GetDpiForWindowFn = unsafe extern "system" fn(*mut c_void) -> u32;
+type GetDpiForSystemFn = unsafe extern "system" fn() -> u32;
+type GetSystemMetricsForDpiFn = unsafe extern "system" fn(i32, u32) -> i32;
+
+/// The per-DPI user32 entry points (Windows 10 1607+), resolved once from a
+/// resident user32. Each is None on an older build, where the icon metrics
+/// fall back to the system DPI.
+struct DpiFns {
+    for_window: Option<GetDpiForWindowFn>,
+    for_system: Option<GetDpiForSystemFn>,
+    metrics: Option<GetSystemMetricsForDpiFn>,
+}
+
+fn dpi_fns() -> &'static DpiFns {
+    static FNS: std::sync::OnceLock<DpiFns> = std::sync::OnceLock::new();
+    FNS.get_or_init(|| unsafe {
+        let none = DpiFns { for_window: None, for_system: None, metrics: None };
+        let Ok(user32) = libloading::Library::new("user32.dll") else { return none };
+        let fns = DpiFns {
+            for_window: user32.get::<GetDpiForWindowFn>(b"GetDpiForWindow\0").ok().map(|s| *s),
+            for_system: user32.get::<GetDpiForSystemFn>(b"GetDpiForSystem\0").ok().map(|s| *s),
+            metrics: user32.get::<GetSystemMetricsForDpiFn>(b"GetSystemMetricsForDpi\0").ok().map(|s| *s),
+        };
+        // user32 is resident for the process anyway; keep the pointers valid.
+        std::mem::forget(user32);
+        fns
+    })
+}
+
+/// A window's DPI, else the system DPI, else 96.
+fn dpi_of(hwnd: *mut c_void) -> u32 {
+    let f = dpi_fns();
+    let d = if hwnd.is_null() { 0 } else { f.for_window.map(|g| unsafe { g(hwnd) }).unwrap_or(0) };
+    if d > 0 { return d; }
+    f.for_system.map(|g| unsafe { g() }).filter(|d| *d > 0).unwrap_or(96)
+}
+
+/// An icon metric (SM_CXSMICON / SM_CXICON) at `dpi`, in px.
+fn icon_metric(index: windows::Win32::UI::WindowsAndMessaging::SYSTEM_METRICS_INDEX, dpi: u32) -> u32 {
+    use windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics;
+    let v = dpi_fns().metrics.map(|m| unsafe { m(index.0, dpi) }).unwrap_or(0);
+    let v = if v > 0 { v } else { unsafe { GetSystemMetrics(index) } };
+    v.max(16) as u32
+}
+
+/// The tray icon's size in px: the small icon metric at the taskbar's DPI
+/// (the notification area draws on the taskbar's monitor, whatever monitor
+/// Aura's window is on).
+pub fn tray_icon_px() -> u32 {
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SM_CXSMICON};
+    let tray = unsafe { FindWindowW(windows::core::w!("Shell_TrayWnd"), windows::core::PCWSTR::null()) }
+        .map(|h| h.0)
+        .unwrap_or(std::ptr::null_mut());
+    icon_metric(SM_CXSMICON, dpi_of(tray))
+}
+
+/// The HICONs Aura set on the main window (ICON_SMALL, ICON_BIG), as isize so
+/// the static is Send. Destroyed once replaced; tao's own icon is never ours.
+static WINDOW_ICONS: Mutex<[isize; 2]> = Mutex::new([0, 0]);
+
+/// Set the main window's ICON_SMALL and ICON_BIG from the frames for its DPI
+/// (`dpi`, or the window's own when None). Main thread (the window's).
+pub fn set_window_icons(hwnd: isize, dpi: Option<u32>) {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateIconFromResourceEx, DestroyIcon, SendMessageW, HICON, ICON_BIG, ICON_SMALL,
+        LR_DEFAULTCOLOR, SM_CXICON, SM_CXSMICON, WM_SETICON,
+    };
+    let hwnd_p = hwnd as *mut c_void;
+    if hwnd_p.is_null() { return; }
+    let dpi = dpi.filter(|d| *d > 0).unwrap_or_else(|| dpi_of(hwnd_p));
+    let mut held = WINDOW_ICONS.lock().unwrap_or_else(|e| e.into_inner());
+    for (slot, kind, metric) in [(0usize, ICON_SMALL, SM_CXSMICON), (1, ICON_BIG, SM_CXICON)] {
+        let px = icon_metric(metric, dpi);
+        let Some((size, png)) = app_icon_png_tileless(px) else { continue };
+        // 0x00030000: the icon format version CreateIconFromResourceEx wants;
+        // it reads PNG entries since Vista.
+        let icon = match unsafe {
+            CreateIconFromResourceEx(png, true, 0x0003_0000, size as i32, size as i32, LR_DEFAULTCOLOR)
+        } {
+            Ok(i) => i,
+            Err(e) => {
+                crate::devlog!(warn, "win32", "window icon {} px could not be created: {}", size, e);
+                continue;
+            }
+        };
+        unsafe {
+            SendMessageW(HWND(hwnd_p), WM_SETICON, Some(WPARAM(kind as usize)), Some(LPARAM(icon.0 as isize)));
+        }
+        let old = std::mem::replace(&mut held[slot], icon.0 as isize);
+        if old != 0 {
+            let _ = unsafe { DestroyIcon(HICON(old as *mut c_void)) };
+        }
+    }
+}
+
 
 // ---------------------------------------------------------------------------
 // Minimized frame: give a minimized window NO client area
@@ -1512,6 +1672,9 @@ pub fn install_iconic_frame_guard(hwnd: isize) {
     if !ok.as_bool() {
         crate::devlog!(warn, "win32", "minimized-frame guard failed to install");
     }
+    // The window icons ride on this subclass too (WM_DPICHANGED below), so
+    // they are first set here, once the main window exists.
+    set_window_icons(hwnd, None);
 }
 
 // The same subclass also holds the MINIMUM SIZE against Snap. Dragging an
@@ -1560,11 +1723,17 @@ unsafe extern "system" fn iconic_frame_proc(
     use windows::Win32::UI::Shell::DefSubclassProc;
     use windows::Win32::UI::WindowsAndMessaging::{
         DefWindowProcW, GetWindowRect, IsIconic, PostMessageW, SetWindowPos, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WINDOWPOS, WM_NCCALCSIZE, WM_WINDOWPOSCHANGED,
-        WM_WINDOWPOSCHANGING,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WINDOWPOS, WM_DPICHANGED, WM_NCCALCSIZE,
+        WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
     };
     use std::sync::atomic::Ordering;
     unsafe {
+        // The window moved to a monitor with another scale (or the scale
+        // changed): re-pick the icon frames for the new DPI (LOWORD), then let
+        // tao handle the resize as before.
+        if msg == WM_DPICHANGED {
+            set_window_icons(hwnd.0 as isize, Some((wparam.0 & 0xFFFF) as u32));
+        }
         if msg == WM_NCCALCSIZE && IsIconic(hwnd).as_bool() {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
@@ -1948,5 +2117,81 @@ mod display_hdr_tests {
         let state = unsafe { super::query_display_hdr_state(hwnd) };
         println!("display HDR state: {state:?}");
         assert!(state.is_some(), "the probe should resolve the desktop's display");
+    }
+}
+
+#[cfg(test)]
+mod app_icon_tests {
+    use super::{app_icon_png, app_icon_png_tileless, ico_png_frames, pick_frame, APP_ICO};
+
+    /// scripts/logo/render.mjs's frame list: 32 first (tauri-codegen's
+    /// default window icon), the tile-less small icon to 48, the tile at 64
+    /// and 256.
+    const ORDER: [u32; 11] = [32, 16, 20, 24, 28, 30, 36, 40, 48, 64, 256];
+
+    #[test]
+    fn embedded_ico_frames_in_order() {
+        let frames = ico_png_frames(APP_ICO);
+        assert_eq!(frames.iter().map(|f| f.0).collect::<Vec<_>>(), ORDER);
+        for (size, png) in frames {
+            let img = image::load_from_memory(png).expect("frame decodes");
+            assert_eq!((img.width(), img.height()), (size, size), "frame {size} holds its size");
+        }
+    }
+
+    #[test]
+    fn small_frames_are_tileless_and_large_keep_the_tile() {
+        use image::GenericImageView;
+        for (size, png) in ico_png_frames(APP_ICO) {
+            let img = image::load_from_memory(png).unwrap();
+            let side = |x: u32| img.get_pixel(x, size / 2).0[3];
+            if size <= 48 {
+                assert!(side(0) < 32 && side(size - 1) < 32, "frame {size} has ink at its sides (a tile?)");
+            } else {
+                assert!(side(0) > 200 && side(size - 1) > 200, "frame {size} lost its tile");
+            }
+        }
+    }
+
+    #[test]
+    fn frame_pick_is_exact_else_next_larger_else_largest() {
+        assert_eq!(app_icon_png(16).map(|f| f.0), Some(16));
+        assert_eq!(app_icon_png(20).map(|f| f.0), Some(20));
+        assert_eq!(app_icon_png(28).map(|f| f.0), Some(28));
+        assert_eq!(app_icon_png(17).map(|f| f.0), Some(20));
+        assert_eq!(app_icon_png(56).map(|f| f.0), Some(64));
+        assert_eq!(app_icon_png(4096).map(|f| f.0), Some(256));
+        // The tray and window icons never reach the tile frames.
+        assert_eq!(app_icon_png_tileless(24).map(|f| f.0), Some(24));
+        assert_eq!(app_icon_png_tileless(56).map(|f| f.0), Some(48));
+        assert_eq!(app_icon_png_tileless(4096).map(|f| f.0), Some(48));
+        let png: &[u8] = b"x";
+        assert_eq!(pick_frame(&[], 16), None);
+        assert_eq!(pick_frame(&[(48, png), (16, png)], 24).map(|f| f.0), Some(48));
+    }
+
+    /// user32 builds an HICON from every frame (PNG entries, as WM_SETICON
+    /// gets them), and the tray size is a real small-icon size.
+    #[test]
+    fn every_frame_makes_an_hicon() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateIconFromResourceEx, DestroyIcon, LR_DEFAULTCOLOR};
+        for (size, png) in ico_png_frames(APP_ICO) {
+            let icon = unsafe { CreateIconFromResourceEx(png, true, 0x0003_0000, size as i32, size as i32, LR_DEFAULTCOLOR) }
+                .unwrap_or_else(|e| panic!("frame {size}: {e}"));
+            unsafe { DestroyIcon(icon) }.unwrap();
+        }
+        let px = super::tray_icon_px();
+        assert!((16..=64).contains(&px), "tray icon size {px}");
+    }
+
+    #[test]
+    fn malformed_ico_reads_as_no_frames() {
+        assert!(ico_png_frames(b"").is_empty());
+        assert!(ico_png_frames(b"\0\0\x02\0\x01\0").is_empty(), "a cursor file is not an icon");
+        // One entry pointing past the end of the file.
+        let mut ico = vec![0, 0, 1, 0, 1, 0, 16, 16, 0, 0, 1, 0, 32, 0];
+        ico.extend_from_slice(&1000u32.to_le_bytes());
+        ico.extend_from_slice(&22u32.to_le_bytes());
+        assert!(ico_png_frames(&ico).is_empty());
     }
 }

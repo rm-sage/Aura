@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::image::Image;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 const TRAY_ID: &str = "aura-tray";
@@ -62,10 +63,7 @@ fn build_tray<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let menu = Menu::with_items(app, &[&show, &quit]).map_err(|e| e.to_string())?;
 
-    let icon = app
-        .default_window_icon()
-        .ok_or_else(|| "no default window icon".to_string())?
-        .clone();
+    let icon = tray_icon_image(app)?;
 
     TrayIconBuilder::with_id(TRAY_ID)
         .icon(icon)
@@ -89,6 +87,34 @@ fn build_tray<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
         .build(app)
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// The tray icon at the size the notification area draws it (Windows): the
+/// icon.ico frame for the taskbar's DPI, so the shell never rescales it. The
+/// default window icon is tauri-codegen's pick, the ico's FIRST frame (32 px),
+/// which Windows nearest-neighbour scaled down to 16 / 20 / 24 px: the jagged
+/// tray icon. Built per hide, so a scale change between hides is picked up.
+#[cfg(target_os = "windows")]
+fn tray_icon_image<R: Runtime>(app: &AppHandle<R>) -> Result<Image<'static>, String> {
+    let px = crate::win32::tray_icon_px();
+    if let Some((size, png)) = crate::win32::app_icon_png_tileless(px) {
+        match Image::from_bytes(png) {
+            Ok(img) => return Ok(img.to_owned()),
+            Err(e) => crate::devlog!(warn, "tray", "tray icon frame {} px unreadable: {}", size, e),
+        }
+    }
+    default_icon(app)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn tray_icon_image<R: Runtime>(app: &AppHandle<R>) -> Result<Image<'static>, String> {
+    default_icon(app)
+}
+
+fn default_icon<R: Runtime>(app: &AppHandle<R>) -> Result<Image<'static>, String> {
+    app.default_window_icon()
+        .map(|i| i.clone().to_owned())
+        .ok_or_else(|| "no default window icon".to_string())
 }
 
 /// Create or remove the tray icon. Created only while the main window is hidden
@@ -142,6 +168,13 @@ fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
         // window went to the tray), so the page is already producing its
         // first frame when the restore animation starts.
         crate::window_logic::unpark_main_webview(app);
+        // The display scale may have changed while the window sat in the
+        // tray: re-pick the window's icon frames for its DPI (cheap, main
+        // thread, like this whole path).
+        #[cfg(target_os = "windows")]
+        if let Ok(h) = w.hwnd() {
+            crate::win32::set_window_icons(h.0 as isize, None);
+        }
         let _ = w.show();
         let _ = w.unminimize();
         let _ = w.set_focus();

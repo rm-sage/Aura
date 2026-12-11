@@ -2215,7 +2215,8 @@ html[data-aura-scrolling] .aura-poster-retry-dot,
 html[data-aura-scrolling] .aura-popup-breathe,
 html[data-aura-scrolling] .aura-bar-btn:hover,
 html[data-aura-scrolling] .aura-fresh-ring.is-busy svg,
-html[data-aura-scrolling] .aura-logo-breathe .aura-logo-bloom-glow {
+html[data-aura-scrolling] .aura-logo-breathe .aura-logo-bloom-glow,
+html[data-aura-scrolling] .aura-splash-band {
   animation-play-state: paused !important;
 }
 
@@ -2238,7 +2239,8 @@ html[data-aura-idle="true"] .aura-popup-breathe,
 html[data-aura-idle="true"] .aura-scrub-fill::before,
 html[data-aura-idle="true"] .aura-buffering-text,
 html[data-aura-idle="true"] .aura-buffering-pulse,
-html[data-aura-idle="true"] .aura-logo-breathe .aura-logo-bloom-glow {
+html[data-aura-idle="true"] .aura-logo-breathe .aura-logo-bloom-glow,
+html[data-aura-idle="true"] .aura-splash-band {
   animation-play-state: paused !important;
   /* Release the GPU compositor layers these decorative elements hold:
      will-change ignores animation-play-state, so without this the layers stay
@@ -2371,7 +2373,8 @@ html[data-aura-user-idle="true"] .aura-ambient::before,
 html[data-aura-user-idle="true"] .aura-ambient::after,
 html[data-aura-user-idle="true"] .aura-title,
 html[data-aura-user-idle="true"] .aura-hero-title,
-html[data-aura-user-idle="true"] .aura-logo-breathe .aura-logo-bloom-glow {
+html[data-aura-user-idle="true"] .aura-logo-breathe .aura-logo-bloom-glow,
+html[data-aura-user-idle="true"] .aura-splash-band {
   animation-play-state: paused !important;
   /* Same compositor-layer release as the away tier. */
   will-change: auto !important;

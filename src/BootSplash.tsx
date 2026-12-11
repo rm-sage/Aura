@@ -1,8 +1,9 @@
 // Aura — © 2026 rm-sage. AGPL-3.0-or-later. See LICENSE for full notice.
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import AuraLogo from "./AuraLogo";
+import { SPLASH_FX_MARKUP } from "./brand/auraMark";
 
 // ---------------------------------------------------------------------------
 // BootSplash — Layer B of the two-layer branded loading screen
@@ -33,6 +34,30 @@ export default function BootSplash({ visible }: Props) {
   const [fading, setFading] = useState(false);
   // Track whether the fade is fully complete (unmount gate).
   const [gone, setGone] = useState(false);
+
+  // The prism sweep over the logo (generated CSS in styles/aura-logo.css,
+  // markup from auraMark.ts; index.html draws the same overlay). Before the
+  // first paint, pin every sweep animation to the document timeline's 0, as
+  // index.html's inline script does for the static copy, so the sweep is on
+  // the same phase in both layers and the hand-off shows no jump. A running
+  // animation takes startTime 0. A paused one (App.css's scroll / idle lists)
+  // takes the same phase as a currentTime instead: setting its startTime
+  // would set it running, and Chromium then ignores the CSS play state, so
+  // the pause lists would stop holding it.
+  const fxRef = useRef<HTMLSpanElement>(null);
+  useLayoutEffect(() => {
+    const fx = fxRef.current;
+    if (!fx?.getAnimations) return;
+    const now = document.timeline.currentTime;
+    for (const a of fx.getAnimations({ subtree: true })) {
+      try {
+        if (a.playState === "running") a.startTime = 0;
+        else if (a.playState === "paused" && now != null) a.currentTime = now;
+      } catch {
+        // A decorative phase lock: never let it break the boot.
+      }
+    }
+  }, []);
 
   // Remove the static Layer A element as soon as this component mounts —
   // the hand-off is invisible because we render the same visual.
@@ -121,11 +146,23 @@ export default function BootSplash({ visible }: Props) {
         aria-hidden
       />
 
-      {/* The neon logo, bevel tier, with the slow stepped bloom "breath"
-          that signals loading. Layer A (index.html) inlines the same mark
-          as a static string (markSvg, bloom at rest), and the breath starts
-          at rest, so the hand-off shows no jump. */}
-      <AuraLogo size={96} tier="bevel" breathe />
+      {/* The neon logo, bevel tier, under the prism sweep that signals
+          loading. Layer A (index.html) draws the same box: the mark as a
+          static string (markSvg, at the key light) under the same overlay,
+          phase-locked, so the hand-off shows no jump. No bloom breath: it
+          was an SVG opacity repaint on the main thread (it stalled on a busy
+          boot while the sweep kept moving) and its 3.2 s beat against the
+          4 s sweep; the sweep's halo is the bloom lift now. No idle tide
+          either (`idle={false}`): the static mark has none. */}
+      <span className="aura-splash-logo">
+        <AuraLogo size={96} tier="bevel" idle={false} />
+        <span
+          ref={fxRef}
+          className="aura-splash-fx"
+          aria-hidden
+          dangerouslySetInnerHTML={{ __html: SPLASH_FX_MARKUP }}
+        />
+      </span>
 
       {/* AURA wordmark — matches .aura-title spectral gradient */}
       <span className="aura-title" style={{ fontSize: 18 }}>AURA</span>
