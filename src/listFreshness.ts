@@ -56,8 +56,11 @@
 //     gated until the reset itself (`holdUntil` names why). A due check the
 //     low-budget reserve answered from the snapshot (`reserveAt`) counts as a
 //     read for the schedule (never for the manual gate: a click must still
-//     go); `lowBudget` tells the surfaces. The scheduler's own check is sent
-//     `automatic` (a click is not).
+//     go); `lowBudget` tells the surfaces (until the reset Rust names,
+//     `lowBudgetStands`). The scheduler's own check is sent `automatic` (a
+//     click is not); a click that joins it while the reserve answers it from
+//     the snapshot gets its own non-automatic read once it lands
+//     (`joinedClickNeedsRead`), and only that read shows the check mark.
 //   - Every stamp is wall clock. One ahead of the present (the clock stepped
 //     back since it was taken) counts as unknown (`pastStamp`), so a step can
 //     never hold the next check or the manual gate off for its length.
@@ -69,6 +72,7 @@
 import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
 import {
   RECHECK_MS,
+  joinedClickNeedsRead,
   manualAllowedAt,
   nextCheckAt,
   pastStamp,
@@ -125,6 +129,9 @@ interface ServiceState {
   inFlight: Promise<void> | null;
   /** The in-flight check was started (or joined) by the user. */
   userWaiting: boolean;
+  /** The in-flight check was sent `automatic` (the scheduler's), so a click
+   *  that joins it may still need its own read (`joinedClickNeedsRead`). */
+  sentAutomatic: boolean;
   lastForcedAt: number;
   justRead: boolean;
   justReadTimer: ReturnType<typeof setTimeout> | null;
@@ -137,7 +144,7 @@ const SERVICES: readonly ListService[] = ["anilist", "simkl"];
 
 function freshState(): ServiceState {
   return {
-    consumers: 0, key: "", gen: 0, inFlight: null, userWaiting: false,
+    consumers: 0, key: "", gen: 0, inFlight: null, userWaiting: false, sentAutomatic: false,
     lastForcedAt: 0, justRead: false, justReadTimer: null, stallAt: 0,
   };
 }
@@ -175,6 +182,7 @@ function reset(service: ListService): void {
   st.gen += 1;
   st.inFlight = null;
   st.userWaiting = false;
+  st.sentAutomatic = false;
   st.lastForcedAt = 0;
   st.justRead = false;
   if (st.justReadTimer) clearTimeout(st.justReadTimer);
@@ -296,9 +304,11 @@ function runCheck(service: ListService, user: boolean): void {
   // the reset; a click is gated).
   if (heldUntil(service, Date.now()) > 0) return;
   const gen = st.gen;
-  const before = effectiveRead(storeFreshness(service));
+  const beforeF = storeFreshness(service);
+  const before = effectiveRead(beforeF);
   const startedAt = Date.now();
   st.userWaiting = user;
+  st.sentAutomatic = !user;
   const work = service === "anilist" ? checkAnilist() : forceSimklCheck({ automatic: !user });
   st.inFlight = work
     .catch(() => {})
@@ -314,6 +324,26 @@ function runCheck(service: ListService, user: boolean): void {
       const failed = f.failedAt >= startedAt && f.failedAt > read;
       const moved = read !== before;
       st.stallAt = !moved && !failed ? Date.now() : 0;
+      // A click that joined the scheduler's automatic check, which the
+      // reserve answered from the snapshot: the click gets its own read (a
+      // click is never held back by the reserve, and its check mark stands
+      // for a real read only).
+      if (service === "simkl" && joinedClickNeedsRead({
+        joined: st.userWaiting,
+        sentAutomatic: st.sentAutomatic,
+        readBefore: beforeF.readAt,
+        readAfter: f.readAt,
+        reserveBefore: beforeF.reserveAt,
+        reserveAfter: f.reserveAt,
+        failed: f.failedAt > read,
+        held: heldUntil(service, Date.now()) > 0,
+      })) {
+        st.userWaiting = false;
+        st.lastForcedAt = Date.now();
+        runCheck(service, true);
+        arm();
+        return;
+      }
       if (st.userWaiting && !(f.failedAt > read) && heldUntil(service, Date.now()) === 0) {
         st.justRead = true;
         if (st.justReadTimer) clearTimeout(st.justReadTimer);

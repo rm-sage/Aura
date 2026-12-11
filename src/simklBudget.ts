@@ -10,15 +10,17 @@
 //
 // API
 //   noteSimklBudget(scope, reply)   any `simkl_list` reply carrying the budget
-//       fields (`quotaUntil`, `budget`, `lowBudget`: status and planSync
+//       fields (`quotaUntil`, `budget`, `lowBudget`, `lowUntil`: status and planSync
 //       replies, the `budget` action)
 //   refreshSimklBudget(scope) -> Promise<void>   the `budget` action (local in
 //       Rust, nothing is sent to Simkl); what a caller does after a "quota"
 //       error, since an error is a bare code
 //   simklQuotaUntil(scope, now?) -> ms epoch, 0 with no hold standing
-//   simklBudgetState(scope) -> { quotaUntil, quotaFrom, low, limit, remaining }
+//   simklBudgetState(scope) -> { quotaUntil, quotaFrom, low, lowUntil, limit, remaining }
 //       (`quotaUntil` raw: it stays after the reset passes, for the
-//       scheduler's spread; `quotaFrom` when this hold was first seen)
+//       scheduler's spread; `quotaFrom` when this hold was first seen; `low`
+//       raw: read it through `lowBudgetStands(low, lowUntil, now)`, which
+//       drops it at the reset Rust named)
 //   simklQuotaSentence(until, now) -> "Simkl's daily limit is used up. Resets in 6 h 12 min."
 //   subscribeSimklBudget(cb), clearSimklBudget()
 //
@@ -34,14 +36,18 @@ export interface SimklBudgetState {
   quotaUntil: number;
   /** When this hold was first seen (ms epoch): where the ring's drain starts. */
   quotaFrom: number;
-  /** At or below Rust's reserve: background checks answer from the snapshot. */
+  /** At or below Rust's reserve: background checks answer from the snapshot.
+   *  Raw (false while a hold stands): it stands only until `lowUntil`. */
   low: boolean;
+  /** When the reserve lapses on its own (ms epoch; Rust's next US Eastern
+   *  midnight after `remaining` was read), 0 when not low. */
+  lowUntil: number;
   limit: number | null;
   remaining: number | null;
 }
 
 const EMPTY: SimklBudgetState = Object.freeze({
-  quotaUntil: 0, quotaFrom: 0, low: false, limit: null, remaining: null,
+  quotaUntil: 0, quotaFrom: 0, low: false, lowUntil: 0, limit: null, remaining: null,
 });
 
 /** A `quotaUntil` further out than this is not believed (Rust caps a hold at
@@ -83,11 +89,12 @@ export function noteSimklBudget(scope: string, res: unknown): void {
     quotaUntil,
     quotaFrom,
     low: r.lowBudget === true,
+    lowUntil: num(r.lowUntil) ?? 0,
     limit: b ? num(b.limit) : null,
     remaining: b ? num(b.remaining) : null,
   };
   if (prev.quotaUntil === next.quotaUntil && prev.quotaFrom === next.quotaFrom && prev.low === next.low
-    && prev.limit === next.limit && prev.remaining === next.remaining && record?.scope === scope) {
+    && prev.lowUntil === next.lowUntil && prev.limit === next.limit && prev.remaining === next.remaining && record?.scope === scope) {
     return;
   }
   record = { scope, state: next };

@@ -95,7 +95,7 @@ import {
   type SimklKind,
 } from "./anilistStore";
 import { showAppToast } from "./AppToast";
-import { FAIL_RETRY_MS, pastStamp } from "./freshnessRules";
+import { FAIL_RETRY_MS, lowBudgetStands, pastStamp } from "./freshnessRules";
 import {
   clearSimklBudget,
   noteSimklBudget,
@@ -853,7 +853,8 @@ export interface SimklFreshness {
   /** When Rust's reserve last answered the scheduler's own due check from
    *  the snapshot. */
   reserveAt: number;
-  /** At or below Rust's reserve today. */
+  /** At or below Rust's reserve today (dropped at the reset Rust named,
+   *  `lowBudgetStands`, so it never outlives the day or a hold). */
   lowBudget: boolean;
 }
 
@@ -887,7 +888,7 @@ export function simklFreshness(): SimklFreshness {
     quotaUntil: budget.quotaUntil,
     quotaFrom: budget.quotaFrom,
     reserveAt,
-    lowBudget: budget.low,
+    lowBudget: lowBudgetStands(budget.low, budget.lowUntil, now),
   };
 }
 

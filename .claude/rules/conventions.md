@@ -191,11 +191,17 @@ paths:
   it answers `quota`, so no add is settled `exists` (or a removal `kept`) on old rows. At or below
   `RESERVE` (50) left, AUTOMATIC reads (`automatic: true` -> `ReadFor::Background`: the scheduler's 5 min
   check, hover and Detail background reads; never a click, a scrobble, a list write, Queue sync or
-  import) answer from the snapshot (`reserved: true`), and a Detail season-counts miss (a counted POST)
-  is not sent (`reserved` error; the EP hides and the read is held while `lowBudget`). Only the
-  scheduler's own forced automatic check stamps `reserveAt`; it moves the schedule, never the manual
-  gate (a click must still go) and never hides a failure in `simklFreshness`.
-  Replies carry `quotaUntil` / `budget` / `lowBudget`; a `quota` error is a bare code, so the frontend
+  import) answer from the snapshot (`reserved: true`), EXCEPT from a snapshot marked `stale` (a
+  scrobble, an Add or a rating that Rust could not patch into the rows): that one asks, or the user's own
+  change would read as undone until the reset (`budget_gate`'s `stale`). A Detail season-counts miss (a
+  counted POST) is not sent (`reserved` error; the EP hides and the read is held while `lowBudget`).
+  Only the scheduler's own forced automatic check stamps `reserveAt`; it moves the schedule, never the
+  manual gate (a click must still go) and never hides a failure in `simklFreshness`. A click that JOINS
+  that automatic check while the reserve answers it gets its own non-automatic read when it lands
+  (`joinedClickNeedsRead`, freshnessRules.ts); only a real read shows the check mark.
+  Replies carry `quotaUntil` / `budget` / `lowBudget` / `lowUntil` (`lowBudget` is false while a hold
+  stands; `lowUntil` is the Eastern midnight it lapses, read through `lowBudgetStands`, so the "Low on
+  Simkl requests" line never outlives the hold or the day); a `quota` error is a bare code, so the frontend
   then asks the local `budget` action (`src/simklBudget.ts`). A quota answer is never a failure on the
   frontend: the ring drains toward the reset (`is-held`), the next check is the reset plus a random 1 to
   3 min (`quotaSchedule`, `QUOTA_SPREAD_*`, freshnessRules.ts), a click is gated until the reset, Queue

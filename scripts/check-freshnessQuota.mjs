@@ -19,6 +19,8 @@ const {
   quotaSchedule,
   nextCheckAt,
   manualAllowedAt,
+  lowBudgetStands,
+  joinedClickNeedsRead,
 } = await import("../src/freshnessRules.ts");
 const { formatResetIn } = await import("../src/freshTime.ts");
 
@@ -101,6 +103,33 @@ check("the reset reads as words, minutes rounded up", () => {
   assert.equal(formatResetIn(3 * HOUR), "3 h");
   // Never a dash of any kind.
   assert.ok(!/[\u2013\u2014]/.test(formatResetIn(5 * HOUR + 3 * MIN)));
+});
+
+check("the low-budget flag lapses at the reset Rust names", () => {
+  const now = 10 * HOUR;
+  assert.equal(lowBudgetStands(true, now + MIN, now), true);
+  assert.equal(lowBudgetStands(true, now, now), false);
+  assert.equal(lowBudgetStands(true, now - 1, now), false);
+  // No lapse time (a hold standing: Rust sends 0): never stands.
+  assert.equal(lowBudgetStands(true, 0, now), false);
+  assert.equal(lowBudgetStands(false, now + HOUR, now), false);
+});
+
+check("a click that joined an automatic check gets its own read only after a reserve answer", () => {
+  const base = {
+    joined: true, sentAutomatic: true, readBefore: 1_000, readAfter: 1_000,
+    reserveBefore: 0, reserveAfter: 5_000, failed: false, held: false,
+  };
+  assert.equal(joinedClickNeedsRead(base), true);
+  // The automatic check really read: the click is answered.
+  assert.equal(joinedClickNeedsRead({ ...base, readAfter: 6_000 }), false);
+  // A click that started the check was sent as a click.
+  assert.equal(joinedClickNeedsRead({ ...base, sentAutomatic: false }), false);
+  assert.equal(joinedClickNeedsRead({ ...base, joined: false }), false);
+  // Failed, held, or a stall (nothing moved): no chained read.
+  assert.equal(joinedClickNeedsRead({ ...base, failed: true }), false);
+  assert.equal(joinedClickNeedsRead({ ...base, held: true }), false);
+  assert.equal(joinedClickNeedsRead({ ...base, reserveAfter: 0 }), false);
 });
 
 console.log(`\n${passed} checks passed`);

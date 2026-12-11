@@ -466,10 +466,19 @@ fn budget_account_in(v: &mut Vec<SimklBudget>, scope: &str, account: &str) {
 
 /// The budget fields every reply the frontend reads carries:
 /// `quotaUntil` (wall ms, 0 with no hold), `budget` (`{ limit, remaining }`
-/// read today, else null) and `lowBudget` (the reserve applies).
+/// read today, else null), `lowBudget` (the reserve applies; false while a
+/// hold stands, whose own line says more, so the flag cannot outlive the
+/// hold on the frontend) and `lowUntil` (wall ms the reserve lapses on its
+/// own, the Eastern midnight after `remaining` was read; 0 when not low), so
+/// the frontend drops the flag at the reset without working it out.
 fn budget_fields_in(v: &mut [SimklBudget], scope: &str, now_ms: u64) -> Map<String, Value> {
     let until = held_until_in(v, scope, now_ms).unwrap_or(0);
-    let low = reserve_applies_in(v, scope, now_ms);
+    let low = until == 0 && reserve_applies_in(v, scope, now_ms);
+    let low_until = if low {
+        v.iter().find(|b| b.scope == scope).map_or(0, |b| next_midnight_eastern_ms(b.seen_at_ms))
+    } else {
+        0
+    };
     let budget = v
         .iter()
         .find(|b| b.scope == scope)
@@ -480,6 +489,7 @@ fn budget_fields_in(v: &mut [SimklBudget], scope: &str, now_ms: u64) -> Map<Stri
     out.insert("quotaUntil".to_string(), json!(until));
     out.insert("budget".to_string(), budget);
     out.insert("lowBudget".to_string(), json!(low));
+    out.insert("lowUntil".to_string(), json!(low_until));
     out
 }
 
@@ -2954,11 +2964,14 @@ enum Spared {
 /// Whether a read that would ask activities answers from the snapshot
 /// instead: while the hold stands any read that decides no write does (the
 /// ask would be refused anyway; a write decision is refused with it, never
-/// made on old rows), inside the reserve only a background one.
-fn budget_gate(held: bool, reserve: bool, read: ReadFor) -> Option<Spared> {
+/// made on old rows), inside the reserve only a background one, and only
+/// from a snapshot not marked `stale`: a stale one is wrong about a write
+/// that just landed (a scrobble, an Add, a rating), and answering it would
+/// show the user's own change undone until the reset.
+fn budget_gate(held: bool, reserve: bool, stale: bool, read: ReadFor) -> Option<Spared> {
     if held {
         (read != ReadFor::Write).then_some(Spared::Held)
-    } else if reserve && read == ReadFor::Background {
+    } else if reserve && !stale && read == ReadFor::Background {
         Some(Spared::Reserve)
     } else {
         None
@@ -3016,13 +3029,15 @@ async fn refresh_snapshot(
         }
     }
     // The daily budget: past the gap, the snapshot answers while the hold
-    // stands (except a write decision), and for a background read inside the
-    // reserve (a stale one too: it is what Simkl lets Aura read today). With
-    // no snapshot, and for a write decision, a held read is refused at once
-    // (no attempt is noted, so the forced floor never turns it into
-    // `failed`); a reserve read with none still asks, once.
+    // stands (except a write decision, and a stale one too: nothing better can
+    // be read), and for a background read inside the reserve from a snapshot
+    // that is not stale (a stale one asks: it is what the reserve keeps
+    // requests for). With no snapshot, and for a write decision, a held read
+    // is refused at once (no attempt is noted, so the forced floor never
+    // turns it into `failed`); a reserve read with none still asks, once.
     let held = quota_held(scope).is_some();
-    if let Some(spared) = budget_gate(held, reserve_applies(scope), read) {
+    let stale = cached.as_ref().is_some_and(|c| c.2);
+    if let Some(spared) = budget_gate(held, reserve_applies(scope), stale, read) {
         if let Some((_, items, _, _, wall)) = &cached {
             return Ok((items.clone(), *wall, Some(spared)));
         }
@@ -6553,16 +6568,21 @@ mod tests {
 
     #[test]
     fn the_reserve_spares_only_automatic_reads() {
-        assert_eq!(budget_gate(false, true, ReadFor::Background), Some(Spared::Reserve));
-        assert_eq!(budget_gate(false, true, ReadFor::User), None);
-        assert_eq!(budget_gate(false, true, ReadFor::Write), None);
-        assert_eq!(budget_gate(false, false, ReadFor::Background), None);
-        assert_eq!(budget_gate(true, false, ReadFor::User), Some(Spared::Held));
-        assert_eq!(budget_gate(true, true, ReadFor::Background), Some(Spared::Held));
+        assert_eq!(budget_gate(false, true, false, ReadFor::Background), Some(Spared::Reserve));
+        assert_eq!(budget_gate(false, true, false, ReadFor::User), None);
+        assert_eq!(budget_gate(false, true, false, ReadFor::Write), None);
+        assert_eq!(budget_gate(false, false, false, ReadFor::Background), None);
+        // A snapshot marked stale (a scrobble, an Add or a rating landed) is
+        // never served by the reserve: the read asks.
+        assert_eq!(budget_gate(false, true, true, ReadFor::Background), None);
+        assert_eq!(budget_gate(true, false, false, ReadFor::User), Some(Spared::Held));
+        assert_eq!(budget_gate(true, true, false, ReadFor::Background), Some(Spared::Held));
+        // While held a stale snapshot still answers (nothing can be asked).
+        assert_eq!(budget_gate(true, true, true, ReadFor::Background), Some(Spared::Held));
         // A write's decision read is never answered from an old snapshot
         // while held: it is refused (`Quota`) like the write itself.
-        assert_eq!(budget_gate(true, false, ReadFor::Write), None);
-        assert_eq!(budget_gate(true, true, ReadFor::Write), None);
+        assert_eq!(budget_gate(true, false, false, ReadFor::Write), None);
+        assert_eq!(budget_gate(true, true, true, ReadFor::Write), None);
 
         let mut v = Vec::new();
         let above = RateHeaders { limit: Some(500), remaining: Some(RESERVE + 1), retry_after_secs: None };
@@ -6575,11 +6595,65 @@ mod tests {
         assert_eq!(note_budget_in(&mut v, "s", 200, "", lower, NOW).reserve_reached, None);
         assert!(reserve_applies_in(&v, "s", NOW));
         assert_eq!(budget_fields_in(&mut v, "s", NOW)["lowBudget"], json!(true));
+        // The frontend drops the flag on its own at the reset it is told.
+        assert_eq!(budget_fields_in(&mut v, "s", NOW)["lowUntil"], json!(next_midnight_eastern_ms(NOW)));
         assert_eq!(budget_fields_in(&mut v, "s", NOW)["budget"], json!({ "limit": 500, "remaining": RESERVE - 1 }));
         // Yesterday's low number never holds today's reads back.
         let tomorrow = utc_ms(2026, 1, 16, 5, 0, 0);
         assert!(!reserve_applies_in(&v, "s", tomorrow));
         assert_eq!(budget_fields_in(&mut v, "s", tomorrow)["budget"], Value::Null);
+        assert_eq!(budget_fields_in(&mut v, "s", tomorrow)["lowUntil"], json!(0));
+    }
+
+    #[test]
+    fn a_standing_hold_reports_no_low_budget() {
+        // A refusal stores `remaining = 0` (inside the reserve), but while the
+        // hold stands the hold's own line covers it: `lowBudget` would
+        // otherwise outlive the hold on the frontend.
+        let mut v = Vec::new();
+        let h = RateHeaders { retry_after_secs: Some(60), ..Default::default() };
+        note_budget_in(&mut v, "s", 429, "user_limit_exceeded", h, NOW);
+        assert!(reserve_applies_in(&v, "s", NOW));
+        let f = budget_fields_in(&mut v, "s", NOW);
+        assert_eq!(f["quotaUntil"], json!(NOW + 60_000));
+        assert_eq!(f["lowBudget"], json!(false));
+        assert_eq!(f["lowUntil"], json!(0));
+        let f = budget_fields_in(&mut v, "s", NOW + 60_000);
+        assert_eq!(f["quotaUntil"], json!(0));
+        assert_eq!(f["lowBudget"], json!(false));
+    }
+
+    #[test]
+    fn the_reserve_answers_a_fresh_snapshot_but_not_a_stale_one() {
+        let scope = "test-reserve-stale";
+        note_budget(scope, 200, "", RateHeaders { limit: Some(500), remaining: Some(RESERVE - 10), retry_after_secs: None });
+        assert!(reserve_applies(scope));
+        let mut token = ScrobbleAuthToken {
+            access_token: "a".into(),
+            refresh_token: Some("r".into()),
+            expires_at: None,
+            username: None,
+        };
+        let account = account_key(&token);
+        let mut g = vec![ListSnapshot {
+            scope: scope.to_string(),
+            account: account.clone(),
+            activities: json!({}),
+            items: Arc::new(Vec::new()),
+            checked: Instant::now() - Duration::from_secs(3 * 3600),
+            checked_wall_ms: 1,
+            stale: false,
+        }];
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        // Past the gap, not stale: the reserve answers without asking.
+        let read = rt.block_on(refresh_snapshot(&mut g, "cid", scope, &account, &mut token, FORCED_MIN_GAP, ReadFor::Background));
+        assert!(matches!(read, Ok((_, 1, Some(Spared::Reserve)))));
+        // The same snapshot marked stale is not served (the gate alone: the
+        // ask itself is not sent from a test).
+        g[0].stale = true;
+        let stale = g.iter().find(|s| s.scope == scope).is_some_and(|s| s.stale);
+        assert_eq!(budget_gate(false, reserve_applies(scope), stale, ReadFor::Background), None);
+        clear_budget(scope);
     }
 
     #[test]

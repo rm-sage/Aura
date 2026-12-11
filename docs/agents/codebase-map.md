@@ -136,8 +136,8 @@
   `MANUAL_GAP_MS`, `FAIL_RETRY_MS`, `nextCheckAt`, `spanStartAt`, `manualAllowedAt`, `pastStamp` for a stamp ahead
   of a stepped-back clock), `src/freshTime.ts` (import-free `formatAgo`, `formatReadAgo`, `formatCheckCountdown`,
   `formatShortWait`, `ringProgress`, `formatResetIn`; freshnessRules.ts also has the Simkl daily-limit hold's `quotaSchedule` /
-  `quotaSpreadMs`), `src/simklBudget.ts` (what Rust last said about the Simkl daily budget: `quotaUntil`, the
-  reserve's `lowBudget`, the local `budget` action after a `quota` error; in memory, never synced; Rust's side is
+  `quotaSpreadMs`, plus `lowBudgetStands` and `joinedClickNeedsRead`), `src/simklBudget.ts` (what Rust last said about the Simkl daily budget: `quotaUntil`, the
+  reserve's `lowBudget` with its `lowUntil`, the local `budget` action after a `quota` error; in memory, never synced; Rust's side is
   `scrobble_simkl.rs` "The daily request budget": `SimklBudget` per scope, the hold, `RESERVE` 50,
   `QUOTA_HOLD_MAX_MS` 25 h, `next_midnight_eastern_ms`; see conventions.md "Simkl's DAILY limit"),
   `src/FreshnessRing.tsx` + `src/styles/freshness-ring.css` (the drain is 44 timer-set inline steps, never a CSS
