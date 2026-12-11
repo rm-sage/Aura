@@ -9,19 +9,15 @@
 //     neon gradient rotated 360 / K degrees apart) crossfaded by opacity
 //     under plus-lighter inside the logo's isolated face, so purple and mint
 //     travel round the A (and the tile border) and trade places every half
-//     turn (TIDE_PERIOD_S, 18 s). Written at 10 Hz.
-//   - the SPARK (36 px and up): the cursor's white-hot light runs the A's
-//     outline by itself (SPARK_RUN_S, eased) with the neon bloom swelling
-//     where it passes, then rests (SPARK_PERIOD_S); per-logo slot offsets so
-//     two logos never run together. Written at 30 Hz during a run only.
+//     turn (TIDE_PERIOD_S, 18 s). Written at 10 Hz, the clock's only rate.
 //
 // WHY A JS CLOCK, never CSS keyframes (measured in the concept round,
 // scratchpad logo/concepts/idle): a RUNNING CSS animation, even one stepping
 // at 10 Hz, keeps the renderer and the GPU process ticking at the display
 // rate: 1100 to 1900 ms/s of CPU with the frame-rate limit off, against 34 to
 // 42 ms/s for this clock (and 80 to 147 ms/s against about 40 at 60 Hz).
-// Between its writes nothing runs; every write is opacity or transform on a
-// pre-rasterised layer, so nothing re-rasters.
+// Between its writes nothing runs; every write is an opacity on a
+// pre-rasterised layer (or the snap's translate below), so nothing re-rasters.
 //
 // DEVICE PIXEL SNAP (review round 1): those layers sit in render surfaces
 // (the face's isolation, the plus-lighter blend), and a render surface at a
@@ -56,37 +52,11 @@
 // ---------------------------------------------------------------------------
 
 import { getGlassState, subscribeGlass } from "./glassStyle";
-import {
-  SPARK_LEG_T0,
-  SPARK_LEG_T1,
-  SPARK_PERIOD_S,
-  SPARK_RUN_S,
-  SPARK_SLOT_OFFSETS_S,
-  sampleOutline,
-  sparkAt,
-  sparkLocal,
-  tideAngle,
-  tideWeights,
-  type Pt,
-} from "./logoIdleMath";
-import { MARK_PARTS } from "./brand/auraMark";
+import { tideWeights } from "./logoIdleMath";
 
 const TIDE_MS = 100;
-const SPARK_MS = 1000 / 30;
 /** The device pixel snap's bias past the pixel, in device px (snap()). */
 const SNAP_BIAS = 0.0005;
-/** A run is joined only this early (inside its fade-in, 12 % of the run). */
-const SPARK_JOIN_S = 0.35;
-
-/** The spark's elements in one logo (AuraLogo's markup). */
-export interface SparkParts {
-  /** The bloom windows and the white-hot dots that travel: [main, leg]. */
-  move: [HTMLElement[], HTMLElement[]];
-  /** The bloom copies inside the windows that counter-move: [main, leg]. */
-  inv: [HTMLElement[], HTMLElement[]];
-  /** The spark bloom's gradients, turned to the tide at each run's start. */
-  grads: SVGLinearGradientElement[];
-}
 
 interface Entry {
   root: HTMLElement;
@@ -95,8 +65,6 @@ interface Entry {
   copies: HTMLElement[];
   /** The opacity last written per copy ("" = none written). */
   op: string[];
-  spark: SparkParts | null;
-  slot: number;
   /** The idle share (1 far from the pointer, 0 handed over). */
   m: number;
   mText: string;
@@ -108,10 +76,6 @@ interface Entry {
   /** On screen: inView and not covered. Only a visible logo is painted or
    *  keeps the clock running. */
   visible: boolean;
-  /** "idle" | "run" | "off": the spark's last written state. */
-  sparkState: "idle" | "run" | "off";
-  /** A run a hold or the handover interrupted stays dark until it ends. */
-  sparkMuted: boolean;
   /** The device pixel snap written on the root (CSS px; 0 = none). */
   sx: number;
   sy: number;
@@ -125,20 +89,6 @@ let lastNow = 0;
 let timer = 0;
 let running = false;
 let still = false;
-
-// ---- the spark path, baked once from auraMark ------------------------------
-
-let SPARK_PTS: { main: Pt[]; leg: Pt[] } | null = null;
-function sparkPoints(): { main: Pt[]; leg: Pt[] } {
-  // MAIN from the left foot up the leg, over the top, round the bowl, back
-  // along the crossbar and down the inner edge: one full loop. The leg from
-  // its foot up to the tip, while the main spark rounds the bowl.
-  SPARK_PTS ??= {
-    main: sampleOutline(MARK_PARTS.main, 240, [140, 852], false, 1),
-    leg: sampleOutline(MARK_PARTS.rightLeg, 80, [884, 852], true, 0.42),
-  };
-  return SPARK_PTS;
-}
 
 // ---- conditions --------------------------------------------------------------
 
@@ -176,45 +126,6 @@ function writeTide(e: Entry, phaseS: number): void {
   }
 }
 
-function hideSpark(e: Entry): void {
-  const sp = e.spark;
-  if (!sp || e.sparkState === "idle") return;
-  for (const list of sp.move) for (const n of list) n.style.opacity = "0";
-  e.sparkState = "idle";
-}
-
-function writeSpark(e: Entry, phaseS: number): void {
-  const sp = e.spark;
-  if (!sp) return;
-  const t = sparkLocal(phaseS, SPARK_SLOT_OFFSETS_S[e.slot % SPARK_SLOT_OFFSETS_S.length]);
-  if (t >= SPARK_RUN_S) { e.sparkMuted = false; hideSpark(e); return; }
-  if (e.sparkMuted) return;
-  if (e.sparkState !== "run" && t > SPARK_JOIN_S) {
-    // A run already under way (a logo mounted or scrolled into view, or
-    // back from a hold, mid-run): never pop in mid-outline; wait for the next.
-    e.sparkMuted = true;
-    return;
-  }
-  if (e.sparkState !== "run") {
-    // A new run: turn the spark bloom to the tide's angle at the middle of
-    // the run (the tide moves 60 degrees over a run; one re-raster per run).
-    const ang = tideAngle(phaseS - t + SPARK_RUN_S / 2).toFixed(1);
-    for (const g of sp.grads) g.setAttribute("gradientTransform", `rotate(${ang} 512 512)`);
-    e.sparkState = "run";
-  }
-  const pts = sparkPoints();
-  const parts: [Pt[], number, number][] = [[pts.main, 0, SPARK_RUN_S], [pts.leg, SPARK_LEG_T0, SPARK_LEG_T1]];
-  for (let p = 0; p < 2; p++) {
-    const [list, t0, t1] = parts[p];
-    const [x, y, o] = sparkAt(list, t, t0, t1);
-    const tx = `translate(${(x / 10.24).toFixed(2)}%, ${(y / 10.24).toFixed(2)}%)`;
-    const ti = `translate(${(-x / 10.24).toFixed(2)}%, ${(-y / 10.24).toFixed(2)}%)`;
-    const os = o.toFixed(3);
-    for (const n of sp.move[p]) { n.style.transform = tx; n.style.opacity = os; }
-    for (const n of sp.inv[p]) n.style.transform = ti;
-  }
-}
-
 /** Puts the root on whole device pixels (see DEVICE PIXEL SNAP above). Its
  *  own translate is taken back out of the rect, so the read is stable. */
 function snap(e: Entry): void {
@@ -244,24 +155,9 @@ function unsnap(e: Entry): void {
 function paint(e: Entry, phaseS: number): void {
   if (still || !e.visible || e.m <= 0) return;
   writeTide(e, phaseS);
-  writeSpark(e, phaseS);
 }
 
 // ---- the clock -------------------------------------------------------------------
-
-function nextDelay(phaseS: number): number {
-  let d = TIDE_MS;
-  for (const e of ENTRIES) {
-    if (!e.spark || !e.visible || e.m <= 0) continue;
-    const t = sparkLocal(phaseS, SPARK_SLOT_OFFSETS_S[e.slot % SPARK_SLOT_OFFSETS_S.length]);
-    if (t < SPARK_RUN_S) {
-      if (!e.sparkMuted) return SPARK_MS;
-      continue; // a muted run draws nothing: wait out the rest at the tide's rate
-    }
-    d = Math.min(d, Math.max(0, (SPARK_PERIOD_S - t) * 1000));
-  }
-  return d;
-}
 
 function tick(): void {
   timer = 0;
@@ -273,19 +169,16 @@ function tick(): void {
   // Every rect read before any write: one layout at most per tick.
   for (const e of ENTRIES) snap(e);
   for (const e of ENTRIES) paint(e, phaseS);
-  timer = window.setTimeout(tick, nextDelay(phaseS));
+  timer = window.setTimeout(tick, TIDE_MS);
 }
 
 /** Re-derives one logo's visibility; on screen again it is snapped and
- *  painted at the shared phase, off screen a spark mid-run goes dark until
- *  its run ends (never resumed mid-outline when it comes back). The caller
- *  runs update(). */
+ *  painted at the shared phase. The caller runs update(). */
 function refreshVisible(e: Entry): void {
   const v = e.inView && !e.covered;
   if (v === e.visible) return;
   e.visible = v;
   if (v) { snap(e); paint(e, phaseMs / 1000); }
-  else if (e.sparkState === "run") { hideSpark(e); e.sparkMuted = true; }
 }
 
 const isCovered = (e: Entry): boolean => !!e.root.closest("[data-glass-covered]");
@@ -309,13 +202,9 @@ function update(): void {
   if (want) {
     lastNow = performance.now();
     if (!timer) timer = window.setTimeout(tick, 0);
-  } else {
-    if (timer) { window.clearTimeout(timer); timer = 0; }
-    // A spark caught mid-run by a hold goes dark (a frozen white point would
-    // sit there for as long as the hold) and stays dark until its run ends.
-    for (const e of ENTRIES) {
-      if (e.sparkState === "run") { hideSpark(e); e.sparkMuted = true; }
-    }
+  } else if (timer) {
+    window.clearTimeout(timer);
+    timer = 0;
   }
 }
 
@@ -327,7 +216,6 @@ function applyStill(e: Entry): void {
     unsnap(e);
     e.base.style.opacity = "";
     e.idle.style.opacity = "";
-    hideSpark(e);
   } else {
     e.root.removeAttribute("data-logo-still");
     snap(e);
@@ -403,24 +291,16 @@ export interface LogoIdleParts {
   base: HTMLElement;
   idle: HTMLElement;
   copies: HTMLElement[];
-  spark: SparkParts | null;
 }
 
 /** Registers a mounted logo; returns its unregister. Call from a layout
  *  effect, so the first paint already shows the shared phase. */
 export function registerLogoIdle(parts: LogoIdleParts): () => void {
   if (!teardown) install();
-  let slot = 0;
-  if (parts.spark) {
-    const taken = new Set<number>();
-    for (const e of ENTRIES) if (e.spark) taken.add(e.slot);
-    while (taken.has(slot)) slot++;
-  }
   const covered = !!parts.root.closest("[data-glass-covered]");
   const e: Entry = {
     ...parts,
     op: parts.copies.map(() => ""),
-    slot,
     m: 1,
     mText: "",
     // Assume in the viewport until the observer says otherwise (its first
@@ -429,8 +309,6 @@ export function registerLogoIdle(parts: LogoIdleParts): () => void {
     inView: true,
     covered,
     visible: !covered,
-    sparkState: "idle",
-    sparkMuted: false,
     sx: 0,
     sy: 0,
   };
@@ -461,15 +339,9 @@ export function setLogoMix(root: Element, m: number): void {
   if (!e) return;
   const was = e.m;
   e.m = m;
-  if (was > 0 && m <= 0 && e.sparkState === "run") { hideSpark(e); e.sparkMuted = true; }
   writeMix(e);
   // Back from a full handover: show the shared phase before the next tick.
   if (was <= 0 && m > 0) paint(e, phaseMs / 1000);
-  // The handover may decide the cadence (a run only ticks at 30 Hz while seen).
-  if (running && timer && (was <= 0) !== (m <= 0)) {
-    window.clearTimeout(timer);
-    timer = window.setTimeout(tick, 0);
-  }
 }
 
 /** Read-only state for the DevConsole and the harness. */

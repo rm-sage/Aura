@@ -285,7 +285,7 @@ export const SPLASH_FX_PERIOD_S = 4;
  *  holding the moving band strips it shows. */
 export const SPLASH_FX_MARKUP =
   `<i class="aura-splash-m aura-splash-m-glass">` +
-  `<b class="aura-splash-band aura-splash-sheen"></b><b class="aura-splash-band aura-splash-sheen2"></b></i>` +
+  `<b class="aura-splash-band aura-splash-sheen"></b></i>` +
   `<i class="aura-splash-m aura-splash-m-halo"><b class="aura-splash-band aura-splash-halo"></b></i>` +
   `<i class="aura-splash-m aura-splash-m-tube">` +
-  `<b class="aura-splash-band aura-splash-tube"></b><b class="aura-splash-band aura-splash-tube2"></b></i>`;
+  `<b class="aura-splash-band aura-splash-tube"></b></i>`;

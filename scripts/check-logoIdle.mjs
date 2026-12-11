@@ -2,22 +2,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 // Hand-written cases for src/logoIdleMath.ts (the logo's idle motion: the
-// tide crossfade, the spark path and schedule, the cursor handover).
+// tide crossfade and the cursor handover).
 //
 //   node --experimental-strip-types scripts/check-logoIdle.mjs
 //
-// The module is import-free; the path data comes from auraMark.ts (also
-// import-free). Nothing here touches the network or a browser.
+// The module is import-free. Nothing here touches the network or a browser.
 
 import assert from "node:assert/strict";
 
-const M = await import("../src/logoIdleMath.ts");
-const { MARK_PARTS } = await import("../src/brand/auraMark.ts");
-const {
-  TIDE_PERIOD_S, tideCopies, tideWeights, tideAngle,
-  SPARK_RUN_S, SPARK_PERIOD_S, SPARK_MIN_SIZE, SPARK_SLOT_OFFSETS_S, SPARK_LEG_T0, SPARK_LEG_T1,
-  sparkLocal, sparkEase, sparkAt, idleMix, sampleOutline,
-} = M;
+const { TIDE_PERIOD_S, tideCopies, tideWeights, idleMix } = await import("../src/logoIdleMath.ts");
 
 let passed = 0;
 function check(name, fn) {
@@ -73,96 +66,6 @@ check("the phase wraps: one turn later and negative phases agree", () => {
     assert.equal(a.k, b.k);
     assert.ok(near(a.w, b.w, 1e-9));
   }
-});
-
-check("the tide angle is a turn per period; purple and mint swap at half", () => {
-  assert.ok(near(tideAngle(0), 0));
-  assert.ok(near(tideAngle(TIDE_PERIOD_S / 2), 180));
-  assert.ok(near(tideAngle(TIDE_PERIOD_S * 1.25), 90));
-});
-
-// ---- spark schedule -----------------------------------------------------------
-
-check("runs are 3 s every 27 s, never on the 22 px rail A", () => {
-  assert.equal(SPARK_RUN_S, 3);
-  assert.equal(SPARK_PERIOD_S, 27);
-  assert.ok(SPARK_MIN_SIZE > 22 && SPARK_MIN_SIZE <= 36);
-});
-
-check("the first four slots never run together", () => {
-  const slots = SPARK_SLOT_OFFSETS_S.slice(0, 4);
-  for (let t = 0; t < SPARK_PERIOD_S; t += 0.01) {
-    const on = slots.filter((o) => sparkLocal(t, o) < SPARK_RUN_S).length;
-    assert.ok(on <= 1, `two runs at ${t}`);
-  }
-});
-
-check("every slot offset lies inside the period and is distinct", () => {
-  assert.equal(new Set(SPARK_SLOT_OFFSETS_S).size, SPARK_SLOT_OFFSETS_S.length);
-  for (const o of SPARK_SLOT_OFFSETS_S) assert.ok(o >= 0 && o < SPARK_PERIOD_S);
-});
-
-check("sparkLocal wraps into the period", () => {
-  assert.ok(near(sparkLocal(0, 0), 0));
-  assert.ok(near(sparkLocal(28, 0), 1));
-  assert.ok(near(sparkLocal(1, 6.75), SPARK_PERIOD_S - 5.75));
-});
-
-check("the ease runs 0 to 1, monotonic, never quite stopping", () => {
-  assert.ok(near(sparkEase(0), 0) && near(sparkEase(1), 1));
-  let prev = -1;
-  for (let i = 0; i <= 1000; i++) {
-    const e = sparkEase(i / 1000);
-    assert.ok(e > prev);
-    prev = e;
-  }
-});
-
-// ---- spark path ---------------------------------------------------------------
-
-const main = sampleOutline(MARK_PARTS.main, 240, [140, 852], false, 1);
-const leg = sampleOutline(MARK_PARTS.rightLeg, 80, [884, 852], true, 0.42);
-
-check("the main run is one closed loop from the left foot", () => {
-  assert.equal(main.length, 240);
-  assert.ok(Math.hypot(main[0][0] - 140, main[0][1] - 852) < 12, `start ${main[0]}`);
-  assert.ok(Math.hypot(main[239][0] - main[0][0], main[239][1] - main[0][1]) < 1, "ends where it starts");
-});
-
-check("the points are evenly spaced along the outline", () => {
-  const steps = main.slice(1).map((p, i) => Math.hypot(p[0] - main[i][0], p[1] - main[i][1]));
-  const mean = steps.reduce((a, b) => a + b, 0) / steps.length;
-  // Chords cut corners a little; nothing near zero, nothing much longer.
-  for (const s of steps) assert.ok(s > mean * 0.6 && s < mean * 1.15, `step ${s} vs ${mean}`);
-});
-
-check("the main run first climbs the left leg (up and right)", () => {
-  const p = main[12];
-  assert.ok(p[1] < main[0][1] - 40 && p[0] > main[0][0], `${p}`);
-});
-
-check("every point stays inside the viewBox", () => {
-  for (const p of [...main, ...leg]) assert.ok(p[0] >= 0 && p[0] <= 1024 && p[1] >= 0 && p[1] <= 1024);
-});
-
-check("the leg run starts at its foot and climbs toward the tip", () => {
-  assert.equal(leg.length, 80);
-  assert.ok(Math.hypot(leg[0][0] - 884, leg[0][1] - 852) < 12, `start ${leg[0]}`);
-  assert.ok(leg[79][1] < leg[0][1] - 150, `end ${leg[79]}`);
-});
-
-check("sparkAt: dark outside its window, faded at the ends, full mid-run", () => {
-  assert.equal(sparkAt(main, -0.1, 0, 3)[2], 0);
-  assert.equal(sparkAt(main, 3.1, 0, 3)[2], 0);
-  assert.equal(sparkAt(leg, 1.0, SPARK_LEG_T0, SPARK_LEG_T1)[2], 0);
-  assert.ok(near(sparkAt(main, 0, 0, 3)[2], 0));
-  assert.ok(near(sparkAt(main, 1.5, 0, 3)[2], 1));
-  const [x0, y0] = sparkAt(main, 0, 0, 3);
-  assert.ok(near(x0, main[0][0]) && near(y0, main[0][1]));
-});
-
-check("sampleOutline rejects a command outside auraMark's grammar", () => {
-  assert.throws(() => sampleOutline("M 0 0 A 1 1 0 0 1 10 10", 4, [0, 0]));
 });
 
 // ---- handover -------------------------------------------------------------------

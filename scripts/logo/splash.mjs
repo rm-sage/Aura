@@ -31,12 +31,10 @@
 // straight sheen; inside the neon tubes and the border it is refracted, 10 deg
 // steeper, running a few px ahead, and split into a mint leading edge, a
 // capped lilac-white core and a purple trailing edge, with a faint echo band
-// behind it and a soft bloom lift (the halo) as it passes. In the second half
-// of the loop, where the first one rests, a much fainter counter-sweep runs
-// the other way (bottom-right to top-left), so the tile never sits still for
-// long. Compositor only: each band is a pre-rendered gradient strip that only
-// translates (translate3d) under a STATIC mask built here from the real
-// paths, so a busy main thread never holds it up.
+// behind it and a soft bloom lift (the halo) as it passes; for the rest of
+// the loop the tile is at rest. Compositor only: each band is a pre-rendered
+// gradient strip that only translates (translate3d) under a STATIC mask built
+// here from the real paths, so a busy main thread never holds it up.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -99,13 +97,9 @@ function gradient(angle, w, h, stops) {
   return `linear-gradient(${angle}deg,${stops.map(([o, c]) => `${c} ${+(len / 2 + o).toFixed(1)}px`).join(",")})`;
 }
 
-// The primary sweep: strips 120 x 96 (the tile's height), centred on the
-// tile, moved along x.
+// The sweep: strips 120 x 96 (the tile's height), centred on the tile,
+// moved along x.
 const PW = 120, PH = 96;
-// The counter-sweep: strips 80 x 144 (the tile's diagonal and the slant),
-// centred on the tile, turned 225 deg so their own +x runs up and to the
-// left, and moved along it.
-const CW = 80, CH = 144, CROT = 225;
 
 const SHEEN = gradient(100, PW, PH, [
   [-27, T], [-15, rgb(255, 255, 255, 0.035)], [-3, rgb(255, 255, 255, 0.1)], [0, rgb(255, 255, 255, 0.12)],
@@ -125,34 +119,19 @@ const TUBE = gradient(110, PW, PH, [
   [-2.4, rgb(238, 224, 255, 0.78)], [0, rgb(248, 244, 255, 0.7)], [2.4, rgb(224, 255, 244, 0.78)],
   [7, rgb(...MINT, 0.95)], [15, rgb(...MINT, 0)], [16, T],
 ]);
-// The counter-sweep: about a third of the primary, no echo and no halo.
-const SHEEN2 = gradient(90, CW, CH, [
-  [-20, T], [-9, rgb(255, 255, 255, 0.015)], [-2, rgb(255, 255, 255, 0.04)], [0, rgb(255, 255, 255, 0.045)],
-  [2, rgb(255, 255, 255, 0.04)], [9, rgb(255, 255, 255, 0.015)], [20, T],
-]);
-const TUBE2 = gradient(100, CW, CH, [
-  [-14, T], [-13, rgb(...PURPLE, 0)], [-6, rgb(...PURPLE, 0.4)], [0, rgb(244, 238, 255, 0.3)],
-  [6, rgb(...MINT, 0.4)], [13, rgb(...MINT, 0)], [14, T],
-]);
 
 // ---------------------------------------------------------------------------
-// Motion. The primary eases across in the first 66% of the loop (it rests,
-// off the tile, for the rest); the counter-sweep crosses in the last 38%,
-// entering as the primary's tail leaves the bottom-right corner. Every strip
-// is off the tile at 0% and 100%, so the loop's wrap is invisible. The tube
-// strips travel a little further than the glass ones: they run ahead.
+// Motion. The band eases across in the first 66% of the loop and rests, off
+// the tile, for the rest. Every strip is off the tile at 0% and 100%, so the
+// loop's wrap is invisible. The tube strips travel a little further than the
+// glass ones: they run ahead.
 // ---------------------------------------------------------------------------
 
 const P = SPLASH_FX_PERIOD_S;
 const EASE_A = "cubic-bezier(.33,.2,.6,.8)";
-const EASE_C = "cubic-bezier(.36,.18,.64,.82)";
 const kfA = (name, from, to) =>
   `@keyframes ${name}{0%{transform:translate3d(${from}px,0,0);animation-timing-function:${EASE_A}}` +
   `66%,100%{transform:translate3d(${to}px,0,0)}}`;
-const kfC = (name, from, to, start) =>
-  `@keyframes ${name}{0%,${start}%{transform:rotate(${CROT}deg) translate3d(${from}px,0,0);animation-timing-function:${EASE_C}}` +
-  `100%{transform:rotate(${CROT}deg) translate3d(${to}px,0,0)}}`;
-const C_START = 58;
 
 const CSS = [
   // The logo box: the mark, then the overlay over it.
@@ -165,16 +144,11 @@ const CSS = [
   `.aura-splash-m-halo{mask:${MASK_HALO} 0 0/100% 100% no-repeat}`,
   `.aura-splash-m-tube{mask:${MASK_TUBE} 0 0/100% 100% no-repeat}`,
   `.aura-splash-sheen,.aura-splash-halo,.aura-splash-tube{left:${48 - PW / 2}px;top:${48 - PH / 2}px;width:${PW}px;height:${PH}px}`,
-  `.aura-splash-sheen2,.aura-splash-tube2{left:${48 - CW / 2}px;top:${48 - CH / 2}px;width:${CW}px;height:${CH}px}`,
   `.aura-splash-sheen{background:${SHEEN}}`,
   `.aura-splash-halo{background:${HALO};animation-name:aura-splash-b}`,
   `.aura-splash-tube{background:${TUBE};animation-name:aura-splash-b}`,
-  `.aura-splash-sheen2{background:${SHEEN2};animation-name:aura-splash-c}`,
-  `.aura-splash-tube2{background:${TUBE2};animation-name:aura-splash-d}`,
   kfA("aura-splash-a", -80, 92),
   kfA("aura-splash-b", -83, 102),
-  kfC("aura-splash-c", -82, 82, C_START),
-  kfC("aura-splash-d", -90, 92, C_START),
   // Reduced motion: no overlay at all, the still mark (today's splash). The
   // in-app setting wins; the OS query covers a page whose attribute is not
   // set (the head script below sets it before the first paint).

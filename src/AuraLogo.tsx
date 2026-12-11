@@ -51,11 +51,7 @@
 //     gradient rotated 360 / K degrees apart, crossfaded with plus-lighter
 //     (an exact crossfade: the weights sum to 1, so the bloom never doubles
 //     and the tile fill never brightens), so purple and mint travel round
-//     the letter and the tile border and trade places every 9 s;
-//   - the SPARK (36 px and up): the cursor's white-hot core, masked to the
-//     strokes, runs the outline (src/logoIdleMath.ts sampleOutline, baked
-//     once from MARK_PARTS) while a window onto a full-strength bloom copy
-//     travels with it, so the bloom swells where it passes; 3 s every 27 s.
+//     the letter and the tile border and trade places every 9 s.
 // The base mark (this file's SVG, with the cursor light and the bevel) sits
 // under them at 1 - m, the idle group at m, both plus-lighter in the face:
 // m = idleMix of the glint's own writes (1 far, 0 with the pointer on the
@@ -79,7 +75,7 @@ import {
   bevelSurfaceScale,
 } from "./brand/auraMark";
 import { registerLogoIdle, setLogoMix } from "./logoIdle";
-import { SPARK_MIN_SIZE, idleMix, tideCopies } from "./logoIdleMath";
+import { idleMix, tideCopies } from "./logoIdleMath";
 
 interface Props {
   /** Logical px of the square box. */
@@ -90,7 +86,7 @@ interface Props {
   title?: string;
   /** A slow bloom swell (unused since the splash's prism sweep). */
   breathe?: boolean;
-  /** The idle motion (tide, spark); default on. False for the boot splash,
+  /** The idle motion (the tide); default on. False for the boot splash,
    *  which must match the static index.html mark. */
   idle?: boolean;
 }
@@ -216,15 +212,12 @@ interface LayerProps {
   base?: boolean;
   /** The neon gradient's rotation about the centre, degrees (tide copies). */
   angle?: number;
-  /** "all": tile, bloom, strokes, key light. "bloom": the bloom alone, at
-   *  full strength (the spark's window). */
-  part?: "all" | "bloom";
   lightRefs?: RefObject<(SVGFEPointLightElement | null)[]>;
   className?: string;
 }
 
 /** One SVG copy of the mark. The base is exactly the mark as it shipped. */
-function MarkLayer({ p, size, small, tile, bevel, base, angle, part = "all", lightRefs, className }: LayerProps) {
+function MarkLayer({ p, size, small, tile, bevel, base, angle, lightRefs, className }: LayerProps) {
   const paths = small ? MARK_SMALL : MARK_FULL;
   const sw = markStrokeUnits(small ? "small" : "full", size);
   const unitsPerPx = 1024 / size;
@@ -240,8 +233,6 @@ function MarkLayer({ p, size, small, tile, bevel, base, angle, part = "all", lig
     ...FADE_RAMP.map(([t, o]) => [1 - t * fadeAt, o] as const).reverse(),
   ].map(([at, o], i) => <stop key={i} offset={+at.toFixed(4)} stopColor="#fff" stopOpacity={+o.toFixed(3)} />);
   const { x, y, w, h, r } = TILE.rect;
-  const all = part === "all";
-  const bevelOn = bevel && all;
   const ss = bevelSurfaceScale(size);
   const K = BEVEL.key;
   const pathEls = paths.map((d, i) => <path key={i} d={d} />);
@@ -252,17 +243,15 @@ function MarkLayer({ p, size, small, tile, bevel, base, angle, part = "all", lig
                         gradientTransform={angle ? `rotate(${+angle.toFixed(3)} 512 512)` : undefined}>
           {NEON_STOPS.map((s) => <stop key={s.at} offset={s.at} stopColor={s.color} />)}
         </linearGradient>
-        {all && (
-          <radialGradient id={key} gradientUnits="userSpaceOnUse" cx={KEY_LIGHT.cx} cy={KEY_LIGHT.cy} r={KEY_LIGHT.r}>
-            <stop offset="0" stopColor="#ffffff" stopOpacity="0.7" />
-            <stop offset="0.55" stopColor="#ffffff" stopOpacity="0.18" />
-            <stop offset="1" stopColor="#ffffff" stopOpacity="0" />
-          </radialGradient>
-        )}
+        <radialGradient id={key} gradientUnits="userSpaceOnUse" cx={KEY_LIGHT.cx} cy={KEY_LIGHT.cy} r={KEY_LIGHT.r}>
+          <stop offset="0" stopColor="#ffffff" stopOpacity="0.7" />
+          <stop offset="0.55" stopColor="#ffffff" stopOpacity="0.18" />
+          <stop offset="1" stopColor="#ffffff" stopOpacity="0" />
+        </radialGradient>
         <filter id={bloom} filterUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
           <feGaussianBlur stdDeviation={sw * 2.6} />
         </filter>
-        {bevelOn && (
+        {bevel && (
           <filter id={bev} filterUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024"
                   colorInterpolationFilters="sRGB">
             <feGaussianBlur in="SourceAlpha" stdDeviation={+(sw * BEVEL.blur).toFixed(2)} result="h" />
@@ -304,7 +293,7 @@ function MarkLayer({ p, size, small, tile, bevel, base, angle, part = "all", lig
           </clipPath>
         )}
       </defs>
-      {all && tile && (bevel
+      {tile && (bevel
         ? <rect x={x} y={y} width={w} height={h} rx={r} fill={TILE_FILL} />
         : <rect x={x} y={y} width={w} height={h} rx={r}
                 fill={TILE_FILL} stroke={`url(#${neon})`} strokeWidth={TILE.border} />)}
@@ -315,22 +304,18 @@ function MarkLayer({ p, size, small, tile, bevel, base, angle, part = "all", lig
               the base leans (an idle copy is a static raster). */}
           <g className={base ? "aura-logo-bloom-glow" : undefined} filter={`url(#${bloom})`}
              stroke={`url(#${neon})`} strokeWidth={sw * 3}
-             opacity={base ? undefined : all ? 0.5 : 1}>
+             opacity={base ? undefined : 0.5}>
             <g className={base ? "aura-logo-bloom" : undefined}>
               {pathEls}
               {tile && <rect x={x} y={y} width={w} height={h} rx={r} strokeWidth={TILE.border} />}
             </g>
           </g>
         </g>
-        {all && (
-          <>
-            <g filter={bevelOn ? `url(#${bev})` : undefined} stroke={`url(#${neon})`} strokeWidth={sw}>
-              {pathEls}
-              {bevelOn && tile && <rect x={x} y={y} width={w} height={h} rx={r} strokeWidth={TILE.border} />}
-            </g>
-            <g stroke={`url(#${key})`} strokeWidth={sw * 0.5}>{pathEls}</g>
-          </>
-        )}
+        <g filter={bevel ? `url(#${bev})` : undefined} stroke={`url(#${neon})`} strokeWidth={sw}>
+          {pathEls}
+          {bevel && tile && <rect x={x} y={y} width={w} height={h} rx={r} strokeWidth={TILE.border} />}
+        </g>
+        <g stroke={`url(#${key})`} strokeWidth={sw * 0.5}>{pathEls}</g>
       </g>
     </svg>
   );
@@ -338,11 +323,10 @@ function MarkLayer({ p, size, small, tile, bevel, base, angle, part = "all", lig
 
 /** Registers the idle layers with the shared clock (before the first paint,
  *  so the first frame already shows the shared phase). */
-function useLogoIdle(on: boolean, spark: boolean, copies: number, root: RefObject<HTMLSpanElement | null>) {
+function useLogoIdle(on: boolean, copies: number, root: RefObject<HTMLSpanElement | null>) {
   useLayoutEffect(() => {
     const el = root.current;
     if (!on || !el) return;
-    const q = <T extends Element = HTMLElement>(sel: string) => [...el.querySelectorAll<T>(sel)] as T[];
     const base = el.querySelector<HTMLElement>(".aura-logo-base");
     const idle = el.querySelector<HTMLElement>(".aura-logo-idle");
     if (!base || !idle) return;
@@ -350,16 +334,9 @@ function useLogoIdle(on: boolean, spark: boolean, copies: number, root: RefObjec
       root: el,
       base,
       idle,
-      copies: q(".aura-logo-tide"),
-      spark: spark
-        ? {
-            move: [q('[data-spark="main"]:not(.aura-logo-spark-inner)'), q('[data-spark="leg"]:not(.aura-logo-spark-inner)')],
-            inv: [q('.aura-logo-spark-inner[data-spark="main"]'), q('.aura-logo-spark-inner[data-spark="leg"]')],
-            grads: q<SVGLinearGradientElement>('.aura-logo-spark-inner linearGradient[id$="-neon"]'),
-          }
-        : null,
+      copies: [...el.querySelectorAll<HTMLElement>(".aura-logo-tide")],
     });
-  }, [on, spark, copies, root]);
+  }, [on, copies, root]);
 }
 
 export default function AuraLogo({ size, tier = "lit", className, title, breathe, idle = true }: Props) {
@@ -373,9 +350,8 @@ export default function AuraLogo({ size, tier = "lit", className, title, breathe
   const rootRef = useRef<HTMLSpanElement>(null);
   const lightRefs = useRef<(SVGFEPointLightElement | null)[]>([]);
   const copies = idle ? tideCopies(size) : 0;
-  const spark = idle && size >= SPARK_MIN_SIZE;
   useLogoLight(bevel, idle, size, rootRef, lightRefs);
-  useLogoIdle(idle, spark, copies, rootRef);
+  useLogoIdle(idle, copies, rootRef);
 
   const style = {
     width: size,
@@ -384,7 +360,6 @@ export default function AuraLogo({ size, tier = "lit", className, title, breathe
     "--logo-hot-r": `${Math.max(9, size * 0.5).toFixed(1)}px`,
     "--logo-warm-r": `${Math.max(28, size * 2).toFixed(1)}px`,
     "--logo-mask": strokeMask(small, sw, tile),
-    ...(spark ? { "--logo-spark-r": `${Math.max(5, size * 0.2).toFixed(1)}px` } : null),
   } as CSSProperties;
 
   const layer = { size, small, tile, bevel };
@@ -411,21 +386,6 @@ export default function AuraLogo({ size, tier = "lit", className, title, breathe
             {Array.from({ length: copies }, (_, k) => (
               <MarkLayer key={k} p={`${p}-t${k}`} {...layer} angle={(360 / copies) * k} className="aura-logo-tide" />
             ))}
-            {spark && (
-              <>
-                {(["main", "leg"] as const).map((part) => (
-                  <span key={part} className="aura-logo-spark-win" data-spark={part}>
-                    <span className="aura-logo-spark-inner" data-spark={part}>
-                      <MarkLayer p={`${p}-s${part}`} {...layer} part="bloom" />
-                    </span>
-                  </span>
-                ))}
-                <span className="aura-logo-spark-core">
-                  <span className="aura-logo-spark-dot" data-spark="main" />
-                  <span className="aura-logo-spark-dot" data-spark="leg" />
-                </span>
-              </>
-            )}
           </span>
         </span>
       ) : baseMark}

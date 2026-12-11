@@ -74,13 +74,14 @@ User decision (2026-12-10): 1 everywhere, 2 where the logo is large; app icon ch
   `boot-icon-pulse`), stepped at about 30 steps a second, silenced by reduced motion and listed in
   the `data-aura-scrolling` pause list.
   SUPERSEDED 2026-12-11: the boot splash takes the "prism sweep" instead (a compositor-only light
-  band over the tile, refracted in the neon, with a faint counter-sweep; both splash layers,
-  phase-locked); BootSplash no longer passes `breathe`. Rules and measurements:
+  band over the tile, refracted in the neon; both splash layers, phase-locked; its faint
+  counter-sweep was removed the same day); BootSplash no longer passes `breathe`. Rules and measurements:
   `.claude/rules/frontend-ui.md` "Logo surfaces".
 - ADDED 2026-12-11: idle motion on every in-app logo (not the boot splash): the "aurora tide" (the
-  neon turning round the A, pre-rendered copies crossfaded) and, from 36 px, a rare "spark" running
-  the outline, on one shared JS clock (10 Hz, 30 Hz during a spark run), handed over to the cursor
-  light as it nears. This amends "no per-frame loop while idle" under Constraints: the clock stops
+  neon turning round the A, pre-rendered copies crossfaded) on one shared JS clock (10 Hz), handed
+  over to the cursor light as it nears (a rare "spark" running the outline, with a 30 Hz clock
+  path, shipped in the first cut and was removed the same day at the user's call). This amends
+  "no per-frame loop while idle" under Constraints: the clock stops
   while scrolling, away, user-idle, hidden or off screen, and the logo is still under reduced motion,
   hardware acceleration off and High Contrast. Rules and measurements: `.claude/rules/frontend-ui.md`
   "Logo surfaces" (IDLE MOTION).

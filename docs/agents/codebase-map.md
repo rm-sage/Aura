@@ -328,13 +328,12 @@
   LandingView and Settings > About (`breathe`, a bloom swell, is no longer used); used by BootSplash,
   LandingView, AccountButton (rail 22, popover 36) and Settings About). IDLE MOTION on every in-app
   logo (`idle`, default on; BootSplash passes false): the aurora tide (pre-rendered copies of the mark,
-  the neon rotated, crossfaded with plus-lighter) and, from 36 px, the spark; `logoIdle.ts` is the ONE
-  shared JS clock (10 Hz, 30 Hz during a spark run; stops while scrolling, away, user-idle, hidden or
-  off screen; still under reduced motion, GPU off, High Contrast; never CSS keyframes; while moving it
-  snaps each logo root onto whole device pixels, `snap()`, or the composited layers read soft at
-  125 / 150%) and
-  `logoIdleMath.ts` the pure numbers (tide weights, the spark path baked from `MARK_PARTS`, the
-  cursor handover `idleMix`), checked by `scripts/check-logoIdle.mjs`. Generated, never hand-edited:
+  the neon rotated, crossfaded with plus-lighter); `logoIdle.ts` is the ONE shared JS clock (10 Hz;
+  stops while scrolling, away, user-idle, hidden or off screen; still under reduced motion, GPU off,
+  High Contrast; never CSS keyframes; while moving it snaps each logo root onto whole device pixels,
+  `snap()`, or the composited layers read soft at 125 / 150%) and `logoIdleMath.ts` the pure numbers
+  (tide weights, the cursor handover `idleMix`), checked by `scripts/check-logoIdle.mjs`. Generated,
+  never hand-edited:
   `scripts/logo/render.mjs` writes `src-tauri/icons/*` (through `pnpm tauri icon`, then its own
   `icon.ico`: 32 first, then the TILE-LESS small icon of `scripts/logo/small.mjs` at 16 to 48 px (SOLID
   at 16 / 20, INK BED from 24, drawn at 16x and box-filtered) and the tile at 64 / 256; every other

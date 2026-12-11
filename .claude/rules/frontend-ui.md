@@ -1172,13 +1172,13 @@ right (an eased translate), a faint straight sheen in the glass; inside the stro
 is refracted (10 deg steeper, a few px ahead) and split into mint leading / a CAPPED lilac-white core
 (0.7, never #fff at 1: it bleached the pale top-left strokes; the tube mask is also dimmed to 0.5 to
 0.78 around the key light) / purple trailing, with a faint echo band and a halo (blurred strokes) as
-the bloom lift. From 58% a much fainter counter-sweep (about a third: sheen 0.045, tubes 0.4, no echo,
-no halo) runs bottom-right to top-left, so the tile is never still for long (longest quiet stretch,
-no pixel over 4 levels from the still: 1.5 s with the primary alone, 225 ms with both; top-left
-stroke pixels pushed to near white: 43 in the prototype, 0). HOW: `.aura-splash-fx` over the mark
+the bloom lift. For the rest of the loop the tile is at rest, the still mark (about 1.5 s with no
+pixel over 4 levels from the still; top-left stroke pixels pushed to near white: 43 in the prototype,
+0). A much fainter counter-sweep that ran bottom-right to top-left in that rest was REMOVED the same
+day (the user's call): never add a second band back. HOW: `.aura-splash-fx` over the mark
 (markup `SPLASH_FX_MARKUP` in auraMark.ts), three STATIC masks (the tile, the blurred strokes, the
 strokes: data-URL SVGs built from `MARK_FULL` / `TILE`) each holding gradient strips
-(`.aura-splash-band`, 120 x 96 and, for the counter-sweep, 80 x 144 turned 225 deg) that ONLY
+(`.aura-splash-band`, 120 x 96) that ONLY
 translate (translate3d keyframes): compositor only, nothing on the main thread. Its CSS is GENERATED
 by `scripts/logo/splash.mjs` into index.html (`aura-splash:head` / `:logo` / `:lock` regions) and into
 `styles/aura-logo.css` (the `aura-splash:css` block); `--check` covers all four; never hand-edit
@@ -1186,8 +1186,9 @@ them. PHASE LOCK: index.html's inline script right after `#aura-boot-splash` pin
 animation's `startTime` to 0 on the document timeline; BootSplash.tsx does the same in a layout
 effect before its first paint, but a PAUSED animation (scroll / idle lists) takes the phase as
 `currentTime` instead: setting its startTime sets it running, and Chromium then ignores the CSS play
-state for good. Measured (scratchpad `logo/build/splash`): phase delta 0.0 ms on all five animations
-at the hand-off (mounted mid-sweep and mid-counter-sweep, after a 250 ms long task); same-phase diff
+state for good. Measured (scratchpad `logo/build/splash`, with the counter-sweep still in): phase
+delta 0.0 ms on every sweep animation at the hand-off (mounted mid-sweep and in the rest, after a
+250 ms long task); same-phase diff
 static vs React mean 0.23 to 0.29 against 0.24 with the overlay hidden (the rest is the logo's own
 pre-existing bevel / background difference, max 12 in both). REDUCED MOTION: the overlay is
 `display: none` (today's still mark) under `html[data-reduced-motion="true"]`, and under the OS query
@@ -1202,31 +1203,27 @@ static page held display rate idle and with a saturated main thread (back-to-bac
 GPU (D3D11) and `--disable-gpu --disable-gpu-compositing` (SwiftShader 240 Hz: p50 4.1 ms, max 6 ms
 on the page without the splash's own backdrop-filter, max 9.9 ms with it), never a frame over 50 ms;
 by contrast the splash wordmark's background-position sweep (a main-thread paint, not part of this)
-drew 91 frames in 5 s on the busy SwiftShader page without the overlay, 37 of them over 50 ms apart. Layers: five strips (3 x 120 x 96, 2 x 80 x 144) and three 100 x 100 masks, about 1.4 MB at
-2x (the prototype's 288 px strips: 1.7 MB). index.html grew 7.2 KB (masks escaped minimally,
-unprefixed `mask`).
+drew 91 frames in 5 s on the busy SwiftShader page without the overlay, 37 of them over 50 ms apart
+(measured with the counter-sweep's two strips still in). Layers: three 120 x 96 strips and three
+100 x 100 masks, about 1.0 MB at 2x (1.4 MB with the counter-sweep, the prototype's 288 px strips
+1.7 MB). index.html grew 6.1 KB (masks escaped minimally, unprefixed `mask`).
 IDLE MOTION (2026-12-11; the user: "improve the glow when the cursor isn't nearby ... have the
 colors of the icon move around a bit", the maintainer's pick of the concept round, scratchpad
 `logo/concepts/idle`). Every in-app `AuraLogo` (rail 22, popover 36, About 40, Landing 92), NEVER the
-boot splash (`idle={false}`: the static index.html mark has none, so the hand-off stays exact). Two
-layers inside an isolated `.aura-logo-face` over the base mark: (1) the AURORA TIDE, `tideCopies(size)`
+boot splash (`idle={false}`: the static index.html mark has none, so the hand-off stays exact). One
+layer group inside an isolated `.aura-logo-face` over the base mark: the AURORA TIDE, `tideCopies(size)`
 pre-rendered copies of the whole mark (4 below 40 px, 6 at 40, 8 from 64) with the neon gradient
 rotated 360 / K degrees apart (tile border included), crossfaded by opacity under `plus-lighter`: the
 weights sum to 1, so the sum IS the mix (alpha too: the bloom never doubles, the tile fill never
-brightens), and purple and mint travel round the A and trade places every half of the 18 s turn;
-(2) the SPARK (36 px and up, never the rail A): the cursor light's white-hot core (masked to the
-strokes) runs the A's outline, the right leg joining as it rounds the bowl, eased over 3 s, while a
-radial window onto a full-strength bloom copy (counter-translated so it stays put) travels with it,
-so the bloom swells in its own colour where it passes; its gradient is turned to the tide's angle at
-each run's start (one re-raster a run). A run every 27 s per logo, offset by slot in mount order
-(`SPARK_SLOT_OFFSETS_S`: the first four 6.75 s apart), so two logos never spark together. The path
-points are baked once from `MARK_PARTS` by `logoIdleMath.ts` `sampleOutline` (pure maths, no DOM).
+brightens), and purple and mint travel round the A and trade places every half of the 18 s turn.
+A SPARK (a white-hot point running the outline every 27 s, with its own 30 Hz clock path) shipped
+in the first cut and was removed the same day at the user's call: do not bring it back unasked.
 THE CLOCK IS JS, NEVER CSS KEYFRAMES (measured in the concept round): a RUNNING CSS animation, even
 one stepping at 10 Hz, keeps the renderer and the GPU process ticking at the display rate (1100 to
 1900 ms/s of CPU with the frame-rate limit off, against 34 to 42 for a JS clock; 80 to 147 against
 about 40 at 60 Hz). So `src/logoIdle.ts` runs ONE module-level `setTimeout` chain for every logo,
-pinned to one shared phase: 10 Hz for the tide, 30 Hz only while a seen spark runs; every write is
-inline opacity / transform on a pre-rasterised layer (`will-change`), only when its value changed,
+pinned to one shared phase at 10 Hz, its only rate; every write is an inline opacity on a
+pre-rasterised layer (`will-change`), only when its value changed,
 so nothing re-rasters and three logos on a page draw one frame per tick, not three. DEVICE PIXEL SNAP
 (review round 1): those layers sit in render surfaces (the face's isolation, the plus-lighter
 blend), and a render surface at a FRACTIONAL device origin (most positions at 125 / 150 / 175%) is
@@ -1244,16 +1241,14 @@ painted reference quantizes a near-integer edge differently; cost unchanged (no 
 rect read per logo per tick). The price: a moving logo sits up to HALF a device pixel off the
 still, a sub-pixel step seen only when the still rule flips. Dropping `will-change` instead was
 measured and rejected: every write re-rasters the copies (tide 41 to 50 ms/s on the rail, 47 to
-69 with four logos, spark 123 to 174), and the spark's promoted layers keep the idle group a
-render surface anyway, so 36 and 40 stayed soft. The clock STOPS
+69 with four logos). The clock STOPS
 (the timer cleared) while `<html>` has `data-aura-scrolling`, `data-aura-idle` or
 `data-aura-user-idle`, while the document is hidden, and when no registered logo is on screen:
 in the viewport (IntersectionObserver) AND not under a `[data-glass-covered]` ancestor (watched by a
 body MutationObserver, as glassGlint.ts does). The observer ignores occlusion, and an open Detail page
 covers the rail's A and the page column: before that gate the covered rail A still cost about
 27 ms/s at 9 frames/s (review round 2). The phase advances only while it runs, so it resumes exactly
-in place. A spark caught mid-run by a hold, or going off screen or covered, goes dark until that run
-ends (a frozen white point would sit there, and it never resumes mid-outline).
+in place.
 STILL (`data-logo-still` plus CSS fallbacks: base at full, idle layers `display: none`, the base's
 `will-change` and plus-lighter and the face's isolation dropped, the snap removed: the idle={false}
 mark pixel for pixel, measured at 1 to 2 device px per CSS px: 0 to 3 levels, none over 8 bar one
@@ -1279,10 +1274,10 @@ CSS px (round 1 had measured DPR 2 only, where no snap is needed); COST (Edge, 1
 the Clear / Matte rail over 20 frost tiles, renderer + GPU process CPU, median of 3): no logo motion
 0.3 ms/s and 0 frames; the tide alone on the rail A 39 / 32 ms/s (Clear / Matte) at 9.2 frames/s; the
 same page with the 36, 40 and 92 px logos added 46 / 39 ms/s at 9.3 frames/s (four logos, one frame
-per tick: the shared clock never multiplies frames); during a spark run 115 / 99 ms/s at 21 frames/s
-(3 s in every 27 per logo); frame-rate limit off 32 / 25 (rail), 39 / 32 (four logos), 114 / 104
-(spark). With hardware acceleration off the logo is still (0.4 ms/s); forced on there it would cost 61
-to 92 ms/s for the tide and 176 to 225 during a spark, the reason for the still rule. Handover video
+per tick: the shared clock never multiplies frames); frame-rate limit off 32 / 25 (rail), 39 / 32
+(four logos). With hardware acceleration off the logo is still (0.4 ms/s); forced on there the tide
+would cost 61 to 92 ms/s, the reason for the still rule. These figures were measured with the
+spark's (then idle, promoted) layers still mounted. Handover video
 frame steps under the cursor stay within the tide's own (scratchpad `logo/build/idle/idle-final.webm`).
 App icon frames (2026-12-11; generated by `scripts/logo/render.mjs`, never hand-edited): the taskbar,
 tray and window small icon are TILE-LESS (`scripts/logo/small.mjs`): SOLID at 16 and 20 px (the

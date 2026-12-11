@@ -541,7 +541,7 @@ Settings sync internals, library loads, auto-remove, episode-list landing) is in
   second, never per display frame: every damaged frame redraws every backdrop pass on the page
   (`.claude/rules/frontend-ui.md` "Home performance"). Keep a bound Liquid filter's images small: a
   backdrop filter's bitmaps are re-sent with every frame.
-- The logo's idle motion (tide, spark) runs on the ONE shared JS clock in `src/logoIdle.ts`, never CSS
+- The logo's idle motion (the aurora tide) runs on the ONE shared JS clock in `src/logoIdle.ts`, never CSS
   keyframes: a running CSS animation ticks the renderer and GPU at the display rate (1100 to 1900 ms/s
   with the frame-rate limit off, against about 40 for the clock). `.claude/rules/frontend-ui.md` "Logo surfaces".
 - Themes are `data-theme` on `<html>`; the valid set lives only in `ThemeEngine.tsx`. A theme's accent
