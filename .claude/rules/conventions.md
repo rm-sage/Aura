@@ -194,7 +194,10 @@ paths:
   import) answer from the snapshot (`reserved: true`), EXCEPT from a snapshot marked `stale` (a
   scrobble, an Add or a rating that Rust could not patch into the rows): that one asks, or the user's own
   change would read as undone until the reset (`budget_gate`'s `stale`). A Detail season-counts miss (a
-  counted POST) is not sent (`reserved` error; the EP hides and the read is held while `lowBudget`).
+  counted POST) is not sent (`reserved` error; a refused counts read, `reserved` or `quota`, keeps the
+  counts already shown, and only with none does the EP hide and the read hold while `lowBudget`). Inside
+  the reserve a background read with NO snapshot asks at most once per activities gap
+  (`reserve_floors_first_pull`: a failed first pull is not re-sent by every queued automatic read).
   Only the scheduler's own forced automatic check stamps `reserveAt`; it moves the schedule, never the
   manual gate (a click must still go) and never hides a failure in `simklFreshness`. A click that JOINS
   that automatic check while the reserve answers it gets its own non-automatic read when it lands

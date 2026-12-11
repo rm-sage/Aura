@@ -2978,6 +2978,23 @@ fn budget_gate(held: bool, reserve: bool, stale: bool, read: ReadFor) -> Option<
     }
 }
 
+/// Inside the reserve, a background read with NO snapshot to answer from
+/// sends no first pull (activities plus the whole library, every request
+/// counted) while an attempt stands inside the activities gap: with no
+/// snapshot that attempt failed, and each queued automatic read (rows, hover,
+/// the Detail counts) asking again would spend the allowance the reserve
+/// keeps for scrobbles. It answers `failed`; a read the user asked for still
+/// asks (its own floor applies).
+fn reserve_floors_first_pull(
+    reserve: bool,
+    read: ReadFor,
+    has_snapshot: bool,
+    since_attempt: Option<Duration>,
+) -> bool {
+    reserve && read == ReadFor::Background && !has_snapshot
+        && since_attempt.is_some_and(|a| a < ACTIVITIES_MIN_GAP)
+}
+
 /// `list_snapshot` plus the wall-clock ms (`checked_wall_ms`) of the snapshot
 /// whose rows it returns, read under the SAME lock hold: a second lock for the
 /// stamp could read a newer snapshot another caller saved in between, pairing
@@ -3034,16 +3051,21 @@ async fn refresh_snapshot(
     // that is not stale (a stale one asks: it is what the reserve keeps
     // requests for). With no snapshot, and for a write decision, a held read
     // is refused at once (no attempt is noted, so the forced floor never
-    // turns it into `failed`); a reserve read with none still asks, once.
+    // turns it into `failed`); a reserve read with none asks at most once per
+    // activities gap (`reserve_floors_first_pull`).
     let held = quota_held(scope).is_some();
     let stale = cached.as_ref().is_some_and(|c| c.2);
-    if let Some(spared) = budget_gate(held, reserve_applies(scope), stale, read) {
+    let reserve = reserve_applies(scope);
+    if let Some(spared) = budget_gate(held, reserve, stale, read) {
         if let Some((_, items, _, _, wall)) = &cached {
             return Ok((items.clone(), *wall, Some(spared)));
         }
     }
     if held {
         return Err(ListFail::Quota);
+    }
+    if reserve_floors_first_pull(reserve, read, cached.is_some(), since_activities_attempt(scope)) {
+        return Err(ListFail::Failed);
     }
     // A forced read right after a FAILED attempt (any caller's) fails the
     // same way without asking again: answering the old rows would report a
@@ -6217,6 +6239,23 @@ mod tests {
         // An unforced or write-path read keeps its own gap.
         assert!(!within_attempt_floor(ACTIVITIES_MIN_GAP, Some(s(1)), Some(s(60))));
         assert!(!within_attempt_floor(WRITE_FRESH, Some(s(1)), None));
+    }
+
+    #[test]
+    fn reserve_floors_a_repeated_first_pull() {
+        let s = Duration::from_secs;
+        // Inside the reserve, no snapshot, an attempt inside the gap: floored.
+        assert!(reserve_floors_first_pull(true, ReadFor::Background, false, Some(s(1))));
+        assert!(reserve_floors_first_pull(true, ReadFor::Background, false, Some(s(299))));
+        // The first attempt, or one past the gap: asks.
+        assert!(!reserve_floors_first_pull(true, ReadFor::Background, false, None));
+        assert!(!reserve_floors_first_pull(true, ReadFor::Background, false, Some(s(300))));
+        // A snapshot exists (the gate answers from it, or a stale one asks).
+        assert!(!reserve_floors_first_pull(true, ReadFor::Background, true, Some(s(1))));
+        // Outside the reserve, or a read someone asked for: never floored here.
+        assert!(!reserve_floors_first_pull(false, ReadFor::Background, false, Some(s(1))));
+        assert!(!reserve_floors_first_pull(true, ReadFor::User, false, Some(s(1))));
+        assert!(!reserve_floors_first_pull(true, ReadFor::Write, false, Some(s(1))));
     }
 
     #[test]

@@ -756,8 +756,16 @@ export function useSimklSeasons(simklId: string | null): SimklSeasonsState {
       } catch (e) {
         const code = errCodeOf(e);
         console.debug("[simkl] season counts failed:", code);
-        if (code === "quota" || code === "reserved") await refreshSimklBudget(scope);
-        next = { state: "error", seasons: null, ts: Date.now() };
+        const refused = code === "quota" || code === "reserved";
+        if (refused) await refreshSimklBudget(scope);
+        // A read the hold or the reserve refused (never sent) keeps the counts
+        // already shown, as `load()` keeps a refused title read: a list change
+        // misses Rust's counts cache, and an error here would swap the EP's
+        // season figure for the whole show until the reset.
+        const prev = refused ? seasonsCache.get(key) : undefined;
+        next = prev && prev.state === "ready"
+          ? { ...prev, ts: Date.now() }
+          : { state: "error", seasons: null, ts: Date.now() };
       }
       if (myGen !== gen) return;
       if (myEpoch !== seasonsEpoch) next = { ...next, ts: 0 };
