@@ -75,10 +75,8 @@
 //! counted request for that scope answers `quota` WITHOUT being sent until the
 //! reset (`Retry-After`, else midnight US Eastern); a read that decides no
 //! write answers from the snapshot meanwhile, a write's decision read answers
-//! `quota`. At or below `RESERVE` left the automatic reads answer from the
-//! snapshot and send nothing counted (a Detail season-counts miss answers
-//! `reserved`). See "The daily request
-//! budget" below and docs/superpowers/specs/2026-12-10-simkl-daily-limit-design.md.
+//! `quota`. See "The daily request budget" below and
+//! docs/superpowers/specs/2026-12-10-simkl-daily-limit-design.md.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -188,8 +186,7 @@ const FORCED_MIN_GAP: Duration = Duration::from_secs(30);
 /// each retry included. Counted only (logged under `simkl`, beside Simkl's
 /// own `remaining/limit` when a response has told it), never capped. In
 /// memory only: a restart starts the count again, and other apps share the
-/// account's budget, so it is a lower bound on the day's use. The warn line
-/// is `note_budget`'s, when `remaining` first drops to `RESERVE`.
+/// account's budget, so it is a lower bound on the day's use.
 static ACTIVITIES_DAY: std::sync::Mutex<(i64, u32)> = std::sync::Mutex::new((0, 0));
 
 /// Count one activities call on local day `today`: a new day restarts at 1.
@@ -214,16 +211,7 @@ fn count_activities_call(scope: &str) {
         let mut g = ACTIVITIES_DAY.lock().unwrap_or_else(|e| e.into_inner());
         bump_activities_day(&mut g, local_day_number())
     };
-    let known = budget_fields(scope)
-        .get("budget")
-        .and_then(|b| {
-            let r = b.get("remaining")?.as_u64()?;
-            Some(match b.get("limit").and_then(Value::as_u64) {
-                Some(l) => format!(" (Simkl: {r}/{l} left)"),
-                None => format!(" (Simkl: {r} left)"),
-            })
-        })
-        .unwrap_or_default();
+    let known = budget_log_text_in(&budgets(), scope, wall_ms());
     crate::devlog!(info, "simkl", "activities calls today: {n}{known}");
 }
 
@@ -287,17 +275,11 @@ fn within_attempt_floor(
 // `429 {"error":"user_limit_exceeded"}` (or `app_limit_exceeded`) and a
 // `Retry-After` in SECONDS until the reset, which is midnight US Eastern for
 // everyone. So once the day is spent, every counted request for the scope
-// short-circuits here as `Write::Quota` until the reset (`quota_held`), and
-// while the day's allowance is low (`RESERVE`) the AUTOMATIC reads answer
-// from the snapshot (`reserve_applies`), leaving what is left for scrobbles
-// and the user's own actions. In memory only (a restart sends one request,
-// whose refusal re-arms the hold), per scope, at most `BUDGET_SCOPES`.
+// short-circuits here as `Write::Quota` until the reset (`quota_held`). The
+// numbers themselves are only logged (the activities counter's line). In
+// memory only (a restart sends one request, whose refusal re-arms the hold),
+// per scope, at most `BUDGET_SCOPES`.
 
-/// At or below this many requests left today, AUTOMATIC reads (the list
-/// freshness scheduler's re-check, a hover or Detail background read) answer
-/// from the snapshot without asking `/sync/activities`. Scrobbles, list
-/// writes, Queue sync, import and a check the user clicked still go.
-const RESERVE: u32 = 50;
 /// The longest hold a `Retry-After` may set (Simkl's reset is under a day
 /// away; this only caps a nonsense value).
 const QUOTA_HOLD_MAX_MS: u64 = 25 * 3600 * 1000;
@@ -311,16 +293,14 @@ struct SimklBudget {
     /// The Simkl account (`account_key`) the numbers belong to, once known: a
     /// different account under the same scope starts over.
     account: Option<String>,
-    /// `X-RateLimit-Limit`: the user's daily allowance.
+    /// `X-RateLimit-Limit`: the user's daily allowance (logged only).
     limit: Option<u32>,
-    /// `X-RateLimit-Remaining`: left today, as of `seen_at_ms`.
+    /// `X-RateLimit-Remaining`: left today, as of `seen_at_ms` (logged only).
     remaining: Option<u32>,
     /// Wall ms of the response `remaining` came from (0: none).
     seen_at_ms: u64,
     /// Wall ms the hold ends (0: no hold).
     quota_until_ms: u64,
-    /// The reserve warn line was logged for this stretch of low budget.
-    reserve_warned: bool,
 }
 
 static BUDGETS: std::sync::Mutex<Vec<SimklBudget>> = std::sync::Mutex::new(Vec::new());
@@ -347,15 +327,6 @@ fn rate_headers(h: &reqwest::header::HeaderMap) -> RateHeaders {
     }
 }
 
-/// What noting one response changed (for the log lines).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct BudgetNote {
-    /// A hold was armed, ending at this wall ms.
-    hold_armed: Option<u64>,
-    /// `remaining` dropped to `RESERVE` or below for the first time this stretch.
-    reserve_reached: Option<u32>,
-}
-
 /// The scope's entry, moved to the back (most recently used), created when
 /// missing; the oldest is evicted past `BUDGET_SCOPES`.
 fn budget_slot<'a>(v: &'a mut Vec<SimklBudget>, scope: &str) -> &'a mut SimklBudget {
@@ -375,7 +346,8 @@ fn budget_slot<'a>(v: &'a mut Vec<SimklBudget>, scope: &str) -> &'a mut SimklBud
 /// Note one response for `scope`: its budget headers, and the hold a daily
 /// refusal (`429 user_limit_exceeded` / `app_limit_exceeded`) or a success
 /// with `Remaining: 0` arms. The per-second `429 rate_limit` never arms one
-/// (its Retry-After is the daily reset, not its own).
+/// (its Retry-After is the daily reset, not its own). Returns the wall ms a
+/// NEWLY armed hold ends (for its one log line), None otherwise.
 fn note_budget_in(
     v: &mut Vec<SimklBudget>,
     scope: &str,
@@ -383,31 +355,16 @@ fn note_budget_in(
     code: &str,
     h: RateHeaders,
     now_ms: u64,
-) -> BudgetNote {
+) -> Option<u64> {
     let b = budget_slot(v, scope);
-    let mut note = BudgetNote::default();
     if h.limit.is_some() {
         b.limit = h.limit;
     }
     let quota_refusal = status == 429 && (code == "user_limit_exceeded" || code == "app_limit_exceeded");
     let remaining = if quota_refusal { Some(h.remaining.unwrap_or(0)) } else { h.remaining };
     if let Some(r) = remaining {
-        // A number from before today's Eastern midnight is gone (as
-        // `reserve_applies_in` reads it): a day that starts already low is a
-        // new stretch and logs the warn again.
-        if b.seen_at_ms > 0 && next_midnight_eastern_ms(b.seen_at_ms) <= now_ms {
-            b.reserve_warned = false;
-        }
         b.remaining = Some(r);
         b.seen_at_ms = now_ms;
-        if r <= RESERVE {
-            if !b.reserve_warned {
-                b.reserve_warned = true;
-                note.reserve_reached = Some(r);
-            }
-        } else {
-            b.reserve_warned = false;
-        }
     }
     let until = if quota_refusal {
         Some(match h.retry_after_secs.filter(|s| *s > 0) {
@@ -418,16 +375,14 @@ fn note_budget_in(
         Some(next_midnight_eastern_ms(now_ms))
     } else {
         None
-    };
-    if let Some(until) = until {
-        if b.quota_until_ms <= now_ms {
-            b.quota_until_ms = until;
-            note.hold_armed = Some(until);
-        } else {
-            b.quota_until_ms = b.quota_until_ms.max(until);
-        }
+    }?;
+    if b.quota_until_ms <= now_ms {
+        b.quota_until_ms = until;
+        Some(until)
+    } else {
+        b.quota_until_ms = b.quota_until_ms.max(until);
+        None
     }
-    note
 }
 
 /// The wall ms the scope's hold ends, None with no hold. A hold whose time
@@ -441,20 +396,9 @@ fn held_until_in(v: &mut [SimklBudget], scope: &str, now_ms: u64) -> Option<u64>
         b.quota_until_ms = 0;
         b.remaining = None;
         b.seen_at_ms = 0;
-        b.reserve_warned = false;
         return None;
     }
     Some(b.quota_until_ms)
-}
-
-/// Whether the scope's known `remaining` is at or below `RESERVE`, read
-/// today (Eastern): yesterday's low number never holds today's reads back.
-fn reserve_applies_in(v: &[SimklBudget], scope: &str, now_ms: u64) -> bool {
-    v.iter().find(|b| b.scope == scope).is_some_and(|b| {
-        b.remaining.is_some_and(|r| r <= RESERVE)
-            && b.seen_at_ms > 0
-            && next_midnight_eastern_ms(b.seen_at_ms) > now_ms
-    })
 }
 
 /// A different Simkl account under `scope` starts the budget over (the quota
@@ -470,59 +414,44 @@ fn budget_account_in(v: &mut Vec<SimklBudget>, scope: &str, account: &str) {
     b.account = Some(account.to_string());
 }
 
-/// The budget fields every reply the frontend reads carries:
-/// `quotaUntil` (wall ms, 0 with no hold), `budget` (`{ limit, remaining }`
-/// read today, else null), `lowBudget` (the reserve applies; false while a
-/// hold stands, whose own line says more, so the flag cannot outlive the
-/// hold on the frontend) and `lowUntil` (wall ms the reserve lapses on its
-/// own, the Eastern midnight after `remaining` was read; 0 when not low), so
-/// the frontend drops the flag at the reset without working it out.
+/// The budget field every reply the frontend reads carries: `quotaUntil`
+/// (wall ms the hold ends, 0 with no hold), so the frontend never works out
+/// the reset itself.
 fn budget_fields_in(v: &mut [SimklBudget], scope: &str, now_ms: u64) -> Map<String, Value> {
     let until = held_until_in(v, scope, now_ms).unwrap_or(0);
-    let low = until == 0 && reserve_applies_in(v, scope, now_ms);
-    let low_until = if low {
-        v.iter().find(|b| b.scope == scope).map_or(0, |b| next_midnight_eastern_ms(b.seen_at_ms))
-    } else {
-        0
-    };
-    let budget = v
-        .iter()
-        .find(|b| b.scope == scope)
-        .filter(|b| b.seen_at_ms > 0 && next_midnight_eastern_ms(b.seen_at_ms) > now_ms)
-        .and_then(|b| b.remaining.map(|r| json!({ "limit": b.limit, "remaining": r })))
-        .unwrap_or(Value::Null);
     let mut out = Map::new();
     out.insert("quotaUntil".to_string(), json!(until));
-    out.insert("budget".to_string(), budget);
-    out.insert("lowBudget".to_string(), json!(low));
-    out.insert("lowUntil".to_string(), json!(low_until));
     out
+}
+
+/// The scope's `remaining/limit` as read today (Eastern), for the log line.
+fn budget_log_text_in(v: &[SimklBudget], scope: &str, now_ms: u64) -> String {
+    v.iter()
+        .find(|b| b.scope == scope)
+        .filter(|b| b.seen_at_ms > 0 && next_midnight_eastern_ms(b.seen_at_ms) > now_ms)
+        .and_then(|b| {
+            let r = b.remaining?;
+            Some(match b.limit {
+                Some(l) => format!(" (Simkl: {r}/{l} left)"),
+                None => format!(" (Simkl: {r} left)"),
+            })
+        })
+        .unwrap_or_default()
 }
 
 fn budgets() -> std::sync::MutexGuard<'static, Vec<SimklBudget>> {
     BUDGETS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Note one response (`note_budget_in`) and log what it changed, once.
+/// Note one response (`note_budget_in`) and log a newly armed hold, once.
 fn note_budget(scope: &str, status: u16, code: &str, h: RateHeaders) {
     let now = wall_ms();
-    let (note, limit) = {
-        let mut g = budgets();
-        let note = note_budget_in(&mut g, scope, status, code, h, now);
-        (note, g.iter().find(|b| b.scope == scope).and_then(|b| b.limit))
-    };
-    if let Some(until) = note.hold_armed {
+    let armed = note_budget_in(&mut budgets(), scope, status, code, h, now);
+    if let Some(until) = armed {
         crate::devlog!(
             warn, "simkl",
             "daily limit reached; holding counted requests until the reset in {}",
             reset_in_text(until.saturating_sub(now)),
-        );
-    }
-    if let Some(r) = note.reserve_reached {
-        let of = limit.map_or(String::new(), |l| format!(" of {l}"));
-        crate::devlog!(
-            warn, "simkl",
-            "{r}{of} requests left today: background checks paused until the reset",
         );
     }
 }
@@ -530,10 +459,6 @@ fn note_budget(scope: &str, status: u16, code: &str, h: RateHeaders) {
 /// The wall ms the scope's hold ends, None with no hold.
 fn quota_held(scope: &str) -> Option<u64> {
     held_until_in(&mut budgets(), scope, wall_ms())
-}
-
-fn reserve_applies(scope: &str) -> bool {
-    reserve_applies_in(&budgets(), scope, wall_ms())
 }
 
 fn budget_account(scope: &str, account: &str) {
@@ -2730,47 +2655,6 @@ struct ListSnapshot {
     /// Ask activities on the next read, inside the gap too (a write whose
     /// reply could not be read, a rating of a title not in the library).
     stale: bool,
-    /// Earlier `all` stamps a move the USER caused went past (`owed_after`):
-    /// season counts cached under one of them are re-read inside the reserve
-    /// (`counts_reserved`). Bounded by `OWED_CAP`.
-    owed: Vec<String>,
-}
-
-/// `all` stamps kept in a snapshot's `owed` list.
-const OWED_CAP: usize = 8;
-
-/// Whether a snapshot read that asks activities was caused by the user: the
-/// snapshot is `stale` (their own write: a scrobble, a backfill, an Add or a
-/// rating Rust could not patch in), or it is a forced read they clicked
-/// (Check now: `FORCED_MIN_GAP`, not automatic).
-fn user_caused_read(stale: bool, max_age: Duration, read: ReadFor) -> bool {
-    stale || (read == ReadFor::User && max_age == FORCED_MIN_GAP)
-}
-
-/// The next snapshot's `owed` list: the one before, plus the stamp a
-/// user-caused move left (`old_all`, when `all` really moved). A move nobody
-/// caused adds nothing (the counts it outdates are not the user's own
-/// change), but keeps what is owed already. The oldest go past `OWED_CAP`.
-fn owed_after(prev: &[String], old_all: Option<&str>, new_all: Option<&str>, user_caused: bool) -> Vec<String> {
-    let mut out = prev.to_vec();
-    if let Some(old) = old_all.filter(|o| user_caused && Some(*o) != new_all) {
-        out.retain(|s| s != old);
-        out.push(old.to_string());
-    }
-    if out.len() > OWED_CAP {
-        out.drain(..out.len() - OWED_CAP);
-    }
-    out
-}
-
-/// Whether a season-counts miss is refused (`reserved`): inside the reserve,
-/// unless the counts cached for the title (under `cached_all`) were outdated
-/// by a move the user caused (`owed`): their own scrobble, or a Check now
-/// they clicked. Those are re-read once (the result caches under the new
-/// stamp), or the EP would show the user's own watch undone until the reset.
-/// A title with no cached counts (a plain Detail open) stays refused.
-fn counts_reserved(reserve: bool, cached_all: Option<&str>, owed: &[String]) -> bool {
-    reserve && !cached_all.is_some_and(|a| owed.iter().any(|o| o == a))
 }
 
 fn snapshots() -> &'static tokio::sync::Mutex<Vec<ListSnapshot>> {
@@ -2969,11 +2853,9 @@ async fn apply_delta(
 
 /// The user's library for `scope`, read through the activities gate.
 /// A snapshot checked longer than `max_age` ago (or marked stale) asks
-/// activities first, unless the daily budget says not to (`budget_gate`).
-/// `read` (`ReadFor`): a background read nobody clicked (the freshness
-/// scheduler, a hover or Detail read) is answered from the snapshot inside the
-/// low-budget reserve; a write decision is refused (`Quota`) while the hold
-/// stands, never decided on old rows.
+/// activities first, unless the daily limit is used up (`quota_held`): then
+/// a read that decides no write answers from the snapshot, and a write
+/// decision (`ReadFor::Write`) is refused (`Quota`), never made on old rows.
 async fn list_snapshot(
     client_id: &str,
     scope: &str,
@@ -2982,78 +2864,24 @@ async fn list_snapshot(
     max_age: Duration,
     read: ReadFor,
 ) -> Result<Arc<Vec<SimklItem>>, ListFail> {
-    list_snapshot_stamped(client_id, scope, account, token, max_age, read)
-        .await
-        .map(|(items, _, _)| items)
+    list_snapshot_stamped(client_id, scope, account, token, max_age, read).await.map(|(items, _)| items)
 }
 
-/// What a snapshot read is for: it decides how the daily budget treats it.
+/// What a snapshot read is for: it decides how the daily-limit hold treats it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ReadFor {
-    /// Nobody clicked (the 5 min re-check, hover and Detail reads).
-    Background,
-    /// A read the user asked for, or one that decides no write.
-    User,
+    /// A read that decides no write (status rows, season counts, a planSync
+    /// with nothing to write): answered from the snapshot while held.
+    Rows,
     /// A write's never-demote / still-on-a-list decision (`WRITE_FRESH`):
     /// never answered from an old snapshot, so it is refused while held.
     Write,
 }
 
-/// Why a read past its gap answered from the snapshot without asking.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Spared {
-    /// The daily limit is used up (`quota_held`).
-    Held,
-    /// An automatic read inside the low-budget reserve.
-    Reserve,
-}
-
-/// Whether a read that would ask activities answers from the snapshot
-/// instead: while the hold stands any read that decides no write does (the
-/// ask would be refused anyway; a write decision is refused with it, never
-/// made on old rows), inside the reserve only a background one, and only
-/// from a snapshot not marked `stale`: a stale one is wrong about a write
-/// that just landed (a scrobble, an Add, a rating), and answering it would
-/// show the user's own change undone until the reset.
-fn budget_gate(held: bool, reserve: bool, stale: bool, read: ReadFor) -> Option<Spared> {
-    if held {
-        (read != ReadFor::Write).then_some(Spared::Held)
-    } else if reserve && !stale && read == ReadFor::Background {
-        Some(Spared::Reserve)
-    } else {
-        None
-    }
-}
-
-/// Inside the reserve, a background read with NO snapshot to answer from, or
-/// only a STALE one (which `budget_gate` lets through to ask), sends no new
-/// activities call while the last attempt FAILED inside the activities gap:
-/// the attempt is newer than the snapshot's last successful check
-/// (`since_checked`, None with no snapshot; the same test as
-/// `within_attempt_floor`). Each queued automatic read (the scheduler's
-/// retry, rows, hover, the Detail counts) asking again during an outage would
-/// spend the allowance the reserve keeps for scrobbles, two counted requests
-/// per ask on a 5xx. It answers `failed` (a stale snapshot's rows are never
-/// served: they show the user's own write undone); a read the user asked for
-/// still asks (its own floor applies), and so does one after a successful
-/// check.
-fn reserve_floors_failed_ask(
-    reserve: bool,
-    read: ReadFor,
-    has_fresh_snapshot: bool,
-    since_attempt: Option<Duration>,
-    since_checked: Option<Duration>,
-) -> bool {
-    let Some(attempt) = since_attempt else { return false };
-    let failed = since_checked.map_or(true, |checked| attempt < checked);
-    reserve && read == ReadFor::Background && !has_fresh_snapshot && failed && attempt < ACTIVITIES_MIN_GAP
-}
-
 /// `list_snapshot` plus the wall-clock ms (`checked_wall_ms`) of the snapshot
 /// whose rows it returns, read under the SAME lock hold: a second lock for the
 /// stamp could read a newer snapshot another caller saved in between, pairing
-/// old rows with a newer read time (the status reply's `checkedAtMs`). The
-/// third field says when the budget spared a due ask (`Spared`).
+/// old rows with a newer read time (the status reply's `checkedAtMs`).
 async fn list_snapshot_stamped(
     client_id: &str,
     scope: &str,
@@ -3061,7 +2889,7 @@ async fn list_snapshot_stamped(
     token: &mut ScrobbleAuthToken,
     max_age: Duration,
     read: ReadFor,
-) -> Result<(Arc<Vec<SimklItem>>, u64, Option<Spared>), ListFail> {
+) -> Result<(Arc<Vec<SimklItem>>, u64), ListFail> {
     // Held across the reads: one snapshot fetch at a time, and two callers
     // never both pull the library.
     let mut g = snapshots().lock().await;
@@ -3082,7 +2910,7 @@ async fn refresh_snapshot(
     token: &mut ScrobbleAuthToken,
     max_age: Duration,
     read: ReadFor,
-) -> Result<(Arc<Vec<SimklItem>>, u64, Option<Spared>), ListFail> {
+) -> Result<(Arc<Vec<SimklItem>>, u64), ListFail> {
     // Another account's rows are never served for this scope, and the old
     // account's failed attempt never floors the new one.
     let before = g.len();
@@ -3096,44 +2924,32 @@ async fn refresh_snapshot(
         .map(|s| (s.activities.clone(), s.items.clone(), s.stale, s.checked, s.checked_wall_ms));
     if let Some((_, items, false, checked, wall)) = &cached {
         if checked.elapsed() < max_age {
-            return Ok((items.clone(), *wall, None));
+            return Ok((items.clone(), *wall));
         }
     }
-    // The daily budget: past the gap, the snapshot answers while the hold
-    // stands (except a write decision, and a stale one too: nothing better can
-    // be read), and for a background read inside the reserve from a snapshot
-    // that is not stale (a stale one asks: it is what the reserve keeps
-    // requests for). With no snapshot, and for a write decision, a held read
-    // is refused at once (no attempt is noted, so the forced floor never
-    // turns it into `failed`); a reserve read with none, or with a stale one,
-    // asks again at most once per activities gap after a failed attempt
-    // (`reserve_floors_failed_ask`).
-    let held = quota_held(scope).is_some();
-    let stale = cached.as_ref().is_some_and(|c| c.2);
-    let reserve = reserve_applies(scope);
-    if let Some(spared) = budget_gate(held, reserve, stale, read) {
-        if let Some((_, items, _, _, wall)) = &cached {
-            return Ok((items.clone(), *wall, Some(spared)));
+    // The daily limit: past the gap, while the hold stands the snapshot
+    // answers a read that decides no write (a stale one too: nothing better
+    // can be read). With no snapshot, and for a write decision, the read is
+    // refused at once (no attempt is noted, so the forced floor never turns
+    // it into `failed`).
+    if quota_held(scope).is_some() {
+        if read == ReadFor::Rows {
+            if let Some((_, items, _, _, wall)) = &cached {
+                return Ok((items.clone(), *wall));
+            }
         }
-    }
-    if held {
         return Err(ListFail::Quota);
-    }
-    let since_checked = cached.as_ref().map(|c| c.3.elapsed());
-    let has_fresh_snapshot = cached.is_some() && !stale;
-    if reserve_floors_failed_ask(reserve, read, has_fresh_snapshot, since_activities_attempt(scope), since_checked) {
-        return Err(ListFail::Failed);
     }
     // A forced read right after a FAILED attempt (any caller's) fails the
     // same way without asking again: answering the old rows would report a
     // check that never happened. A snapshot checked since that attempt is not
     // floored.
+    let since_checked = cached.as_ref().map(|c| c.3.elapsed());
     if within_attempt_floor(max_age, since_activities_attempt(scope), since_checked) {
         return Err(ListFail::Failed);
     }
     note_activities_attempt(scope);
-    let user_caused = user_caused_read(stale, max_age, read);
-    let res = fetch_snapshot(g, client_id, scope, account, token, cached, user_caused).await.map(|(i, w)| (i, w, None));
+    let res = fetch_snapshot(g, client_id, scope, account, token, cached).await;
     // A failure is stamped again as it ends: a slow one (a 5xx, the retry
     // delay, a read timeout) would otherwise leave the next serialised forced
     // read outside the floor and asking again at once.
@@ -3152,7 +2968,6 @@ async fn fetch_snapshot(
     account: &str,
     token: &mut ScrobbleAuthToken,
     cached: Option<(Value, Arc<Vec<SimklItem>>, bool, Instant, u64)>,
-    user_caused: bool,
 ) -> Result<(Arc<Vec<SimklItem>>, u64), ListFail> {
     // Read the activities BEFORE the pulls they anchor (a change made while
     // the rows download then moves `all` past what is saved). Counted per
@@ -3163,11 +2978,10 @@ async fn fetch_snapshot(
         return Err(ListFail::Failed);
     };
     let new_all = acts.get("all").and_then(id_text);
-    let old_all = cached.as_ref().and_then(|c| c.0.get("all").and_then(id_text));
-    let prev_owed = g.iter().find(|s| s.scope == scope).map(|s| s.owed.clone()).unwrap_or_default();
     let items = match cached {
         Some((old_acts, items, _, _, _)) => {
             // A null `all` (a fresh account) matching a null is "unchanged".
+            let old_all = old_acts.get("all").and_then(id_text);
             if old_all == new_all {
                 let now_ms = wall_ms();
                 if let Some(s) = g.iter_mut().find(|s| s.scope == scope) {
@@ -3177,8 +2991,8 @@ async fn fetch_snapshot(
                 }
                 return Ok((items, now_ms));
             }
-            match (&old_all, &new_all) {
-                (Some(from), Some(_)) => apply_delta(client_id, scope, token, &old_acts, &acts, from, &items).await?,
+            match (old_all, &new_all) {
+                (Some(from), Some(_)) => apply_delta(client_id, scope, token, &old_acts, &acts, &from, &items).await?,
                 _ => full_pull(client_id, scope, token).await?,
             }
         }
@@ -3188,7 +3002,6 @@ async fn fetch_snapshot(
     // activities, so the next check asks for the same delta again.
     let items = Arc::new(items);
     let now_ms = wall_ms();
-    let owed = owed_after(&prev_owed, old_all.as_deref(), new_all.as_deref(), user_caused);
     g.retain(|s| s.scope != scope);
     g.push(ListSnapshot {
         scope: scope.to_string(),
@@ -3198,7 +3011,6 @@ async fn fetch_snapshot(
         checked: Instant::now(),
         checked_wall_ms: now_ms,
         stale: false,
-        owed,
     });
     while g.len() > SNAPSHOT_SCOPES {
         g.remove(0);
@@ -3423,15 +3235,9 @@ pub enum SimklAction {
         /// past `ACTIVITIES_MIN_GAP`, floored at `FORCED_MIN_GAP`.
         #[serde(default)]
         force: bool,
-        /// Nobody clicked for this read (the scheduler's 5 min re-check, a
-        /// hover or Detail background read): inside the low-budget reserve
-        /// it answers from the snapshot (`budget_gate`). A check the user
-        /// clicked leaves it false.
-        #[serde(default)]
-        automatic: bool,
     },
-    /// The scope's daily budget as Aura knows it (no request is sent):
-    /// `{ quotaUntil, budget, lowBudget }` (`budget_fields`). What the
+    /// The scope's daily-limit hold as Aura knows it (no request is sent):
+    /// `{ quotaUntil }` (`budget_fields`). What the
     /// frontend reads after a `quota` error, since an error is a bare code.
     Budget,
     Rate {
@@ -4193,14 +3999,12 @@ fn parse_watched_counters(raw: &str) -> Option<Vec<SeasonCount>> {
     Some(out)
 }
 
-/// The scope's snapshot `all` activities stamp (what the counts cache keys
-/// on) and its `owed` stamps (`counts_reserved`).
-async fn snapshot_all(scope: &str, account: &str) -> (Option<String>, Vec<String>) {
+/// The scope's snapshot `all` activities stamp (what the counts cache keys on).
+async fn snapshot_all(scope: &str, account: &str) -> Option<String> {
     let g = snapshots().lock().await;
     g.iter()
         .find(|s| s.scope == scope && s.account == account)
-        .map(|s| (s.activities.get("all").and_then(id_text), s.owed.clone()))
-        .unwrap_or_default()
+        .and_then(|s| s.activities.get("all").and_then(id_text))
 }
 
 async fn simkl_season_counts(
@@ -4215,27 +4019,15 @@ async fn simkl_season_counts(
     }
     // The activities gate first (at most every ACTIVITIES_MIN_GAP): the counts
     // stay valid for exactly as long as the library snapshot does.
-    // A background read (the Detail row's EP): the reserve answers the gate
-    // from the snapshot.
-    list_snapshot(client_id, scope, account, token, ACTIVITIES_MIN_GAP, ReadFor::Background).await.map_err(|f| f.code())?;
-    let (all, owed) = snapshot_all(scope, account).await;
-    let cached_all = {
+    list_snapshot(client_id, scope, account, token, ACTIVITIES_MIN_GAP, ReadFor::Rows).await.map_err(|f| f.code())?;
+    let all = snapshot_all(scope, account).await;
+    {
         let g = season_counts_cache().lock().await;
-        let hit = g.iter().find(|c| c.scope == scope && c.account == account && c.simkl == simkl);
-        if let Some(hit) = hit {
+        if let Some(hit) = g.iter().find(|c| c.scope == scope && c.account == account && c.simkl == simkl) {
             if hit.all.is_some() && hit.all == all {
                 return Ok(json!({ "seasons": hit.seasons }));
             }
         }
-        hit.and_then(|h| h.all.clone())
-    };
-    // A counts-cache miss is a counted POST: inside the reserve it is sent
-    // only when the user's own action outdated the counts shown (their
-    // scrobble, a Check now click: `counts_reserved`); otherwise what is left
-    // today goes to scrobbles and clicks, and the frontend holds the
-    // "reserved" answer until the budget recovers.
-    if counts_reserved(reserve_applies(scope), cached_all.as_deref(), &owed) {
-        return Err("reserved".to_string());
     }
     let body = json!([{ "ids": { "simkl": simkl_json(simkl) } }]);
     let seasons = match call_authed(client_id, scope, token, Call::Post(WATCHED_COUNTERS_PATH, &body)).await {
@@ -4397,7 +4189,7 @@ async fn simkl_plan_sync(
         );
     }
     let writes = !(add.is_empty() && (remove.is_empty() || !owner_ok));
-    let (max_age, read) = if writes { (WRITE_FRESH, ReadFor::Write) } else { (ACTIVITIES_MIN_GAP, ReadFor::User) };
+    let (max_age, read) = if writes { (WRITE_FRESH, ReadFor::Write) } else { (ACTIVITIES_MIN_GAP, ReadFor::Rows) };
     let mut items = list_snapshot(client_id, scope, account, token, max_age, read).await.map_err(|f| f.code())?;
     let mut results: Vec<SimklPlanResult> = Vec::with_capacity(add.len() + remove.len());
     let mut stop: Option<Stop> = None;
@@ -5040,8 +4832,7 @@ async fn simkl_import_lists(client_id: &str, scope: &str, token: &mut ScrobbleAu
 }
 
 /// Simkl lists and ratings. Errors are short codes: `not_configured`,
-/// `not_connected`, `signed_out`, `quota`, `failed`, `not_found` (rate), and
-/// `reserved` (seasons: a counts miss inside the low-budget reserve).
+/// `not_connected`, `signed_out`, `quota`, `failed`, and `not_found` (rate).
 #[tauri::command]
 pub async fn simkl_list(scope: String, action: SimklAction) -> Result<Value, String> {
     let Some(client_id) = client_id() else { return Err("not_configured".to_string()) };
@@ -5061,23 +4852,16 @@ pub async fn simkl_list(scope: String, action: SimklAction) -> Result<Value, Str
     let account = account_key(&token);
     budget_account(&scope, &account);
     match action {
-        SimklAction::Status { items: queries, detail, force, automatic } => {
+        SimklAction::Status { items: queries, detail, force } => {
             let max_age = if force { FORCED_MIN_GAP } else { ACTIVITIES_MIN_GAP };
-            let read = if automatic { ReadFor::Background } else { ReadFor::User };
             // The stamp of the snapshot these rows come from (one lock hold).
-            let (items, checked, spared) =
-                list_snapshot_stamped(client_id, &scope, &account, &mut token, max_age, read)
+            let (items, checked) =
+                list_snapshot_stamped(client_id, &scope, &account, &mut token, max_age, ReadFor::Rows)
                     .await
                     .map_err(|f| f.code())?;
             let mut reply = status_results(&items, &queries, detail, client_id);
             if let Some(obj) = reply.as_object_mut() {
                 obj.insert("checkedAtMs".to_string(), json!(checked));
-                // `reserved`: the reserve answered a due check from the
-                // snapshot (the ring counts it as a read: the list is as
-                // fresh as Simkl's budget lets it be).
-                if spared == Some(Spared::Reserve) {
-                    obj.insert("reserved".to_string(), Value::Bool(true));
-                }
                 obj.extend(budget_fields(&scope));
             }
             Ok(reply)
@@ -6309,32 +6093,6 @@ mod tests {
     }
 
     #[test]
-    fn reserve_floors_a_repeated_failed_ask() {
-        let s = Duration::from_secs;
-        let bg = ReadFor::Background;
-        // Inside the reserve, no snapshot, an attempt inside the gap: floored.
-        assert!(reserve_floors_failed_ask(true, bg, false, Some(s(1)), None));
-        assert!(reserve_floors_failed_ask(true, bg, false, Some(s(299)), None));
-        // The first attempt, or one past the gap: asks.
-        assert!(!reserve_floors_failed_ask(true, bg, false, None, None));
-        assert!(!reserve_floors_failed_ask(true, bg, false, Some(s(300)), None));
-        // A stale snapshot whose last ask FAILED (the attempt is newer than its
-        // last check): floored, so an outage costs one ask per gap.
-        assert!(reserve_floors_failed_ask(true, bg, false, Some(s(1)), Some(s(600))));
-        assert!(reserve_floors_failed_ask(true, bg, false, Some(s(120)), Some(s(3600))));
-        assert!(!reserve_floors_failed_ask(true, bg, false, Some(s(300)), Some(s(3600))));
-        // A stale snapshot whose last ask succeeded (checked since, then a
-        // scrobble marked it stale): asks.
-        assert!(!reserve_floors_failed_ask(true, bg, false, Some(s(60)), Some(s(30))));
-        // A fresh snapshot (the gate answers from it): never floored here.
-        assert!(!reserve_floors_failed_ask(true, bg, true, Some(s(1)), Some(s(600))));
-        // Outside the reserve, or a read someone asked for: never floored here.
-        assert!(!reserve_floors_failed_ask(false, bg, false, Some(s(1)), None));
-        assert!(!reserve_floors_failed_ask(true, ReadFor::User, false, Some(s(1)), None));
-        assert!(!reserve_floors_failed_ask(true, ReadFor::Write, false, Some(s(1)), Some(s(600))));
-    }
-
-    #[test]
     fn activities_day_counter_resets_on_a_new_day() {
         let mut state = (10_i64, 399_u32);
         assert_eq!(bump_activities_day(&mut state, 10), 400);
@@ -6575,17 +6333,15 @@ mod tests {
     fn a_daily_refusal_with_retry_after_arms_the_hold_for_that_long() {
         let mut v = Vec::new();
         let h = RateHeaders { limit: Some(500), remaining: None, retry_after_secs: Some(6 * 3600) };
-        let note = note_budget_in(&mut v, "s", 429, "user_limit_exceeded", h, NOW);
-        assert_eq!(note.hold_armed, Some(NOW + 6 * 3_600_000));
+        assert_eq!(note_budget_in(&mut v, "s", 429, "user_limit_exceeded", h, NOW), Some(NOW + 6 * 3_600_000));
         assert_eq!(held_until_in(&mut v, "s", NOW + 1), Some(NOW + 6 * 3_600_000));
         // The V1 spelling is held the same way.
         let mut w = Vec::new();
-        let note = note_budget_in(&mut w, "s", 429, "app_limit_exceeded", h, NOW);
-        assert_eq!(note.hold_armed, Some(NOW + 6 * 3_600_000));
+        assert_eq!(note_budget_in(&mut w, "s", 429, "app_limit_exceeded", h, NOW), Some(NOW + 6 * 3_600_000));
         // A nonsense Retry-After is capped at 25 h.
         let mut x = Vec::new();
         let long = RateHeaders { retry_after_secs: Some(90 * 3600), ..h };
-        assert_eq!(note_budget_in(&mut x, "s", 429, "user_limit_exceeded", long, NOW).hold_armed, Some(NOW + QUOTA_HOLD_MAX_MS));
+        assert_eq!(note_budget_in(&mut x, "s", 429, "user_limit_exceeded", long, NOW), Some(NOW + QUOTA_HOLD_MAX_MS));
     }
 
     #[test]
@@ -6593,9 +6349,8 @@ mod tests {
         for retry in [None, Some(0)] {
             let mut v = Vec::new();
             let h = RateHeaders { limit: None, remaining: None, retry_after_secs: retry };
-            let note = note_budget_in(&mut v, "s", 429, "user_limit_exceeded", h, NOW);
             // 2026-01-16 00:00 EST.
-            assert_eq!(note.hold_armed, Some(utc_ms(2026, 1, 16, 5, 0, 0)));
+            assert_eq!(note_budget_in(&mut v, "s", 429, "user_limit_exceeded", h, NOW), Some(utc_ms(2026, 1, 16, 5, 0, 0)));
         }
     }
 
@@ -6603,8 +6358,7 @@ mod tests {
     fn the_per_second_rate_limit_never_arms_the_hold() {
         let mut v = Vec::new();
         let h = RateHeaders { limit: Some(500), remaining: Some(300), retry_after_secs: Some(40_000) };
-        let note = note_budget_in(&mut v, "s", 429, "rate_limit", h, NOW);
-        assert_eq!(note.hold_armed, None);
+        assert_eq!(note_budget_in(&mut v, "s", 429, "rate_limit", h, NOW), None);
         assert_eq!(held_until_in(&mut v, "s", NOW), None);
     }
 
@@ -6612,25 +6366,25 @@ mod tests {
     fn a_success_with_nothing_remaining_holds_until_midnight_eastern() {
         let mut v = Vec::new();
         let one = RateHeaders { limit: Some(500), remaining: Some(1), retry_after_secs: None };
-        assert_eq!(note_budget_in(&mut v, "s", 200, "", one, NOW).hold_armed, None);
+        assert_eq!(note_budget_in(&mut v, "s", 200, "", one, NOW), None);
         let zero = RateHeaders { remaining: Some(0), ..one };
-        assert_eq!(note_budget_in(&mut v, "s", 200, "", zero, NOW).hold_armed, Some(utc_ms(2026, 1, 16, 5, 0, 0)));
+        assert_eq!(note_budget_in(&mut v, "s", 200, "", zero, NOW), Some(utc_ms(2026, 1, 16, 5, 0, 0)));
         // A refused request that says Remaining 0 is not a success.
         let mut w = Vec::new();
-        assert_eq!(note_budget_in(&mut w, "s", 500, "", zero, NOW).hold_armed, None);
+        assert_eq!(note_budget_in(&mut w, "s", 500, "", zero, NOW), None);
     }
 
     #[test]
     fn the_hold_is_armed_once_and_released_at_the_reset() {
         let mut v = Vec::new();
         let h = RateHeaders { limit: Some(500), remaining: None, retry_after_secs: Some(60) };
-        assert!(note_budget_in(&mut v, "s", 429, "user_limit_exceeded", h, NOW).hold_armed.is_some());
+        assert!(note_budget_in(&mut v, "s", 429, "user_limit_exceeded", h, NOW).is_some());
         // A second refusal (a request that was already out) logs nothing new.
-        assert_eq!(note_budget_in(&mut v, "s", 429, "user_limit_exceeded", h, NOW + 1000).hold_armed, None);
+        assert_eq!(note_budget_in(&mut v, "s", 429, "user_limit_exceeded", h, NOW + 1000), None);
         assert_eq!(held_until_in(&mut v, "s", NOW + 60_999), Some(NOW + 61_000));
         assert_eq!(held_until_in(&mut v, "s", NOW + 61_000), None);
-        // Released with the day's numbers: the reserve no longer applies.
-        assert!(!reserve_applies_in(&v, "s", NOW + 61_000));
+        // Released with the day's numbers.
+        assert_eq!(budget_log_text_in(&v, "s", NOW + 61_000), "");
         assert_eq!(budget_fields_in(&mut v, "s", NOW + 61_000)["quotaUntil"], json!(0));
     }
 
@@ -6670,146 +6424,14 @@ mod tests {
             checked: Instant::now() - Duration::from_secs(3 * 3600),
             checked_wall_ms: 1,
             stale: true,
-            owed: Vec::new(),
         }];
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         // An unroutable client id: were anything sent, the answer would differ.
         let write = rt.block_on(refresh_snapshot(&mut g, "cid", scope, &account, &mut token, WRITE_FRESH, ReadFor::Write));
         assert!(matches!(write, Err(ListFail::Quota)));
         // A status read that decides no write still shows the last rows.
-        let status = rt.block_on(refresh_snapshot(&mut g, "cid", scope, &account, &mut token, ACTIVITIES_MIN_GAP, ReadFor::User));
-        assert!(matches!(status, Ok((_, 1, Some(Spared::Held)))));
-        clear_budget(scope);
-    }
-
-    #[test]
-    fn the_reserve_spares_only_automatic_reads() {
-        assert_eq!(budget_gate(false, true, false, ReadFor::Background), Some(Spared::Reserve));
-        assert_eq!(budget_gate(false, true, false, ReadFor::User), None);
-        assert_eq!(budget_gate(false, true, false, ReadFor::Write), None);
-        assert_eq!(budget_gate(false, false, false, ReadFor::Background), None);
-        // A snapshot marked stale (a scrobble, an Add or a rating landed) is
-        // never served by the reserve: the read asks.
-        assert_eq!(budget_gate(false, true, true, ReadFor::Background), None);
-        assert_eq!(budget_gate(true, false, false, ReadFor::User), Some(Spared::Held));
-        assert_eq!(budget_gate(true, true, false, ReadFor::Background), Some(Spared::Held));
-        // While held a stale snapshot still answers (nothing can be asked).
-        assert_eq!(budget_gate(true, true, true, ReadFor::Background), Some(Spared::Held));
-        // A write's decision read is never answered from an old snapshot
-        // while held: it is refused (`Quota`) like the write itself.
-        assert_eq!(budget_gate(true, false, false, ReadFor::Write), None);
-        assert_eq!(budget_gate(true, true, true, ReadFor::Write), None);
-
-        let mut v = Vec::new();
-        let above = RateHeaders { limit: Some(500), remaining: Some(RESERVE + 1), retry_after_secs: None };
-        assert_eq!(note_budget_in(&mut v, "s", 200, "", above, NOW).reserve_reached, None);
-        assert!(!reserve_applies_in(&v, "s", NOW));
-        let at = RateHeaders { remaining: Some(RESERVE), ..above };
-        assert_eq!(note_budget_in(&mut v, "s", 200, "", at, NOW).reserve_reached, Some(RESERVE));
-        // Warned once per stretch.
-        let lower = RateHeaders { remaining: Some(RESERVE - 1), ..above };
-        assert_eq!(note_budget_in(&mut v, "s", 200, "", lower, NOW).reserve_reached, None);
-        assert!(reserve_applies_in(&v, "s", NOW));
-        assert_eq!(budget_fields_in(&mut v, "s", NOW)["lowBudget"], json!(true));
-        // The frontend drops the flag on its own at the reset it is told.
-        assert_eq!(budget_fields_in(&mut v, "s", NOW)["lowUntil"], json!(next_midnight_eastern_ms(NOW)));
-        assert_eq!(budget_fields_in(&mut v, "s", NOW)["budget"], json!({ "limit": 500, "remaining": RESERVE - 1 }));
-        // Yesterday's low number never holds today's reads back.
-        let tomorrow = utc_ms(2026, 1, 16, 5, 0, 0);
-        assert!(!reserve_applies_in(&v, "s", tomorrow));
-        assert_eq!(budget_fields_in(&mut v, "s", tomorrow)["budget"], Value::Null);
-        assert_eq!(budget_fields_in(&mut v, "s", tomorrow)["lowUntil"], json!(0));
-        // A day that starts already inside the reserve (no hold was armed, so
-        // nothing released the flag) logs the warn again, once.
-        let day2 = RateHeaders { remaining: Some(40), ..above };
-        assert_eq!(note_budget_in(&mut v, "s", 200, "", day2, tomorrow).reserve_reached, Some(40));
-        assert_eq!(note_budget_in(&mut v, "s", 200, "", lower, tomorrow + 60_000).reserve_reached, None);
-    }
-
-    #[test]
-    fn counts_the_user_outdated_are_read_through_the_reserve() {
-        let s = |v: &str| v.to_string();
-        // A stale snapshot (the user's own write) or a forced click is
-        // user-caused; a plain or automatic read is not.
-        assert!(user_caused_read(true, ACTIVITIES_MIN_GAP, ReadFor::Background));
-        assert!(user_caused_read(false, FORCED_MIN_GAP, ReadFor::User));
-        assert!(!user_caused_read(false, FORCED_MIN_GAP, ReadFor::Background));
-        assert!(!user_caused_read(false, ACTIVITIES_MIN_GAP, ReadFor::User));
-        assert!(!user_caused_read(false, WRITE_FRESH, ReadFor::Write));
-        // A user-caused move owes the stamp it left; an unmoved stamp or a
-        // move nobody caused owes nothing new, but keeps what is owed.
-        let owed = owed_after(&[], Some("A"), Some("B"), true);
-        assert_eq!(owed, vec![s("A")]);
-        assert_eq!(owed_after(&owed, Some("B"), Some("B"), true), vec![s("A")]);
-        assert_eq!(owed_after(&owed, Some("B"), Some("C"), false), vec![s("A")]);
-        assert_eq!(owed_after(&owed, Some("B"), Some("C"), true), vec![s("A"), s("B")]);
-        assert!(owed_after(&[], None, Some("A"), true).is_empty());
-        // Bounded, the oldest dropped first.
-        let mut many = Vec::new();
-        for n in 0..(OWED_CAP + 3) {
-            many = owed_after(&many, Some(&n.to_string()), Some("next"), true);
-        }
-        assert_eq!(many.len(), OWED_CAP);
-        assert_eq!(many[0], s("3"));
-        // The scenario: counts cached under A, the user's scrobble moved `all`
-        // to B inside the reserve. The miss is read; a title with no cached
-        // counts (a plain Detail open) or counts outdated by a move nobody
-        // caused stays refused; outside the reserve nothing is refused.
-        assert!(!counts_reserved(true, Some("A"), &owed));
-        assert!(counts_reserved(true, None, &owed));
-        assert!(counts_reserved(true, Some("Z"), &owed));
-        assert!(!counts_reserved(false, None, &[]));
-    }
-
-    #[test]
-    fn a_standing_hold_reports_no_low_budget() {
-        // A refusal stores `remaining = 0` (inside the reserve), but while the
-        // hold stands the hold's own line covers it: `lowBudget` would
-        // otherwise outlive the hold on the frontend.
-        let mut v = Vec::new();
-        let h = RateHeaders { retry_after_secs: Some(60), ..Default::default() };
-        note_budget_in(&mut v, "s", 429, "user_limit_exceeded", h, NOW);
-        assert!(reserve_applies_in(&v, "s", NOW));
-        let f = budget_fields_in(&mut v, "s", NOW);
-        assert_eq!(f["quotaUntil"], json!(NOW + 60_000));
-        assert_eq!(f["lowBudget"], json!(false));
-        assert_eq!(f["lowUntil"], json!(0));
-        let f = budget_fields_in(&mut v, "s", NOW + 60_000);
-        assert_eq!(f["quotaUntil"], json!(0));
-        assert_eq!(f["lowBudget"], json!(false));
-    }
-
-    #[test]
-    fn the_reserve_answers_a_fresh_snapshot_but_not_a_stale_one() {
-        let scope = "test-reserve-stale";
-        note_budget(scope, 200, "", RateHeaders { limit: Some(500), remaining: Some(RESERVE - 10), retry_after_secs: None });
-        assert!(reserve_applies(scope));
-        let mut token = ScrobbleAuthToken {
-            access_token: "a".into(),
-            refresh_token: Some("r".into()),
-            expires_at: None,
-            username: None,
-        };
-        let account = account_key(&token);
-        let mut g = vec![ListSnapshot {
-            scope: scope.to_string(),
-            account: account.clone(),
-            activities: json!({}),
-            items: Arc::new(Vec::new()),
-            checked: Instant::now() - Duration::from_secs(3 * 3600),
-            checked_wall_ms: 1,
-            stale: false,
-            owed: Vec::new(),
-        }];
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        // Past the gap, not stale: the reserve answers without asking.
-        let read = rt.block_on(refresh_snapshot(&mut g, "cid", scope, &account, &mut token, FORCED_MIN_GAP, ReadFor::Background));
-        assert!(matches!(read, Ok((_, 1, Some(Spared::Reserve)))));
-        // The same snapshot marked stale is not served (the gate alone: the
-        // ask itself is not sent from a test).
-        g[0].stale = true;
-        let stale = g.iter().find(|s| s.scope == scope).is_some_and(|s| s.stale);
-        assert_eq!(budget_gate(false, reserve_applies(scope), stale, ReadFor::Background), None);
+        let status = rt.block_on(refresh_snapshot(&mut g, "cid", scope, &account, &mut token, ACTIVITIES_MIN_GAP, ReadFor::Rows));
+        assert!(matches!(status, Ok((_, 1))));
         clear_budget(scope);
     }
 
@@ -6822,8 +6444,8 @@ mod tests {
         note_budget_in(&mut v, "b", 200, "", low, NOW);
         assert!(held_until_in(&mut v, "a", NOW).is_some());
         assert!(held_until_in(&mut v, "b", NOW).is_none());
-        assert!(reserve_applies_in(&v, "b", NOW));
-        assert!(!reserve_applies_in(&v, "c", NOW));
+        assert_eq!(budget_log_text_in(&v, "b", NOW), " (Simkl: 3/500 left)");
+        assert_eq!(budget_log_text_in(&v, "c", NOW), "");
         for i in 0..20 {
             note_budget_in(&mut v, &format!("x{i}"), 200, "", low, NOW);
         }
@@ -6902,11 +6524,11 @@ mod tests {
     }
 
     #[test]
-    fn status_automatic_and_budget_deserialize() {
-        let a: SimklAction = serde_json::from_value(json!({ "kind": "status", "items": [], "automatic": true })).unwrap();
-        assert!(matches!(a, SimklAction::Status { automatic: true, force: false, .. }));
+    fn status_and_budget_deserialize() {
+        let a: SimklAction = serde_json::from_value(json!({ "kind": "status", "items": [] })).unwrap();
+        assert!(matches!(a, SimklAction::Status { force: false, .. }));
         let b: SimklAction = serde_json::from_value(json!({ "kind": "status", "items": [], "force": true })).unwrap();
-        assert!(matches!(b, SimklAction::Status { automatic: false, force: true, .. }));
+        assert!(matches!(b, SimklAction::Status { force: true, .. }));
         let c: SimklAction = serde_json::from_value(json!({ "kind": "budget" })).unwrap();
         assert!(matches!(c, SimklAction::Budget));
     }

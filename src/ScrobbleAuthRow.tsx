@@ -168,7 +168,6 @@ function listLine(service: ScrobbleService, f: ListFreshness, now: number): stri
   if (f.holdUntil > now) return `${label}'s daily limit is used up. Resets in ${formatResetIn(f.holdUntil - now)}.`;
   if (f.failed) return `couldn't reach ${label} · next try in ${formatCheckCountdown(f.nextAt - now)}`;
   const read = f.readAt > 0 ? `read ${formatReadAgo(now - f.readAt)}` : "not read yet";
-  if (f.lowBudget) return `${read} · Low on ${label} requests today: background checks paused until the reset`;
   return `${read} · next check in ${formatCheckCountdown(f.nextAt - now)}`;
 }
 

@@ -66,7 +66,6 @@ function tipLines(service: ListService, f: ListFreshness, now: number): [string,
   if (f.busy) next = "Checking now";
   else if (held) next = "Checks paused until the reset";
   else if (f.failed) next = `Couldn't reach ${label}. Next try in ${formatCheckCountdown(f.nextAt - now)}`;
-  else if (f.lowBudget) next = `Low on ${label} requests today: background checks paused until the reset`;
   else next = `Next check in ${formatCheckCountdown(f.nextAt - now)}`;
   const hint = held
     ? `${label}'s daily limit is used up. Resets in ${formatResetIn(f.holdUntil - now)}.`
@@ -80,7 +79,7 @@ function tipLines(service: ListService, f: ListFreshness, now: number): [string,
 function ariaLabel(service: ListService, f: ListFreshness, now: number): string {
   const [head, next, hint] = tipLines(service, f, now);
   const lead = head.replace(" · ", ", ");
-  const nextPart = f.busy || f.failed || f.lowBudget || f.holdUntil > now
+  const nextPart = f.busy || f.failed || f.holdUntil > now
     ? `. ${next}`
     : `, ${next.charAt(0).toLowerCase()}${next.slice(1)}`;
   return `${lead}${nextPart}. ${hint}`;
@@ -233,7 +232,7 @@ export default function FreshnessRing(props: {
   const labelAtRef = useRef(0);
   const labelKeyRef = useRef("");
   const gateOpen = !f.busy && f.manualAt > Date.now();
-  const labelKey = `${f.readAt}|${f.spanFrom}|${f.nextAt}|${f.manualAt}|${f.busy}|${f.failed}|${f.holdUntil}|${f.lowBudget}|${gateOpen}`;
+  const labelKey = `${f.readAt}|${f.spanFrom}|${f.nextAt}|${f.manualAt}|${f.busy}|${f.failed}|${f.holdUntil}|${gateOpen}`;
   const hasFocus = buttonRef.current !== null && document.activeElement === buttonRef.current;
   if (!hasFocus || labelKey !== labelKeyRef.current || labelAtRef.current === 0) {
     labelAtRef.current = Date.now();

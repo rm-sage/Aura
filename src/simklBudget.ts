@@ -5,22 +5,19 @@
 // simklBudget - what Rust last said about the user's Simkl DAILY budget, for
 // every surface that shows Simkl state (spec
 // docs/superpowers/specs/2026-12-10-simkl-daily-limit-design.md). Rust owns
-// the hold and the reserve (scrobble_simkl.rs "The daily request budget");
+// the hold (scrobble_simkl.rs "The daily request budget");
 // this only keeps its answers, so the frontend never works out the reset.
 //
 // API
-//   noteSimklBudget(scope, reply)   any `simkl_list` reply carrying the budget
-//       fields (`quotaUntil`, `budget`, `lowBudget`, `lowUntil`: status and planSync
-//       replies, the `budget` action)
+//   noteSimklBudget(scope, reply)   any `simkl_list` reply carrying
+//       `quotaUntil` (status and planSync replies, the `budget` action)
 //   refreshSimklBudget(scope) -> Promise<void>   the `budget` action (local in
 //       Rust, nothing is sent to Simkl); what a caller does after a "quota"
 //       error, since an error is a bare code
 //   simklQuotaUntil(scope, now?) -> ms epoch, 0 with no hold standing
-//   simklBudgetState(scope) -> { quotaUntil, quotaFrom, low, lowUntil, limit, remaining }
+//   simklBudgetState(scope) -> { quotaUntil, quotaFrom }
 //       (`quotaUntil` raw: it stays after the reset passes, for the
-//       scheduler's spread; `quotaFrom` when this hold was first seen; `low`
-//       raw: read it through `lowBudgetStands(low, lowUntil, now)`, which
-//       drops it at the reset Rust named)
+//       scheduler's spread; `quotaFrom` when this hold was first seen)
 //   simklQuotaSentence(until, now) -> "Simkl's daily limit is used up. Resets in 6 h 12 min."
 //   subscribeSimklBudget(cb), clearSimklBudget()
 //
@@ -36,19 +33,9 @@ export interface SimklBudgetState {
   quotaUntil: number;
   /** When this hold was first seen (ms epoch): where the ring's drain starts. */
   quotaFrom: number;
-  /** At or below Rust's reserve: background checks answer from the snapshot.
-   *  Raw (false while a hold stands): it stands only until `lowUntil`. */
-  low: boolean;
-  /** When the reserve lapses on its own (ms epoch; Rust's next US Eastern
-   *  midnight after `remaining` was read), 0 when not low. */
-  lowUntil: number;
-  limit: number | null;
-  remaining: number | null;
 }
 
-const EMPTY: SimklBudgetState = Object.freeze({
-  quotaUntil: 0, quotaFrom: 0, low: false, lowUntil: 0, limit: null, remaining: null,
-});
+const EMPTY: SimklBudgetState = Object.freeze({ quotaUntil: 0, quotaFrom: 0 });
 
 /** A `quotaUntil` further out than this is not believed (Rust caps a hold at
  *  25 h; a stamp past that is from a clock that has since stepped). */
@@ -70,8 +57,8 @@ function num(v: unknown): number | null {
   return typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.round(v) : null;
 }
 
-/** Take the budget fields from a `simkl_list` reply. A reply without them
- *  changes nothing. */
+/** Take `quotaUntil` from a `simkl_list` reply. A reply without it changes
+ *  nothing. */
 export function noteSimklBudget(scope: string, res: unknown): void {
   if (!res || typeof res !== "object") return;
   const r = res as Record<string, unknown>;
@@ -80,21 +67,12 @@ export function noteSimklBudget(scope: string, res: unknown): void {
   const rawUntil = num(r.quotaUntil) ?? 0;
   const until = rawUntil > now && rawUntil - now <= MAX_HOLD_MS ? rawUntil : 0;
   const prev = record && record.scope === scope ? record.state : EMPTY;
-  const b = r.budget && typeof r.budget === "object" ? r.budget as Record<string, unknown> : null;
   // A hold Rust no longer reports (released) keeps its old `quotaUntil` so
   // the scheduler can still read its spread; a new one starts its drain now.
   const quotaUntil = until > 0 ? until : prev.quotaUntil;
   const quotaFrom = until > 0 ? (until === prev.quotaUntil && prev.quotaFrom > 0 ? prev.quotaFrom : now) : prev.quotaFrom;
-  const next: SimklBudgetState = {
-    quotaUntil,
-    quotaFrom,
-    low: r.lowBudget === true,
-    lowUntil: num(r.lowUntil) ?? 0,
-    limit: b ? num(b.limit) : null,
-    remaining: b ? num(b.remaining) : null,
-  };
-  if (prev.quotaUntil === next.quotaUntil && prev.quotaFrom === next.quotaFrom && prev.low === next.low
-    && prev.lowUntil === next.lowUntil && prev.limit === next.limit && prev.remaining === next.remaining && record?.scope === scope) {
+  const next: SimklBudgetState = { quotaUntil, quotaFrom };
+  if (prev.quotaUntil === next.quotaUntil && prev.quotaFrom === next.quotaFrom && record?.scope === scope) {
     return;
   }
   record = { scope, state: next };

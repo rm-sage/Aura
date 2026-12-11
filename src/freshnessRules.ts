@@ -89,31 +89,3 @@ export function quotaSchedule(
   const from = q.quotaFrom > 0 && q.quotaFrom < due ? q.quotaFrom : Math.min(now, due - 1);
   return { due, from, manualAt: q.quotaUntil };
 }
-
-/** Whether Rust's low-budget reserve flag still stands (Simkl): Rust says
- *  `low` with the instant it lapses on its own (`lowUntil`, the US Eastern
- *  midnight after `remaining` was read), so the flag drops at the reset
- *  without the frontend working the reset out. A flag with no lapse time
- *  does not stand. */
-export function lowBudgetStands(low: boolean, lowUntil: number, now: number): boolean {
-  return low && lowUntil > now;
-}
-
-/** Whether a user's click that JOINED a check sent `automatic` still needs
- *  its own read once that check lands: the reserve answered the automatic
- *  check from the snapshot (`reserveAt` moved, the real read did not), and
- *  nothing failed or holds requests. A click is never held back by the
- *  reserve, and its check mark must stand for a real read. */
-export function joinedClickNeedsRead(s: {
-  joined: boolean;
-  sentAutomatic: boolean;
-  readBefore: number;
-  readAfter: number;
-  reserveBefore: number;
-  reserveAfter: number;
-  failed: boolean;
-  held: boolean;
-}): boolean {
-  return s.joined && s.sentAutomatic && !s.failed && !s.held
-    && s.readAfter === s.readBefore && s.reserveAfter !== s.reserveBefore;
-}

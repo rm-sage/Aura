@@ -161,7 +161,7 @@ paths:
   `[meta]`, `[catalog]`, `[search]`, `[subtitles]`, `[ratings]`, `[rpc]`, `[win32]`, `[smtc]`,
   `[scrobble]`, `[publicmetadb]`, `[mpv]` (the playback engine), `[cast]`, `[iptv]`, `[sync]`,
   `[aniskip]`, `[introdb]`, `[skipdetect]` (the layered OP/ED detector), `[arcs]`, `[release-dates]` (movie digital / theatrical dates), `[subsync]`, `[downloads]`, `[history]` (the watch-history store), `[status]` (the service status probes),
-  `[anilist]` (AniList lists, scores, favourites and import: `anilist_list.rs`, counts and ids only; the frontend logs `[anilist]`, `[simkl]` and `[list-sync]` to the console), `[backup]` (the user-data snapshot ledger), `[perf]` (the Performance Monitor's GPU counters), `[tenrai]` (the MyAnimeList client), `[simkl]` (Rust: the Simkl activities call counter, one line per `/sync/activities` call with Simkl's own `remaining/limit` when known, one warn when `remaining` first drops to the reserve, and one warn per daily-limit hold when it is armed; the rest of `scrobble_simkl.rs` logs `[scrobble]`), `[manga]` (manga chapters: MangaUpdates + Fandom), `[airing-check]` (frontend, the stream check for an
+  `[anilist]` (AniList lists, scores, favourites and import: `anilist_list.rs`, counts and ids only; the frontend logs `[anilist]`, `[simkl]` and `[list-sync]` to the console), `[backup]` (the user-data snapshot ledger), `[perf]` (the Performance Monitor's GPU counters), `[tenrai]` (the MyAnimeList client), `[simkl]` (Rust: the Simkl activities call counter, one line per `/sync/activities` call with Simkl's own `remaining/limit` when known, and one warn per daily-limit hold when it is armed; the rest of `scrobble_simkl.rs` logs `[scrobble]`), `[manga]` (manga chapters: MangaUpdates + Fandom), `[airing-check]` (frontend, the stream check for an
   airing show's next episode), `[extras]` (frontend,
   the anime metadata tabs on the detail page), `[next-up]` (frontend, the Next-Up card's timing
   inputs: the elected ending with its source and level, trusted end, preview, media end).
@@ -183,46 +183,26 @@ paths:
   is per Simkl user (about 500 requests a day free, 1,000 PRO, shared by every app the user connected)
   and resets at midnight US Eastern. `scrobble_simkl.rs` reads every response's `X-RateLimit-*` headers
   in `send_call` into a per-scope `SimklBudget` (in memory, at most `BUDGET_SCOPES` 8, cleared on
-  sign-out or another account). A `429 user_limit_exceeded` (or a success with `Remaining: 0`) arms the
-  HOLD: until `Retry-After` (capped at `QUOTA_HOLD_MAX_MS`, 25 h), else the next Eastern midnight
-  (`next_midnight_eastern_ms`, DST by hand, no crate), every counted request answers `quota` without
-  being sent and a status read answers from the snapshot. A write's DECISION read (`ReadFor::Write`:
+  sign-out or another account; `remaining/limit` only feed the `[simkl]` log line). A
+  `429 user_limit_exceeded` (or a success with `Remaining: 0`) arms the HOLD: until `Retry-After`
+  (capped at `QUOTA_HOLD_MAX_MS`, 25 h), else the next Eastern midnight (`next_midnight_eastern_ms`, DST
+  by hand, no crate), every counted request answers `quota` without being sent and a read that decides
+  no write (`ReadFor::Rows`) answers from the snapshot. A write's DECISION read (`ReadFor::Write`:
   `simkl_add`'s and planSync's `WRITE_FRESH` re-checks) is never answered from the snapshot while held:
-  it answers `quota`, so no add is settled `exists` (or a removal `kept`) on old rows. At or below
-  `RESERVE` (50) left, AUTOMATIC reads (`automatic: true` -> `ReadFor::Background`: the scheduler's 5 min
-  check, hover and Detail background reads; never a click, a scrobble, a list write, Queue sync or
-  import) answer from the snapshot (`reserved: true`), EXCEPT from a snapshot marked `stale` (a
-  scrobble, an Add or a rating that Rust could not patch into the rows): that one asks, or the user's own
-  change would read as undone until the reset (`budget_gate`'s `stale`). A Detail season-counts miss (a
-  counted POST) is not sent (`reserved` error; a refused counts read, `reserved` or `quota`, keeps the
-  counts already shown, and only with none does the EP hide and the read hold while `lowBudget`; a
-  counts read that really FAILED is never held to the reset: it is asked again after
-  `LOW_BUDGET_COUNTS_ERROR_TTL_MS` (5 min) inside the reserve, or at once on Check now),
-  EXCEPT when the counts cached for that title were outdated by a move the USER caused: a refresh of a
-  stale snapshot (their own write) or a Check now click (`user_caused_read`) records the `all` stamp it
-  left in the snapshot's `owed` list (`owed_after`, at most `OWED_CAP` 8), and a miss whose cached
-  counts sit under an owed stamp is sent (`counts_reserved`), or the EP would show the user's own watch
-  undone until the reset. A title with no counts cached (a plain Detail open) stays refused. Inside
-  the reserve a background read with NO snapshot, or with only a STALE one, asks again at most once per
-  activities gap after a failed attempt (`reserve_floors_failed_ask`: a failed ask is not re-sent by every
-  queued automatic read, the ring's retry, hover or the Detail counts; it answers `failed`, never the stale rows).
-  Only the scheduler's own forced automatic check stamps `reserveAt`; it moves the schedule, never the
-  manual gate (a click must still go) and never hides a failure in `simklFreshness`. A click that JOINS
-  that automatic check while the reserve answers it gets its own non-automatic read when it lands
-  (`joinedClickNeedsRead`, freshnessRules.ts); only a real read shows the check mark.
-  Replies carry `quotaUntil` / `budget` / `lowBudget` / `lowUntil` (`lowBudget` is false while a hold
-  stands; `lowUntil` is the Eastern midnight it lapses, read through `lowBudgetStands`, so the "Low on
-  Simkl requests" line never outlives the hold or the day); a `quota` error is a bare code, so the frontend
-  then asks the local `budget` action (`src/simklBudget.ts`). A quota answer is never a failure on the
-  frontend: the ring drains toward the reset (`is-held`), the next check is the reset plus a random 1 to
-  3 min (`quotaSchedule`, `QUOTA_SPREAD_*`, freshnessRules.ts), a click is gated until the reset, Queue
-  sync holds until `quotaUntil` (hold reason `daily_limit`, "resets in"; `QUOTA_RETRY_MS` 1 h with
-  reason `quota`, "retrying in", only when none came back, e.g. Aura's own lookup budget), and every
-  copy says the reset as words (`formatResetIn`: "Resets in 6 h 12 min"), never a clock time, computed
-  against the present when it is drawn: a stored state keeps the reset TIME (the Settings import error
-  keeps `quotaUntil` and renders the sentence on a 30 s tick), never a sentence. The reserve warn is
-  logged once per stretch, and a new Eastern day that starts already low is a new stretch. Never ship
-  `?debug_limit=user` (it fakes a refusal; local manual testing only).
+  it answers `quota`, so no add is settled `exists` (or a removal `kept`) on old rows. Only a 429's body
+  is scanned for the error code (a success body can be megabytes). There is NO low-budget reserve (built,
+  then removed by the user's call 2026-12-10): never stand background checks down before the hold.
+  Replies carry `quotaUntil`; a `quota` error is a bare code, so the frontend then asks the local
+  `budget` action (`src/simklBudget.ts`). A quota answer is never a failure on the frontend: the ring
+  drains toward the reset (`is-held`), the next check is the reset plus a random 1 to 3 min
+  (`quotaSchedule`, `QUOTA_SPREAD_*`, freshnessRules.ts), a click is gated until the reset, a refused
+  title or season-counts read keeps what is already shown, Queue sync holds until `quotaUntil` (hold
+  reason `daily_limit`, "resets in"; `QUOTA_RETRY_MS` 1 h with reason `quota`, "retrying in", only when
+  none came back, e.g. Aura's own lookup budget), and every copy says the reset as words
+  (`formatResetIn`: "Resets in 6 h 12 min"), never a clock time, computed against the present when it
+  is drawn: a stored state keeps the reset TIME (the Settings import error keeps `quotaUntil` and
+  renders the sentence on a 30 s tick), never a sentence. Never ship `?debug_limit=user` (it fakes a
+  refusal; local manual testing only).
 - Discord RPC uses application ID `1499651271357890610` (`window_logic.rs`). Browse states are gated
   on the `discord_rpc_browse_states` setting; playback states honor `discord_rpc_show_titles` + the
   per-title blocklist.

@@ -53,14 +53,7 @@
 //   - Simkl's daily limit (2026-12-10): while a hold stands (`quotaUntil`,
 //     from Rust) nothing is sent; the next check is the reset plus a random
 //     1 to 3 min (`quotaSchedule`), the ring drains toward it, and a click is
-//     gated until the reset itself (`holdUntil` names why). A due check the
-//     low-budget reserve answered from the snapshot (`reserveAt`) counts as a
-//     read for the schedule (never for the manual gate: a click must still
-//     go); `lowBudget` tells the surfaces (until the reset Rust names,
-//     `lowBudgetStands`). The scheduler's own check is sent `automatic` (a
-//     click is not); a click that joins it while the reserve answers it from
-//     the snapshot gets its own non-automatic read once it lands
-//     (`joinedClickNeedsRead`), and only that read shows the check mark.
+//     gated until the reset itself (`holdUntil` names why).
 //   - Every stamp is wall clock. One ahead of the present (the clock stepped
 //     back since it was taken) counts as unknown (`pastStamp`), so a step can
 //     never hold the next check or the manual gate off for its length.
@@ -72,7 +65,6 @@
 import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
 import {
   RECHECK_MS,
-  joinedClickNeedsRead,
   manualAllowedAt,
   nextCheckAt,
   pastStamp,
@@ -112,9 +104,6 @@ export interface ListFreshness {
   /** The daily limit is used up until this ms epoch (Simkl); 0 with no hold.
    *  Compare with the present: the object is not re-made when it passes. */
   holdUntil: number;
-  /** Few requests left today (Simkl): background checks answer from the
-   *  snapshot until the reset. */
-  lowBudget: boolean;
 }
 
 /** How long the ring shows its check mark after a user-started read. */
@@ -129,9 +118,6 @@ interface ServiceState {
   inFlight: Promise<void> | null;
   /** The in-flight check was started (or joined) by the user. */
   userWaiting: boolean;
-  /** The in-flight check was sent `automatic` (the scheduler's), so a click
-   *  that joins it may still need its own read (`joinedClickNeedsRead`). */
-  sentAutomatic: boolean;
   lastForcedAt: number;
   justRead: boolean;
   justReadTimer: ReturnType<typeof setTimeout> | null;
@@ -144,7 +130,7 @@ const SERVICES: readonly ListService[] = ["anilist", "simkl"];
 
 function freshState(): ServiceState {
   return {
-    consumers: 0, key: "", gen: 0, inFlight: null, userWaiting: false, sentAutomatic: false,
+    consumers: 0, key: "", gen: 0, inFlight: null, userWaiting: false,
     lastForcedAt: 0, justRead: false, justReadTimer: null, stallAt: 0,
   };
 }
@@ -182,7 +168,6 @@ function reset(service: ListService): void {
   st.gen += 1;
   st.inFlight = null;
   st.userWaiting = false;
-  st.sentAutomatic = false;
   st.lastForcedAt = 0;
   st.justRead = false;
   if (st.justReadTimer) clearTimeout(st.justReadTimer);
@@ -231,19 +216,11 @@ interface StoreFreshness {
   failedAt: number;
   quotaUntil: number;
   quotaFrom: number;
-  reserveAt: number;
-  lowBudget: boolean;
 }
 
 function storeFreshness(service: ListService): StoreFreshness {
   if (service === "simkl") return simklFreshness();
-  return { ...anilistSnapshotFreshness(), quotaUntil: 0, quotaFrom: 0, reserveAt: 0, lowBudget: false };
-}
-
-/** The read the schedule counts from: the last read, or a due check the
- *  reserve answered from the snapshot, whichever is later. */
-function effectiveRead(f: StoreFreshness): number {
-  return Math.max(f.readAt, f.reserveAt);
+  return { ...anilistSnapshotFreshness(), quotaUntil: 0, quotaFrom: 0 };
 }
 
 /** The random spread past a hold's reset, picked once per hold. */
@@ -268,7 +245,7 @@ function schedule(service: ListService): { due: number; from: number } {
   const raw = storeFreshness(service);
   const held = holdSchedule(service, raw, Date.now());
   if (held) return { due: held.due, from: held.from };
-  const f = { readAt: effectiveRead(raw), failedAt: raw.failedAt };
+  const f = { readAt: raw.readAt, failedAt: raw.failedAt };
   const due = nextCheckAt(f);
   const from = spanStartAt(f);
   const stall = pastStamp(states[service].stallAt, Date.now());
@@ -304,12 +281,10 @@ function runCheck(service: ListService, user: boolean): void {
   // the reset; a click is gated).
   if (heldUntil(service, Date.now()) > 0) return;
   const gen = st.gen;
-  const beforeF = storeFreshness(service);
-  const before = effectiveRead(beforeF);
+  const before = storeFreshness(service).readAt;
   const startedAt = Date.now();
   st.userWaiting = user;
-  st.sentAutomatic = !user;
-  const work = service === "anilist" ? checkAnilist() : forceSimklCheck({ automatic: !user });
+  const work = service === "anilist" ? checkAnilist() : forceSimklCheck();
   st.inFlight = work
     .catch(() => {})
     .then(() => {
@@ -317,34 +292,12 @@ function runCheck(service: ListService, user: boolean): void {
       st.inFlight = null;
       const f = storeFreshness(service);
       // THIS check's outcome: a failure recorded since it started, a newer
-      // read (a reserve answer counts), or neither (a stall). A failure from
-      // before it is not its own. A daily-limit refusal is neither: the hold
-      // schedules the next check.
-      const read = effectiveRead(f);
-      const failed = f.failedAt >= startedAt && f.failedAt > read;
-      const moved = read !== before;
+      // read, or neither (a stall). A failure from before it is not its own.
+      // A daily-limit refusal is neither: the hold schedules the next check.
+      const failed = f.failedAt >= startedAt && f.failedAt > f.readAt;
+      const moved = f.readAt !== before;
       st.stallAt = !moved && !failed ? Date.now() : 0;
-      // A click that joined the scheduler's automatic check, which the
-      // reserve answered from the snapshot: the click gets its own read (a
-      // click is never held back by the reserve, and its check mark stands
-      // for a real read only).
-      if (service === "simkl" && joinedClickNeedsRead({
-        joined: st.userWaiting,
-        sentAutomatic: st.sentAutomatic,
-        readBefore: beforeF.readAt,
-        readAfter: f.readAt,
-        reserveBefore: beforeF.reserveAt,
-        reserveAfter: f.reserveAt,
-        failed: f.failedAt > read,
-        held: heldUntil(service, Date.now()) > 0,
-      })) {
-        st.userWaiting = false;
-        st.lastForcedAt = Date.now();
-        runCheck(service, true);
-        arm();
-        return;
-      }
-      if (st.userWaiting && !(f.failedAt > read) && heldUntil(service, Date.now()) === 0) {
+      if (st.userWaiting && !(f.failedAt > f.readAt) && heldUntil(service, Date.now()) === 0) {
         st.justRead = true;
         if (st.justReadTimer) clearTimeout(st.justReadTimer);
         st.justReadTimer = setTimeout(() => {
@@ -375,8 +328,6 @@ function manualAt(service: ListService): number {
   const f = storeFreshness(service);
   const st = states[service];
   const now = Date.now();
-  // From real reads only: a reserve answer checked nothing, and a click must
-  // still go while the budget is low.
   const gap = manualAllowedAt(
     f.readAt,
     Math.max(f.failedAt, pastStamp(st.stallAt, now)),
@@ -524,7 +475,7 @@ export function useFreshnessConsumer(service: ListService, enabled: boolean): vo
 
 const IDLE: ListFreshness = Object.freeze({
   readAt: 0, spanFrom: 0, nextAt: 0, manualAt: 0, busy: false, failed: false, justRead: false,
-  holdUntil: 0, lowBudget: false,
+  holdUntil: 0,
 });
 
 function subscribeAll(cb: () => void): () => void {
@@ -553,10 +504,9 @@ function compute(service: ListService): ListFreshness | null {
     nextAt: sched.due,
     manualAt: manualAt(service),
     busy: st.inFlight !== null,
-    failed: holdUntil === 0 && f.failedAt > effectiveRead(f),
+    failed: holdUntil === 0 && f.failedAt > f.readAt,
     justRead: st.justRead,
     holdUntil,
-    lowBudget: holdUntil === 0 && f.lowBudget,
   };
 }
 
@@ -574,7 +524,7 @@ export function useListFreshness(service: ListService): ListFreshness {
     if (p.readAt === next.readAt && p.spanFrom === next.spanFrom && p.nextAt === next.nextAt
         && p.manualAt === next.manualAt && p.busy === next.busy
         && p.failed === next.failed && p.justRead === next.justRead
-        && p.holdUntil === next.holdUntil && p.lowBudget === next.lowBudget) {
+        && p.holdUntil === next.holdUntil) {
       return p;
     }
     last.current = next;
