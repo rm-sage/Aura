@@ -54,6 +54,19 @@ export const MARK_SMALL: readonly string[] = [MAIN, COUNTER, RIGHT_LEG];
 /** Stroke width in viewBox units. SMALL is heavier so 22 px keeps a real line. */
 export const MARK_STROKE = { full: 10, small: 48 } as const;
 
+/** The thinnest stroke in screen px. The viewBox widths are for 96 px and up
+ *  (FULL's 10 units would be a 0.35 px hairline at 36 px), so smaller sizes
+ *  raise the width to this floor. At 96 px and up the floor is below the base
+ *  width, so the boot splash string is unchanged by it. */
+export const MIN_STROKE_PX = 0.9;
+
+/** The stroke width in viewBox units for a variant at a size (px): shared by
+ *  markSvg and AuraLogo, so a static render and the in-app mark agree. */
+export function markStrokeUnits(variant: "full" | "small", size: number, minPx = MIN_STROKE_PX): number {
+  const base = variant === "small" ? MARK_STROKE.small : MARK_STROKE.full;
+  return Math.max(base, (minPx * 1024) / size);
+}
+
 /** The dark rounded square with the neon border (drawn at 40 px and up). */
 export const TILE = {
   rect: { x: 10, y: 10, w: 1004, h: 1004, r: 138 },
@@ -73,14 +86,63 @@ export const NEON_STOPS: readonly { at: number; color: string }[] = [
 
 export const TILE_FILL = "#221f31";
 
-/** Fixed top-left key light used by every static render. */
-const KEY_LIGHT = { cx: 300, cy: 220, r: 760 } as const;
+/** Fixed top-left key light used by every static render (and the in-app
+ *  mark): a white radial over the strokes. */
+export const KEY_LIGHT = { cx: 300, cy: 220, r: 760 } as const;
+
+/**
+ * The bevel (the large uses: boot splash, landing, About, and the static
+ * renders with a tile). A height field (the blurred alpha of the strokes and
+ * the tile border) lit by a point light: diffuse shading darkens the side of
+ * each outline facing away, a specular highlight lands on the side facing the
+ * light, tinted by the neon and lifted toward white. Shared by markSvg and
+ * AuraLogo's bevel tier so the boot splash handover is exact.
+ *
+ * The light rests at `key` (top-left, viewBox units); AuraLogo moves it to the
+ * pointer (at `pointerZ`) while the cursor light is on the logo.
+ */
+export const BEVEL = {
+  /** Height-field blur, as a fraction of the stroke width. */
+  blur: 0.55,
+  /** surfaceScale at 96 px. Normals are taken per filter pixel, so the scale
+   *  follows the size (bevelSurfaceScale) to keep the same slope. */
+  surfaceScale96: 2.2,
+  diffuseConstant: 1,
+  specularConstant: 1.15,
+  specularExponent: 14,
+  /** shaded = neon * (shadeBase + shadeK * diffuse). */
+  shadeBase: 0.62,
+  shadeK: 0.5,
+  /** out = shaded + tintK * shaded * spec + whiteK * spec. */
+  tintK: 0.9,
+  whiteK: 0.35,
+  key: { x: 140, y: 80, z: 520 },
+  /** The pointer light: its height, how far from the centre it may go
+   *  (viewBox units), and the px over which it hands back to the key as the
+   *  pointer moves away (max(fallMinPx, size x fallK)). */
+  pointerZ: 260,
+  pointerReach: 640,
+  fallMinPx: 96,
+  fallK: 2,
+} as const;
+
+/** The bevel's surfaceScale at a size (px). */
+export function bevelSurfaceScale(size: number): number {
+  return +(BEVEL.surfaceScale96 * (size / 96)).toFixed(3);
+}
+
+/** The index.html pre-React splash: the inline copy between its
+ *  `aura-logo:begin` / `aura-logo:end` markers is markSvg(BOOT_SPLASH_MARK),
+ *  written by scripts/logo/splash.mjs and checked by check-auraMark.mjs.
+ *  The size is BootSplash.tsx's, so the React splash lands on it. */
+export const BOOT_SPLASH_MARK = { variant: "full", tile: true, size: 96, idPrefix: "boot" } as const;
 
 const ID_PREFIX = /^[A-Za-z_][\w-]*$/;
 
 /**
- * A static SVG string of the mark: the neon strokes, a soft bloom and a fixed
- * top-left key light. Used by the static renders (app icon, index.html splash).
+ * A static SVG string of the mark: the neon strokes, a soft bloom, a fixed
+ * top-left key light and (by default with the tile) the bevel lit from the
+ * fixed key. Used by the static renders (app icon, index.html splash).
  * Every id is `${idPrefix}-...`, so two copies on one page never collide.
  */
 export function markSvg(opts: {
@@ -88,21 +150,51 @@ export function markSvg(opts: {
   tile: boolean;
   size: number;
   idPrefix: string;
+  /** Bevel shading; defaults to `tile`. */
+  bevel?: boolean;
+  /** The bloom's opacity (default 0.5). The small icon frames turn it down:
+   *  at 16 to 32 px a full bloom floods the outline. */
+  bloom?: number;
+  /** Floors (screen px) for the stroke and the tile border, for the small
+   *  icon frames. Defaults: MIN_STROKE_PX, and the border's own width. */
+  minStrokePx?: number;
+  minBorderPx?: number;
 }): string {
   const { variant, tile, size, idPrefix: p } = opts;
+  const bloomA = opts.bloom ?? 0.5;
+  const bevel = opts.bevel ?? tile;
   if (!ID_PREFIX.test(p)) throw new Error(`markSvg: bad idPrefix ${JSON.stringify(p)}`);
   if (!Number.isFinite(size) || size <= 0) throw new Error(`markSvg: bad size ${size}`);
   const paths = variant === "small" ? MARK_SMALL : MARK_FULL;
-  const sw = variant === "small" ? MARK_STROKE.small : MARK_STROKE.full;
+  const sw = markStrokeUnits(variant, size, opts.minStrokePx);
+  const bw = Math.max(TILE.border, ((opts.minBorderPx ?? 0) * 1024) / size);
   const neon = `${p}-neon`;
   const bloom = `${p}-bloom`;
   const key = `${p}-key`;
   const clip = `${p}-clip`;
+  const bev = `${p}-bevel`;
 
   const stops = NEON_STOPS.map((s) => `<stop offset="${s.at}" stop-color="${s.color}"/>`).join("");
   const pathEls = paths.map((d) => `<path d="${d}"/>`).join("");
-  const { x, y, w, h, r } = TILE.rect;
+  // A floored border grows inward: the tile's outer edge and corner stay put.
+  const grow = (bw - TILE.border) / 2;
+  const x = TILE.rect.x + grow, y = TILE.rect.y + grow;
+  const w = TILE.rect.w - 2 * grow, h = TILE.rect.h - 2 * grow, r = TILE.rect.r - grow;
   const rectAttrs = `x="${x}" y="${y}" width="${w}" height="${h}" rx="${r}"`;
+
+  const k = BEVEL.key;
+  const light = `<fePointLight x="${k.x}" y="${k.y}" z="${k.z}"/>`;
+  const ss = bevelSurfaceScale(size);
+  const bevelFilter = bevel
+    ? `<filter id="${bev}" filterUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024" color-interpolation-filters="sRGB">` +
+      `<feGaussianBlur in="SourceAlpha" stdDeviation="${+(sw * BEVEL.blur).toFixed(2)}" result="h"/>` +
+      `<feDiffuseLighting in="h" surfaceScale="${ss}" diffuseConstant="${BEVEL.diffuseConstant}" lighting-color="#ffffff" result="d">${light}</feDiffuseLighting>` +
+      `<feSpecularLighting in="h" surfaceScale="${ss}" specularConstant="${BEVEL.specularConstant}" specularExponent="${BEVEL.specularExponent}" lighting-color="#ffffff" result="s">${light}</feSpecularLighting>` +
+      `<feComposite in="SourceGraphic" in2="d" operator="arithmetic" k1="${BEVEL.shadeK}" k2="${BEVEL.shadeBase}" k3="0" k4="0" result="sh"/>` +
+      `<feComposite in="s" in2="SourceAlpha" operator="in" result="si"/>` +
+      `<feComposite in="sh" in2="si" operator="arithmetic" k1="${BEVEL.tintK}" k2="1" k3="${BEVEL.whiteK}" k4="0"/>` +
+      `</filter>`
+    : "";
 
   const defs =
     `<defs>` +
@@ -115,23 +207,32 @@ export function markSvg(opts: {
     `<filter id="${bloom}" filterUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">` +
     `<feGaussianBlur stdDeviation="${sw * 2.6}"/>` +
     `</filter>` +
+    bevelFilter +
     (tile
-      ? `<clipPath id="${clip}"><rect x="${x - TILE.border / 2}" y="${y - TILE.border / 2}" ` +
-        `width="${w + TILE.border}" height="${h + TILE.border}" rx="${r + TILE.border / 2}"/></clipPath>`
+      ? `<clipPath id="${clip}"><rect x="${x - bw / 2}" y="${y - bw / 2}" ` +
+        `width="${w + bw}" height="${h + bw}" rx="${r + bw / 2}"/></clipPath>`
       : "") +
     `</defs>`;
 
+  // With the bevel the tile border is lit with the strokes, so the tile rect
+  // draws its fill only and the border joins the bevelled group.
   const tileEl = tile
-    ? `<rect data-part="tile" ${rectAttrs} fill="${TILE_FILL}" stroke="url(#${neon})" stroke-width="${TILE.border}"/>`
+    ? bevel
+      ? `<rect data-part="tile" ${rectAttrs} fill="${TILE_FILL}"/>`
+      : `<rect data-part="tile" ${rectAttrs} fill="${TILE_FILL}" stroke="url(#${neon})" stroke-width="${bw}"/>`
     : "";
   const bloomEl =
     (tile ? `<g clip-path="url(#${clip})">` : "") +
-    `<g filter="url(#${bloom})" opacity="0.5" stroke="url(#${neon})" stroke-width="${sw * 3}">` +
+    `<g filter="url(#${bloom})" opacity="${bloomA}" stroke="url(#${neon})" stroke-width="${sw * 3}">` +
     pathEls +
-    (tile ? `<rect ${rectAttrs} stroke-width="${TILE.border}"/>` : "") +
+    (tile ? `<rect ${rectAttrs} stroke-width="${bw}"/>` : "") +
     `</g>` +
     (tile ? `</g>` : "");
-  const strokeEl = `<g stroke="url(#${neon})" stroke-width="${sw}">${pathEls}</g>`;
+  const strokeEl = bevel
+    ? `<g filter="url(#${bev})" stroke="url(#${neon})" stroke-width="${sw}">${pathEls}` +
+      (tile ? `<rect ${rectAttrs} stroke-width="${bw}"/>` : "") +
+      `</g>`
+    : `<g stroke="url(#${neon})" stroke-width="${sw}">${pathEls}</g>`;
   const keyEl = `<g stroke="url(#${key})" stroke-width="${sw * 0.5}">${pathEls}</g>`;
 
   return (

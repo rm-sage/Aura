@@ -45,6 +45,8 @@ import Tooltip from "./Tooltip";
 import { shrinkPoster } from "./posterSize";
 import type { IndexedEntry } from "./historyIndex";
 import auraIconAsset from "./assets/aura-icon.png";
+import auraMarkSmall26 from "./assets/aura-icon-small-26.png";
+import auraMarkSmall52 from "./assets/aura-icon-small-52.png";
 import {
   HEAT_STEPS, STAT_TYPES, buildHeatmap, computeStats, dateOfDay, dayNumOf, deltaRatio, formatAxis,
   formatHours, heatLevelOf, niceAxisStep, preparePlays,
@@ -324,6 +326,7 @@ export default function StatsPanel({
       rangeLabel: rangeLabel(stats.range.start, stats.range.end),
       accentRgb: readAccentRgb(),
       iconUrl: auraIconAsset,
+      watermarkIconUrls: [auraMarkSmall26, auraMarkSmall52],
       posterUrl: (raw) => (raw ? shrinkPoster(raw, 92) ?? null : null),
     });
   }, [stats, period, type]);

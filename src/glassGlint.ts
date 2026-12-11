@@ -64,6 +64,13 @@
 // that brightens the glyphs near the pointer. Cheap like a rim surface (one
 // text repaint per frame while in reach).
 //
+// LOGO surfaces: `data-glass-light="logo"` (src/AuraLogo.tsx, the neon A)
+// gets the same position writes and fade, no image, and NO ring (its CSS,
+// styles/aura-logo.css, sets background: none, which drops the rim layer).
+// The logo has its own light; the cursor is a second one: its CSS draws a
+// white-hot radial over the strokes at --gx / --gy and leans the bloom by
+// --gnx / --gny. Like rim and text it does not count against MAX_LIT_GLASS.
+//
 // The user's TUNING (Settings > Theme under Cursor glow, AuraSettings
 // glassGlowTune: Edge highlights, Surface glow, Glow size) is applied here
 // (applyGlowTune): three inline custom properties on <html>, written only
@@ -323,9 +330,12 @@ export function previewGlassGlow(t: GlassGlowTune | null): void {
 interface Fade { from: number; to: 0 | 1; t0: number; dur: number; done: boolean; hold?: boolean }
 /** What a lit element was last written (writes are skipped when unchanged). */
 interface Lit { img: string; tier: Tier; gx: string; gy: string; gnx: string; gny: string }
-/** "rim" and "text" surfaces take no interior image. */
-type Tier = "rim" | "text" | "panel" | "control";
-const imageless = (t: Tier) => t === "rim" || t === "text";
+/** "rim", "text" and "logo" surfaces take no interior image. */
+type Tier = "rim" | "text" | "logo" | "panel" | "control";
+const imageless = (t: Tier) => t === "rim" || t === "text" || t === "logo";
+/** A `data-glass-light` value that is not full glass: it does not count
+ *  against MAX_LIT_GLASS (its frame is one small repaint, no glass recalc). */
+const lightOnly = (kind: string | null) => kind === "rim" || kind === "text" || kind === "logo";
 
 export function installGlassGlint(): () => void {
   addRimWorklet();
@@ -475,7 +485,7 @@ export function installGlassGlint(): () => void {
    *  menu tier and big surfaces; control otherwise. */
   const tierOf = (el: HTMLElement, r: DOMRect): Tier => {
     const a = el.getAttribute("data-glass-light");
-    if (a === "rim" || a === "text" || a === "panel" || a === "control") return a;
+    if (a === "rim" || a === "text" || a === "logo" || a === "panel" || a === "control") return a;
     if (el.classList.contains("aura-float-glass") && !el.classList.contains("aura-glass-control")) return "panel";
     return Math.min(r.width, r.height) >= 150 && Math.max(r.width, r.height) > 300 ? "panel" : "control";
   };
@@ -680,8 +690,7 @@ export function installGlassGlint(): () => void {
         next = [];
         for (const h of hits) {
           if (next.length >= MAX_LIT) break;
-          const kind = h.el.getAttribute("data-glass-light");
-          if (kind !== "rim" && kind !== "text" && ++glass > MAX_LIT_GLASS) continue;
+          if (!lightOnly(h.el.getAttribute("data-glass-light")) && ++glass > MAX_LIT_GLASS) continue;
           next.push(h.el);
           dist.set(h.el, h.d);
         }

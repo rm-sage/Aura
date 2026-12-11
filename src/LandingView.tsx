@@ -3,7 +3,7 @@
 
 import { useState } from "react";
 import LoginView, { type UserSession } from "./LoginView";
-import auraIcon from "./assets/aura-icon.png";
+import AuraLogo from "./AuraLogo";
 
 // ---------------------------------------------------------------------------
 // LandingView — first-run / signed-out entry experience
@@ -57,26 +57,10 @@ export default function LandingView({ onSignedIn, onContinueGuest }: Props) {
       <div className="relative z-10 w-full max-w-[480px] mx-auto px-6 flex flex-col gap-7 text-center">
         {/* Brand */}
         <div className="flex flex-col items-center gap-5">
-          {/* Big glass-morphism A — refracts the moving spectral
-              backdrop. Wrapped in a soft glow ring so it reads as a
-              luminous mark even on extremely dark themes. */}
+          {/* The neon logo, bevel tier: it carries its own light (neon,
+              bloom over the tile), so no glow ring or drop-shadow here. */}
           <div className="relative flex items-center justify-center w-24 h-24">
-            <span
-              aria-hidden
-              className="absolute inset-0 rounded-3xl"
-              style={{
-                background: "radial-gradient(circle at center, rgba(91,164,255,0.18) 0%, rgba(0,0,0,0) 65%)",
-                filter: "blur(8px)",
-              }}
-            />
-            <img
-              src={auraIcon}
-              alt="Aura"
-              width={92}
-              height={92}
-              className="relative drop-shadow-[0_4px_18px_rgba(91,164,255,0.45)]"
-              draggable={false}
-            />
+            <AuraLogo size={92} tier="bevel" title="Aura" />
           </div>
 
           {/* "Welcome to Aura" — hero treatment using the same gradient-

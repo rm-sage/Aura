@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { useEffect, useState } from "react";
-import auraIcon from "./assets/aura-icon.png";
+import AuraLogo from "./AuraLogo";
 
 // ---------------------------------------------------------------------------
 // BootSplash — Layer B of the two-layer branded loading screen
@@ -121,15 +121,11 @@ export default function BootSplash({ visible }: Props) {
         aria-hidden
       />
 
-      {/* Icon — slow pulse on the drop-shadow signals "loading" */}
-      <img
-        src={auraIcon}
-        alt=""
-        width={96}
-        height={96}
-        draggable={false}
-        className="boot-splash-icon"
-      />
+      {/* The neon logo, bevel tier, with the slow stepped bloom "breath"
+          that signals loading. Layer A (index.html) inlines the same mark
+          as a static string (markSvg, bloom at rest), and the breath starts
+          at rest, so the hand-off shows no jump. */}
+      <AuraLogo size={96} tier="bevel" breathe />
 
       {/* AURA wordmark — matches .aura-title spectral gradient */}
       <span className="aura-title" style={{ fontSize: 18 }}>AURA</span>

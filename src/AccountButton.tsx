@@ -5,7 +5,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import type { StremioAccount } from "./LoginView";
-import AuraLogoA from "./AuraLogoA";
+import AuraLogo from "./AuraLogo";
 import RailRow, { RailPopup } from "./RailRow";
 import { anchorFromElement, type PartyAnchor } from "./partyAnchor";
 import { usePopPresence } from "./popPresence";
@@ -108,7 +108,7 @@ export default function AccountButton({
         icon={initials ? (
           <span className="aura-rail-monogram">{initials}</span>
         ) : (
-          <AuraLogoA size={22} />
+          <AuraLogo size={22} />
         )}
       />
       <RailPopup>
@@ -299,7 +299,7 @@ function ProfilePopover({
           {popInitials ? (
             <span className="aura-rail-monogram aura-profile-monogram">{popInitials}</span>
           ) : (
-            <AuraLogoA size={36} />
+            <AuraLogo size={36} />
           )}
           <span aria-hidden
                 className={`absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-black/75

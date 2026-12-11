@@ -240,6 +240,13 @@ paths:
   `grab-window.ps1` for the native window, and the playback safety rules). Release notes show the release's visible
   features as images (`docs/release-notes/img/<tag>/`); README screenshots (`docs/screenshots/`) are refreshed when a
   pictured surface changes.
+- The logo is ONE vector, `src/brand/auraMark.ts`: every copy of it is generated from there, never edited by hand.
+  After a change to the mark, its colours, bloom or bevel, run `scripts/logo/splash.mjs` (index.html's boot splash
+  block) and `scripts/logo/render.mjs` (`src-tauri/icons/*`, `src/assets/aura-icon.png` and the SMALL
+  `aura-icon-small-26.png` / `-52.png`); `check-auraMark.mjs` fails on a stale splash. A logo in the UI is
+  `<AuraLogo>` (`src/AuraLogo.tsx`); the rasters are only for the favicon and canvas drawing (the Stats share
+  image: FULL `aura-icon.png` in the 56 px header, the SMALL pair in the 26 px watermark, picked by canvas scale,
+  since SMALL is the rule below 36 px for rasters too).
 - Release notes OPEN with one short sentence naming the headline changes (not a paragraph), then a contents list:
   one `- [Section](#user-content-section)` bullet per `##` heading, in order (2026-12-05, the user), and EVERY
   `##` heading has its own anchor line right above it, `<a id="section"></a>` (blank line before the heading).

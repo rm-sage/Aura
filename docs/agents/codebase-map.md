@@ -320,6 +320,20 @@
   bar, no latest-aired marker, faux frost and only the bezel lit on CW cards, poster track above the
   rating-chip band), `WatchedBadge.tsx` (one 26 px frost watch mark / one 22 px solid badge for every
   state), `cardGlow.ts`; the card menu's "Reset Progress" lives in `src/app/useCardContextMenu.tsx` (it dispatches `aura:cw-clear`, handled in App.tsx).
+- **Brand / logo** (the neon glass A, 2026-12-10; replaced `AuraLogoA.tsx`): `brand/auraMark.ts`
+  (import-free, checked by `scripts/check-auraMark.mjs`: the mark's path data, FULL and SMALL
+  variants, tile, fixed neon stops, the key light, `BEVEL`, and `markSvg` for every static render),
+  `AuraLogo.tsx` + `styles/aura-logo.css` (inline SVG, `data-glass-light="logo"` so the cursor is a
+  second light; SMALL below 36 px, the tile at 40 px and up; `tier="bevel"` for the boot splash,
+  LandingView and Settings > About, `breathe` on the boot splash only; used by BootSplash,
+  LandingView, AccountButton (rail 22, popover 36) and Settings About). Generated, never hand-edited:
+  `scripts/logo/render.mjs` writes `src-tauri/icons/*` (through `pnpm tauri icon`, then its own
+  `icon.ico` with SMALL 16 / 24 / 32 frames and every small PNG re-rendered at size) and
+  `src/assets/aura-icon.png` (FULL, 128) plus `aura-icon-small-26.png` / `-52.png` (SMALL, the Stats share
+  card's watermark at canvas scale 1 / 2); `scripts/logo/splash.mjs` writes index.html's pre-React splash between
+  the `aura-logo:begin` / `aura-logo:end` markers (`--check` and check-auraMark fail when it drifts);
+  `scripts/logo/overlay.mjs` compares the vector to the source artwork (stroke-mask IoU). The rules
+  (logo light tier, bevel, splash hand-off): `.claude/rules/frontend-ui.md` "Logo surfaces".
 - **Settings shared pieces** (used by Settings and the wizard): `settingsControls.tsx` (ToggleSwitch,
   SettingDropdown, SettingToggle, SettingText, AttachedSettings, SegmentedControl (the one glass
   segmented control: rim-lit track, thumb sprung on `--lg-springy`, a radiogroup), ChoiceList (radio

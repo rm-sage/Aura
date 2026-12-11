@@ -11,10 +11,12 @@
 // scripts/logo/overlay.mjs.
 
 import assert from "node:assert/strict";
+import fs from "node:fs";
 
 const mark = await import("../src/brand/auraMark.ts");
 const {
   MARK_VIEWBOX, MARK_FULL, MARK_SMALL, MARK_STROKE, TILE, NEON_STOPS, TILE_FILL, markSvg,
+  BEVEL, BOOT_SPLASH_MARK, bevelSurfaceScale, markStrokeUnits, MIN_STROKE_PX,
 } = mark;
 
 let cases = 0;
@@ -161,6 +163,75 @@ check("bad idPrefix is refused", () => {
 check("bad size is refused", () => {
   assert.throws(() => markSvg({ variant: "full", tile: true, size: 0, idPrefix: "a" }));
   assert.throws(() => markSvg({ variant: "full", tile: true, size: Number.NaN, idPrefix: "a" }));
+});
+
+// ---- bevel -----------------------------------------------------------------
+
+check("bevel defaults to the tile", () => {
+  const withTile = markSvg({ variant: "full", tile: true, size: 96, idPrefix: "bv" });
+  const bare = markSvg({ variant: "full", tile: false, size: 96, idPrefix: "bv" });
+  assert.ok(withTile.includes('id="bv-bevel"') && withTile.includes("fePointLight"));
+  assert.ok(!bare.includes("bevel") && !bare.includes("fePointLight"));
+});
+check("bevel can be forced either way", () => {
+  const off = markSvg({ variant: "small", tile: true, size: 32, idPrefix: "bo", bevel: false });
+  const on = markSvg({ variant: "full", tile: false, size: 96, idPrefix: "bo", bevel: true });
+  assert.ok(!off.includes("fePointLight"));
+  assert.ok(on.includes("fePointLight"));
+});
+check("bevel lights from the fixed key, inside the viewBox plane", () => {
+  const svg = markSvg({ variant: "full", tile: true, size: 96, idPrefix: "bk" });
+  const lights = [...svg.matchAll(/<fePointLight x="([^"]+)" y="([^"]+)" z="([^"]+)"\/>/g)];
+  assert.equal(lights.length, 2, "diffuse and specular each take one light");
+  for (const [, x, y, z] of lights) {
+    assert.deepEqual([+x, +y, +z], [BEVEL.key.x, BEVEL.key.y, BEVEL.key.z]);
+  }
+  assert.ok(BEVEL.key.x >= 0 && BEVEL.key.x < 512 && BEVEL.key.y >= 0 && BEVEL.key.y < 512, "top-left key");
+  assert.ok(BEVEL.key.z > 0 && BEVEL.pointerZ > 0);
+});
+check("bevel surface scale follows the size", () => {
+  assert.equal(bevelSurfaceScale(96), BEVEL.surfaceScale96);
+  assert.ok(bevelSurfaceScale(1024) > bevelSurfaceScale(96));
+  assert.ok(bevelSurfaceScale(40) < bevelSurfaceScale(96));
+});
+
+// ---- stroke floor and the icon tunings ---------------------------------------
+
+check("stroke floor: base width at 96 and up, raised below", () => {
+  assert.equal(markStrokeUnits("full", 96), MARK_STROKE.full);
+  assert.equal(markStrokeUnits("full", 1024), MARK_STROKE.full);
+  assert.ok(Math.abs(markStrokeUnits("full", 36) - (MIN_STROKE_PX * 1024) / 36) < 1e-9);
+  assert.ok(markStrokeUnits("small", 16, 1) > markStrokeUnits("small", 16));
+});
+check("icon tunings: defaults leave markSvg unchanged", () => {
+  const base = { variant: "full", tile: true, size: 96, idPrefix: "t" };
+  assert.equal(markSvg({ ...base, bloom: 0.5, minBorderPx: 0, minStrokePx: MIN_STROKE_PX }), markSvg(base));
+});
+check("a floored tile border grows inward, outer edge fixed", () => {
+  const svg = markSvg({ variant: "small", tile: true, size: 16, idPrefix: "t", minBorderPx: 1 });
+  const bw = 1024 / 16;
+  const m = svg.match(/<rect data-part="tile" x="([\d.]+)" y="([\d.]+)" width="([\d.]+)"/);
+  assert.ok(m, "tile rect present");
+  const [x, , w] = m.slice(1).map(Number);
+  assert.ok(Math.abs(x - bw / 2) < 1e-9, "outer edge at 0");
+  assert.ok(Math.abs(x + w + bw / 2 - 1024) < 1e-9, "outer edge at 1024");
+  assert.ok(svg.includes(`opacity="0.5"`), "default bloom opacity");
+  assert.ok(!svg.includes("NaN"));
+});
+
+// ---- index.html boot splash --------------------------------------------------
+
+check("index.html inlines markSvg(BOOT_SPLASH_MARK) unchanged", () => {
+  assert.equal(BOOT_SPLASH_MARK.size, 96);
+  const html = fs.readFileSync(new URL("../index.html", import.meta.url), "utf8");
+  const BEGIN = "<!-- aura-logo:begin -->";
+  const END = "<!-- aura-logo:end -->";
+  const a = html.indexOf(BEGIN);
+  const b = html.indexOf(END);
+  assert.ok(a >= 0 && b > a, "index.html carries the logo markers");
+  assert.equal(html.indexOf(BEGIN, a + 1), -1, "one logo block");
+  assert.equal(html.slice(a + BEGIN.length, b), markSvg({ ...BOOT_SPLASH_MARK }),
+    "stale splash logo: run node --experimental-strip-types scripts/logo/splash.mjs");
 });
 
 console.log(`check-auraMark: ${cases} cases passed`);

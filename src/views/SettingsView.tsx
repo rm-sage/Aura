@@ -71,7 +71,7 @@ import {
   verticalListSortingStrategy,
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import auraIconAsset from "../assets/aura-icon.png";
+import AuraLogo from "../AuraLogo";
 import SkipConfidenceBadge from "../SkipConfidenceBadge";
 import type { SkipConfidence } from "../skipWindows";
 import {
@@ -2458,14 +2458,7 @@ function AboutSection() {
   return (
     <Section title="About">
       <div className="flex items-center gap-3">
-        <img
-          src={auraIconAsset}
-          alt="Aura"
-          width={40}
-          height={40}
-          className="drop-shadow-[0_2px_10px_rgba(91,164,255,0.45)]"
-          draggable={false}
-        />
+        <AuraLogo size={40} tier="bevel" title="Aura" />
         <div className="flex-1 min-w-0">
           <p className="text-white/95 text-[15px] font-semibold leading-tight">Aura</p>
           <div className="text-white/45 text-[12px] mt-1 font-mono flex items-center gap-2 flex-wrap">

@@ -38,6 +38,9 @@ export interface ShareInput {
   rangeLabel: string;
   accentRgb: [number, number, number];
   iconUrl: string;
+  /** The watermark's SMALL mark at 26 and 52 px (canvas scale 1 and 2): the
+   *  FULL mark below 36 px runs its double strokes together. */
+  watermarkIconUrls: readonly [string, string];
   /** Poster url per title key, already sized through the resize proxy. */
   posterUrl: (raw: string | null) => string | null;
 }
@@ -108,8 +111,9 @@ export async function renderShareImage(input: ShareInput): Promise<Blob> {
 
   // Posters and icon first (in parallel), so drawing is one synchronous pass.
   const posterW = 44, posterH = 66;
-  const [icon, ...posters] = await Promise.all([
+  const [icon, mark, ...posters] = await Promise.all([
     loadIcon(input.iconUrl),
+    loadIcon(input.watermarkIconUrls[scale >= 2 ? 1 : 0]),
     ...top.map((t) => {
       const u = input.posterUrl(t.poster);
       return u && u.startsWith(PROXY_PREFIX) ? loadBitmap(u, posterW * scale, posterH * scale) : Promise.resolve(null);
@@ -322,9 +326,9 @@ export async function renderShareImage(input: ShareInput): Promise<Blob> {
     const brand = "Aura";
     const bw2 = g.measureText(brand).width;
     const bx = W - PAD - bw2;
-    if (icon) {
+    if (mark) {
       g.globalAlpha = 0.9;
-      g.drawImage(icon, bx - 34, wy - 3, 26, 26);
+      g.drawImage(mark, bx - 34, wy - 3, 26, 26);
       g.globalAlpha = 1;
     }
     g.fillStyle = "rgba(255,255,255,0.88)";

@@ -977,11 +977,6 @@ select,
     100% { transform: translateX(240%); }
   }
 
-  @keyframes boot-icon-pulse {
-    0%,  100% { filter: drop-shadow(0 4px 18px rgb(var(--ln-accent-rgb) /0.45)); }
-    50%        { filter: drop-shadow(0 4px 28px rgb(var(--ln-accent-rgb) /0.75)); }
-  }
-
   /* (.aura-glow, the old nav pill, is gone: the left rail's active pill is
      .aura-rail-pill in styles/glass-rail.css.) */
 
@@ -1291,56 +1286,6 @@ select,
        (under half an 8-bit level), so the drift reads exactly as before. */
     animation: aura-sweep-anim 18s steps(540) infinite;    user-select: none;
   }
-
-  /* ---------------------------------------------------------------- */
-  /* boot-splash-icon — slow glow pulse for the React boot overlay    */
-  /* Matches the static keyframe defined in index.html so the Layer A */
-  /* → Layer B hand-off is visually seamless.                         */
-  /* ---------------------------------------------------------------- */
-  .boot-splash-icon {
-    filter: drop-shadow(0 4px 18px rgb(var(--ln-accent-rgb) /0.45));
-    animation: boot-icon-pulse 1.6s ease-in-out infinite;
-  }
-
-  /* ---------------------------------------------------------------- */
-  /* aura-logo-a — the branded glass "A".                              */
-  /* Spectral gradient clipped to the glyph + a thin inner stroke for */
-  /* the "lensing" effect, drop-shadowed twice for depth. Animates in */
-  /* lockstep with the title-bar wordmark.                             */
-  /* ---------------------------------------------------------------- */
-  .aura-logo-a {
-    font-family: "SF Pro Display", "Inter", system-ui, sans-serif;
-    font-weight: 800;
-    letter-spacing: -0.04em;
-    text-transform: uppercase;
-
-    background: linear-gradient(
-      90deg,
-      rgba(180, 210, 255, 0.95)  0%,
-      rgba(220, 190, 255, 0.95) 25%,
-      rgba(190, 245, 230, 0.92) 50%,
-      rgba(220, 190, 255, 0.95) 75%,
-      rgba(180, 210, 255, 0.95) 100%
-    );
-    background-size: 200% 100%;
-    background-repeat: repeat-x;
-    -webkit-background-clip: text;
-    background-clip: text;
-    color: transparent;
-    -webkit-text-fill-color: transparent;
-
-    -webkit-text-stroke: 0.5px rgba(255, 255, 255, 0.18);
-    filter: drop-shadow(0 1px 0 rgba(0, 0, 0, 0.45))
-            drop-shadow(0 0 10px rgb(var(--ln-accent-rgb) /0.30));
-
-    /* steps(540): 30 updates a second, not one per display frame. This A is
-       the rail's User Panel icon whenever no one is signed in, so a smooth
-       loop repainted it (and re-ran its drop-shadows) on EVERY frame of
-       every page, damaging the rail: each damaged frame re-runs the rail's
-       backdrop pass and re-sends its lens maps (frontend-ui.md "Home
-       performance"). The sweep travels 2 x the box over 18 s, so on the
-       22 px rail icon a step is under 0.1 px: no visible change. */
-    animation: aura-sweep-anim 18s steps(540) infinite;  }
 
   /* ---------------------------------------------------------------- */
   /* aura-toast-pop — entry animation for the player's transient OSD  */
@@ -2168,16 +2113,15 @@ html[data-reduced-motion="true"] .aura-ambient::before,
 html[data-reduced-motion="true"] .aura-ambient::after,
 html[data-reduced-motion="true"] .aura-popup-breathe,
 html[data-reduced-motion="true"] .aura-title,
-html[data-reduced-motion="true"] .aura-hero-title,
-html[data-reduced-motion="true"] .aura-logo-a {
+html[data-reduced-motion="true"] .aura-hero-title {
   animation: none !important;
 }
 
 /* Reduced motion: collapse the accent-SHIMMER gradient-text fill of the home
    hero title to ONE solid accent colour - it otherwise freezes two-tone
-   (accent + the white highlight). The title-bar branding (.aura-title +
-   .aura-logo-a) is deliberately EXCLUDED: it keeps its original spectral
-   gradient, simply frozen in place by the animation: none above. Row titles
+   (accent + the white highlight). The title-bar branding (.aura-title) is
+   deliberately EXCLUDED: it keeps its original spectral gradient, simply
+   frozen in place by the animation: none above. Row titles
    no longer shimmer (round 11). */
 html[data-reduced-motion="true"] .aura-hero-title {
   background: none !important;
@@ -2264,14 +2208,14 @@ html[data-aura-scrolling] .aura-ambient,
 html[data-aura-scrolling] .aura-ambient::before,
 html[data-aura-scrolling] .aura-title,
 html[data-aura-scrolling] .aura-hero-title,
-html[data-aura-scrolling] .aura-logo-a,
 html[data-aura-scrolling] .image-loader-skeleton,
 html[data-aura-scrolling] .aura-pill-live-dot,
 html[data-aura-scrolling] .aura-dl-alert,
 html[data-aura-scrolling] .aura-poster-retry-dot,
 html[data-aura-scrolling] .aura-popup-breathe,
 html[data-aura-scrolling] .aura-bar-btn:hover,
-html[data-aura-scrolling] .aura-fresh-ring.is-busy svg {
+html[data-aura-scrolling] .aura-fresh-ring.is-busy svg,
+html[data-aura-scrolling] .aura-logo-breathe .aura-logo-bloom-glow {
   animation-play-state: paused !important;
 }
 
@@ -2289,12 +2233,12 @@ html[data-aura-idle="true"] .aura-ambient,
 html[data-aura-idle="true"] .aura-ambient::before,
 html[data-aura-idle="true"] .aura-ambient::after,
 html[data-aura-idle="true"] .aura-title,
-html[data-aura-idle="true"] .aura-logo-a,
 html[data-aura-idle="true"] .aura-hero-title,
 html[data-aura-idle="true"] .aura-popup-breathe,
 html[data-aura-idle="true"] .aura-scrub-fill::before,
 html[data-aura-idle="true"] .aura-buffering-text,
-html[data-aura-idle="true"] .aura-buffering-pulse {
+html[data-aura-idle="true"] .aura-buffering-pulse,
+html[data-aura-idle="true"] .aura-logo-breathe .aura-logo-bloom-glow {
   animation-play-state: paused !important;
   /* Release the GPU compositor layers these decorative elements hold:
      will-change ignores animation-play-state, so without this the layers stay
@@ -2426,8 +2370,8 @@ html[data-aura-user-idle="true"] .aura-ambient,
 html[data-aura-user-idle="true"] .aura-ambient::before,
 html[data-aura-user-idle="true"] .aura-ambient::after,
 html[data-aura-user-idle="true"] .aura-title,
-html[data-aura-user-idle="true"] .aura-logo-a,
-html[data-aura-user-idle="true"] .aura-hero-title {
+html[data-aura-user-idle="true"] .aura-hero-title,
+html[data-aura-user-idle="true"] .aura-logo-breathe .aura-logo-bloom-glow {
   animation-play-state: paused !important;
   /* Same compositor-layer release as the away tier. */
   will-change: auto !important;

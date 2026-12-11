@@ -4,6 +4,8 @@ paths:
   - "src/styles/glass-*.css"
   - "src/glassStyle.ts"
   - "src/glassGlint.ts"
+  - "src/AuraLogo.tsx"
+  - "src/styles/aura-logo.css"
   - "src/liquidGlass.ts"
   - "src/glassListDroplet.ts"
   - "src/popPresence.ts"
@@ -1128,6 +1130,44 @@ default would otherwise have cut the titles' light to a quarter; at 25% and abov
 round 11, and 0% still turns them off. Use
 `background-image` / `-color` LONGHANDS on such an element: a `background` shorthand resets the clip
 (the whole title box painted white in the first build). Glyph-masked, so no dither is needed.
+
+**Logo surfaces** (2026-12-10, the neon glass logo): `data-glass-light="logo"` is on the root of every
+`AuraLogo` (`src/AuraLogo.tsx`, `styles/aura-logo.css`; the mark is `src/brand/auraMark.ts`). Same
+position writes and fade as text, NO image, NO ring, and it does not count against the 12 full glass
+surfaces (glassGlint.ts `lightOnly`). The contract: the logo has its OWN light (the fixed neon, a bloom
+inside the SVG, the fixed top-left key light of the static renders) and takes the cursor as a SECOND
+light. Its CSS sets `background: none` (that is what drops the `[data-glass-light]` ring layer: never
+remove it), copies the non-inheriting `--gx` / `--gy` / `--gnx` / `--gny` / `--lg-glint-a` into plain
+inheriting `--logo-*` vars on the root while `data-glint-lit` is set (the subtree is a dozen nodes),
+and draws (a) a white-hot radial at the pointer (core max(9 px, size / 2), a faint lift max(28 px, 2 x
+size)) on `.aura-logo-hot`, masked to the strokes and the tile border by a data-URL copy of the paths,
+so the outline nearest the pointer goes toward white, and (b) the bloom group leaning about 2.5 px
+toward the pointer and swelling to 0.65 from 0.5. Nothing paints outside the logo box: the bloom's
+filter region is the viewBox and the lean translates the copy INSIDE the filtered group (a translated
+filter region showed a hard cut on the far side), the tile clips the bloom to its outline, the bare
+22 / 36 px mark masks it with a 4 px smoothstep edge fade, and the SVG is `overflow: hidden`. The tier
+lights every logo within the reach at a full fade, so whatever reads FAR must stay faint (round 1: a 0.8 swell bloated a logo 150 px away).
+Cursor glow off and High Contrast write nothing; reduced motion pins the `--logo-*` vars at rest (the
+logo never follows the pointer). Neon is brand colour: never the theme or the accent. Harness
+(scratchpad `logo/t2`): two logos with the pointer between both lit with their own vars; 22 px SMALL
+legible at 1 / 1.25 / 1.5 device px per CSS px.
+BEVEL tier (`tier="bevel"`: BootSplash 96, LandingView 92, Settings About 40): the strokes and the tile
+border are raised by `BEVEL` (auraMark.ts, shared with `markSvg`, so the static renders and the
+index.html splash draw the same filter): a height field (blurred stroke alpha) lit by an `fePointLight`
+through `feDiffuseLighting` (shade the far side) and `feSpecularLighting` (a neon-tinted, white-lifted
+highlight on the near side), filter region the viewBox. The light rests at the fixed top-left key and
+moves toward the pointer only on the glint's own writes (a MutationObserver on the root's style and
+`data-glint-lit`, never a loop of its own), blended by the fade and handed back to the key over
+max(96 px, 2 x size) from the box, clamped to 640 units from the centre so the far side never goes
+dark; reduced motion, Cursor glow off and High Contrast keep the key. The index.html splash inlines
+`markSvg(BOOT_SPLASH_MARK)` between `aura-logo:begin` / `aura-logo:end` markers, written by
+`scripts/logo/splash.mjs` and checked by `scripts/check-auraMark.mjs` (never hand-edit it); its box
+centres below the 36 px title strip and its wordmark takes line-height 1.5, so the React splash lands
+on it (harness `logo/t3`: offset 0, inside-tile diff mean under 0.5 at 1 / 1.25 / 1.5). The React
+splash's bloom BREATHES (`breathe`, 0.5 to 0.8 over 3.2 s in steps(48) per half, about 30 updates a
+second, starting at rest so the hand-off shows no jump), in App.css's scroll / idle pause lists, off
+with reduced motion. Hardware acceleration off (`--disable-gpu`, SwiftShader, 1.25x): the breath holds
+60 fps; a moved light costs about 5 ms over two frames.
 
 **Banding: every large soft light is a dithered IMAGE, never a CSS gradient.** The webview composites
 at 8 bits with no dither, so a 3.5% light over a dark surface is a staircase of 1-code rings, and a

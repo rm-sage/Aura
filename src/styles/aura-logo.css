@@ -1,0 +1,102 @@
+/* Aura - (c) 2026 rm-sage. AGPL-3.0-or-later. See LICENSE for full notice.
+   SPDX-License-Identifier: AGPL-3.0-or-later */
+
+/* The neon glass logo (src/AuraLogo.tsx). The neon, bloom and key light are
+   inside the SVG; this file only adds the cursor as a second light.
+
+   glassGlint.ts's "logo" tier writes --gx / --gy (px from the box's top-left,
+   possibly outside it), --gnx / --gny (-1..1) and --lg-glint-a (the fade) on
+   the ROOT only: they are registered non-inheriting, so the root copies them
+   into plain inheriting vars for its few children (the highlight layer and
+   the bloom group). The subtree is a dozen nodes, so that restyle is cheap.
+
+   With no glint (Cursor glow off, High Contrast) nothing is written and the
+   vars below stay at their resting values; reduced motion pins them there
+   too (the logo never follows the pointer then). The root draws NO ring: a
+   [data-glass-light] surface gets the aura-rim ring as its background from
+   App.css, and this background: none is what opts the logo out of it. */
+.aura-logo {
+  position: relative;
+  display: inline-block;
+  flex: none;
+  line-height: 0;
+  user-select: none;
+  background: none;
+  --logo-a: 0;
+  --logo-x: -999px;
+  --logo-y: -999px;
+  --logo-nx: 0;
+  --logo-ny: 0;
+}
+.aura-logo > svg {
+  display: block;
+  /* Nothing in the SVG paints outside the box (AuraLogo bounds every filter
+     region to the viewBox), and hidden keeps it that way. */
+  overflow: hidden;
+}
+html:not([data-reduced-motion="true"]) .aura-logo[data-glint-lit] {
+  --logo-a: var(--lg-glint-a);
+  --logo-x: var(--gx);
+  --logo-y: var(--gy);
+  --logo-nx: var(--gnx);
+  --logo-ny: var(--gny);
+}
+
+/* The bloom leans toward the pointer (--logo-lean: a few screen px, in
+   viewBox units, set per size by the component) and swells a little: the
+   tier lights every logo within the reach (300 px) at full --lg-glint-a, so
+   the swell is kept small enough not to bloat a logo the pointer is far
+   from; the white-hot light below is what reads near. The translated
+   group sits INSIDE the filtered one, so the filter region (the box) never
+   moves with it. */
+.aura-logo-bloom {
+  transform: translate(calc(var(--logo-nx) * var(--logo-a) * var(--logo-lean, 0px)),
+                       calc(var(--logo-ny) * var(--logo-a) * var(--logo-lean, 0px)));
+}
+.aura-logo-bloom-glow {
+  opacity: calc(0.5 + 0.15 * var(--logo-a));
+}
+
+/* The white-hot light: two radials at the pointer (a hot core about half the
+   logo wide and a faint warm lift about twice it), clipped to the strokes by
+   the component's stroke mask, so only the outline near the pointer goes
+   toward white. Not drawn at all while unlit. */
+.aura-logo-hot {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  display: none;
+  -webkit-mask: var(--logo-mask) 0 0 / 100% 100% no-repeat;
+  mask: var(--logo-mask) 0 0 / 100% 100% no-repeat;
+}
+html:not([data-reduced-motion="true"]) .aura-logo[data-glint-lit] > .aura-logo-hot {
+  display: block;
+  background:
+    radial-gradient(circle var(--logo-hot-r) at var(--logo-x) var(--logo-y),
+      rgb(255 255 255 / calc(var(--logo-a) * 0.95)) 0%,
+      rgb(255 255 255 / calc(var(--logo-a) * 0.55)) 45%,
+      rgb(255 255 255 / 0) 100%),
+    radial-gradient(circle var(--logo-warm-r) at var(--logo-x) var(--logo-y),
+      rgb(255 255 255 / calc(var(--logo-a) * 0.22)) 0%,
+      rgb(255 255 255 / 0) 100%);
+}
+
+/* The boot splash's breath (AuraLogo `breathe`, BootSplash only): the bloom
+   swells from its resting 0.5 to 0.8 and back over 3.2 s, in steps(48) per
+   half, so about 30 updates a second rather than one per display frame
+   (frontend-ui.md "Home performance"). It starts AT REST (0.5), so the React
+   splash takes over from the static index.html splash (no breath, bloom at
+   0.5) with no visible jump. Paused by App.css's scroll / idle lists, off
+   with reduced motion. While it runs it owns the bloom's opacity (the
+   cursor's 0.5 to 0.65 swell yields to it; the lean and the white-hot light
+   still apply). */
+.aura-logo-breathe .aura-logo-bloom-glow {
+  animation: aura-logo-breath 3.2s steps(48) infinite;
+}
+@keyframes aura-logo-breath {
+  0%, 100% { opacity: 0.5; }
+  50% { opacity: 0.8; }
+}
+html[data-reduced-motion="true"] .aura-logo-breathe .aura-logo-bloom-glow {
+  animation: none;
+}

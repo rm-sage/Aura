@@ -470,7 +470,7 @@ This project uses split licensing.
   and modify the code, but any network deployed modification (or distributed binary) must publish its
   source under the same license.
 
-- **Branding** (the Aura name, the Aura "A" logo in `src/AuraLogoA.tsx` and `src-tauri/icons/*`, and
+- **Branding** (the Aura name, the Aura "A" logo in `src/AuraLogo.tsx`, `src/brand/auraMark.ts` and `src-tauri/icons/*`, and
   any associated wordmark or logotype) is licensed separately under **Creative Commons
   Attribution-NonCommercial 4.0 International (CC-BY-NC-4.0)**, see [`LICENSE-ASSETS`](LICENSE-ASSETS)
   for the full text and the exact list of covered paths. Forks intending to ship a commercial product

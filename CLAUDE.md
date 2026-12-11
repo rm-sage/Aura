@@ -353,7 +353,9 @@ labels, caches, provider rules) is in `docs/agents/codebase-map.md`.
   `serviceStatusStore.ts` + `nestedAddonStatus.ts`, `heroBackdrop.ts`, `heroAmbient.ts` + `HeroBleed.tsx` (the Home hero's
   dithered underglow and ambient bleed; art colours read back through the `/img` proxy's CORS),
   `cardGlow.ts` + `styles/glass-cards.css` (Home catalog / CW cards: cursor-lit bezel, real-frost poster
-  badges and tracks, faux frost on CW cards since round 12 for frame rate, the hovered card's dithered underglow).
+  badges and tracks, faux frost on CW cards since round 12 for frame rate, the hovered card's dithered underglow),
+  `AuraLogo.tsx` + `brand/auraMark.ts` (the neon glass logo; the app icons and index.html's boot splash are
+  generated from the mark by `scripts/logo/`, never hand-edited).
 - Data: `metaCache.ts`, `persistentCache.ts`, `libraryNormalize.ts`, `auraSettings.ts`,
   `settingsTransfer.ts`, `sessionRoute.ts`, `historyStore.ts`, `streamMeta.ts`, `aiometadata.ts`,
   `mangaChapters.ts`, `addonElection.ts` (which addons answer what, in what order; the ONE place for

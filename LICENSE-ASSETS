@@ -6,7 +6,9 @@ The following items are licensed under Creative Commons Attribution-
 NonCommercial 4.0 International (CC-BY-NC-4.0), the full text of which
 follows below:
 
-  - src/AuraLogoA.tsx, and any compiled artwork derived from it.
+  - src/AuraLogo.tsx and src/brand/auraMark.ts (the Aura "A" mark: its
+    path data, neon colours and tile), and any compiled artwork derived
+    from them.
   - src-tauri/icons/* — the Aura "A" icon set in every resolution and
     platform variant (PNG / ICO / ICNS / Square*Logo for Windows tiles).
   - The "Aura" name and any associated wordmark / logotype used in the

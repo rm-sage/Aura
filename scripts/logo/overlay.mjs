@@ -6,7 +6,7 @@
 //
 //   node --experimental-strip-types scripts/logo/overlay.mjs <master.png> [outDir]
 //
-// Renders markSvg({ variant: "full", tile: true, size: 1024 }) in headless
+// Renders markSvg({ variant: "full", tile: true, size: 1024, bevel: false }) in headless
 // Chromium (playwright-core with the installed Edge; set AURA_BROWSER to a
 // Chrome / Edge executable path to use another), thresholds both images to a
 // stroke mask (max channel >= 170: the bright neon cores, not the glow) and
@@ -31,7 +31,9 @@ if (!master || !fs.existsSync(master)) {
 const outDir = outArg ?? path.join(os.tmpdir(), "aura-logo");
 fs.mkdirSync(outDir, { recursive: true });
 
-const svg = markSvg({ variant: "full", tile: true, size: 1024, idPrefix: "ov" });
+// The geometry check: no bevel (its shading moves the stroke-mask threshold,
+// not the outline).
+const svg = markSvg({ variant: "full", tile: true, size: 1024, idPrefix: "ov", bevel: false });
 const masterB64 = fs.readFileSync(master).toString("base64");
 
 const browser = await chromium.launch(
