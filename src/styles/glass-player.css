@@ -247,3 +247,9 @@ html[data-glass="liquid"] .aura-glass-player .aura-glass-seg-btn:is([aria-presse
   }
 }
 .aura-party-attention { animation: aura-party-attention 1.4s ease-in-out infinite; }
+/* Reduced motion: the pulse's peak halo and ring, held still. */
+html[data-reduced-motion="true"] .aura-party-attention {
+  animation: none;
+  box-shadow: 0 0 22px 3px rgb(var(--ln-accent-rgb) / 0.6), 0 0 0 1px rgb(var(--ln-accent-rgb) / 0.85),
+              var(--lg-ring), var(--lg-rimlight), var(--lg-edge), var(--lg-drop);
+}

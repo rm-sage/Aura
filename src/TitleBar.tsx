@@ -442,8 +442,13 @@ function CloseButton({ onClose, holdToQuit }: { onClose: () => void; holdToQuit:
       <button
         // A mouse press never focuses a window button (Tab still does): the
         // click stops before the Tooltip that would blur it, and a button left
-        // focused reopens its tip by itself when the window is restored.
-        onMouseDown={(e) => e.preventDefault()}
+        // focused reopens its tip by itself when the window is restored. The
+        // press still has to take focus AWAY from a field: several Settings
+        // fields save only on blur, and this click can end the app.
+        onMouseDown={(e) => {
+          e.preventDefault();
+          if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+        }}
         onClick={(e) => {
           e.stopPropagation();
           if (firedRef.current) { firedRef.current = false; return; }

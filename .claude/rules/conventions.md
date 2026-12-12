@@ -84,6 +84,8 @@ paths:
   `keepPanelKeysFromPlayer` (`downloadsPanel.ts`), stopping at the document because dnd-kit's keyboard drag listens
   there. Both title-bar panels hold "closing" for at least a macrotask (`anyMenuOpen` must stay true through a
   dismissing mousedown). `Tooltip` blurs the active element only after a mouse click (click detail above 0).
+  A mouse press on the window's X never focuses it, but it does blur the focused field first: several
+  Settings fields save only on blur, and that click can end the app.
 - Mouse wheel scrolling. Do not judge it by rAF: compositor scrolling draws an even 4.2 ms while rAF reads 90 fps
   (measure `Display::DrawAndSwap` gaps in a trace). What read as jitter was the motion: Chromium plays each notch as
   a separate curve back to rest, and no flag changes that (`ImpulseScrollAnimations` was removed upstream). So

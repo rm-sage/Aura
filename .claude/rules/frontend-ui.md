@@ -276,7 +276,7 @@ change (`leader`) keeps its faint amber `.aura-glass-tone-warning` hairline (the
 flashes amber. A FlyUp success keeps its `text-emerald-100` label. The in-player party pill's "stream
 selected" pulse (`aura-party-attention`, `PlayerPartyHud.tsx`) swells an accent halo and 1 px ring
 from a NEUTRAL rest (no accent border) and carries the glass list; it stays `.aura-glass-player`
-(material only). `.aura-glass-tone-accent` / `-success` (`styles/glass-misc.css`) are now unused and
+(material only). Under reduced motion it does not pulse: the peak halo and ring are held still. `.aura-glass-tone-accent` / `-success` (`styles/glass-misc.css`) are now unused and
 kept only for a surface that needs a persistent tone ring. Never a hard-coded `rgb(91 164 255)` (the
 Mica accent) for a toast glow: read the token. The host keeps its list in a synchronous model (two raises in one tick still merge) and
 evicts a leaving toast first, else the stalest raise, clearing its timer.
