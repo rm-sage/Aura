@@ -201,11 +201,15 @@ async function emulate(cdp, args) {
   // Aura's webview is transparent (the shell never paints a backdrop); an
   // opaque near-black base keeps an unpainted pixel from coming out clear.
   await cdp.send("Emulation.setDefaultBackgroundColorOverride", { color: { r: 8, g: 8, b: 12, a: 1 } });
+  // WebView2 keeps its own transparent base and ignores that override (the
+  // 2026-12-08 shots came out 85 to 90 % opaque), so paint the root too.
+  await cdp.send("Runtime.evaluate", { expression: 'document.documentElement.style.setProperty("background", "rgb(8, 8, 12)", "important")' });
 }
 
 async function unemulate(cdp) {
   await cdp.send("Emulation.clearDeviceMetricsOverride").catch(() => {});
   await cdp.send("Emulation.setDefaultBackgroundColorOverride", {}).catch(() => {});
+  await cdp.send("Runtime.evaluate", { expression: 'document.documentElement.style.removeProperty("background")' }).catch(() => {});
 }
 
 async function cdpShot(page, cdp, args, selectors, padCss, maxW, file) {

@@ -91,6 +91,14 @@ inside the bitmap, DPI); `capture.mjs` maps an element's `getBoundingClientRect(
 client width (and logging the scale it used when they differ). Full-window shots are cropped to the
 client area, which drops the invisible border a maximized window has.
 
+## Live TV and Watch Party without an account (`demo/`)
+
+`node scripts/screenshots/demo/capture-demo.mjs` renders the README's Live TV guide and Watch Party
+panel from the real app code with an invented playlist, guide and room (`demo/data.mjs`,
+`demo/init.js` mocks the Tauri commands and the relay socket). It needs no running Aura: it starts
+its own Vite server and headless Edge, blocks every non-local request, and closes both when done.
+Use it when the signed-in account has no playlist or party room.
+
 ## Filler data (privacy)
 
 Screenshots are public. Before every grab, and undone right after it, the page is masked in the

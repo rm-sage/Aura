@@ -305,13 +305,13 @@ ring if you can trigger auto-advance). The dark scrim over a paused frame looks 
   live.
 
 <!--
-SCREENSHOT 5 (live TV): docs/screenshots/live-tv.png
+SCREENSHOT 5 (live TV): docs/screenshots/live-tv.webp
 Capture the EPG program guide grid with the red "now" line and LIVE pill visible, channel logos down
 the left, and programme blocks across the timeline. Alternatively, capture the multiview grid with
 2x2 channels playing. The guide grid is the more distinctive shot.
 -->
 <p align="center">
-  <img src="docs/screenshots/live-tv.png" alt="Live TV program guide with now-line and channel grid" width="920">
+  <img src="docs/screenshots/live-tv.webp" alt="Live TV program guide with now-line and channel grid" width="920">
 </p>
 
 ## Watch Party
@@ -325,13 +325,13 @@ the left, and programme blocks across the timeline. Alternatively, capture the m
   next title democratically.
 
 <!--
-SCREENSHOT 6 (watch together): docs/screenshots/watch-together.png
+SCREENSHOT 6 (watch together): docs/screenshots/watch-together.webp
 Capture the party panel open: the room code with its copy button, the member roster with sync status
 dots (and a crown on the host), the party media card, and ideally a couple of members shown. If you
 can stage two clients, showing the "Make host" control on hover is a bonus.
 -->
 <p align="center">
-  <img src="docs/screenshots/watch-together.png" alt="Watch Party panel with member roster and room code" width="344">
+  <img src="docs/screenshots/watch-together.webp" alt="Watch Party panel with member roster and room code" width="344">
 </p>
 
 ## Stremio account and cloud sync
