@@ -247,6 +247,9 @@ paths:
   `<AuraLogo>` (`src/AuraLogo.tsx`); the rasters are only for the favicon and canvas drawing (the Stats share
   image: FULL `aura-icon.png` in the 56 px header, the SMALL pair in the 26 px watermark, picked by canvas scale,
   since SMALL is the rule below 36 px for rasters too).
+- Release notes are CONCISE (the user, 2026-12-12): one short plain line per change, saying what is new and nothing about
+  how it works, why, limits, timings or measurements; let a screenshot do the explaining. Small related changes share a line.
+  The new logo (2.5.2) is deliberately NOT mentioned in any notes or release text: it is an easter egg to find.
 - Release notes OPEN with one short sentence naming the headline changes (not a paragraph), then a contents list:
   one `- [Section](#user-content-section)` bullet per `##` heading, in order (2026-12-05, the user), and EVERY
   `##` heading has its own anchor line right above it, `<a id="section"></a>` (blank line before the heading).
