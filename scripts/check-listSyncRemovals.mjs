@@ -6,6 +6,9 @@
 // with every import stubbed, a virtual clock and a planSync that spends Rust's
 // lookup budget (RESOLVE_BURST 20 per 10 min, RESOLVE_DAILY 100 a day).
 //
+// And to AniList with a Queue past 3000 titles: every title keeps its record,
+// so one Queue change stays one call and a removal still deletes its entry.
+//
 //   node scripts/check-listSyncRemovals.mjs
 //
 // Nothing here touches the network.
@@ -139,6 +142,94 @@ async function simulate({ size, dailyLimit = false }) {
   return { ...out, wait: out.deletedAt === null ? Infinity : out.deletedAt - out.removedAt };
 }
 
+/** Sync a Queue of `size` titles to AniList, then report the planSync calls
+ *  and adds each of three one-title adds costs and what each removal of
+ *  `drop` deletes. */
+async function largeQueue({ size, drop }) {
+  let now = Date.UTC(2026, 11, 12);
+  Date.now = () => now;
+  let seq = 0;
+  const timers = new Map();
+  const store = new Map();
+  globalThis.window = {
+    setTimeout: (f, d = 0) => { timers.set(++seq, { f, at: now + Math.max(0, d) }); return seq; },
+    clearTimeout: (id) => timers.delete(id),
+    addEventListener() {}, removeEventListener() {}, dispatchEvent() {},
+  };
+  globalThis.localStorage = {
+    getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v), removeItem: (k) => store.delete(k),
+    key: (i) => [...store.keys()][i] ?? null, get length() { return store.size; },
+  };
+  const queue = new Set(Array.from({ length: size }, (_, i) => `kitsu:${i + 1}`));
+  let queueChanged = () => {};
+  const list = new Set();
+  let calls = 0;
+  let adds = 0;
+  let deleted = [];
+  const conn = { scope: "x", anilist: true, anilistQueueSync: true, simkl: false, simklQueueSync: false };
+  Object.assign(globalThis.__stubs, {
+    invoke: async (_cmd, { action }) => {
+      if (action.kind !== "planSync") return {};
+      calls += 1;
+      now += 2000;
+      const results = [];
+      for (const { key } of action.add) {
+        adds += 1;
+        const n = Number(key.slice(6));
+        results.push({ key, outcome: list.has(n) ? "exists" : "created", anilistId: n, entryId: n });
+        list.add(n);
+      }
+      for (const r of action.remove) {
+        deleted.push(r.key);
+        list.delete(r.anilistId);
+        results.push({ key: r.key, outcome: "deleted" });
+      }
+      return { results, account: "acc" };
+    },
+    getManualWatchedState: (id) => (queue.has(id) ? "planned" : null),
+    getPlannedQueue: () => [...queue],
+    onManualWatchedChange: (f) => { queueChanged = f; return () => {}; },
+    getScrobbleConnections: () => conn,
+    safeSetItem: (k, v) => { store.set(k, v); return true; },
+  });
+  const code = `${built.outputFiles[0].text}\n// run ${++runs}`;
+  const mod = await import(`data:text/javascript;base64,${Buffer.from(code).toString("base64")}`);
+  mod.startListSync({ getManualScope: () => "user-x" });
+  // A pass awaits once per batch: let it run dry before the next timer.
+  const drain = async () => {
+    for (let n = 0; timers.size > 0 && n < 50; n += 1) {
+      const next = [...timers].sort((a, b) => a[1].at - b[1].at)[0];
+      timers.delete(next[0]);
+      now = Math.max(now, next[1].at);
+      next[1].f();
+      for (let seen = -1; seen !== calls;) {
+        seen = calls;
+        for (let i = 0; i < 20; i += 1) await settle();
+      }
+    }
+  };
+  await drain();
+  const changes = [];
+  for (let i = 0; i < 3; i += 1) {
+    calls = 0;
+    adds = 0;
+    queue.add(`kitsu:${90_000 + i}`);
+    queueChanged();
+    await drain();
+    changes.push({ calls, adds });
+  }
+  const removals = [];
+  for (const id of drop) {
+    deleted = [];
+    queue.delete(id);
+    queueChanged();
+    await drain();
+    removals.push(deleted);
+  }
+  Date.now = realNow;
+  return { listed: list.size, changes, removals };
+}
+
 const debug = console.debug;
 console.debug = () => {};
 let passed = 0;
@@ -153,6 +244,14 @@ for (const size of [30, 150, 400]) {
   const r = await simulate({ size: 150, dailyLimit: true });
   assert.equal(r.callsWhileHeld, 0, "nothing is sent while Simkl's daily limit stands");
   assert.ok(r.wait >= 5 * HOUR, "the removal waits for the reset");
+  passed += 1;
+}
+{
+  const drop = ["kitsu:1", "kitsu:200", "kitsu:2000", "kitsu:3400"];
+  const r = await largeQueue({ size: 3500, drop });
+  assert.deepEqual(r.changes, Array(3).fill({ calls: 1, adds: 1 }), "one added title is one call, whatever the Queue holds");
+  assert.deepEqual(r.removals, drop.map((id) => [id]), "a removal deletes its own entry, once");
+  assert.equal(r.listed, 3500 + 3 - drop.length);
   passed += 1;
 }
 console.debug = debug;

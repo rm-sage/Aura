@@ -2501,6 +2501,15 @@ fn unique_list_item<'a>(items: &'a [SimklItem], query: &Map<String, Value>, kind
     unique_list_index(items, query, kind).map(|n| &items[n])
 }
 
+/// Whether `ids` carry one a title's DEFAULT library row does (an anime row has
+/// its anime-database ids but often no IMDb id, and no default row a Kitsu
+/// id). When none does, only the `ids_only` ids can show the title is listed,
+/// so a miss on rows without them says nothing.
+fn default_row_names(kind: &str, ids: &Map<String, Value>) -> bool {
+    let has = |keys: &[&str]| keys.iter().any(|k| ids.get(*k).and_then(id_text).is_some());
+    has(&["simkl", "mal", "anidb", "anilist"]) || (kind != "anime" && has(&["imdb", "tmdb", "tvdb"]))
+}
+
 /// Any row the title might be, for the never-demote check: a unique match
 /// when there is one, else the first row any id names.
 fn any_list_item<'a>(items: &'a [SimklItem], query: &Map<String, Value>, kind: Option<&str>) -> Option<&'a SimklItem> {
@@ -2719,6 +2728,39 @@ struct ListSnapshot {
     /// Ask activities on the next read, inside the gap too (a write whose
     /// reply could not be read, a rating of a title not in the library).
     stale: bool,
+    /// Set while the rows miss the ids only `extended=ids_only` carries (that
+    /// read failed): a later check asks for them again.
+    ids_short: Option<IdsShort>,
+}
+
+/// An `ids_only` read that failed, for a snapshot kept without its ids.
+#[derive(Clone, Copy, Debug)]
+struct IdsShort {
+    /// Failures in a row.
+    fails: u32,
+    tried: Instant,
+}
+
+impl IdsShort {
+    /// One more failure, now.
+    fn after(prev: Option<IdsShort>) -> Self {
+        IdsShort { fails: prev.map_or(0, |p| p.fails).saturating_add(1), tried: Instant::now() }
+    }
+
+    fn due(&self) -> bool {
+        self.tried.elapsed() >= ids_retry_gap(self.fails)
+    }
+}
+
+/// How long a check waits after `fails` failed `ids_only` reads in a row: the
+/// first retry goes with the next check, then 10, 20 and 30 min (it is a
+/// whole-library read, so one that can never succeed must not cost a call,
+/// and its timeout, on every check).
+fn ids_retry_gap(fails: u32) -> Duration {
+    match fails {
+        0 | 1 => Duration::ZERO,
+        n => Duration::from_secs(10 * 60) * (n - 1).min(3),
+    }
 }
 
 fn snapshots() -> &'static tokio::sync::Mutex<Vec<ListSnapshot>> {
@@ -2832,7 +2874,8 @@ async fn get_rows(
 
 /// The `extended=ids_only` rows for `query` (plus `date_from` on a delta).
 /// Best effort: the ids only widen matching, so a plain failure is logged and
-/// skipped; quota and sign-out still stop the read.
+/// answers None (the caller notes it in `ListSnapshot::ids_short`); quota and
+/// sign-out still stop the read.
 async fn ids_only_rows(
     client_id: &str,
     scope: &str,
@@ -2854,20 +2897,27 @@ async fn ids_only_rows(
 }
 
 /// The one-time full pull for an account: the default rows (status, rating),
-/// then every external id merged in.
-async fn full_pull(client_id: &str, scope: &str, token: &mut ScrobbleAuthToken) -> Result<Vec<SimklItem>, ListFail> {
+/// then every external id merged in (or noted as missing).
+async fn full_pull(
+    client_id: &str,
+    scope: &str,
+    token: &mut ScrobbleAuthToken,
+) -> Result<(Vec<SimklItem>, Option<IdsShort>), ListFail> {
     let mut items = get_rows(client_id, scope, token, ALL_ITEMS_PATH, &[]).await?;
+    let mut ids_short = None;
     if !items.is_empty() {
-        if let Some(id_rows) = ids_only_rows(client_id, scope, token, None).await? {
-            enrich_ids(&mut items, &id_rows);
+        match ids_only_rows(client_id, scope, token, None).await? {
+            Some(id_rows) => enrich_ids(&mut items, &id_rows),
+            None => ids_short = Some(IdsShort::after(None)),
         }
     }
     crate::devlog!(info, "scrobble", "Simkl list snapshot: full pull, {} item(s)", items.len());
-    Ok(items)
+    Ok((items, ids_short))
 }
 
 /// Bring `items` up to `new` activities from `old`, with deltas from `from`
-/// (the saved top-level `all`, exactly as returned).
+/// (the saved top-level `all`, exactly as returned). `ids_short` is the
+/// snapshot's own mark; the answer carries the new one.
 async fn apply_delta(
     client_id: &str,
     scope: &str,
@@ -2876,7 +2926,8 @@ async fn apply_delta(
     new: &Value,
     from: &str,
     items: &[SimklItem],
-) -> Result<Vec<SimklItem>, ListFail> {
+    mut ids_short: Option<IdsShort>,
+) -> Result<(Vec<SimklItem>, Option<IdsShort>), ListFail> {
     let moved = moved_buckets(old, new);
     let mut out = items.to_vec();
     let since = [("date_from", from.to_string())];
@@ -2885,8 +2936,12 @@ async fn apply_delta(
         if !rows.is_empty() {
             let n = rows.len();
             merge_rows(&mut out, rows);
-            if let Some(id_rows) = ids_only_rows(client_id, scope, token, Some(from)).await? {
-                enrich_ids(&mut out, &id_rows);
+            // Already short: the whole-library retry covers these rows too.
+            if ids_short.is_none() {
+                match ids_only_rows(client_id, scope, token, Some(from)).await? {
+                    Some(id_rows) => enrich_ids(&mut out, &id_rows),
+                    None => ids_short = Some(IdsShort::after(None)),
+                }
             }
             crate::devlog!(info, "scrobble", "Simkl list snapshot: {n} changed row(s)");
         }
@@ -2912,7 +2967,7 @@ async fn apply_delta(
         retain_listed(&mut out, &listed);
         crate::devlog!(info, "scrobble", "Simkl list snapshot: {} row(s) removed", before - out.len());
     }
-    Ok(out)
+    Ok((out, ids_short))
 }
 
 /// The user's library for `scope`, read through the activities gate.
@@ -2956,6 +3011,19 @@ async fn list_snapshot_stamped(
     max_age: Duration,
     read: ReadFor,
 ) -> Result<(Arc<Vec<SimklItem>>, u64), ListFail> {
+    list_snapshot_full(client_id, scope, account, token, max_age, read).await.map(|(items, wall, _)| (items, wall))
+}
+
+/// `list_snapshot_stamped` plus whether the rows miss the `ids_only` ids
+/// (`ListSnapshot::ids_short`), read under the same lock hold too.
+async fn list_snapshot_full(
+    client_id: &str,
+    scope: &str,
+    account: &str,
+    token: &mut ScrobbleAuthToken,
+    max_age: Duration,
+    read: ReadFor,
+) -> Result<(Arc<Vec<SimklItem>>, u64, bool), ListFail> {
     // Held across the reads: one snapshot fetch at a time, and two callers
     // never both pull the library.
     let mut g = snapshots().lock().await;
@@ -2965,7 +3033,8 @@ async fn list_snapshot_stamped(
         forget_activities_attempt(scope);
         clear_budget(scope);
     }
-    res
+    let short = g.iter().any(|s| s.scope == scope && s.ids_short.is_some());
+    res.map(|(items, wall)| (items, wall, short))
 }
 
 /// A `Quota` answer becomes the rows Aura still holds, with their own (old)
@@ -3066,29 +3135,44 @@ async fn fetch_snapshot(
         return Err(ListFail::Failed);
     };
     let new_all = acts.get("all").and_then(id_text);
-    let items = match cached {
+    let was_short = g.iter().find(|s| s.scope == scope).and_then(|s| s.ids_short);
+    let (mut items, mut ids_short) = match cached {
         Some((old_acts, items, _, _, _)) => {
             // A null `all` (a fresh account) matching a null is "unchanged".
             let old_all = old_acts.get("all").and_then(id_text);
             if old_all == new_all {
-                let now_ms = wall_ms();
-                if let Some(s) = g.iter_mut().find(|s| s.scope == scope) {
-                    s.checked = Instant::now();
-                    s.checked_wall_ms = now_ms;
-                    s.stale = false;
-                }
-                return Ok((items, now_ms));
-            }
-            match (old_all, &new_all) {
-                (Some(from), Some(_)) => apply_delta(client_id, scope, token, &old_acts, &acts, &from, &items).await?,
-                _ => full_pull(client_id, scope, token).await?,
+                (items, was_short)
+            } else {
+                let (rows, short) = match (old_all, &new_all) {
+                    (Some(from), Some(_)) => {
+                        apply_delta(client_id, scope, token, &old_acts, &acts, &from, &items, was_short).await?
+                    }
+                    _ => full_pull(client_id, scope, token).await?,
+                };
+                (Arc::new(rows), short)
             }
         }
-        None => full_pull(client_id, scope, token).await?,
+        None => {
+            let (rows, short) = full_pull(client_id, scope, token).await?;
+            (Arc::new(rows), short)
+        }
     };
+    // Rows kept without their `ids_only` ids by an earlier check: ask again.
+    // The rows themselves are current, so a failure or the daily limit here
+    // never fails the read.
+    if was_short.is_some_and(|s| s.due()) && ids_short.is_some() {
+        match ids_only_rows(client_id, scope, token, None).await {
+            Ok(Some(id_rows)) => {
+                enrich_ids(Arc::<Vec<SimklItem>>::make_mut(&mut items), &id_rows);
+                ids_short = None;
+            }
+            Ok(None) => ids_short = Some(IdsShort::after(was_short)),
+            Err(ListFail::SignedOut) => return Err(ListFail::SignedOut),
+            Err(_) => {}
+        }
+    }
     // Saved only now, after every read succeeded: a failed one keeps the old
     // activities, so the next check asks for the same delta again.
-    let items = Arc::new(items);
     let now_ms = wall_ms();
     g.retain(|s| s.scope != scope);
     g.push(ListSnapshot {
@@ -3099,6 +3183,7 @@ async fn fetch_snapshot(
         checked: Instant::now(),
         checked_wall_ms: now_ms,
         stale: false,
+        ids_short,
     });
     while g.len() > SNAPSHOT_SCOPES {
         g.remove(0);
@@ -3857,9 +3942,11 @@ fn added_row(sent: &Map<String, Value>, bucket: &str, status: &str, reply: &Valu
 /// an unresolved or not-ready season is refused, never sent by its IMDb id).
 /// Never moves a title already on a list: a snapshot checked within
 /// `WRITE_FRESH` finding it answers `exists` with its status and sends
-/// nothing (add-to-list MOVES between statuses). The reply patches the
-/// snapshot, so the next status read shows the row. Check, send and patch run
-/// under `list_write_lock`, so planSync cannot write in between.
+/// nothing (add-to-list MOVES between statuses), and one whose `ids_only` ids
+/// are missing is `failed` for a title only those could find
+/// (`default_row_names`). The reply patches the snapshot, so the next status
+/// read shows the row. Check, send and patch run under `list_write_lock`, so
+/// planSync cannot write in between.
 ///
 /// This is NOT the Queue sync: the reply carries no `account` and listSync
 /// records nothing, so a later Queue removal can never delete this entry
@@ -3908,7 +3995,9 @@ async fn simkl_add(
         if lock.is_none() {
             lock = Some(list_write_lock().lock().await);
         }
-        let items = list_snapshot(client_id, scope, account, token, WRITE_FRESH, ReadFor::Write).await.map_err(|f| f.code())?;
+        let (items, _, ids_short) = list_snapshot_full(client_id, scope, account, token, WRITE_FRESH, ReadFor::Write)
+            .await
+            .map_err(|f| f.code())?;
         let held = find_list_item(&items, ids, Some(&kind))
             .or_else(|| sent.get("simkl").and_then(id_text).and_then(|s| find_by_simkl(&items, &s)));
         if let Some(hit) = held {
@@ -3923,6 +4012,10 @@ async fn simkl_add(
                 "itemKind": hit.kind,
                 "url": hit.simkl().and_then(|s| simkl_page_url(hit.kind, s, hit.slug.as_deref())),
             }));
+        }
+        if ids_short && !default_row_names(&kind, ids) {
+            crate::devlog!(info, "scrobble", "Simkl add: the library's extra ids are missing, so a {kind} item may be listed; nothing sent");
+            return Err("failed".to_string());
         }
 
         let body = add_body(bucket, &sent, status);
@@ -6081,6 +6174,39 @@ mod tests {
     }
 
     #[test]
+    fn rows_without_the_ids_only_ids_never_prove_a_title_absent() {
+        // The docs' default anime row: no kitsu, no imdb.
+        let mut items = parse_all_items(
+            r#"{ "anime": [{"status":"completed","show":{"ids":{"simkl":5,"mal":"1","anidb":"23","anilist":"1"}}}] }"#,
+        )
+        .unwrap();
+        let kitsu = ids(&[("kitsu", json!(1))]);
+        assert!(find_list_item(&items, &kitsu, Some("anime")).is_none());
+        assert!(!default_row_names("anime", &kitsu));
+        assert!(!default_row_names("movie", &kitsu));
+        assert!(!default_row_names("anime", &ids(&[("imdb", json!("tt1"))])));
+        // An id the default row carries settles it.
+        assert!(default_row_names("anime", &ids(&[("imdb", json!("tt1")), ("anilist", json!(1))])));
+        assert!(default_row_names("show", &ids(&[("imdb", json!("tt1"))])));
+        assert!(default_row_names("movie", &ids(&[("tmdb", json!(1))])));
+        // The retried pull brings the missing ids in.
+        let id_rows = parse_all_items(r#"{ "anime": [{"show":{"ids":{"simkl":5,"kitsu":"1"}}}] }"#).unwrap();
+        enrich_ids(&mut items, &id_rows);
+        assert_eq!(find_list_item(&items, &kitsu, Some("anime")).map(|i| i.status.as_str()), Some("completed"));
+    }
+
+    #[test]
+    fn a_failing_ids_only_read_is_retried_at_once_then_backs_off() {
+        let first = IdsShort::after(None);
+        assert!(first.due());
+        let second = IdsShort::after(Some(first));
+        assert!(!second.due());
+        assert!(IdsShort { fails: 2, tried: Instant::now() - Duration::from_secs(600) }.due());
+        let mins = |n| ids_retry_gap(n).as_secs() / 60;
+        assert_eq!([mins(1), mins(2), mins(3), mins(4), mins(5), mins(u32::MAX)], [0, 10, 20, 30, 30, 30]);
+    }
+
+    #[test]
     fn an_unlisted_title_links_by_one_id_or_a_cached_lookup() {
         let none = |_: &str| None;
         // Anime ids first for an anime, so an IMDb id never picks another cour.
@@ -6230,6 +6356,7 @@ mod tests {
             checked: Instant::now() - Duration::from_secs(600),
             checked_wall_ms: 7,
             stale,
+            ids_short: None,
         };
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         note_activities_attempt(scope);
@@ -6640,6 +6767,7 @@ mod tests {
             checked: Instant::now() - Duration::from_secs(3 * 3600),
             checked_wall_ms: 1,
             stale: true,
+            ids_short: None,
         }];
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         // An unroutable client id: were anything sent, the answer would differ.

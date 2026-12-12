@@ -237,7 +237,11 @@ Bound every cache (see "Performance and memory" in the root CLAUDE.md).
   limit answers from the snapshot the same way; a write decision never does. A 2xx whose body was cut off is
   `NoAnswer` (`classify_body`), never an empty string: that parses as an empty library, which would blank the
   snapshot and let Queue sync move a Watching title to Plan to Watch.
-  `aura:list-sync:v1:<scope>` (`src/listSync.ts`, localStorage, device-local, capped at 3000 ids per service, oldest evicted,
+  When only the `extended=ids_only` half of a pull fails the rows are kept and marked (`ids_short`): the next
+  check asks for those ids again, then backs off to 30 min, and `simkl_add` answers `failed` for a title only
+  those ids could find (`default_row_names`: a `kitsu:` root, an anime known by its IMDb id alone): add-to-list would move a listed one.
+  `aura:list-sync:v1:<scope>` (`src/listSync.ts`, localStorage, device-local, capped at 10000 ids per service, oldest evicted
+  (far above a real Queue: a queued title with no record is re-sent on every pass),
   plus at most 1000 deletion tombstones of 30 days) records which planning entries Aura CREATED, which is
   what makes a Queue removal safe to mirror: a local clear or a backup restore resets it, so neither can
   count as a removal. A pass sends every add before its first removal, never both in one call: an add

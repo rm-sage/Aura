@@ -104,7 +104,7 @@
 //                                 simkl:   { [auraId]: { created?, t, miss?, k?, s? } },
 //                                 sa?: <Simkl account>, aa?: <AniList account>,
 //                                 gone?: { [auraId]: t }, missRev?: 2 }
-// capped at 3000 ids per service (oldest `t` evicted) and 1000 tombstones.
+// capped at 10000 ids per service (oldest `t` evicted) and 1000 tombstones.
 // The Stremio auth key (so the scope) changes on every sign-in, so only the
 // two most recently used scopes keep a record (`aura:list-sync-scopes:v1`).
 // ---------------------------------------------------------------------------
@@ -138,7 +138,9 @@ import { noteSimklBudget, refreshSimklBudget, simklQuotaUntil } from "./simklBud
 import type { MetaDetail } from "./types";
 
 const STORAGE_PREFIX = "aura:list-sync:v1:";
-const CAP_PER_SERVICE = 3000;
+/** Well above any real Queue: a queued title whose record was evicted is sent
+ *  again on every pass, and its entry is no longer Aura's to delete. */
+const CAP_PER_SERVICE = 10_000;
 const START_DELAY_MS = 8_000;
 const DEBOUNCE_MS = 4_000;
 const RATE_LIMIT_RETRY_MS = 2 * 60 * 1000;
@@ -287,18 +289,18 @@ function capGone(gone: Record<string, number>): Record<string, number> {
   return kept;
 }
 
-function capService<T extends { t: number }>(recs: Record<string, T>): Record<string, T> {
+/** Evict the oldest records past the cap, in place: a pass holds `recs` across
+ *  its saves, so a fresh object here would lose every later batch's rows. */
+function capService<T extends { t: number }>(recs: Record<string, T>): void {
   const ids = Object.keys(recs);
-  if (ids.length <= CAP_PER_SERVICE) return recs;
+  if (ids.length <= CAP_PER_SERVICE) return;
   ids.sort((a, b) => recs[b].t - recs[a].t);
-  const kept: Record<string, T> = {};
-  for (const id of ids.slice(0, CAP_PER_SERVICE)) kept[id] = recs[id];
-  return kept;
+  for (const id of ids.slice(CAP_PER_SERVICE)) delete recs[id];
 }
 
 function saveRecord(scope: string, rec: SyncRecord): void {
-  rec.anilist = capService(rec.anilist);
-  rec.simkl = capService(rec.simkl);
+  capService(rec.anilist);
+  capService(rec.simkl);
   rec.gone = capGone(rec.gone);
   safeSetItem(storageKey(scope), JSON.stringify(rec));
 }
@@ -306,7 +308,7 @@ function saveRecord(scope: string, rec: SyncRecord): void {
 /** Make `scope` the most recently used and drop the records of every scope
  *  past the newest MAX_SCOPES. The scope is the Stremio auth key's prefix,
  *  which a sign-in rotates, so without this every re-login would leave a
- *  record of up to 3000 ids per service behind that nothing reads again. */
+ *  record of up to 10000 ids per service behind that nothing reads again. */
 function touchScope(scope: string): void {
   if (!scope || scope === "guest") return;
   let recent: string[] = [];

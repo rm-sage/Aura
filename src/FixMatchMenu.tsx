@@ -221,6 +221,9 @@ function Panel({
         if (!alive.current || my !== seq.current) return;
         inflightQ.current = null;
         shownQ.current = q;
+        // A new answer starts at its best match, wherever the pointer left
+        // the list scrolled.
+        scrollByKeyRef.current = true;
         setHi(0);
         setSearch({ kind: "done", rows: parseRows(res?.results) });
       })
@@ -408,6 +411,8 @@ function Panel({
       e.preventDefault();
       scrollByKeyRef.current = true;
       setHi(0);
+      // The highlight may be on row 0 already (no render, no scroll effect).
+      if (listRef.current) listRef.current.scrollTop = 0;
       listRef.current?.focus({ preventScroll: true });
     }
   };
