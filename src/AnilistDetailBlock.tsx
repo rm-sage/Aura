@@ -1426,7 +1426,8 @@ export default function AnilistHeroDock(props: Props) {
   // "By title" (Rust's strict title match) or "Your pick" (the user's Fix
   // match pick): opens the same menu. Never for an exact match (an
   // AIOMetadata id beats a pick, so no chip is drawn then).
-  const matchLabel = d.matchVia === "pick" ? "Your pick" : d.matchVia === "title" ? "By title" : null;
+  // The first word goes in a very narrow window (glass-anilist.css).
+  const matchLabel = d.matchVia === "pick" ? ["Your", "pick"] : d.matchVia === "title" ? ["By", "title"] : null;
   const matchChip = d.fixOffered && matchLabel ? (
     <button
       ref={d.fixRef}
@@ -1441,7 +1442,10 @@ export default function AnilistHeroDock(props: Props) {
         : "Matched to AniList by its title. Click to change it"}
       onClick={d.toggleFix}
     >
-      <span className="aura-al-tag">{matchLabel}</span>
+      <span className="aura-al-tag">
+        <span className="aura-al-tag-lead">{matchLabel[0]}&nbsp;</span>
+        <span className="aura-al-tag-word">{matchLabel[1]}</span>
+      </span>
     </button>
   ) : null;
 

@@ -234,13 +234,18 @@ Bound every cache (see "Performance and memory" in the root CLAUDE.md).
   2 min after a FAILED activities call (`FAILED_ROWS_GAP`) an unforced read that decides no write asks
   nothing: it answers from the snapshot with its old check time, or `failed` with none (every hovered
   card reads its own title, so an outage would spend the day's budget). The read that meets the daily
-  limit answers from the snapshot the same way; a write decision never does.
+  limit answers from the snapshot the same way; a write decision never does. A 2xx whose body was cut off is
+  `NoAnswer` (`classify_body`), never an empty string: that parses as an empty library, which would blank the
+  snapshot and let Queue sync move a Watching title to Plan to Watch.
   `aura:list-sync:v1:<scope>` (`src/listSync.ts`, localStorage, device-local, capped at 3000 ids per service, oldest evicted,
   plus at most 1000 deletion tombstones of 30 days) records which planning entries Aura CREATED, which is
   what makes a Queue removal safe to mirror: a local clear or a backup restore resets it, so neither can
   count as a removal. A pass sends every add before its first removal, never both in one call: an add
   can find ("exists") the very entry a removal names, and only its stored record makes the title the
-  entry's heir. Only the two most recently used scopes keep a record (`aura:list-sync-scopes:v1`;
+  entry's heir. The one exception is Simkl's lookup budget (20 per 10 min, 100 a day): an add batch left
+  part unanswered ends the adds, and the due removals still go out in a call of their own (`removalsOnly`),
+  or a large first sync holds every removal for days. Simkl's own limits still stop both.
+  Only the two most recently used scopes keep a record (`aura:list-sync-scopes:v1`;
   the scope is the auth key's prefix, which every Stremio sign-in rotates). Simkl ownership is bound to
   the Simkl account (`sa`, an opaque `account_key` hash from Rust): a reply from another account wipes
   the Simkl records (after a Simkl reconnect one call goes out even with nothing to send, to learn the

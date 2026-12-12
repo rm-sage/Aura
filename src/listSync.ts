@@ -1304,14 +1304,19 @@ async function passSimkl(
   let probe = simklProbe;
   /** Rows of a batch that went out but were not done. */
   let unsent = 0;
+  /** An add batch could not be finished now (failed rows, the lookup budget):
+   *  the adds left are dropped and only the due removals still go out. */
+  let removalsOnly = false;
 
   while (adds.length > 0 || removeIds.length > 0 || probe) {
     if (gen !== resetGen) break;
-    if (stopped.simkl || holdUntil.simkl > Date.now()) break;
+    // The hold a half-answered add batch set is for the adds, not for these.
+    if (stopped.simkl || (!removalsOnly && holdUntil.simkl > Date.now())) break;
     if (!stillSyncing("simkl", scope)) break;
     // Adds re-read against the live Queue, as in passAnilist.
     const addBatch = recheckAdds(rec, adds.splice(0, SIMKL_BATCH), (a) => a.key);
-    // Removals only once every add is recorded, as in passAnilist.
+    // Removals never share a call with adds and wait for every add that can be
+    // answered now, as in passAnilist.
     const dueRemovals = adds.length > 0 || addBatch.length > 0 ? [] : removeIds.splice(0, SIMKL_BATCH);
     const removeBatch = recheckRemovals(recs, dueRemovals);
     const remove: { key: string; simkl: string }[] = [];
@@ -1396,7 +1401,18 @@ async function passSimkl(
     }
     persist(scope, rec, gen);
     const settled = settleBatch("simkl", parsed, [...addBatch.map((a) => a.key), ...remove.map((r) => r.key)]);
-    if (settled.stop) { unsent += settled.failed; break; }
+    if (settled.stop) {
+      unsent += settled.failed;
+      // A title on no Simkl list costs a lookup and Rust allows 100 a day, so
+      // a large first sync leaves adds unanswered for days: the removals must
+      // not wait for them. Every answered add is recorded above (the heir
+      // check sees it) and an unanswered one has found no entry. Simkl's own
+      // limits still stop everything.
+      if (addBatch.length === 0 || removeIds.length === 0) break;
+      if (parsed.rateLimited || parsed.quotaUntil > Date.now()) break;
+      unsent += adds.splice(0).length;
+      removalsOnly = true;
+    }
   }
   return { waiting: adds.length + removeIds.length + unsent + tally.n + noMeta, backoffUntil: tally.until };
 }

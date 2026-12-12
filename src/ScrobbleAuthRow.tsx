@@ -254,33 +254,38 @@ function FreshnessWell({ service, account }: { service: ScrobbleService; account
         <div className={rowCls}>
           <FreshnessRing service={service} size="row" />
           <span className={keyCls}>Your list</span>
-          <span className={f.failed && !f.busy ? "text-amber-200/90 tabular-nums min-w-0" : valCls}>
-            {live((now) => listLine(service, f, now))}
-          </span>
-          <button
-            type="button"
-            onClick={onCheckNow}
-            aria-disabled={unavailable || undefined}
-            aria-busy={f.busy || undefined}
-            aria-label={f.busy
-              ? "Checking"
-              : held
-                ? `Check now, paused until ${SCROBBLE_LABELS[service]}'s daily limit resets`
-                : gated ? "Check now, available again in a few seconds" : "Check now"}
-            className={`aura-glass-flat aura-glass-press px-3 py-1 rounded-lg min-w-[6.5rem]
-                       text-center tabular-nums text-[11px] font-medium tracking-wide
-                       ${unavailable ? "text-white/60 cursor-default" : "text-white/75 hover:text-white"}`}
-          >
-            <span aria-hidden>
-              {f.busy
+          {/* One cell for both: in a narrow well (a small window, or 1200 px
+              where the page gains its contents list) the button drops to its
+              own line instead of squeezing the text. */}
+          <span className="col-span-2 min-w-0 flex flex-wrap items-center gap-x-2 gap-y-1.5">
+            <span className={`flex-1 min-w-[min(8rem,100%)] tabular-nums ${f.failed && !f.busy ? "text-amber-200/90" : "text-white/85"}`}>
+              {live((now) => listLine(service, f, now))}
+            </span>
+            <button
+              type="button"
+              onClick={onCheckNow}
+              aria-disabled={unavailable || undefined}
+              aria-busy={f.busy || undefined}
+              aria-label={f.busy
                 ? "Checking"
                 : held
-                  ? "Paused"
-                  : gated
-                  ? live((now) => `Check in ${formatShortWait(f.manualAt - now)}`)
-                  : "Check now"}
-            </span>
-          </button>
+                  ? `Check now, paused until ${SCROBBLE_LABELS[service]}'s daily limit resets`
+                  : gated ? "Check now, available again in a few seconds" : "Check now"}
+              className={`aura-glass-flat aura-glass-press ml-auto px-3 py-1 rounded-lg min-w-[6.5rem]
+                         text-center tabular-nums text-[11px] font-medium tracking-wide
+                         ${unavailable ? "text-white/60 cursor-default" : "text-white/75 hover:text-white"}`}
+            >
+              <span aria-hidden>
+                {f.busy
+                  ? "Checking"
+                  : held
+                    ? "Paused"
+                    : gated
+                    ? live((now) => `Check in ${formatShortWait(f.manualAt - now)}`)
+                    : "Check now"}
+              </span>
+            </button>
+          </span>
         </div>
         <div className={rowCls}>
           <span aria-hidden />

@@ -35,7 +35,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
-import { usePopPresence } from "./popPresence";
+import { usePopFocusReturn, usePopPresence } from "./popPresence";
 import { shrinkPoster } from "./posterSize";
 
 const EDGE = 12;
@@ -351,23 +351,12 @@ function Panel({
   // Focus the search field on open; back to `returnFocusRef` (else the
   // trigger) when the menu closes with focus inside it.
   useLayoutEffect(() => {
-    const panel = panelRef.current;
-    if (!shown || !panel) return;
     const input = inputRef.current;
-    if (input) {
-      input.focus({ preventScroll: true });
-      input.select();
-    }
-    return () => {
-      const active = document.activeElement;
-      if (active && (panel.contains(active) || active === document.body)) {
-        const target = [returnFocusRef?.current, anchorRef.current]
-          .find((el) => el?.isConnected && !el.matches(":disabled"));
-        if (target) target.focus({ preventScroll: true });
-        else (active as HTMLElement).blur();
-      }
-    };
-  }, [shown, anchorRef, panelRef, returnFocusRef]);
+    if (!shown || !input) return;
+    input.focus({ preventScroll: true });
+    input.select();
+  }, [shown]);
+  usePopFocusReturn(shown, panelRef, [returnFocusRef, anchorRef]);
 
   // Keep the highlighted row inside the clipped list (only the list's own
   // scrollTop moves: scrollIntoView would also scroll the page). A pointer
@@ -526,7 +515,8 @@ function Panel({
                   {r.cover && <img src={r.cover} alt="" loading="lazy" decoding="async" draggable={false} />}
                 </span>
                 <span className="flex flex-col min-w-0 gap-0.5">
-                  <span className="text-[12.5px] text-white/90 truncate">{r.title}</span>
+                  {/* Two lines: "Season 2 Part 2" sits at the end of the name. */}
+                  <span className="text-[12.5px] leading-snug text-white/90 line-clamp-2 break-words" title={r.title}>{r.title}</span>
                   {rowFacts(r) && <span className="text-[11px] text-white/70 truncate">{rowFacts(r)}</span>}
                 </span>
               </div>

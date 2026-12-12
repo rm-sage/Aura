@@ -43,7 +43,7 @@
 
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { createPortal } from "react-dom";
-import { usePopPresence } from "./popPresence";
+import { usePopFocusReturn, usePopPresence } from "./popPresence";
 import { SegmentedControl, ToggleSwitch } from "./settingsControls";
 import {
   formatToRaw,
@@ -257,24 +257,11 @@ function PickerPanel({
       ?? panel.querySelector<HTMLElement>("[role='slider']")
       ?? panel.querySelector<HTMLElement>("[data-score-chip]");
     target?.focus({ preventScroll: true });
-    // The trigger that opened it (read now: the caller drops it as it closes).
-    const back = returnFocusRef ?? anchorRef;
-    return () => {
-      const active = document.activeElement;
-      // Also when focus fell to <body> while open (a focused Clear disabled
-      // by a part switch): the user's place is the trigger, not the top.
-      if (active && (panel.contains(active) || active === document.body)) {
-        // The opener, else the SCORE button, else the caller's fallback: the
-        // first one still in the page.
-        const anchor = [back.current, anchorRef.current, fallbackFocusRef?.current]
-          .find((el) => el?.isConnected);
-        if (anchor) anchor.focus({ preventScroll: true });
-        else (active as HTMLElement).blur();
-      }
-    };
     // `focusPart` is read at open only.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [shown, anchorRef, panelRef]);
+  }, [shown, panelRef]);
+  // The opener, else the SCORE button, else the caller's fallback.
+  usePopFocusReturn(shown, panelRef, [returnFocusRef, anchorRef, fallbackFocusRef]);
 
   // The panel's height changes with a part switch (a note appears, the
   // favourite's blocked line): place it again so it stays clear of the edges.

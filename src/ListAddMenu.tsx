@@ -28,7 +28,7 @@
 
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { createPortal } from "react-dom";
-import { usePopPresence } from "./popPresence";
+import { usePopFocusReturn, usePopPresence } from "./popPresence";
 
 const EDGE = 12;
 const GAP = 8;
@@ -142,24 +142,13 @@ function Panel({
     };
   }, [shown, onClose, anchorRef, panelRef]);
 
-  // Focus the first row on open; back to the trigger when the menu closes
-  // with focus inside it.
+  // Focus the first row on open; back to the trigger (else the caller's
+  // fallback) when the menu closes with focus inside it.
   useLayoutEffect(() => {
-    const panel = panelRef.current;
-    if (!shown || !panel) return;
-    panel.querySelector<HTMLElement>("[role='menuitem']")?.focus({ preventScroll: true });
-    return () => {
-      const active = document.activeElement;
-      if (active && (panel.contains(active) || active === document.body)) {
-        // The trigger, else the caller's fallback: the first one still in the
-        // page that can take focus.
-        const anchor = [anchorRef.current, fallbackFocusRef?.current]
-          .find((el) => el?.isConnected && !el.matches(":disabled"));
-        if (anchor) anchor.focus({ preventScroll: true });
-        else (active as HTMLElement).blur();
-      }
-    };
-  }, [shown, anchorRef, panelRef, fallbackFocusRef]);
+    if (!shown) return;
+    panelRef.current?.querySelector<HTMLElement>("[role='menuitem']")?.focus({ preventScroll: true });
+  }, [shown, panelRef]);
+  usePopFocusReturn(shown, panelRef, [anchorRef, fallbackFocusRef]);
 
   const pick = useCallback(async (value: string) => {
     if (busy) return;

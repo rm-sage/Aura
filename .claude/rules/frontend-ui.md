@@ -167,7 +167,10 @@ a raised `.aura-glass-flat` (glass on glass).
 A card that opens with an inline CSS transition driven by React state uses `usePopPresence`
 (`src/popPresence.ts`): never a double rAF started in the effect that requests the mount (React can
 batch the mount and the flip into one commit and skip the transition). An anchor snapshot goes in a
-layout effect declared before the hook.
+layout effect declared before the hook. A popover that took focus gives it back with `usePopFocusReturn`
+(same file, a passive effect), never in a layout effect's cleanup: React restores the old focus after it, to
+the panel's field still mounted for the exit fade, and focus then falls to `<body>` (Fix match, the score and
+the Add menus, 2026-12-12).
 
 The player's top-left stack (skip notice, Next-Up card, tail pill) is
 `.aura-glass-player.aura-stack-surface` (round 11): the player A face at a denser 0.9 tint, so the
@@ -2862,8 +2865,12 @@ px down. The light bridge stays at the row's middle (`rowMidY`).
   columns 2 to 5 (mark + status), so its hover capsule still wraps both. A row places its cells by column
   class (`.aura-al-c-mark`, `-status`, `-ep`, `-tag`, `-add`, `-score`, `-ring`); a missing cell leaves its column empty
   and `auto` collapses it to 0, so a lone row centres as before. `.aura-al-tier:empty` is `display:
-  none` (no hairline when neither row draws). NOT yet verified in the running app (subgrid inside a
-  button and a link): check both materials and both one-row and two-row cases before changing it.
+  none` (no hairline when neither row draws). Every content column is `auto`, so nothing shrinks by itself:
+  two media queries on the window width tighten the tier (1100 px: the EP and SCORE keys go, less padding;
+  960 px: the match chip reads "Title" / "Pick", narrower status chips) to keep the ring inside the plate at
+  the 900 px minimum. Never `container-type` here (the plate sizes to its content); measure a new column at
+  900 px with Rewatching 100/1000, private, a favourite and "By title". NOT yet
+  verified in the running app (subgrid inside a button and a link): check both materials and both one-row and two-row cases before changing it.
   LIST FRESHNESS RING (`FreshnessRing.tsx`, `styles/freshness-ring.css`, 2026-12-08). A r=7 ring (16 px Detail and
   Settings, 13 px hover card) drains toward the next re-check from `src/listFreshness.ts` (the ONE scheduler for
   AniList and Simkl: 5 min timer, 2 min retry, a 30 s manual gap, NO check triggered by focus or visibility

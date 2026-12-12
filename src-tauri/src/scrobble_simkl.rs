@@ -1472,6 +1472,18 @@ fn classify(status: u16, raw: String) -> Write {
     }
 }
 
+/// `classify` for an answer whose body may have been lost after the headers
+/// (a dropped connection, a timeout on a large library). A lost 2xx body is no
+/// answer, never an empty one: an empty string reads as an empty library. Any
+/// other status still means what it says (a 401 or 429 with no body).
+fn classify_body(status: u16, body: Result<String, &'static str>) -> Write {
+    match body {
+        Ok(raw) => classify(status, raw),
+        Err(why) if (200..300).contains(&status) => Write::NoAnswer(format!("network error, body ({why})")),
+        Err(_) => classify(status, String::new()),
+    }
+}
+
 /// One Simkl call: a POST with a JSON body, or a GET with query params (on top
 /// of the identifying three). The path names the endpoint in log lines (never
 /// a URL, never the params).
@@ -1523,12 +1535,15 @@ async fn send_call(client_id: &str, scope: &str, access_token: &str, call: Call<
         Ok(resp) => {
             let status = resp.status().as_u16();
             let headers = rate_headers(resp.headers());
-            let raw = resp.text().await.unwrap_or_default();
+            let body = resp.text().await.map_err(|e| category(&e));
             // Only a 429's code arms the hold: a success body (the full
             // library pull is megabytes) is never scanned for it.
-            let code = if status == 429 { error_code(&raw) } else { String::new() };
+            let code = match &body {
+                Ok(raw) if status == 429 => error_code(raw),
+                _ => String::new(),
+            };
             note_budget(scope, status, &code, headers);
-            classify(status, raw)
+            classify_body(status, body)
         }
         Err(e) => Write::NoAnswer(format!("network error, {}", category(&e))),
     }
@@ -2255,6 +2270,10 @@ pub(crate) struct SimklItem {
     /// A film for TMDB purposes: a movie, or an anime whose `anime_type` is
     /// movie (TMDB files those under its movie ids).
     pub is_film: bool,
+    /// An anime row that is not the series itself (`SIDE_ANIME_TYPES`). Simkl
+    /// files such a row under the parent's TMDB id, so it never speaks for the
+    /// series while a cour of it is listed (`pick_latest_cour`).
+    pub is_side: bool,
     pub status: String,
     pub user_rating: Option<u8>,
     /// `watched_episodes_count` / `total_episodes_count` of a default
@@ -2269,6 +2288,10 @@ pub(crate) struct SimklItem {
     /// a row is matched on), for the item's simkl.com link (`simkl_page_url`).
     pub slug: Option<String>,
 }
+
+/// Simkl `anime_type` values of an entry beside a series (its cours are `tv`
+/// or `ona`).
+const SIDE_ANIME_TYPES: &[&str] = &["ova", "special", "movie", "music video", "music", "pv", "cm"];
 
 impl SimklItem {
     fn simkl(&self) -> Option<&str> {
@@ -2349,6 +2372,8 @@ fn parse_all_items(raw: &str) -> Option<Vec<SimklItem>> {
                 .filter(|r| (1..=10).contains(r))
                 .map(|r| r as u8);
             let is_film = kind == "movie" || row.anime_type.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("movie"));
+            let is_side = kind == "anime"
+                && row.anime_type.as_deref().is_some_and(|t| SIDE_ANIME_TYPES.iter().any(|s| t.eq_ignore_ascii_case(s)));
             let count = |v: &Option<Value>| {
                 v.as_ref().and_then(Value::as_u64).filter(|n| *n <= 100_000).map(|n| n as u32)
             };
@@ -2357,7 +2382,17 @@ fn parse_all_items(raw: &str) -> Option<Vec<SimklItem>> {
             } else {
                 (count(&row.watched_episodes_count), count(&row.total_episodes_count).filter(|n| *n > 0))
             };
-            out.push(SimklItem { kind, is_film, status: row.status.unwrap_or_default(), user_rating, watched, total, ids, slug });
+            out.push(SimklItem {
+                kind,
+                is_film,
+                is_side,
+                status: row.status.unwrap_or_default(),
+                user_rating,
+                watched,
+                total,
+                ids,
+                slug,
+            });
         }
     }
     Some(out)
@@ -2426,8 +2461,9 @@ const COUR_STATUS_RANK: &[&str] = &["watching", "hold", "plantowatch", "complete
 /// by an id BOTH rows carry: the greater AniList id, else the greater MAL id,
 /// else the greater Simkl id. A missing id is unknown, never the lowest: a
 /// newer cour Simkl has no AniList mapping for yet (MAL only) must not lose to
-/// season 1 for lacking one. A status read only: a destructive write keeps
-/// `unique_list_item`.
+/// season 1 for lacking one. An OVA, special, film or music video row
+/// (`is_side`) counts only when no cour of the series is among the rows. A
+/// status read only: a destructive write keeps `unique_list_item`.
 fn pick_latest_cour<'a>(items: &'a [SimklItem], rows: &[usize]) -> Option<&'a SimklItem> {
     let num = |i: &SimklItem, k: &str| i.ids.get(k).and_then(|v| v.parse::<u64>().ok());
     let rank = |i: &SimklItem| COUR_STATUS_RANK.iter().position(|s| *s == i.status).map_or(0, |p| COUR_STATUS_RANK.len() - p);
@@ -2441,8 +2477,10 @@ fn pick_latest_cour<'a>(items: &'a [SimklItem], rows: &[usize]) -> Option<&'a Si
         }
         std::cmp::Ordering::Equal
     };
+    let only_side = rows.iter().filter_map(|&n| items.get(n)).all(|i| i.is_side);
     rows.iter()
         .filter_map(|&n| items.get(n))
+        .filter(|i| only_side || !i.is_side)
         .max_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| newer(a, b)))
 }
 
@@ -3452,6 +3490,8 @@ fn created_row(sent_ids: &Map<String, Value>, bucket: &str, reply: &Value) -> Si
     SimklItem {
         kind,
         is_film: kind == "movie",
+        // The echo names no anime type: the next library read does.
+        is_side: false,
         status: "plantowatch".to_string(),
         user_rating: None,
         watched: None,
@@ -5166,6 +5206,21 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_body_is_no_answer_never_an_empty_library() {
+        // A 2xx whose body was cut off says nothing about the library.
+        assert!(matches!(classify_body(200, Err("decode")), Write::NoAnswer(_)));
+        assert!(matches!(classify_body(201, Err("timeout")), Write::NoAnswer(_)));
+        // A refusal keeps its meaning without its body.
+        assert!(matches!(classify_body(401, Err("decode")), Write::Unauthorized));
+        assert!(matches!(classify_body(429, Err("decode")), Write::Busy(d) if d == RATE_RETRY_DELAY));
+        assert!(matches!(classify_body(412, Err("decode")), Write::ClientRejected));
+        assert!(matches!(classify_body(503, Err("decode")), Write::Busy(_)));
+        // A body that really arrived, empty or not, is an answer.
+        assert!(matches!(classify_body(200, Ok(String::new())), Write::Reply(_)));
+        assert!(matches!(classify_body(429, Ok(r#"{"error":"user_limit_exceeded"}"#.into())), Write::Quota));
+    }
+
+    #[test]
     fn not_found_echoes_map_back_to_their_rows() {
         let a = history_entry(
             &SimklTarget::ShowEpisode { ids: ids(&[("imdb", json!("tt1"))]), season: 1, number: 1 },
@@ -6359,6 +6414,54 @@ mod tests {
         let show = SimklStatusQuery { kind: Some("show".into()), ..q() };
         let r = status_results_full(&items, &[show], true, true, "cid", unknown, cours);
         assert_eq!(r["results"][0]["simkl"], json!("1"));
+    }
+
+    #[test]
+    fn latest_cour_never_takes_a_side_entry_over_the_series() {
+        let unknown = |_: &str, _: u32, _: Option<u32>| (crate::anilist_list::SeasonCour::Unknown, None);
+        let q = |id: (&str, Value)| SimklStatusQuery {
+            key: "t".into(),
+            kind: Some("anime".into()),
+            ids: ids(&[id]),
+            season: None,
+            episode: None,
+        };
+        let pick = |r: &Value| (r["results"][0]["status"].clone(), r["results"][0]["simkl"].clone());
+        // Both cours completed, a planned OVA under the same TMDB id (Simkl's
+        // documented shape): the series is completed.
+        let tmdb = parse_all_items(
+            r#"{ "anime": [
+                {"status":"completed","anime_type":"tv","show":{"ids":{"simkl":1,"anilist":"100","tmdb":"1429"}}},
+                {"status":"completed","anime_type":"TV","show":{"ids":{"simkl":2,"anilist":"200","tmdb":"1429"}}},
+                {"status":"plantowatch","anime_type":"OVA","show":{"ids":{"simkl":7,"anilist":"700","tmdb":"1429"}}}
+            ] }"#,
+        )
+        .unwrap();
+        let r = status_results_full(&tmdb, &[q(("tmdb", json!("1429")))], true, true, "cid", unknown, |_: &str| Vec::new());
+        assert_eq!(pick(&r), (json!("completed"), json!("2")));
+        // The same with a special carrying the series' IMDb id, through the
+        // title's cours.
+        let imdb = parse_all_items(
+            r#"{ "anime": [
+                {"status":"completed","anime_type":"tv","show":{"ids":{"simkl":1,"anilist":"100","imdb":"tt7654321"}}},
+                {"status":"completed","anime_type":"tv","show":{"ids":{"simkl":2,"anilist":"200"}}},
+                {"status":"watching","anime_type":"special","show":{"ids":{"simkl":7,"anilist":"700","imdb":"tt7654321"}}}
+            ] }"#,
+        )
+        .unwrap();
+        let cours = |_: &str| vec![(Some(100), None), (Some(200), None)];
+        let r = status_results_full(&imdb, &[q(("imdb", json!("tt7654321")))], true, true, "cid", unknown, cours);
+        assert_eq!(pick(&r), (json!("completed"), json!("2")));
+        // Only side entries listed: the most current of them, as before.
+        let side = parse_all_items(
+            r#"{ "anime": [
+                {"status":"completed","anime_type":"ova","show":{"ids":{"simkl":7,"tmdb":"1429"}}},
+                {"status":"plantowatch","anime_type":"special","show":{"ids":{"simkl":8,"tmdb":"1429"}}}
+            ] }"#,
+        )
+        .unwrap();
+        let r = status_results_full(&side, &[q(("tmdb", json!("1429")))], true, true, "cid", unknown, |_: &str| Vec::new());
+        assert_eq!(pick(&r), (json!("plantowatch"), json!("8")));
     }
 
     #[test]

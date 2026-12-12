@@ -440,6 +440,10 @@ function CloseButton({ onClose, holdToQuit }: { onClose: () => void; holdToQuit:
   return (
     <Tooltip text={label} pos="bottom">
       <button
+        // A mouse press never focuses a window button (Tab still does): the
+        // click stops before the Tooltip that would blur it, and a button left
+        // focused reopens its tip by itself when the window is restored.
+        onMouseDown={(e) => e.preventDefault()}
         onClick={(e) => {
           e.stopPropagation();
           if (firedRef.current) { firedRef.current = false; return; }
@@ -477,6 +481,8 @@ function TitleBarButton({ onClick, label, hover, hoverColor, children }: BtnProp
   return (
     <Tooltip text={label} pos="bottom">
       <button
+        // Never focused by a mouse press, as CloseButton.
+        onMouseDown={(e) => e.preventDefault()}
         onClick={(e) => { e.stopPropagation(); onClick(); }}
         onMouseEnter={() => setHovered(true)}
         onMouseLeave={() => setHovered(false)}

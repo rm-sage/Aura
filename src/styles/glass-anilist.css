@@ -198,6 +198,30 @@ button.aura-al-seg:is(:hover, :focus-visible):not(:disabled):not([aria-disabled=
 .aura-al-c-mark { display: inline-flex; align-items: center; flex: none; }
 .aura-al-c-ep { display: inline-flex; align-items: center; gap: 8px; flex: none; }
 
+/* A narrow window (900 px is the minimum): every column is `auto`, so a later
+   season with a match chip, a favourite and the ring ran out of the plate.
+   The tier tightens: the EP and SCORE keys go (the figures and the groups'
+   names still say it; the text a missing logo falls back to stays) and the
+   spacing shrinks. A media query on purpose: the plate sizes to its content,
+   so `container-type: inline-size` would take the rows' width out of it. */
+@media (max-width: 1100px) {
+  .aura-al-tier :is(.aura-al-c-ep, .aura-al-c-score) .aura-al-key { display: none; }
+  .aura-al-tier .aura-al-seg { padding: 0 6px; }
+  .aura-al-tier .aura-al-seg.is-link { padding-right: 10px; }
+  .aura-al-tier .aura-al-seg.is-tag { padding: 0 3px; }
+  .aura-al-tier .aura-al-seg.is-link > :is(.aura-al-c-status, .aura-al-c-ep) { margin-left: 6px; }
+  .aura-al-tier .aura-al-dock-sep { margin: 0 1px; }
+  .aura-al-tier .aura-al-c-ring { margin-left: 0; }
+}
+/* Near the minimum width the longest rows (Rewatching 100/1000, private, a
+   favourite) still needed about 25 px: the match chip reads "Title" / "Pick"
+   (its aria-label and tooltip say the rest) and the status chips narrow. */
+@media (max-width: 960px) {
+  .aura-al-tier .aura-al-tag-lead { display: none; }
+  .aura-al-tier .aura-al-tag-word { display: inline-block; text-transform: capitalize; }
+  .aura-al-tier .aura-al-status { padding: 0 6px; gap: 5px; letter-spacing: 0; }
+}
+
 /* The season / part tag segment: a static qualifier ("S2"), or for a split
    season the part quick switch ("S2 · Part 2" plus a swap mark: toggles two
    parts, opens the score menu's part list for more). A part the user PICKED

@@ -155,7 +155,8 @@
   Simkl: a missing id never ranks lowest): a title-level anime read (no season, `{ imdb }` only, the hover card) of a title
   Fribb splits into cours takes the latest cour over every cour row, `title_latest_cour`, since the IMDb id sits
   on season 1's row only; never a season-0 row, `main_run_cour_ids`: a spin-off ONA Fribb lists under the series'
-  IMDb id never speaks for it); `useListSyncStatus` (listSync) and
+  IMDb id never speaks for it; nor an OVA, special, film or music video row, `SimklItem.is_side`, while a cour is
+  listed: Simkl files those under the parent's TMDB id); `useListSyncStatus` (listSync) and
   `useListImportLastRun` (listImport, `aura:list-import-last:v1:<scope>`, stamped with the service username and
   hidden under another account by `lastRunFor`) feed the Settings well (never shown on
   the guest scope, which reads no list).
