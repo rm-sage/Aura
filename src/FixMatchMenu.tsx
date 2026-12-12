@@ -506,7 +506,9 @@ function Panel({
                 id={`${listId}-${i}`}
                 role="option"
                 aria-selected={i === activeHi}
-                onPointerEnter={() => { scrollByKeyRef.current = false; setHi(i); }}
+                // Move, never enter: a key press that scrolls the list slides rows under
+                // a resting pointer, and that must not take the highlight.
+                onPointerMove={() => { scrollByKeyRef.current = false; setHi(i); }}
                 onClick={() => choose(r)}
                 className={`aura-glass-row aura-al-fm-row relative flex items-center gap-2.5 px-2 py-1.5 cursor-pointer
                             ${i === activeHi ? "is-match" : ""}`}
