@@ -11,6 +11,12 @@
 // is never matched by title (Fix match is left). Rust also refuses a season
 // Fribb splits into cours; it is not known here.
 //
+// A movie also needs proof that it is animation: an Animation or Anime genre,
+// or an anime-database id. Title, year and format are all a movie is judged
+// by, and a live-action film can share all three with an anime film (Love Me,
+// Love Me Not, 2020). A Japanese language and country prove nothing here
+// (`isAnimeMeta` accepts them): live-action films have them too.
+//
 //   year     = the first 4-digit year of `release_info`, else of the earliest
 //              video `released` (of the counted season). No year, no hints:
 //              a year is a gate the match can never skip.
@@ -23,8 +29,10 @@
 
 /** The fields of a meta detail the hints read. */
 export interface HintDetail {
+  id?: string | null;
   name?: string | null;
   release_info?: string | null;
+  genres?: string[] | null;
 }
 
 /** The fields of a video the hints read. */
@@ -63,6 +71,13 @@ function earliestVideoYear(videos: HintVideo[]): number | null {
   return best;
 }
 
+/** Whether a movie is known to be animation (see the header). */
+function isAnimationMovie(detail: HintDetail): boolean {
+  if (/^(kitsu|mal|anidb|anilist):/i.test(String(detail.id ?? "").trim())) return true;
+  return Array.isArray(detail.genres)
+    && detail.genres.some((g) => typeof g === "string" && /^(animation|anime)$/i.test(g.trim()));
+}
+
 /** The strict title match's hints for a title, or null when it may not be
  *  judged by title (see the header). `season` is the Detail page's selected
  *  season (null = title level). */
@@ -77,6 +92,7 @@ export function titleMatchHints(
   if (!title) return null;
   const list = videos ?? [];
   if (isMovie) {
+    if (!isAnimationMovie(detail)) return null;
     const year = firstYear(detail.release_info) ?? earliestVideoYear(list);
     return year == null ? null : { title, year, episodes: null };
   }

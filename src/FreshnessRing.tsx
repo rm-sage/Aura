@@ -279,6 +279,10 @@ export default function FreshnessRing(props: {
       className={className}
     >
       <button ref={buttonRef} type="button" className={cls} aria-label={label}
+        // A mouse press never focuses the ring (Tab still does). The click
+        // stops before the Tooltip that would blur it, and a ring left focused
+        // reopens its tip by itself when the window regains focus.
+        onMouseDown={(e) => e.preventDefault()}
         onClick={onClick}
         onFocus={() => freshenLabel(true)}
         onPointerEnter={() => freshenLabel(false)}

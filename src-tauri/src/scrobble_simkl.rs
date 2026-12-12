@@ -182,6 +182,10 @@ const ACTIVITIES_MIN_GAP: Duration = Duration::from_secs(5 * 60);
 /// answers `failed` instead: `within_attempt_floor`). The same 30 s as the
 /// frontend's manual gap (`MANUAL_GAP_MS`, freshnessRules.ts).
 const FORCED_MIN_GAP: Duration = Duration::from_secs(30);
+/// How long after a FAILED attempt an unforced read that decides no write asks
+/// nothing (`within_failed_rows_gap`). The same 2 min as the frontend's retry
+/// (`FAIL_RETRY_MS`, freshnessRules.ts), whose forced read tests recovery.
+const FAILED_ROWS_GAP: Duration = Duration::from_secs(2 * 60);
 /// The `/sync/activities` requests sent today: `(local day number, count)`,
 /// each retry included. Counted only (logged under `simkl`, beside Simkl's
 /// own `remaining/limit` when a response has told it), never capped. In
@@ -254,15 +258,37 @@ fn forget_activities_attempt(scope: &str) {
 /// snapshot (a write it could not patch) is floored too: the floor never
 /// serves its rows, and asking again inside it during an outage would cost a
 /// call per serialised forced read. A read after a successful check asks.
-/// Other reads keep their own gap.
+/// Other reads keep their own gap (`within_failed_rows_gap` for the unforced
+/// ones).
 fn within_attempt_floor(
     max_age: Duration,
     since_attempt: Option<Duration>,
     since_checked: Option<Duration>,
 ) -> bool {
-    let Some(attempt) = since_attempt else { return false };
-    let failed = since_checked.map_or(true, |checked| attempt < checked);
-    max_age == FORCED_MIN_GAP && failed && attempt < FORCED_MIN_GAP
+    max_age == FORCED_MIN_GAP && failed_within(FORCED_MIN_GAP, since_attempt, since_checked)
+}
+
+/// Whether the last attempt failed less than `gap` ago: it is newer than the
+/// snapshot's last successful check (or there is no snapshot).
+fn failed_within(gap: Duration, since_attempt: Option<Duration>, since_checked: Option<Duration>) -> bool {
+    since_attempt.is_some_and(|attempt| attempt < gap && since_checked.map_or(true, |checked| attempt < checked))
+}
+
+/// An UNFORCED read that decides no write (a hovered card, a Detail row) sends
+/// nothing while the last attempt failed inside `FAILED_ROWS_GAP`: each title
+/// asks for itself, so while Simkl answers 5xx every new card would send its
+/// own activities call (and its retry) into the day's budget, all queued on
+/// the snapshot lock ahead of the scheduler's recovery check. A write decision
+/// (`ReadFor::Write`) always asks.
+fn within_failed_rows_gap(
+    read: ReadFor,
+    max_age: Duration,
+    since_attempt: Option<Duration>,
+    since_checked: Option<Duration>,
+) -> bool {
+    read == ReadFor::Rows
+        && max_age != FORCED_MIN_GAP
+        && failed_within(FAILED_ROWS_GAP, since_attempt, since_checked)
 }
 
 // ── The daily request budget ──
@@ -2854,8 +2880,10 @@ async fn apply_delta(
 /// The user's library for `scope`, read through the activities gate.
 /// A snapshot checked longer than `max_age` ago (or marked stale) asks
 /// activities first, unless the daily limit is used up (`quota_held`): then
-/// a read that decides no write answers from the snapshot, and a write
-/// decision (`ReadFor::Write`) is refused (`Quota`), never made on old rows.
+/// a read that decides no write answers from the snapshot (the read that meets
+/// the limit included), and a write decision (`ReadFor::Write`) is refused
+/// (`Quota`), never made on old rows. Just after a failed attempt an unforced
+/// read asks nothing either (`within_failed_rows_gap`).
 async fn list_snapshot(
     client_id: &str,
     scope: &str,
@@ -2902,6 +2930,20 @@ async fn list_snapshot_stamped(
     res
 }
 
+/// A `Quota` answer becomes the rows Aura still holds, with their own (old)
+/// check time, for a read that decides no write: while the daily limit is
+/// used up nothing better can be read. Any other answer stays as it is.
+fn held_rows_on_quota(
+    res: Result<(Arc<Vec<SimklItem>>, u64), ListFail>,
+    read: ReadFor,
+    held: Option<(Arc<Vec<SimklItem>>, u64)>,
+) -> Result<(Arc<Vec<SimklItem>>, u64), ListFail> {
+    match (res, read, held) {
+        (Err(ListFail::Quota), ReadFor::Rows, Some(rows)) => Ok(rows),
+        (res, _, _) => res,
+    }
+}
+
 async fn refresh_snapshot(
     g: &mut Vec<ListSnapshot>,
     client_id: &str,
@@ -2927,26 +2969,32 @@ async fn refresh_snapshot(
             return Ok((items.clone(), *wall));
         }
     }
+    let held = cached.as_ref().map(|(_, items, _, _, wall)| (items.clone(), *wall));
     // The daily limit: past the gap, while the hold stands the snapshot
     // answers a read that decides no write (a stale one too: nothing better
     // can be read). With no snapshot, and for a write decision, the read is
     // refused at once (no attempt is noted, so the forced floor never turns
     // it into `failed`).
     if quota_held(scope).is_some() {
-        if read == ReadFor::Rows {
-            if let Some((_, items, _, _, wall)) = &cached {
-                return Ok((items.clone(), *wall));
-            }
-        }
-        return Err(ListFail::Quota);
+        return held_rows_on_quota(Err(ListFail::Quota), read, held);
     }
     // A forced read right after a FAILED attempt (any caller's) fails the
     // same way without asking again: answering the old rows would report a
     // check that never happened. A snapshot checked since that attempt is not
     // floored.
     let since_checked = cached.as_ref().map(|c| c.3.elapsed());
-    if within_attempt_floor(max_age, since_activities_attempt(scope), since_checked) {
+    let since_attempt = since_activities_attempt(scope);
+    if within_attempt_floor(max_age, since_attempt, since_checked) {
         return Err(ListFail::Failed);
+    }
+    // An unforced one still shows the last rows, with their old check time
+    // (never a stale snapshot's: a write it could not patch is missing there).
+    // No attempt is noted, so the gap runs from the failure and ends.
+    if within_failed_rows_gap(read, max_age, since_attempt, since_checked) {
+        return match &cached {
+            Some((_, items, false, _, wall)) => Ok((items.clone(), *wall)),
+            _ => Err(ListFail::Failed),
+        };
     }
     note_activities_attempt(scope);
     let res = fetch_snapshot(g, client_id, scope, account, token, cached).await;
@@ -2956,7 +3004,9 @@ async fn refresh_snapshot(
     if res.is_err() {
         note_activities_attempt(scope);
     }
-    res
+    // This very read may be the one that met the daily limit. The stored
+    // snapshot is untouched, so the same delta is asked for after the reset.
+    held_rows_on_quota(res, read, held)
 }
 
 /// The asking half of `refresh_snapshot`: activities, then the delta or the
@@ -6090,6 +6140,69 @@ mod tests {
         // An unforced or write-path read keeps its own gap.
         assert!(!within_attempt_floor(ACTIVITIES_MIN_GAP, Some(s(1)), Some(s(60))));
         assert!(!within_attempt_floor(WRITE_FRESH, Some(s(1)), None));
+    }
+
+    #[test]
+    fn unforced_rows_reads_ask_nothing_just_after_a_failure() {
+        let s = Duration::from_secs;
+        let gap = |attempt, checked| within_failed_rows_gap(ReadFor::Rows, ACTIVITIES_MIN_GAP, attempt, checked);
+        assert!(gap(Some(s(1)), Some(s(600))));
+        assert!(gap(Some(s(119)), None));
+        // The window ran out, nothing was tried, or the last attempt worked.
+        assert!(!gap(Some(s(120)), Some(s(600))));
+        assert!(!gap(None, Some(s(600))));
+        assert!(!gap(Some(s(3)), Some(s(2))));
+        // The scheduler's forced retry and a write decision are not held.
+        assert!(!within_failed_rows_gap(ReadFor::Rows, FORCED_MIN_GAP, Some(s(60)), Some(s(600))));
+        assert!(!within_failed_rows_gap(ReadFor::Write, WRITE_FRESH, Some(s(1)), Some(s(600))));
+    }
+
+    #[test]
+    fn a_read_just_after_a_failure_answers_from_the_snapshot_without_asking() {
+        let scope = "test-failed-rows-gap";
+        let mut token = ScrobbleAuthToken {
+            access_token: "a".into(),
+            refresh_token: Some("r".into()),
+            expires_at: None,
+            username: None,
+        };
+        let account = account_key(&token);
+        let snap = |stale| ListSnapshot {
+            scope: scope.to_string(),
+            account: account.clone(),
+            activities: json!({}),
+            items: Arc::new(Vec::new()),
+            checked: Instant::now() - Duration::from_secs(600),
+            checked_wall_ms: 7,
+            stale,
+        };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        note_activities_attempt(scope);
+        let mut ask = |g: &mut Vec<ListSnapshot>| {
+            rt.block_on(refresh_snapshot(g, "cid", scope, &account, &mut token, ACTIVITIES_MIN_GAP, ReadFor::Rows))
+        };
+        // The last rows keep their old check time; a stale snapshot (a write
+        // it could not patch) and no snapshot at all answer `failed`.
+        assert!(matches!(ask(&mut vec![snap(false)]), Ok((_, 7))));
+        assert!(matches!(ask(&mut vec![snap(true)]), Err(ListFail::Failed)));
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(matches!(ask(&mut Vec::new()), Err(ListFail::Failed)));
+        // Not an attempt: the window still runs from the failure.
+        assert!(since_activities_attempt(scope).is_some_and(|d| d >= Duration::from_millis(20)));
+        forget_activities_attempt(scope);
+    }
+
+    #[test]
+    fn the_read_that_meets_the_limit_keeps_the_rows_held() {
+        let rows = || Some((Arc::new(Vec::<SimklItem>::new()), 7_u64));
+        assert!(matches!(held_rows_on_quota(Err(ListFail::Quota), ReadFor::Rows, rows()), Ok((_, 7))));
+        // A write decision, or nothing held: refused.
+        assert!(matches!(held_rows_on_quota(Err(ListFail::Quota), ReadFor::Write, rows()), Err(ListFail::Quota)));
+        assert!(matches!(held_rows_on_quota(Err(ListFail::Quota), ReadFor::Rows, None), Err(ListFail::Quota)));
+        // A failure is never dressed up as an answer.
+        assert!(matches!(held_rows_on_quota(Err(ListFail::Failed), ReadFor::Rows, rows()), Err(ListFail::Failed)));
+        let fresh = Ok((Arc::new(Vec::new()), 9));
+        assert!(matches!(held_rows_on_quota(fresh, ReadFor::Rows, rows()), Ok((_, 9))));
     }
 
     #[test]

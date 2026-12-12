@@ -213,7 +213,7 @@ codebase notes (`ServiceStatusChip`, `SettingsView`, `NotificationsPanel`,
   forced retry comes to clear it). A row's ANSWER is stale the same way once a newer snapshot exists (another
   title's unforced read past Rust's 5 min activities gap checks Simkl and moves the read time with no forced
   check): the row re-reads locally, so it never shows older rows under a ring that says "read just now". Detail's per-season counts read is not asked again while a status
-  failure stands (each one is an unforced, unfloored activities call); the read that ends the failure
+  failure stands (each one is an unforced read); the read that ends the failure
   makes it stale. A check that reads nothing new and records no failure of its own waits
   the 2 min from when it landed (never a tight loop). A stamp ahead of the present (the clock stepped back)
   counts as unknown, so a check is due at once rather than held off for the length of the step.

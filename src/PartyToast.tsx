@@ -3,7 +3,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { readPartyAnchor } from "./partyAnchor";
-import { GLASS_SHADOW, useLiveAnnouncer } from "./AppToast";
+import { useLiveAnnouncer } from "./AppToast";
 
 // ---------------------------------------------------------------------------
 // PartyToast — a SEPARATE toast surface for Watch-Together activity (joins,
@@ -107,39 +107,6 @@ export default function PartyToastHost() {
       {toasts.map((t) => (
         <PartyToastItem key={t.id} toast={t} side={anchor.side} />
       ))}
-      <style>{`
-        @keyframes aura-party-toast-in-left {
-          0%   { opacity: 0; transform: translateX(-18px) scale(0.96); }
-          60%  { opacity: 1; transform: translateX(2px)   scale(1.01); }
-          100% { opacity: 1; transform: translateX(0)     scale(1); }
-        }
-        @keyframes aura-party-toast-in-right {
-          0%   { opacity: 0; transform: translateX(18px)  scale(0.96); }
-          60%  { opacity: 1; transform: translateX(-2px)  scale(1.01); }
-          100% { opacity: 1; transform: translateX(0)     scale(1); }
-        }
-        /* The entry flash: a halo in the THEME accent (default and success
-           toasts; var() in keyframes resolves on the toast, so a theme
-           switch is honoured) that settles to the bare glass list. A host
-           change flashes amber, the colour of its crown and hairline.
-           Every frame carries the glass list (AppToast GLASS_SHADOW). */
-        @keyframes aura-party-toast-flash {
-          0%   { box-shadow: 0 0 0 0 rgb(var(--ln-accent-rgb) / 0), 0 0 0 0 rgb(var(--ln-accent-rgb) / 0), ${GLASS_SHADOW}; }
-          22%  { box-shadow: 0 6px 20px -4px rgb(var(--ln-accent-rgb) / 0.50),
-                             0 0 0 5px rgb(var(--ln-accent-rgb) / 0.16), ${GLASS_SHADOW}; }
-          40%  { box-shadow: 0 6px 20px -4px rgb(var(--ln-accent-rgb) / 0.36),
-                             0 0 0 0 rgb(var(--ln-accent-rgb) / 0), ${GLASS_SHADOW}; }
-          100% { box-shadow: 0 0 0 0 rgba(0, 0, 0, 0), 0 0 0 0 rgba(0, 0, 0, 0), ${GLASS_SHADOW}; }
-        }
-        @keyframes aura-party-toast-flash-leader {
-          0%   { box-shadow: 0 0 0 0 rgb(251 191 36 / 0), 0 0 0 0 rgb(251 191 36 / 0), ${GLASS_SHADOW}; }
-          22%  { box-shadow: 0 6px 20px -4px rgb(251 191 36 / 0.45),
-                             0 0 0 5px rgb(251 191 36 / 0.14), ${GLASS_SHADOW}; }
-          40%  { box-shadow: 0 6px 20px -4px rgb(251 191 36 / 0.32),
-                             0 0 0 0 rgb(251 191 36 / 0), ${GLASS_SHADOW}; }
-          100% { box-shadow: 0 0 0 0 rgba(0, 0, 0, 0), 0 0 0 0 rgba(0, 0, 0, 0), ${GLASS_SHADOW}; }
-        }
-      `}</style>
     </div>
     </>
   );

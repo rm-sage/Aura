@@ -124,3 +124,9 @@ html[data-glass="liquid"] .aura-glass-field.aura-glass-morph-w {
 .aura-glass-tone-warning { --lg-ring: 0 0 0 1px rgb(251 191 36 / 0.40); }
 html[data-glass="liquid"] .aura-glass-tone-danger { --lg-ring: inset 0 0 0 1px rgb(251 113 133 / 0.22); }
 html[data-glass="liquid"] .aura-glass-tone-warning { --lg-ring: inset 0 0 0 1px rgb(251 191 36 / 0.22); }
+
+/* The fade of a Settings search result (SettingsView.tsx). */
+@keyframes settings-fade-in {
+  from { opacity: 0; transform: translateY(-4px); }
+  to   { opacity: 1; transform: translateY(0); }
+}

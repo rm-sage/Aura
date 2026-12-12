@@ -56,8 +56,10 @@ feature, not privacy: it would hide Planning entries from the user's own Plannin
   Simkl: 1 POST/s (existing `send_paced`), 500 calls/day on free accounts: snapshot reads are gated
   on `/sync/activities`.
 - **Errors never embed a reqwest Display or a URL** in strings returned to the frontend.
-- **Unauthorized** (AniList 401, or a GraphQL error status 401/403) clears the token through
-  `scrobble_auth::clear_token_for("anilist", scope)` (raises the existing Reconnect notice).
+- **Unauthorized** (AniList 401, a GraphQL error status 401, or an "invalid token" message) clears the
+  token through `scrobble_auth::clear_token_for("anilist", scope)` (raises the existing Reconnect
+  notice). A 403 never does (2026-12-12): AniList answers every request with it while its API is
+  switched off, so it is a failed request.
 - **Settings sharability** evaluated for both new keys (below).
 
 ## Rust
@@ -69,9 +71,9 @@ feature, not privacy: it would hide Planning entries from the user's own Plannin
      send instant and the last `X-RateLimit-Remaining`. Spacing 700 ms; 2100 ms while the last
      remaining was under 15 (degraded mode / low budget). Read `X-RateLimit-Remaining` from every
      response.
-   - Non-2xx other than 401/403/429/5xx: read the body, try to parse it as `GraphQLResp<Value>` and
-     map through the same error classifier as a 200-with-errors (404 -> NotFound, 401/403 ->
-     Unauthorized, 400 validation -> GraphQL(message)); fall back to HttpStatus. Today a 404
+   - Non-2xx other than 401/429/5xx: read the body, try to parse it as `GraphQLResp<Value>` and
+     map through the same error classifier as a 200-with-errors (404 -> NotFound, 401 ->
+     Unauthorized, 403 -> HttpStatus, 400 validation -> GraphQL(message)); fall back to HttpStatus. Today a 404
      `Media(id:)` comes back as HttpStatus(404) and every `Err(AnilistError::NotFound)` fallback in
      save_progress is dead.
    - `graphql_post_once`: the same, but NO retry of any kind (for ToggleFavourite). Share the code.

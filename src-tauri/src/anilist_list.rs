@@ -2717,9 +2717,12 @@ fn toggle_outcome(res: Result<al::RawAnswer, AnilistError>, anilist_id: u64, wan
         // outright says nothing changed; any other error, or none at all, may
         // follow a mutation that ran and then failed.
         return match error {
-            Some(e @ (AnilistError::Unauthorized | AnilistError::NotFound | AnilistError::RateLimited)) => {
-                ToggleOutcome::Refused(e)
-            }
+            Some(
+                e @ (AnilistError::Unauthorized
+                | AnilistError::NotFound
+                | AnilistError::RateLimited
+                | AnilistError::HttpStatus(403)),
+            ) => ToggleOutcome::Refused(e),
             Some(e) => ToggleOutcome::MayHaveLanded(e),
             None => ToggleOutcome::MayHaveLanded(AnilistError::MissingData),
         };
@@ -3571,6 +3574,7 @@ mod tests {
         assert_eq!(first_read_fail(&AnilistError::Network("t".into())), Fail);
         assert_eq!(first_read_fail(&AnilistError::NotSent("t".into())), Fail);
         assert_eq!(first_read_fail(&AnilistError::HttpStatus(500)), Fail);
+        assert_eq!(first_read_fail(&AnilistError::HttpStatus(403)), Fail);
     }
 
     #[test]
@@ -3780,6 +3784,8 @@ mod tests {
             AnilistError::RateLimited,
             AnilistError::GraphQL("Max query complexity".into()),
             AnilistError::HttpStatus(400),
+            // AniList's API switched off: nothing ran.
+            AnilistError::HttpStatus(403),
             AnilistError::Superseded,
             // The connection never opened: nothing left the machine.
             AnilistError::NotSent("dns error".into()),

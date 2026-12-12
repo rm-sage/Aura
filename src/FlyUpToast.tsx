@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { GLASS_SHADOW, useLiveAnnouncer } from "./AppToast";
+import { useLiveAnnouncer } from "./AppToast";
 
 // ---------------------------------------------------------------------------
 // FlyUpToast — small label that spawns at the click point and floats
@@ -14,6 +14,8 @@ import { GLASS_SHADOW, useLiveAnnouncer } from "./AppToast";
 
 const EVENT = "aura:flyup-toast";
 const DURATION_MS = 2400;
+/** The lift of the aura-flyup keyframes (src/styles/toast-motion.css): the same
+ *  80px, and 68px at their 85% frame. */
 const RISE_PX = 80;
 /** Minimum gap from any viewport edge after clamping. Keeps the toast
  *  visually framed even when the click hugs a corner. */
@@ -82,35 +84,6 @@ function FlyUpToastHost() {
       {toasts.map((t) => (
         <FlyUpItem key={t.id} toast={t} />
       ))}
-      <style>{`
-        @keyframes aura-flyup {
-          0%   { opacity: 0;    transform: translate(-50%, 4px)        scale(0.92); }
-          12%  { opacity: 1;    transform: translate(-50%, 0)          scale(1); }
-          85%  { opacity: 0.95; transform: translate(-50%, -${RISE_PX * 0.85}px) scale(1); }
-          100% { opacity: 0;    transform: translate(-50%, -${RISE_PX}px)        scale(1); }
-        }
-        /* The entry flash, timed to the pop (the first 12% of the rise): a
-           halo in the THEME accent for default and success toasts (var() in
-           keyframes resolves on the toast, so a theme switch is honoured);
-           only an error flashes red. Every frame carries the glass list
-           (AppToast GLASS_SHADOW), so the edge and drop survive the fill. */
-        @keyframes aura-flyup-flash {
-          0%   { box-shadow: 0 0 0 0 rgb(var(--ln-accent-rgb) / 0), 0 0 0 0 rgb(var(--ln-accent-rgb) / 0), ${GLASS_SHADOW}; }
-          30%  { box-shadow: 0 6px 18px -4px rgb(var(--ln-accent-rgb) / 0.50),
-                             0 0 0 4px rgb(var(--ln-accent-rgb) / 0.16), ${GLASS_SHADOW}; }
-          50%  { box-shadow: 0 6px 18px -4px rgb(var(--ln-accent-rgb) / 0.34),
-                             0 0 0 0 rgb(var(--ln-accent-rgb) / 0), ${GLASS_SHADOW}; }
-          100% { box-shadow: 0 0 0 0 rgba(0, 0, 0, 0), 0 0 0 0 rgba(0, 0, 0, 0), ${GLASS_SHADOW}; }
-        }
-        @keyframes aura-flyup-flash-danger {
-          0%   { box-shadow: 0 0 0 0 rgba(251, 113, 133, 0), 0 0 0 0 rgba(251, 113, 133, 0), ${GLASS_SHADOW}; }
-          30%  { box-shadow: 0 6px 18px -4px rgba(251, 113, 133, 0.50),
-                             0 0 0 4px rgba(251, 113, 133, 0.16), ${GLASS_SHADOW}; }
-          50%  { box-shadow: 0 6px 18px -4px rgba(251, 113, 133, 0.34),
-                             0 0 0 0 rgba(251, 113, 133, 0), ${GLASS_SHADOW}; }
-          100% { box-shadow: 0 0 0 0 rgba(0, 0, 0, 0), 0 0 0 0 rgba(0, 0, 0, 0), ${GLASS_SHADOW}; }
-        }
-      `}</style>
     </div>
     </>
   );
@@ -136,8 +109,8 @@ function FlyUpItem({ toast }: { toast: ToastEntry }) {
     const h = rect.height;
     const vw = window.innerWidth;
     const vh = window.innerHeight;
-    // Toast renders with `transform: translate(-50%, …)` (per the keyframes
-    // below) so its left/top is the BOTTOM-CENTER anchor, not its top-left
+    // Toast renders with `transform: translate(-50%, …)` (per the keyframes,
+    // styles/toast-motion.css) so its left/top is the BOTTOM-CENTER anchor, not its top-left
     // corner. Clamp accordingly:
     //   • horizontal: keep ±halfWidth inside the viewport
     //   • vertical: account for the box's own height AND the upward rise

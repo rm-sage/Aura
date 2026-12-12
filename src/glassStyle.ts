@@ -186,7 +186,8 @@ function installGlassBaseFilter(): () => void {
   svg.setAttribute("focusable", "false");
   svg.setAttribute("width", "0");
   svg.setAttribute("height", "0");
-  svg.setAttribute("style", "position:absolute;width:0;height:0;overflow:hidden;pointer-events:none");
+  // Through CSSOM, never a style ATTRIBUTE: the release CSP drops one set from script.
+  svg.style.cssText = "position:absolute;width:0;height:0;overflow:hidden;pointer-events:none";
   const f = document.createElementNS(NS, "filter");
   f.setAttribute("id", GLASS_BASE_FILTER_ID);
   f.setAttribute("color-interpolation-filters", "sRGB");
@@ -308,7 +309,10 @@ export function glassBaseNodes(input: string, result: string): SVGElement[] {
   const NS = "http://www.w3.org/2000/svg";
   const flood = (color: string, res: string) => {
     const n = document.createElementNS(NS, "feFlood");
-    n.setAttribute("style", `flood-color: ${color}`);
+    // Through CSSOM: the release CSP drops a style ATTRIBUTE set from script
+    // (Tauri's nonce switches 'unsafe-inline' off), and a flood with no colour
+    // is opaque black, over the video as well.
+    n.style.setProperty("flood-color", color);
     n.setAttribute("result", res);
     return n;
   };

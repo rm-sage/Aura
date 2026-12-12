@@ -41,11 +41,12 @@
 //! (the user has to click Connect again and walk through the auth
 //! flow). Code paths that touch AniList must:
 //!   • Never attempt a refresh-token round-trip (no endpoint exists).
-//!   • Treat HTTP 401 / 403 from the GraphQL API as "token revoked
-//!     or lapsed" — clear the keyring entry and surface a Reconnect
-//!     prompt. Same code path as natural expiry; we don't try to
-//!     distinguish revocation from expiry.
-//!   • Never silently retry on 401/403 — that's a signal the user
+//!   • Treat HTTP 401 (or an "invalid token" answer) from the GraphQL
+//!     API as "token revoked or lapsed": clear the keyring entry and
+//!     surface a Reconnect prompt. Same code path as natural expiry; we
+//!     don't try to distinguish revocation from expiry. A 403 is an
+//!     AniList outage, never a refused token (scrobble_anilist.rs).
+//!   • Never silently retry on 401: that's a signal the user
 //!     must intervene, not a transient blip.
 
 use std::collections::BTreeMap;

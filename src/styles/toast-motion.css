@@ -1,0 +1,114 @@
+/* Aura - (c) 2026 rm-sage. AGPL-3.0-or-later. See LICENSE for full notice. */
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+
+/* The motion of the app, fly-up and party toasts. In a bundled stylesheet and
+   never a <style> element rendered by React: Tauri adds a nonce to the release
+   CSP's style-src, a browser then ignores 'unsafe-inline', and every injected
+   <style> is dropped (installed builds only, `tauri dev` has no such header).
+   Every box-shadow frame carries the glass list (AppToast GLASS_SHADOW). */
+
+/* App toast (src/AppToast.tsx) */
+@keyframes aura-app-toast-out {
+  from { opacity: 1; }
+  to   { opacity: 0; }
+}
+/* The entry flash glows in the THEME accent (default and success
+   toasts): var() in keyframes resolves on the toast itself, so a
+   theme switch is honoured. Only an error toast flashes red. */
+@keyframes aura-app-toast-flash {
+  0%   { opacity: 0; transform: translateY(-12px) scale(0.94);
+         box-shadow: 0 0 0 0 rgb(var(--ln-accent-rgb) / 0), 0 0 0 0 rgb(var(--ln-accent-rgb) / 0), var(--lg-ring), var(--lg-rimlight), var(--lg-edge), var(--lg-drop); }
+  18%  { opacity: 1; transform: translateY(0)     scale(1.04);
+         box-shadow: 0 8px 24px -4px rgb(var(--ln-accent-rgb) / 0.55),
+                     0 0 0 6px rgb(var(--ln-accent-rgb) / 0.18), var(--lg-ring), var(--lg-rimlight), var(--lg-edge), var(--lg-drop); }
+  32%  { transform: translateY(0) scale(1);
+         box-shadow: 0 8px 24px -4px rgb(var(--ln-accent-rgb) / 0.40),
+                     0 0 0 0 rgb(var(--ln-accent-rgb) / 0), var(--lg-ring), var(--lg-rimlight), var(--lg-edge), var(--lg-drop); }
+  100% { opacity: 1; transform: translateY(0) scale(1);
+         box-shadow: 0 0 0 0 rgba(0, 0, 0, 0), 0 0 0 0 rgba(0, 0, 0, 0), var(--lg-ring), var(--lg-rimlight), var(--lg-edge), var(--lg-drop); }
+}
+@keyframes aura-app-toast-flash-danger {
+  0%   { opacity: 0; transform: translateY(-12px) scale(0.94);
+         box-shadow: 0 0 0 0 rgba(251, 113, 133, 0), 0 0 0 0 rgba(251, 113, 133, 0), var(--lg-ring), var(--lg-rimlight), var(--lg-edge), var(--lg-drop); }
+  18%  { opacity: 1; transform: translateY(0)     scale(1.04);
+         box-shadow: 0 8px 24px -4px rgba(251, 113, 133, 0.55),
+                     0 0 0 6px rgba(251, 113, 133, 0.18), var(--lg-ring), var(--lg-rimlight), var(--lg-edge), var(--lg-drop); }
+  32%  { transform: translateY(0) scale(1);
+         box-shadow: 0 8px 24px -4px rgba(251, 113, 133, 0.40),
+                     0 0 0 0 rgba(251, 113, 133, 0), var(--lg-ring), var(--lg-rimlight), var(--lg-edge), var(--lg-drop); }
+  100% { opacity: 1; transform: translateY(0) scale(1);
+         box-shadow: 0 0 0 0 rgba(0, 0, 0, 0), 0 0 0 0 rgba(0, 0, 0, 0), var(--lg-ring), var(--lg-rimlight), var(--lg-edge), var(--lg-drop); }
+}
+/* The repeat count: a fade beside a spring pop (a spring token is
+   never put on opacity). Under reduced motion the spring tokens
+   collapse, so it only fades. Keyed by the count, so each repeat
+   replays it. */
+@keyframes aura-app-toast-count-fade { from { opacity: 0; } }
+@keyframes aura-app-toast-count-pop { from { scale: 0.55; } }
+.aura-app-toast-count {
+  animation:
+    aura-app-toast-count-fade 160ms ease-out backwards,
+    aura-app-toast-count-pop var(--aura-spring-bouncy-dur) var(--aura-spring-bouncy) backwards;
+}
+
+/* Fly-up toast (src/FlyUpToast.tsx): 80px is its RISE_PX, 68px 85% of it. */
+@keyframes aura-flyup {
+  0%   { opacity: 0;    transform: translate(-50%, 4px)        scale(0.92); }
+  12%  { opacity: 1;    transform: translate(-50%, 0)          scale(1); }
+  85%  { opacity: 0.95; transform: translate(-50%, -68px) scale(1); }
+  100% { opacity: 0;    transform: translate(-50%, -80px)        scale(1); }
+}
+/* The entry flash, timed to the pop (the first 12% of the rise): a
+   halo in the THEME accent for default and success toasts (var() in
+   keyframes resolves on the toast, so a theme switch is honoured);
+   only an error flashes red. Every frame carries the glass list
+   (AppToast GLASS_SHADOW), so the edge and drop survive the fill. */
+@keyframes aura-flyup-flash {
+  0%   { box-shadow: 0 0 0 0 rgb(var(--ln-accent-rgb) / 0), 0 0 0 0 rgb(var(--ln-accent-rgb) / 0), var(--lg-ring), var(--lg-rimlight), var(--lg-edge), var(--lg-drop); }
+  30%  { box-shadow: 0 6px 18px -4px rgb(var(--ln-accent-rgb) / 0.50),
+                     0 0 0 4px rgb(var(--ln-accent-rgb) / 0.16), var(--lg-ring), var(--lg-rimlight), var(--lg-edge), var(--lg-drop); }
+  50%  { box-shadow: 0 6px 18px -4px rgb(var(--ln-accent-rgb) / 0.34),
+                     0 0 0 0 rgb(var(--ln-accent-rgb) / 0), var(--lg-ring), var(--lg-rimlight), var(--lg-edge), var(--lg-drop); }
+  100% { box-shadow: 0 0 0 0 rgba(0, 0, 0, 0), 0 0 0 0 rgba(0, 0, 0, 0), var(--lg-ring), var(--lg-rimlight), var(--lg-edge), var(--lg-drop); }
+}
+@keyframes aura-flyup-flash-danger {
+  0%   { box-shadow: 0 0 0 0 rgba(251, 113, 133, 0), 0 0 0 0 rgba(251, 113, 133, 0), var(--lg-ring), var(--lg-rimlight), var(--lg-edge), var(--lg-drop); }
+  30%  { box-shadow: 0 6px 18px -4px rgba(251, 113, 133, 0.50),
+                     0 0 0 4px rgba(251, 113, 133, 0.16), var(--lg-ring), var(--lg-rimlight), var(--lg-edge), var(--lg-drop); }
+  50%  { box-shadow: 0 6px 18px -4px rgba(251, 113, 133, 0.34),
+                     0 0 0 0 rgba(251, 113, 133, 0), var(--lg-ring), var(--lg-rimlight), var(--lg-edge), var(--lg-drop); }
+  100% { box-shadow: 0 0 0 0 rgba(0, 0, 0, 0), 0 0 0 0 rgba(0, 0, 0, 0), var(--lg-ring), var(--lg-rimlight), var(--lg-edge), var(--lg-drop); }
+}
+
+/* Party toast (src/PartyToast.tsx) */
+@keyframes aura-party-toast-in-left {
+  0%   { opacity: 0; transform: translateX(-18px) scale(0.96); }
+  60%  { opacity: 1; transform: translateX(2px)   scale(1.01); }
+  100% { opacity: 1; transform: translateX(0)     scale(1); }
+}
+@keyframes aura-party-toast-in-right {
+  0%   { opacity: 0; transform: translateX(18px)  scale(0.96); }
+  60%  { opacity: 1; transform: translateX(-2px)  scale(1.01); }
+  100% { opacity: 1; transform: translateX(0)     scale(1); }
+}
+/* The entry flash: a halo in the THEME accent (default and success
+   toasts; var() in keyframes resolves on the toast, so a theme
+   switch is honoured) that settles to the bare glass list. A host
+   change flashes amber, the colour of its crown and hairline.
+   Every frame carries the glass list (AppToast GLASS_SHADOW). */
+@keyframes aura-party-toast-flash {
+  0%   { box-shadow: 0 0 0 0 rgb(var(--ln-accent-rgb) / 0), 0 0 0 0 rgb(var(--ln-accent-rgb) / 0), var(--lg-ring), var(--lg-rimlight), var(--lg-edge), var(--lg-drop); }
+  22%  { box-shadow: 0 6px 20px -4px rgb(var(--ln-accent-rgb) / 0.50),
+                     0 0 0 5px rgb(var(--ln-accent-rgb) / 0.16), var(--lg-ring), var(--lg-rimlight), var(--lg-edge), var(--lg-drop); }
+  40%  { box-shadow: 0 6px 20px -4px rgb(var(--ln-accent-rgb) / 0.36),
+                     0 0 0 0 rgb(var(--ln-accent-rgb) / 0), var(--lg-ring), var(--lg-rimlight), var(--lg-edge), var(--lg-drop); }
+  100% { box-shadow: 0 0 0 0 rgba(0, 0, 0, 0), 0 0 0 0 rgba(0, 0, 0, 0), var(--lg-ring), var(--lg-rimlight), var(--lg-edge), var(--lg-drop); }
+}
+@keyframes aura-party-toast-flash-leader {
+  0%   { box-shadow: 0 0 0 0 rgb(251 191 36 / 0), 0 0 0 0 rgb(251 191 36 / 0), var(--lg-ring), var(--lg-rimlight), var(--lg-edge), var(--lg-drop); }
+  22%  { box-shadow: 0 6px 20px -4px rgb(251 191 36 / 0.45),
+                     0 0 0 5px rgb(251 191 36 / 0.14), var(--lg-ring), var(--lg-rimlight), var(--lg-edge), var(--lg-drop); }
+  40%  { box-shadow: 0 6px 20px -4px rgb(251 191 36 / 0.32),
+                     0 0 0 0 rgb(251 191 36 / 0), var(--lg-ring), var(--lg-rimlight), var(--lg-edge), var(--lg-drop); }
+  100% { box-shadow: 0 0 0 0 rgba(0, 0, 0, 0), 0 0 0 0 rgba(0, 0, 0, 0), var(--lg-ring), var(--lg-rimlight), var(--lg-edge), var(--lg-drop); }
+}

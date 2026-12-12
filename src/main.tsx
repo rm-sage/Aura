@@ -43,6 +43,7 @@ import "./styles/glass-anilist-fixmatch.css";
 import "./styles/freshness-ring.css";
 import "./styles/glass-anilist-labels.css";
 import "./styles/swap-label.css";
+import "./styles/toast-motion.css";
 import "./styles/aura-logo.css";
 import { installSearchHotkey } from "./searchHotkey";
 import { installScrollPause } from "./scrollPause";

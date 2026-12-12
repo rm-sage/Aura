@@ -21,8 +21,12 @@
 //!    user is ahead of what Aura has played).
 //!
 //! Error handling per the AIOMetadata reference:
-//!   * 401/403 → clear keyring entry, surface re-auth (handled by
-//!     caller via AnilistError::Unauthorized)
+//!   * 401, or an "invalid token" / "unauthorized" message: clear the
+//!     keyring entry, surface re-auth (handled by caller via
+//!     AnilistError::Unauthorized)
+//!   * 403: AniList answers EVERY request with it while its API is
+//!     switched off (docs: guide/considerations), so it is an outage
+//!     (HttpStatus(403)) and never costs the user the token
 //!   * 404 → silent (anime not on AniList; common, not an error)
 //!   * 429/5xx → retry with backoff 1s/2s/4s (max 3 attempts)
 //!   * GraphQL errors come in HTTP 200 with errors[]; parse error
@@ -740,16 +744,21 @@ pub async fn flush_on_shutdown<R: Runtime>(app: &AppHandle<R>, scope: &str, sess
 
 /// Map a GraphQL `errors[]` to an error. `http` is the HTTP status the body came
 /// with when it was not a 2xx (AniList answers a missing Media with a 404 and a
-/// bad token with a 400, each carrying an `errors[]` body).
+/// bad token with a 400, each carrying an `errors[]` body). A 403 is AniList's
+/// "API temporarily disabled", not a refused token, and must not fall through
+/// to `GraphQL`, which the snapshot read takes for a refused query.
 fn classify_graphql_errors(errors: Vec<GraphQLError>, http: Option<u16>) -> AnilistError {
     let unauthorized = errors.iter().any(|e| {
         let msg = e.message.to_lowercase();
-        matches!(e.status, Some(401) | Some(403))
+        e.status == Some(401)
             || msg.contains("unauthorized")
             || msg.contains("invalid token")
-    }) || matches!(http, Some(401) | Some(403));
+    }) || http == Some(401);
     if unauthorized {
         return AnilistError::Unauthorized;
+    }
+    if errors.iter().any(|e| e.status == Some(403)) || http == Some(403) {
+        return AnilistError::HttpStatus(403);
     }
     if errors.iter().any(|e| matches!(e.status, Some(404))) || http == Some(404) {
         return AnilistError::NotFound;
@@ -769,7 +778,7 @@ fn classify_graphql_errors(errors: Vec<GraphQLError>, http: Option<u16>) -> Anil
     }
 }
 
-/// A non-2xx body (other than 401 / 403 / 429 / 5xx, which are decided by
+/// A non-2xx body (other than 401 / 429 / 5xx, which are decided by
 /// status alone): read it as a GraphQL error envelope and classify it the same
 /// way as a 200 that carries `errors[]`. Anything unreadable stays HttpStatus.
 fn classify_error_body(status: u16, body: &str) -> AnilistError {
@@ -912,7 +921,7 @@ async fn graphql_send<V: Serialize, T>(
 
         let status = resp.status().as_u16();
 
-        if status == 401 || status == 403 {
+        if status == 401 {
             return Err(AnilistError::Unauthorized);
         }
         if status == 429 || (500..=599).contains(&status) {
@@ -2479,6 +2488,13 @@ mod tests {
         assert_eq!(classify_error_body(400, bad_token), AnilistError::Unauthorized);
         let unauth = r#"{"errors":[{"message":"Unauthenticated.","status":401}]}"#;
         assert_eq!(classify_error_body(400, unauth), AnilistError::Unauthorized);
+        // The API switched off during an outage: the token is kept.
+        let off = r#"{"data":null,"errors":[{"message":"The AniList API has been temporarily disabled due to severe stability issues.","status":403}]}"#;
+        assert_eq!(classify_error_body(403, off), AnilistError::HttpStatus(403));
+        assert_eq!(classify_error_body(403, "<html>blocked</html>"), AnilistError::HttpStatus(403));
+        assert_eq!(parse_success::<serde_json::Value>(off), Err(AnilistError::HttpStatus(403)));
+        let refused = r#"{"data":null,"errors":[{"message":"Invalid token","status":403}]}"#;
+        assert_eq!(classify_error_body(403, refused), AnilistError::Unauthorized);
         let validation = r#"{"data":null,"errors":[{"message":"validation","status":400,"validation":{"score":["too big"]}}]}"#;
         assert_eq!(classify_error_body(400, validation), AnilistError::GraphQL("validation".into()));
         assert_eq!(classify_error_body(404, "<html>gateway</html>"), AnilistError::HttpStatus(404));

@@ -123,7 +123,9 @@
   import-free `src/pickOverride.ts`, checked by `scripts/check-pickOverride.mjs`);
   History rows never store a pick's pair: manual skip pushes and History sends read the current
   pick at send time through `src/pickSend.ts`, by the live stamp's rules),
-  `src/titleMatchHints.ts` (which titles may send title-match hints; `scripts/check-titleMatchHints.mjs`),
+  `src/titleMatchHints.ts` (which titles may send title-match hints, a movie only with an Animation or
+  Anime genre or an anime-database id; Queue sync also needs `isAnimeMeta`;
+  `scripts/check-titleMatchHints.mjs`),
   `src/simklStore.ts` (one title's
   Simkl list row for that row, keyed by season + episode: read once per Detail open, LRU 40 / TTL 3
   min, optimistic rating by the row's Simkl id, only for a title already on a Simkl list;

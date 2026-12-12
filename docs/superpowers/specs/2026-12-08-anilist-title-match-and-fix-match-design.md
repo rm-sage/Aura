@@ -57,7 +57,9 @@ already falls back to a loose title search, so the Detail row and the scrobble t
 is `Ok([])` (a real miss, never `NotReady`) and which carries match hints. The frontend sends hints only when the
 title qualifies:
 
-- a movie, or a series whose videos have exactly ONE season above 0;
+- a movie with an Animation or Anime genre (or an anime-database id), or a series whose videos have exactly ONE
+  season above 0 (a live-action film can share title, year and format with an anime film: Love Me, Love Me Not,
+  2020); Queue sync, which sees every kind of title, also needs `isAnimeMeta`;
 - the ref is at title level or season 1;
 - the season is not Fribb-split (no `parts` known for it).
 

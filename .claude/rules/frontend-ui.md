@@ -2,6 +2,7 @@
 paths:
   - "src/App.css"
   - "src/styles/glass-*.css"
+  - "src/styles/toast-motion.css"
   - "src/glassStyle.ts"
   - "src/glassGlint.ts"
   - "src/AuraLogo.tsx"
@@ -241,6 +242,14 @@ An animation on a glass element that touches `box-shadow` must carry the glass l
 is registered with no initial value, so a box-shadow that names it on an element outside the glass
 `:where` reset is invalid and renders no shadow.
 
+NO INLINE STYLE FROM SCRIPT: no `<style>` in a component and no `setAttribute("style", ...)`. Tauri adds
+a nonce to the release CSP's style-src (index.html has `<style>` blocks), and a browser then ignores
+`'unsafe-inline'`, so both are dropped in INSTALLED builds while `tauri dev` looks right (until v2.5.2
+toasts had no motion, and the base floods, left with no colour, were opaque black over the video).
+Keyframes go in a bundled stylesheet (`styles/toast-motion.css` for the three toasts); a style set from
+script goes through `el.style`, which is also what React's `style` prop does.
+`scripts/check-cspStyles.mjs` checks the source.
+
 App toasts never stack a duplicate: `showAppToast` with the same message, tone and scope as a visible,
 non-leaving toast restarts that toast's timer, bumps its count (a quiet `×N` badge at the right edge,
 with equal padding on both sides so the centred text never moves, plus an sr-only "N times" so the
@@ -258,8 +267,8 @@ there"; measured on Ember, Frosted outer ring 99,62,29 over a page of 16,12,8, L
 The same holds for every toast-like surface (round 8): `PartyToast.tsx` and `FlyUpToast.tsx` carry no
 accent or green ring on a default or success toast and play an entry flash in the theme accent
 (`aura-party-toast-flash`, 560 ms, beside the slide; `aura-flyup-flash`, 960 ms, peaking with the pop
-at about 290 ms), keyframes in `rgb(var(--ln-accent-rgb) / a)` carrying `GLASS_SHADOW` (exported by
-`AppToast.tsx`) in every frame; a FlyUp error keeps its red hairline and flashes red, a party host
+at about 290 ms), keyframes (`styles/toast-motion.css`) in `rgb(var(--ln-accent-rgb) / a)` carrying the
+glass list (`GLASS_SHADOW` in `AppToast.tsx`) in every frame; a FlyUp error keeps its red hairline and flashes red, a party host
 change (`leader`) keeps its faint amber `.aura-glass-tone-warning` hairline (the crown's colour) and
 flashes amber. A FlyUp success keeps its `text-emerald-100` label. The in-player party pill's "stream
 selected" pulse (`aura-party-attention`, `PlayerPartyHud.tsx`) swells an accent halo and 1 px ring

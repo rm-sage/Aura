@@ -287,7 +287,7 @@ async fn dispatch<R: Runtime>(
             if let Err(AnilistError::Unauthorized) = outcome {
                 crate::devlog!(
                     warn, "scrobble",
-                    "AniList 401/403 - clearing token for scope={scope} (user must reconnect)",
+                    "AniList refused the token - clearing it for scope={scope} (user must reconnect)",
                 );
                 scrobble_auth::clear_token_for("anilist", scope);
             }

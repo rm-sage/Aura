@@ -879,6 +879,8 @@ const resolveRetry = new Map<string, AnilistTitleRef>();
 let resolveRetryTimer: number | null = null;
 /** When the current run of `not_ready` answers began (0 = the map answers). */
 let notReadySince = 0;
+/** When the last `not_ready` answer landed. */
+let lastNotReadyAt = 0;
 /** Ref keys a mounted `useAnilistTitle` holds, with a count per key (one per
  *  mounted hook, so bounded by what is on screen). */
 const mountedRefs = new Map<string, number>();
@@ -927,7 +929,14 @@ function armNotReadyRetry(now = false): void {
 }
 
 function scheduleNotReadyRetry(refs: AnilistTitleRef[]): void {
-  if (notReadySince === 0) notReadySince = Date.now();
+  const now = Date.now();
+  // The clock of a run nobody waits on any more (the page closed before its
+  // answer, so nothing reset it) is not this ref's: one page's deferred title
+  // lookup would turn the next page quiet at once, minutes later. A run still
+  // going, or one that met a not-ready answer a moment ago, keeps its clock.
+  if (resolveRetry.size === 0 && now - lastNotReadyAt > RESOLVE_NOT_READY_SLOW_AFTER_MS) notReadySince = 0;
+  lastNotReadyAt = now;
+  if (notReadySince === 0) notReadySince = now;
   for (const r of refs) {
     resolveRetry.delete(r.key);
     resolveRetry.set(r.key, r);
@@ -1454,6 +1463,10 @@ export function useAnilistTitle(ref: AnilistRefInput | null): AnilistTitleState 
   const refRef = useRef(ref);
   refRef.current = ref;
   const live = conn.anilist && conn.scope !== "guest";
+  // The hints are not part of the key, and they can arrive after the first
+  // answer (a second addon supplies the episodes): a hint-less miss is then
+  // asked again with them (resolvedFor).
+  const hinted = ref ? refHasHints(ref) : false;
   // A drop (an auth change) bumps this, so the fetch below runs again.
   const gen = currentAccountGen();
   // Held while mounted, so a `not_ready` answer is asked again for it (and
@@ -1467,9 +1480,9 @@ export function useAnilistTitle(ref: AnilistRefInput | null): AnilistTitleState 
     if (!key || !r || !live) return;
     void ensureAnilistSnapshot();
     requestResolve(r);
-  }, [key, live, conn.scope, gen]);
-  // `v` is the store version; the ref itself is captured by its key.
-  const computed = useMemo(() => computeTitle(refRef.current), [v, key, live, conn.scope]);
+  }, [key, live, conn.scope, gen, hinted]);
+  // `v` is the store version; the ref itself is captured by its key and hints.
+  const computed = useMemo(() => computeTitle(refRef.current), [v, key, live, conn.scope, hinted]);
   // A split season moving to its next cour re-keys the ref: keep showing the
   // last ready state of the same title / season while the new key resolves,
   // so the block never drops to a skeleton between cours. Only across a KEY

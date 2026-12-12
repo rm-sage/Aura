@@ -89,7 +89,8 @@
 // (a movie's title-level pick; a series' season-1 pick, else its title-level
 // one only while the series lists no numeric season, never over
 // AIOMetadata's own season-1 id), else the strict title match's hints from
-// the CACHED detail only (`peekCachedDetailById`, never a meta fetch). A
+// the CACHED detail only (`peekCachedDetailById`, never a meta fetch), and
+// only for an anime: the Queue holds every kind of title. A
 // `deferred` row (the title match could not ask this pass: over Rust's
 // per-call cap, a failed lookup, its backoff) is not attempted: nothing is
 // recorded, no hold, no per-id backoff, and a later pass asks again
@@ -121,6 +122,7 @@ import {
 import { getScrobbleConnections, subscribeScrobbleConnections } from "./scrobbleConn";
 import { peekCachedDetailById } from "./metaCache";
 import { safeSetItem } from "./storageQuota";
+import { isAnimeMeta } from "./aiometadata";
 import {
   invalidateAnilistSnapshot,
   LIST_ENTRY_ADDED_EVENT,
@@ -1066,7 +1068,12 @@ async function passAnilist(
     // does for the removals.
     const addBatch = recheckAdds(rec, adds.splice(0, ANILIST_BATCH), (id) => id);
     const removeBatch: string[] = [];
-    for (const id of recheckRemovals(recs, removeIds.splice(0, ANILIST_BATCH))) {
+    // Removals go out only once every add is answered and recorded, never in
+    // the same call: an add can find ("exists") the very entry a removal
+    // names (a pick cleared back to the match it replaced, a second title of
+    // the same media), and only its record lets the heir check below keep it.
+    const dueRemovals = adds.length > 0 || addBatch.length > 0 ? [] : removeIds.splice(0, ANILIST_BATCH);
+    for (const id of recheckRemovals(recs, dueRemovals)) {
       const r = recs[id];
       // Two Queue titles can be one AniList media (a tt and a kitsu id of the
       // same show): the second add finds the entry the first one made and
@@ -1219,7 +1226,8 @@ function hasNumericSeason(detail: MetaDetail | null): boolean {
  *  title-level one; a series' season-1 one, else its title-level one only
  *  while it lists no numeric season), unless AIOMetadata names the season
  *  itself; with no pick, the strict title match's hints from the CACHED
- *  detail (no meta fetch). */
+ *  detail (no meta fetch), for an anime only (the Detail page's AniList row
+ *  has the same gate: a Queue title of any kind lands here). */
 function anilistAddRef(id: string): AnilistTitleRef {
   const detail = peekCachedDetailById(id);
   const mediaType = detail?.media_type;
@@ -1232,7 +1240,8 @@ function anilistAddRef(id: string): AnilistTitleRef {
   const ref: AnilistTitleRef = { key: id, id, ...(mediaType ? { mediaType } : {}), season: null };
   // `pick`: Rust ignores it on a season Fribb splits into cours.
   if (pick) return { ...ref, anilistId: pick.a, pick: true };
-  const hints = titleMatchHints(detail, detail?.videos, null, isMovie);
+  if (!detail || !isAnimeMeta(detail)) return ref;
+  const hints = titleMatchHints(detail, detail.videos, null, isMovie);
   if (!hints) return ref;
   return {
     ...ref,
@@ -1302,7 +1311,9 @@ async function passSimkl(
     if (!stillSyncing("simkl", scope)) break;
     // Adds re-read against the live Queue, as in passAnilist.
     const addBatch = recheckAdds(rec, adds.splice(0, SIMKL_BATCH), (a) => a.key);
-    const removeBatch = recheckRemovals(recs, removeIds.splice(0, SIMKL_BATCH));
+    // Removals only once every add is recorded, as in passAnilist.
+    const dueRemovals = adds.length > 0 || addBatch.length > 0 ? [] : removeIds.splice(0, SIMKL_BATCH);
+    const removeBatch = recheckRemovals(recs, dueRemovals);
     const remove: { key: string; simkl: string }[] = [];
     for (const id of removeBatch) {
       const r = recs[id];

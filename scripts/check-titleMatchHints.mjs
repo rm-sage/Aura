@@ -22,6 +22,7 @@ function check(name, fn) {
 
 const ep = (season, episode, released = null) => ({ season, episode, released });
 const detail = (name, release_info, released = null) => ({ name, release_info, released });
+const movie = (name, release_info, genres, extra = {}) => ({ id: "tt1", name, release_info, genres, ...extra });
 
 // Release that Witch: one season of 8, 2026.
 const witch = detail("Release that Witch", "2026-");
@@ -72,11 +73,31 @@ check("empty release_info falls back to the earliest video date", () => {
 });
 
 check("movie -> episodes null, season ignored", () => {
-  assert.deepEqual(titleMatchHints(detail("Some Movie", "2024"), [], null, true), { title: "Some Movie", year: 2024, episodes: null });
+  assert.deepEqual(
+    titleMatchHints(movie("Some Movie", "2024", ["Romance", "Animation"]), [], null, true),
+    { title: "Some Movie", year: 2024, episodes: null },
+  );
+  assert.equal(titleMatchHints(movie("Some Movie", "2024", [" anime "]), [], 2, true)?.year, 2024);
+});
+
+check("a live-action movie -> null, whatever its language and country", () => {
+  // tt10228546 shares title, year and format with AniList 109125.
+  const film = movie("Love Me, Love Me Not", "2020", ["Drama", "Romance"]);
+  assert.equal(titleMatchHints(film, [], null, true), null);
+  const ja = { ...film, original_language: "ja", production_countries: ["JP"] };
+  assert.equal(titleMatchHints(ja, [], null, true), null);
+  assert.equal(titleMatchHints(movie("Some Movie", "2024", null), [], null, true), null);
+  assert.equal(titleMatchHints(movie("Some Movie", "2024", []), [], null, true), null);
+});
+
+check("a movie under an anime-database id needs no genre", () => {
+  for (const id of ["kitsu:1", "mal:1", "anidb:1", "anilist:1"]) {
+    assert.equal(titleMatchHints(movie("Some Movie", "2024", [], { id }), [], null, true)?.year, 2024);
+  }
 });
 
 check("movie with no year anywhere -> null", () => {
-  assert.equal(titleMatchHints(detail("Some Movie", null), [], null, true), null);
+  assert.equal(titleMatchHints(movie("Some Movie", null, ["Animation"]), [], null, true), null);
 });
 
 check("no detail or an empty name -> null", () => {

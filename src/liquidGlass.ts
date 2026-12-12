@@ -998,7 +998,8 @@ function activate(): void {
   svg.setAttribute("focusable", "false");
   svg.setAttribute("width", "0");
   svg.setAttribute("height", "0");
-  svg.setAttribute("style", "position:absolute;width:0;height:0;overflow:hidden;pointer-events:none");
+  // Through CSSOM, never a style ATTRIBUTE: the release CSP drops one set from script.
+  svg.style.cssText = "position:absolute;width:0;height:0;overflow:hidden;pointer-events:none";
   svg.setAttribute("data-aura-liquid-defs", "");
   defs = document.createElementNS(NS, "defs");
   svg.append(defs);

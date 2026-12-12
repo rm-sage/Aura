@@ -34,8 +34,8 @@ const DISMISS_FADE_MS = 150;
 const DEFAULT_DURATION_MS = 4500;
 /** The glass paint rule's own shadow list (App.css GLASS SYSTEM). Every flash
  *  keyframe carries it after the halo, so the halo interpolates and the glass
- *  edge and drop survive the animation's fill. PartyToast and FlyUpToast
- *  carry it in their entry flashes too. */
+ *  edge and drop survive the animation's fill. The entry flashes of all three
+ *  toasts spell it out in styles/toast-motion.css. */
 export const GLASS_SHADOW ="var(--lg-ring), var(--lg-rimlight), var(--lg-edge), var(--lg-drop)";
 
 export type ToastTone = "default" | "success" | "danger";
@@ -246,50 +246,6 @@ function AppToastHost() {
       {toasts.map((t) => (
         <ToastItem key={t.id} toast={t} />
       ))}
-      <style>{`
-        @keyframes aura-app-toast-out {
-          from { opacity: 1; }
-          to   { opacity: 0; }
-        }
-        /* The entry flash glows in the THEME accent (default and success
-           toasts): var() in keyframes resolves on the toast itself, so a
-           theme switch is honoured. Only an error toast flashes red. */
-        @keyframes aura-app-toast-flash {
-          0%   { opacity: 0; transform: translateY(-12px) scale(0.94);
-                 box-shadow: 0 0 0 0 rgb(var(--ln-accent-rgb) / 0), 0 0 0 0 rgb(var(--ln-accent-rgb) / 0), ${GLASS_SHADOW}; }
-          18%  { opacity: 1; transform: translateY(0)     scale(1.04);
-                 box-shadow: 0 8px 24px -4px rgb(var(--ln-accent-rgb) / 0.55),
-                             0 0 0 6px rgb(var(--ln-accent-rgb) / 0.18), ${GLASS_SHADOW}; }
-          32%  { transform: translateY(0) scale(1);
-                 box-shadow: 0 8px 24px -4px rgb(var(--ln-accent-rgb) / 0.40),
-                             0 0 0 0 rgb(var(--ln-accent-rgb) / 0), ${GLASS_SHADOW}; }
-          100% { opacity: 1; transform: translateY(0) scale(1);
-                 box-shadow: 0 0 0 0 rgba(0, 0, 0, 0), 0 0 0 0 rgba(0, 0, 0, 0), ${GLASS_SHADOW}; }
-        }
-        @keyframes aura-app-toast-flash-danger {
-          0%   { opacity: 0; transform: translateY(-12px) scale(0.94);
-                 box-shadow: 0 0 0 0 rgba(251, 113, 133, 0), 0 0 0 0 rgba(251, 113, 133, 0), ${GLASS_SHADOW}; }
-          18%  { opacity: 1; transform: translateY(0)     scale(1.04);
-                 box-shadow: 0 8px 24px -4px rgba(251, 113, 133, 0.55),
-                             0 0 0 6px rgba(251, 113, 133, 0.18), ${GLASS_SHADOW}; }
-          32%  { transform: translateY(0) scale(1);
-                 box-shadow: 0 8px 24px -4px rgba(251, 113, 133, 0.40),
-                             0 0 0 0 rgba(251, 113, 133, 0), ${GLASS_SHADOW}; }
-          100% { opacity: 1; transform: translateY(0) scale(1);
-                 box-shadow: 0 0 0 0 rgba(0, 0, 0, 0), 0 0 0 0 rgba(0, 0, 0, 0), ${GLASS_SHADOW}; }
-        }
-        /* The repeat count: a fade beside a spring pop (a spring token is
-           never put on opacity). Under reduced motion the spring tokens
-           collapse, so it only fades. Keyed by the count, so each repeat
-           replays it. */
-        @keyframes aura-app-toast-count-fade { from { opacity: 0; } }
-        @keyframes aura-app-toast-count-pop { from { scale: 0.55; } }
-        .aura-app-toast-count {
-          animation:
-            aura-app-toast-count-fade 160ms ease-out backwards,
-            aura-app-toast-count-pop var(--aura-spring-bouncy-dur) var(--aura-spring-bouncy) backwards;
-        }
-      `}</style>
     </div>
     </>
   );

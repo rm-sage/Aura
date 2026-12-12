@@ -162,25 +162,6 @@ function PlayerPartyHud({ onStart, isFullscreen, controlsVisible }: Props) {
         </div>
       )}
 
-      <style>{`
-        /* The "stream selected" pulse: a halo and a 1px ring in the THEME
-           accent that swell and fade back to the bare player material, so
-           the rest edge stays neutral (no accent border). Every frame
-           carries the glass list, so the material's edge and drop survive. */
-        @keyframes aura-party-attention {
-          0%, 100% {
-            transform: scale(1);
-            box-shadow: 0 0 0 0 rgb(var(--ln-accent-rgb) / 0), 0 0 0 0 rgb(var(--ln-accent-rgb) / 0),
-                        var(--lg-ring), var(--lg-rimlight), var(--lg-edge), var(--lg-drop);
-          }
-          50% {
-            transform: scale(1.07);
-            box-shadow: 0 0 22px 3px rgb(var(--ln-accent-rgb) / 0.6), 0 0 0 1px rgb(var(--ln-accent-rgb) / 0.85),
-                        var(--lg-ring), var(--lg-rimlight), var(--lg-edge), var(--lg-drop);
-          }
-        }
-        .aura-party-attention { animation: aura-party-attention 1.4s ease-in-out infinite; }
-      `}</style>
     </>
   );
 }
