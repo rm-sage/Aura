@@ -15,6 +15,10 @@ paths:
   - "src/HeroBackdropPicker.tsx"
   - "src/styles/glass-detail.css"
   - "src/styles/glass-anilist.css"
+  - "src/styles/glass-anilist-fixmatch.css"
+  - "src/styles/freshness-ring.css"
+  - "src/listFreshness.ts"
+  - "src/simklStore.ts"
 ---
 
 # The Detail page

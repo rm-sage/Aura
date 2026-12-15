@@ -14,7 +14,8 @@
 //!   * No year on either side is no match (`TitleHints::new` refuses a hint
 //!     with no year, so the judge is never asked).
 //!   * The cache is bounded (`CACHE_CAP`, `HIT_TTL` / `MISS_TTL`, expired
-//!     entries evicted first, then the oldest quarter). A failed request is
+//!     entries evicted first, then the oldest quarter; its root index by
+//!     `ROOTS_CAP`). A failed request is
 //!     never cached: the caller stores only answers it actually read.
 //!   * No network and no logging here: the caller (`anilist_list.rs`) paces the
 //!     request and logs counts and ids only, never title text.
@@ -30,6 +31,9 @@ use unicode_normalization::UnicodeNormalization;
 /// Title-match answers kept in memory. At the cap, expired answers go first,
 /// then the oldest quarter.
 pub const CACHE_CAP: usize = 512;
+/// `root:season` keys the hover card's index holds: several ids can share one
+/// answer, so it has its own cap.
+pub const ROOTS_CAP: usize = CACHE_CAP * 2;
 /// How long a title match is trusted.
 pub const HIT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long a title no-match is trusted: shorter, since AniList adds new
@@ -226,12 +230,11 @@ pub fn accept(hints: &TitleHints, candidates: &[SearchMedia]) -> Option<TitleHit
     found.map(|m| TitleHit { anilist_id: m.id, mal_id: m.id_mal.filter(|&i| i > 0) })
 }
 
-/// One stored answer: what the judge said, when, and for which `root:season`.
+/// One stored answer: what the judge said and when.
 #[derive(Clone, Debug)]
 struct Entry {
     answer: Option<TitleHit>,
     at: Instant,
-    root_key: String,
 }
 
 fn fresh(answer: &Option<TitleHit>, at: Instant, now: Instant) -> bool {
@@ -241,13 +244,15 @@ fn fresh(answer: &Option<TitleHit>, at: Instant, now: Instant) -> bool {
 
 /// Title-match answers by hints, plus a second index by `root:season` so a
 /// ref with no hints (the hover card) can read a match without a request. The
-/// index points at the LATEST hints stored for a root, hit or miss, so a newer
+/// index points at the LATEST hints judged for a root, hit or miss, so a newer
 /// no-match (say the season grew a video) is never shadowed by an older match.
-/// It only points into the main map, so the cap bounds both.
+/// Several roots may point at one answer (the same title under an IMDb and a
+/// Kitsu id). It only points into the main map and is capped by `ROOTS_CAP`.
 #[derive(Default)]
 pub struct TitleMatchCache {
     by_hints: HashMap<TitleHints, Entry>,
-    roots: HashMap<String, TitleHints>,
+    /// The hints last judged for a root, and when they were.
+    roots: HashMap<String, (TitleHints, Instant)>,
 }
 
 impl TitleMatchCache {
@@ -272,22 +277,37 @@ impl TitleMatchCache {
                 }
             }
             let by_hints = &self.by_hints;
-            self.roots.retain(|_, h| by_hints.contains_key(h));
+            self.roots.retain(|_, (h, _)| by_hints.contains_key(h));
         }
-        // Hit or miss: the root answers what was judged last for it.
-        self.roots.insert(root_key.clone(), hints.clone());
-        self.by_hints.insert(hints, Entry { answer, at: now, root_key });
+        self.by_hints.insert(hints.clone(), Entry { answer, at: now });
+        self.note_root(root_key, &hints, now);
     }
 
-    /// The fresh title MATCH last stored for `root_key` (`root:season`), if
+    /// Records that `root_key` was judged with `hints` at `now`: its answer,
+    /// hit or miss, is the stored one. Called on every reuse of a stored answer
+    /// too, whichever root it was stored for; the answer keeps its own age. At
+    /// `ROOTS_CAP` the roots with no fresh answer go first, then the oldest
+    /// quarter.
+    pub fn note_root(&mut self, root_key: String, hints: &TitleHints, now: Instant) {
+        if self.roots.len() >= ROOTS_CAP && !self.roots.contains_key(&root_key) {
+            let by_hints = &self.by_hints;
+            self.roots.retain(|_, (h, _)| by_hints.get(h).is_some_and(|e| fresh(&e.answer, e.at, now)));
+            if self.roots.len() >= ROOTS_CAP {
+                let mut ages: Vec<(String, Instant)> = self.roots.iter().map(|(k, (_, at))| (k.clone(), *at)).collect();
+                ages.sort_by_key(|(_, at)| *at);
+                for (k, _) in ages.into_iter().take(ROOTS_CAP / 4) {
+                    self.roots.remove(&k);
+                }
+            }
+        }
+        self.roots.insert(root_key, (hints.clone(), now));
+    }
+
+    /// The fresh title MATCH last judged for `root_key` (`root:season`), if
     /// any. A no-match (including one newer than an earlier match) answers None.
     pub fn by_root(&self, root_key: &str, now: Instant) -> Option<TitleHit> {
-        let hints = self.roots.get(root_key)?;
-        let e = self.by_hints.get(hints)?;
-        if e.root_key != root_key || !fresh(&e.answer, e.at, now) {
-            return None;
-        }
-        e.answer
+        let (hints, _) = self.roots.get(root_key)?;
+        self.get(hints, now).flatten()
     }
 
     #[cfg(test)]
@@ -518,6 +538,60 @@ mod tests {
         assert_eq!(c.by_root("tt1:1", t0 + Duration::from_secs(60)), None);
         // The older hit itself is still cached under its own hints.
         assert_eq!(c.get(&n8, t0 + Duration::from_secs(60)).flatten().map(|h| h.anilist_id), Some(1));
+    }
+
+    #[test]
+    fn one_answer_serves_several_roots() {
+        let t0 = Instant::now();
+        let at = |h: u64| t0 + Duration::from_secs(h * 3600);
+        let hit = |i: u64| Some(TitleHit { anilist_id: i, mal_id: None });
+        let witch = series("Release that Witch", 2026, 8);
+        let mut c = TitleMatchCache::default();
+        c.insert(witch.clone(), "tt1:1".into(), hit(1), t0);
+        c.note_root("kitsu:5:1".into(), &witch, at(23));
+        assert_eq!(c.by_root("tt1:1", at(23)), hit(1));
+        assert_eq!(c.by_root("kitsu:5:1", at(23)), hit(1));
+        // A reuse never extends the answer's own age.
+        assert_eq!(c.by_root("kitsu:5:1", at(25)), None);
+        // Judged again for one root: both read the new answer.
+        c.insert(witch.clone(), "kitsu:5:1".into(), hit(2), at(26));
+        assert_eq!(c.by_root("tt1:1", at(26)), hit(2));
+        assert_eq!(c.by_root("kitsu:5:1", at(26)), hit(2));
+        // A reused no-match hides the root's older match, for that root only.
+        let grown = series("Release that Witch", 2026, 9);
+        c.insert(grown.clone(), "tt3:1".into(), None, at(26));
+        c.note_root("tt1:1".into(), &grown, at(26));
+        assert_eq!(c.by_root("tt1:1", at(26)), None);
+        assert_eq!(c.by_root("kitsu:5:1", at(26)), hit(2));
+    }
+
+    #[test]
+    fn the_root_index_is_bounded_and_follows_eviction() {
+        let t0 = Instant::now();
+        let at = |s: usize| t0 + Duration::from_secs(s as u64);
+        let hit = Some(TitleHit { anilist_id: 1, mal_id: None });
+        // Any number of roots on one answer stays under the cap, newest kept.
+        let one = series("Title", 2026, 8);
+        let mut c = TitleMatchCache::default();
+        c.insert(one.clone(), "tt0:1".into(), hit, t0);
+        for i in 1..=ROOTS_CAP * 3 {
+            c.note_root(format!("tt{i}:1"), &one, at(i));
+            assert!(c.root_index_len() <= ROOTS_CAP);
+        }
+        assert_eq!(c.by_root(&format!("tt{}:1", ROOTS_CAP * 3), at(ROOTS_CAP * 3)), hit);
+        assert_eq!(c.by_root("tt0:1", at(ROOTS_CAP * 3)), None);
+
+        // An evicted answer takes every root that pointed at it.
+        let h = |i: usize| series(&format!("Title {i}"), 2026, 8);
+        let mut c = TitleMatchCache::default();
+        for i in 0..CACHE_CAP {
+            c.insert(h(i), format!("tt{i}:1"), hit, at(i));
+        }
+        c.note_root("kitsu:1:1".into(), &h(0), at(CACHE_CAP));
+        c.insert(h(9999), "tt9999:1".into(), hit, at(CACHE_CAP));
+        assert_eq!(c.by_root("tt0:1", at(CACHE_CAP)), None);
+        assert_eq!(c.by_root("kitsu:1:1", at(CACHE_CAP)), None);
+        assert_eq!(c.root_index_len(), c.len());
     }
 
     #[test]

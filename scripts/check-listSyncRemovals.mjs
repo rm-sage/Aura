@@ -9,6 +9,12 @@
 // And to AniList with a Queue past 3000 titles: every title keeps its record,
 // so one Queue change stays one call and a removal still deletes its entry.
 //
+// And one show queued under two ids, on either service: the entry stays while
+// the second id still waits for its answer, and a title that is never answered
+// holds a removal for minutes, not days. With both services on too: neither
+// one's finished removal restarts the other's wait. And a removal that comes
+// due while a long pass runs still gets its own pass.
+//
 //   node scripts/check-listSyncRemovals.mjs
 //
 // Nothing here touches the network.
@@ -230,6 +236,144 @@ async function largeQueue({ size, drop }) {
   return { listed: list.size, changes, removals };
 }
 
+/** One entry, two Queue ids: `kitsu:1` made entry 1 and leaves the Queue
+ *  (`backlog` titles queued before that), `kitsu:2`, the same entry, is queued
+ *  `gap` ms later (negative: that long before; null: never). `service` may be
+ *  "both"; `lead`: how long the backlog has been queued by then; `fresh`:
+ *  titles queued together with that change; `cost`: ms a call takes.
+ *  `answer(key, ask, now, call, svc)` is "ok", "deferred" or "failed" for the
+ *  `ask`th time `svc` is asked for `key`. Runs 3 h on the module's own timers,
+ *  then takes `kitsu:2` out too. Returns the deletes of each phase ([entry, ms
+ *  after the Queue change, svc]). */
+async function twoIds({ service, backlog = 0, lead = 4 * MIN, gap = null, fresh = 0, cost = 0, answer }) {
+  const t0 = Date.UTC(2026, 11, 12);
+  let now = t0;
+  Date.now = () => now;
+  let seq = 0;
+  const timers = new Map();
+  const store = new Map();
+  globalThis.window = {
+    setTimeout: (f, d = 0) => { timers.set(++seq, { f, at: now + Math.max(0, d) }); return seq; },
+    clearTimeout: (id) => timers.delete(id),
+    addEventListener() {}, removeEventListener() {}, dispatchEvent() {},
+  };
+  globalThis.localStorage = {
+    getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v), removeItem: (k) => store.delete(k),
+    key: (i) => [...store.keys()][i] ?? null, get length() { return store.size; },
+  };
+  const queue = new Set(["kitsu:1"]);
+  let queueChanged = () => {};
+  let calls = 0;
+  const asked = new Map();
+  const lists = { anilist: new Set(), simkl: new Set() };
+  const entryOf = (key) => (key === "kitsu:2" ? 1 : Number(key.slice(6)));
+  let changedAt = 0;
+  let deletes = [];
+  const onAnilist = service !== "simkl";
+  const onSimkl = service !== "anilist";
+  const conn = {
+    scope: "x", anilist: onAnilist, anilistQueueSync: onAnilist, simkl: onSimkl, simklQueueSync: onSimkl,
+  };
+  Object.assign(globalThis.__stubs, {
+    invoke: async (cmd, { action }) => {
+      if (action.kind !== "planSync") return {};
+      calls += 1;
+      now += cost;
+      const svc = cmd === "anilist_list" ? "anilist" : "simkl";
+      const list = lists[svc];
+      const results = [];
+      for (const { key } of action.add) {
+        const ask = (asked.get(svc + key) ?? 0) + 1;
+        asked.set(svc + key, ask);
+        const said = answer(key, ask, now, calls, svc);
+        if (said !== "ok") { results.push({ key, outcome: said }); continue; }
+        const n = entryOf(key);
+        results.push({ key, outcome: list.has(n) ? "exists" : "created", anilistId: n, entryId: n, simkl: String(n) });
+        list.add(n);
+      }
+      for (const { key } of action.remove) {
+        const n = entryOf(key);
+        results.push({ key, outcome: "deleted" });
+        deletes.push([n, now - changedAt, svc]);
+        list.delete(n);
+      }
+      return { results, account: "acc" };
+    },
+    getManualWatchedState: (id) => (queue.has(id) ? "planned" : null),
+    getPlannedQueue: () => [...queue],
+    onManualWatchedChange: (f) => { queueChanged = f; return () => {}; },
+    getScrobbleConnections: () => conn,
+    safeSetItem: (k, v) => { store.set(k, v); return true; },
+  });
+  const code = `${built.outputFiles[0].text}\n// run ${++runs}`;
+  const mod = await import(`data:text/javascript;base64,${Buffer.from(code).toString("base64")}`);
+  mod.startListSync({ getManualScope: () => "user-x" });
+  const runTo = async (end) => {
+    for (;;) {
+      const next = [...timers].sort((a, b) => a[1].at - b[1].at)[0];
+      if (!next || next[1].at > end) break;
+      timers.delete(next[0]);
+      now = Math.max(now, next[1].at);
+      next[1].f();
+      // A pass awaits once per batch: let it run dry before the next timer.
+      for (let seen = -1; seen !== calls;) {
+        seen = calls;
+        for (let i = 0; i < 20; i += 1) await settle();
+      }
+    }
+    now = Math.max(now, end);
+  };
+  const change = (f) => { f(); queueChanged(); };
+  await runTo(t0 + MIN);
+  assert.ok((!onAnilist || lists.anilist.has(1)) && (!onSimkl || lists.simkl.has(1)), "the first id made the entry");
+  change(() => { for (let i = 0; i < backlog; i += 1) queue.add(`kitsu:${100 + i}`); });
+  await runTo(t0 + MIN + lead);
+  if (gap !== null && gap <= 0) {
+    change(() => queue.add("kitsu:2"));
+    await runTo(now - gap);
+  }
+  changedAt = now;
+  change(() => {
+    queue.delete("kitsu:1");
+    for (let i = 0; i < fresh; i += 1) queue.add(`kitsu:${10_000 + i}`);
+  });
+  if (gap > 0) {
+    await runTo(changedAt + gap);
+    change(() => queue.add("kitsu:2"));
+  }
+  await runTo(changedAt + 3 * HOUR);
+  const swap = deletes;
+  deletes = [];
+  changedAt = now;
+  change(() => queue.delete("kitsu:2"));
+  await runTo(changedAt + HOUR);
+  Date.now = realNow;
+  return { swap, after: deletes };
+}
+
+/** Rust's AniList title lookups: 6 per call, the rest of it deferred. */
+function sixPerCall() {
+  let call = 0;
+  let spent = 0;
+  return (key, _ask, _now, c) => {
+    if (key === "kitsu:1") return "ok";
+    if (c !== call) { call = c; spent = 0; }
+    spent += 1;
+    return spent <= 6 ? "ok" : "deferred";
+  };
+}
+
+/** Rust's Simkl lookups: 20 per 10 min, the rest "failed". */
+function twentyPerBurst() {
+  let at = -Infinity;
+  let spent = 0;
+  return (_key, _ask, now) => {
+    if (now - at >= 10 * MIN) { at = now; spent = 0; }
+    spent += 1;
+    return spent <= 20 ? "ok" : "failed";
+  };
+}
+
 const debug = console.debug;
 console.debug = () => {};
 let passed = 0;
@@ -252,6 +396,63 @@ for (const size of [30, 150, 400]) {
   assert.deepEqual(r.changes, Array(3).fill({ calls: 1, adds: 1 }), "one added title is one call, whatever the Queue holds");
   assert.deepEqual(r.removals, drop.map((id) => [id]), "a removal deletes its own entry, once");
   assert.equal(r.listed, 3500 + 3 - drop.length);
+  passed += 1;
+}
+// One show under two ids: the entry stays for the id still queued, which then
+// owns it (its own removal deletes it, once).
+const only = (key, n, said) => (k, ask) => (k === key && ask <= n ? said : "ok");
+for (const [what, run] of [
+  ["AniList: deferred twice (the pacer was busy)", { service: "anilist", gap: 0, answer: only("kitsu:2", 2, "deferred") }],
+  ["AniList: failed once", { service: "anilist", gap: 62_000, answer: only("kitsu:2", 1, "failed") }],
+  ["AniList: behind 120 titles that need a lookup", { service: "anilist", backlog: 120, gap: 0, answer: sixPerCall() }],
+  ["AniList: waiting out its second failure", { service: "anilist", gap: -12 * MIN, answer: only("kitsu:2", 2, "failed") }],
+  ["Simkl: waiting out its second failure", { service: "simkl", gap: -12 * MIN, answer: only("kitsu:2", 2, "failed") }],
+  ["Simkl: failed once", { service: "simkl", gap: 62_000, answer: only("kitsu:2", 1, "failed") }],
+  ["Simkl: behind 150 titles that need a lookup", { service: "simkl", backlog: 150, gap: 0, answer: twentyPerBurst() }],
+  ["Both on: deferred twice on AniList", { service: "both", gap: 0, answer: (k, ask, _now, _call, svc) => (svc === "anilist" && k === "kitsu:2" && ask <= 2 ? "deferred" : "ok") }],
+  ["Both on: waiting out its second failure on Simkl", { service: "both", gap: -12 * MIN, answer: (k, ask, _now, _call, svc) => (svc === "simkl" && k === "kitsu:2" && ask <= 2 ? "failed" : "ok") }],
+]) {
+  const r = await twoIds(run);
+  assert.deepEqual(r.swap, [], `${what}: the entry the second id still queues was deleted`);
+  const owners = run.service === "both" ? ["anilist", "simkl"] : [run.service];
+  assert.deepEqual(r.after.map(([n, , svc]) => [svc, n]).sort(), owners.map((svc) => [svc, 1]), `${what}: the second id owns the entry now`);
+  passed += 1;
+}
+// A title that is never answered holds an unrelated removal for minutes only,
+// on the module's own timers.
+for (const [what, limit, run] of [
+  ["AniList: one title always deferred", 11 * MIN, { service: "anilist", backlog: 1, answer: (k) => (k === "kitsu:1" ? "ok" : "deferred") }],
+  ["AniList: every add fails (yuna.moe down), 1200 queued", 21 * MIN, { service: "anilist", backlog: 1200, answer: (k) => (k === "kitsu:1" ? "ok" : "failed") }],
+  ["Simkl: one title always fails", 21 * MIN, { service: "simkl", backlog: 1, answer: (k) => (k === "kitsu:1" ? "ok" : "failed") }],
+]) {
+  const r = await twoIds(run);
+  assert.deepEqual(r.swap.map(([n]) => n), [1], `${what}: the removal never went out`);
+  assert.ok(r.swap[0][1] <= limit, `${what}: the removal waited ${(r.swap[0][1] / MIN).toFixed(1)} min`);
+  passed += 1;
+}
+// Both services on: the one with nothing to wait for deletes its entry at
+// once, and the other's removal keeps its own clock and wake-up. 12 h in, the
+// failing title's next retry is hours away, so nothing else wakes a pass.
+for (const [what, slow, said] of [
+  ["Both on: one title always fails on AniList", "anilist", "failed"],
+  ["Both on: one title always deferred on AniList", "anilist", "deferred"],
+  ["Both on: one title always fails on Simkl", "simkl", "failed"],
+]) {
+  const answer = (k, _ask, _now, _call, svc) => (svc === slow && k !== "kitsu:1" ? said : "ok");
+  const r = await twoIds({ service: "both", backlog: 1, lead: 12 * HOUR, answer });
+  assert.deepEqual(r.swap.map(([n, , svc]) => [svc, n]).sort(), [["anilist", 1], ["simkl", 1]], `${what}: each service deletes its entry once`);
+  for (const [, wait, svc] of r.swap) {
+    assert.ok(wait <= (svc === slow ? 11 : 2) * MIN, `${what}: the ${svc} removal waited ${(wait / MIN).toFixed(1)} min`);
+  }
+  passed += 1;
+}
+// A removal that comes due while its own pass still sends a long list of adds
+// (48 and 24 calls here, longer than the hold itself) is not forgotten.
+for (const [service, cost] of [["anilist", 15_000], ["simkl", 30_000], ["both", 12_000]]) {
+  const r = await twoIds({ service, fresh: 1200, cost, answer: () => "ok" });
+  const owners = service === "both" ? ["anilist", "simkl"] : [service];
+  assert.deepEqual(r.swap.map(([n, , svc]) => [svc, n]).sort(), owners.map((svc) => [svc, 1]), `${service}, a pass of 12 min: the removal never went out`);
+  for (const [, wait] of r.swap) assert.ok(wait <= 20 * MIN, `${service}, a pass of 12 min: the removal waited ${(wait / MIN).toFixed(1)} min`);
   passed += 1;
 }
 console.debug = debug;

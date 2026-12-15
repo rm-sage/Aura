@@ -244,12 +244,15 @@ export default function AniSkipMenu({
       // and with no cour for the episode there is no AniSkip entry at all:
       // the pick and the chain below would name one cour for every episode.
       // Asked BEFORE the pick, as resolveSkipCour does: a pick never applies
-      // to a split season.
+      // to a split season, nor when the question could not be answered (the
+      // call failed, the id map is not loaded: `notReady`, split with no cour).
       const splitQ = splitCourQuery(activeTarget);
       const split = splitQ ? await resolveSplitCour(splitQ) : null;
       if (cancelled) return;
       if (split?.split) {
-        console.info(`[aniskip] menu: split season -> mal=${split.malId} ep=${split.episode}`);
+        console.info(split.notReady
+          ? "[aniskip] menu: cannot tell whether the season is split; no AniSkip entry"
+          : `[aniskip] menu: split season -> mal=${split.malId} ep=${split.episode}`);
         setMalId(split.malId);
         setPairEpisode(split.episode);
         setMalResolving(false);

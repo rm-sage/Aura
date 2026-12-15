@@ -132,7 +132,9 @@ after-credits scene on 10 of the 11 episodes that have one.
   Id map NOT LOADED is not "not split": `skip_cour` answers NotReady, `resolve_skip_cour` waits up to
   10 s for the map and then answers `{split: true, mal_id: null}` (no answer), and
   `resolve_mal_for_aniskip` waits the same before its split guard and returns None without a map, so
-  a tt-keyed episode never falls to the title search before the map is in. Fail closed on purpose:
+  a tt-keyed episode never falls to the title search before the map is in. A `cour` call that fails or
+  answers something unreadable reads the same (`resolveSplitCour`), so no Fix match pick and no
+  series-level id stands in for it either. Fail closed on purpose:
   a wrong-cour AniSkip submit cannot be undone. Cost: with no map for the whole session, tt-keyed
   anime get no AniSkip / theme match / pre-scan until the next load after it arrives.
 - **Layer 3 (low trust): loudness continuity** between silences. Only when the cour's OWN AnimeThemes

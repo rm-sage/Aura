@@ -811,7 +811,7 @@ async fn title_fallback<F, Fut>(
     let mut waiting: Vec<(usize, tm::TitleHints, String)> = Vec::new();
     {
         let now = Instant::now();
-        let Ok(cache) = env.cache.lock() else { return };
+        let Ok(mut cache) = env.cache.lock() else { return };
         for (i, r) in refs.iter().enumerate() {
             if !matches!(answers.get(i), Some(Ok(c)) if c.is_empty()) {
                 continue;
@@ -824,8 +824,13 @@ async fn title_fallback<F, Fut>(
                     }
                 }
                 Some(hints) => match cache.get(&hints, now) {
-                    Some(Some(hit)) => answers[i] = Ok(vec![title_candidate(r, hit)]),
-                    Some(None) => {}
+                    Some(answer) => {
+                        // Judged under another root maybe: this one has it too.
+                        cache.note_root(root_key, &hints, now);
+                        if let Some(hit) = answer {
+                            answers[i] = Ok(vec![title_candidate(r, hit)]);
+                        }
+                    }
                     None => waiting.push((i, hints, root_key)),
                 },
             }
@@ -848,6 +853,9 @@ async fn title_fallback<F, Fut>(
         // budget the rest are deferred (no backoff: nothing failed).
         let over_budget = lookups > 0 && started.elapsed() >= TITLE_CALL_BUDGET;
         let answer = if let Some(a) = asked.get(&hints) {
+            if let Ok(mut cache) = env.cache.lock() {
+                cache.note_root(root_key, &hints, Instant::now());
+            }
             Some(*a)
         } else if blocked || failed || busy || over_budget || lookups >= tm::MAX_LOOKUPS_PER_CALL {
             None
@@ -2021,9 +2029,10 @@ async fn action_resolve(refs: Vec<TitleRef>) -> Result<Value, String> {
     Ok(json!({ "results": results }))
 }
 
-/// Set once AniList refuses the combined first read's document (a GraphQL
-/// validation error, a 400): every later snapshot in this run goes back to
-/// the separate reads instead of spending a request on a refusal each time.
+/// Set once AniList refuses the combined first read's document (a validation
+/// or complexity error, a 400), never on a passing server fault: every later
+/// snapshot in this run goes back to the separate reads instead of spending a
+/// request on a refusal each time.
 static SNAPSHOT_COMBINED_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// What a failed combined first read means. `Fallback`: read the snapshot the
@@ -2039,7 +2048,10 @@ enum FirstReadFail {
 
 fn first_read_fail(e: &AnilistError) -> FirstReadFail {
     match e {
-        AnilistError::GraphQL(_) | AnilistError::HttpStatus(400) => FirstReadFail::Fallback { refused: true },
+        AnilistError::BadRequest(_) | AnilistError::HttpStatus(400) => FirstReadFail::Fallback { refused: true },
+        // Any other GraphQL error may pass (an "Internal Server Error" in a
+        // 200): only this snapshot is read the separate way.
+        AnilistError::GraphQL(_) => FirstReadFail::Fallback { refused: false },
         // A 404: the cached account id no longer names a user (AniList
         // answers "User not found" on the list field). The Viewer read of the
         // old path re-learns it.
@@ -2684,6 +2696,7 @@ fn toggle_error_may_have_landed(e: &AnilistError) -> bool {
         | AnilistError::NotFound
         | AnilistError::RateLimited
         | AnilistError::GraphQL(_)
+        | AnilistError::BadRequest(_)
         | AnilistError::NotSent(_)
         | AnilistError::Superseded => false,
     }
@@ -3563,8 +3576,10 @@ mod tests {
     #[test]
     fn a_refused_combined_read_falls_back_and_a_real_failure_does_not() {
         use FirstReadFail::{Fail, Fallback};
-        assert_eq!(first_read_fail(&AnilistError::GraphQL("Max query complexity".into())), Fallback { refused: true });
+        assert_eq!(first_read_fail(&AnilistError::BadRequest("Max query complexity".into())), Fallback { refused: true });
         assert_eq!(first_read_fail(&AnilistError::HttpStatus(400)), Fallback { refused: true });
+        // A passing fault falls back once and never turns the combined read off.
+        assert_eq!(first_read_fail(&AnilistError::GraphQL("Internal Server Error".into())), Fallback { refused: false });
         assert_eq!(first_read_fail(&AnilistError::NotFound), Fallback { refused: false });
         assert_eq!(first_read_fail(&AnilistError::MissingData), Fallback { refused: false });
         assert_eq!(first_read_fail(&AnilistError::Decode("x".into())), Fallback { refused: false });
@@ -3782,7 +3797,8 @@ mod tests {
             AnilistError::Unauthorized,
             AnilistError::NotFound,
             AnilistError::RateLimited,
-            AnilistError::GraphQL("Max query complexity".into()),
+            AnilistError::GraphQL("boom".into()),
+            AnilistError::BadRequest("Max query complexity".into()),
             AnilistError::HttpStatus(400),
             // AniList's API switched off: nothing ran.
             AnilistError::HttpStatus(403),
@@ -3833,8 +3849,8 @@ mod tests {
         assert_eq!(t(Err(AnilistError::RateLimited)), ToggleOutcome::Refused(AnilistError::RateLimited));
         assert_eq!(t(Err(AnilistError::Unauthorized)), ToggleOutcome::Refused(AnilistError::Unauthorized));
         assert_eq!(
-            t(Err(AnilistError::GraphQL("validation".into()))),
-            ToggleOutcome::Refused(AnilistError::GraphQL("validation".into())),
+            t(Err(AnilistError::BadRequest("validation".into()))),
+            ToggleOutcome::Refused(AnilistError::BadRequest("validation".into())),
         );
         assert_eq!(
             t(Err(AnilistError::Network("body read failed".into()))),
@@ -4916,6 +4932,36 @@ mod tests {
         let asked = run_fallback(&b, &other, &mut answers, FallbackMode::Resolve, Err(SearchFail::Failed)).await;
         assert!(asked.is_empty());
         assert_eq!(answers[0], Ok(Vec::new()));
+    }
+
+    #[tokio::test]
+    async fn a_second_id_with_the_same_hints_answers_the_hover_card_too() {
+        let hover_id = |answers: &[Result<Vec<Candidate>, NotReady>], i: usize| {
+            answers[i].as_ref().unwrap().first().map(|c| c.anilist_id)
+        };
+        let witch = || Ok(vec![found(137662, None, "ONA", "FINISHED", Some(8), 2026, "Release that Witch")]);
+        let by_imdb = hinted("tt9700001", Some(1), "Release that Witch", 2026, 8);
+        let by_kitsu = hinted("kitsu:970001", Some(1), "Release that Witch", 2026, 8);
+        let hover = [tref("tt9700001", Some("series"), None, None), tref("kitsu:970001", Some("series"), None, None)];
+
+        // In a later call the cached answer is read under the second id.
+        let b = bench();
+        run_fallback(&b, &[by_imdb.clone()], &mut misses(1), FallbackMode::Resolve, witch()).await;
+        let mut answers = misses(1);
+        let asked = run_fallback(&b, &[by_kitsu.clone()], &mut answers, FallbackMode::Resolve, Err(SearchFail::Failed)).await;
+        assert!(asked.is_empty());
+        assert_eq!(hover_id(&answers, 0), Some(137662));
+        let mut answers = misses(2);
+        run_fallback(&b, &hover, &mut answers, FallbackMode::Resolve, Err(SearchFail::Failed)).await;
+        assert_eq!((hover_id(&answers, 0), hover_id(&answers, 1)), (Some(137662), Some(137662)));
+
+        // In one call the second id reuses the first one's lookup.
+        let b = bench();
+        let asked = run_fallback(&b, &[by_imdb, by_kitsu], &mut misses(2), FallbackMode::Resolve, witch()).await;
+        assert_eq!(asked.len(), 1);
+        let mut answers = misses(2);
+        run_fallback(&b, &hover, &mut answers, FallbackMode::Resolve, Err(SearchFail::Failed)).await;
+        assert_eq!((hover_id(&answers, 0), hover_id(&answers, 1)), (Some(137662), Some(137662)));
     }
 
     #[test]

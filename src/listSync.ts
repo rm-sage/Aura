@@ -71,6 +71,13 @@
 //     re-checked on every pass of that minute, never decided at first sight,
 //     and again right before each removal batch leaves (a later batch can go
 //     out minutes after the pass decided).
+//   - Removals go out after the adds. While a queued title is unanswered
+//     (deferred, failed, in backoff) they wait, until REMOVE_HOLD_MAX_MS
+//     after the service's first pass that saw their title gone: the
+//     unanswered one can be the same entry, and only its answer makes it the
+//     heir. Never longer (a service hold aside), since an add can stay
+//     unanswered for days. Each service counts for itself. While a removal is
+//     due the last-queued titles are asked first.
 //   - Each batch first re-reads the connection: a service disconnected or its
 //     Queue sync switched off (or the account scope gone) mid-pass sends
 //     nothing more.
@@ -165,6 +172,13 @@ const MISS_REV = 2;
 const DEFERRED_RETRY_MS = 90 * 1000;
 /** How long a title must have been out of the Queue before its entry goes. */
 const REMOVE_GRACE_MS = 60 * 1000;
+/** How long a title may be out of the Queue while its removal waits for queued
+ *  titles with no answer yet (`holdRemovals`). One failed-add retry, so one
+ *  that failed once is always asked again first (the longer backoffs are not
+ *  waited out). Bounded because an answer can take days (Simkl's lookup
+ *  budget) or never come (a title search that always fails); an entry deleted
+ *  too early is created again once its title is answered. */
+const REMOVE_HOLD_MAX_MS = FAILED_RETRY_MS;
 const ANILIST_BATCH = 25;
 const SIMKL_BATCH = 50;
 /** The per-id backoff after repeated "failed" rows tops out here. */
@@ -345,8 +359,15 @@ const holdUntil: Record<Service, number> = { anilist: 0, simkl: 0 };
 /** A service told us it is signed out / not connected / not set up: no more
  *  passes for it until the connection changes. */
 const stopped: Record<Service, boolean> = { anilist: false, simkl: false };
-/** id -> first pass that saw it out of the Queue (per scope, in memory). */
-const missingSince = new Map<string, number>();
+/** id -> the service's first pass that saw it out of the Queue (per scope, in
+ *  memory). One map each: a service that is done with an id, or runs while the
+ *  other is held, must not move the other's grace or removal hold. */
+const missingSince: Record<Service, Map<string, number>> = { anilist: new Map(), simkl: new Map() };
+
+function clearMissing(): void {
+  missingSince.anilist.clear();
+  missingSince.simkl.clear();
+}
 
 // ---------------------------------------------------------------------------
 // Status (read by Settings through useListSyncStatus)
@@ -656,10 +677,10 @@ function dropRecordFor(rec: SyncRecord, id: string, want: number | null): boolea
   }
   if (want != null) {
     const k = retargetKey(id, want);
-    if (rec.anilist[k]) { delete rec.anilist[k]; missingSince.delete(k); }
+    if (rec.anilist[k]) { delete rec.anilist[k]; missingSince.anilist.delete(k); }
   }
   delete rec.anilist[id];
-  missingSince.delete(id);
+  missingSince.anilist.delete(id);
   return true;
 }
 
@@ -737,23 +758,27 @@ function serviceUsable(service: Service): boolean {
 }
 
 /** When the next pass has something to do for a usable service: a pending
- *  removal past its grace, or a backed-off id (still queued or pending
- *  removal) whose backoff ends, never before that service's hold ends (a due
- *  item of a held service must not wake a pass every few seconds). Infinity
- *  when nothing is due. */
-function nextWorkAt(rec: SyncRecord, planned: Set<string>): number {
+ *  removal past its grace, or past REMOVE_HOLD_MAX_MS when it waits for an
+ *  unanswered add, or a backed-off id (still queued or pending removal) whose
+ *  backoff ends, never before that service's hold ends (a due item of a held
+ *  service must not wake a pass every few seconds). Infinity when nothing is
+ *  due. */
+function nextWorkAt(rec: SyncRecord, planned: Set<string>, passStart: number): number {
   let at = Infinity;
-  const now = Date.now();
-  // Only a FUTURE time counts: something already due that this pass did not
-  // act on would not be acted on by an immediate re-run either.
-  const consider = (t: number) => { if (t > now) at = Math.min(at, t); };
+  // Only a time after this pass BEGAN counts: something already due then that
+  // it did not act on would not be acted on by an immediate re-run either.
+  // Not "after now": a large sync's pass takes minutes, and a removal that
+  // came due meanwhile was judged too early and has no other wake-up.
+  const consider = (t: number) => { if (t > passStart) at = Math.min(at, t); };
   const services: Service[] = (["anilist", "simkl"] as Service[]).filter(serviceUsable);
   if (services.length === 0) return at;
-  for (const [id, since] of missingSince) {
-    for (const s of services) {
+  for (const s of services) {
+    for (const [id, since] of missingSince[s]) {
       if (!rec[s][id]) continue;
       const b = failBackoff.get(backoffKey(s, id));
-      consider(Math.max(since + REMOVE_GRACE_MS, b ? b.until : 0, holdUntil[s]));
+      const free = Math.max(b ? b.until : 0, holdUntil[s]);
+      consider(Math.max(since + REMOVE_GRACE_MS, free));
+      consider(Math.max(since + REMOVE_HOLD_MAX_MS, free));
     }
   }
   for (const [key, b] of failBackoff) {
@@ -862,6 +887,7 @@ function splitRemovals<T extends { created?: true }>(
   tally: BackoffTally,
 ): string[] {
   const now = Date.now();
+  const missing = missingSince[service];
   const toDelete: string[] = [];
   for (const id of Object.keys(recs)) {
     if (planned.has(id)) continue;
@@ -870,13 +896,23 @@ function splitRemovals<T extends { created?: true }>(
       delete recs[id];
       continue;
     }
-    const since = missingSince.get(id);
-    if (since === undefined) { missingSince.set(id, now); continue; }
+    const since = missing.get(id);
+    if (since === undefined) { missing.set(id, now); continue; }
     // Inside the grace a removal is not due yet (not waiting); a due one in
     // backoff is waiting.
     if (now - since >= REMOVE_GRACE_MS && !tallyBackoff(service, id, now, tally)) toDelete.push(id);
   }
   return toDelete;
+}
+
+/** Take the removals that still wait for an unanswered add
+ *  (REMOVE_HOLD_MAX_MS) out of `ids`, in place. Returns how many. */
+function holdRemovals(service: Service, ids: string[]): number {
+  const now = Date.now();
+  const due = ids.filter((id) => now - (missingSince[service].get(id) ?? 0) >= REMOVE_HOLD_MAX_MS);
+  const held = ids.length - due.length;
+  ids.splice(0, ids.length, ...due);
+  return held;
 }
 
 /** splitRemovals' check again, right before a removal batch is built: a later
@@ -885,6 +921,7 @@ function splitRemovals<T extends { created?: true }>(
  *  since, or whose record lost `created` (a merged mark or pause), is
  *  forgotten as splitRemovals would. Returns the ids still to delete. */
 function recheckRemovals<T extends { created?: true }>(
+  service: Service,
   recs: Record<string, T>,
   ids: readonly string[],
 ): string[] {
@@ -893,7 +930,7 @@ function recheckRemovals<T extends { created?: true }>(
     const rec = recs[id];
     if (!rec) continue;
     const state = getManualWatchedState(id);
-    if (state === "planned") { missingSince.delete(id); continue; }
+    if (state === "planned") { missingSince[service].delete(id); continue; }
     if (state !== null || libraryHasProgress(id) || !rec.created) {
       delete recs[id];
       continue;
@@ -1042,7 +1079,13 @@ async function passAnilist(
     if (r && !(r.miss === true && missDue(r, id, now))) return false;
     return !tallyBackoff("anilist", id, now, tally);
   });
+  /** Queued titles with no answer yet: in backoff, then the adds this pass
+   *  leaves deferred or failed. Removals wait for them (`holdRemovals`). */
+  let unanswered = tally.n;
   const removeIds = splitRemovals("anilist", recs, plannedSet, (r) => !!r.aid && !!r.eid, tally);
+  // A title queued again under another id is the last one in the Queue: asked
+  // first, it is answered in time even behind a long list of title lookups.
+  if (removeIds.length > 0) adds.reverse();
   let changed = false;
   // With no record there is nothing an account change could hold back: the
   // account is forgotten and the next reply's is adopted, and a pending
@@ -1059,10 +1102,16 @@ async function passAnilist(
   let unsent = 0;
   /** Adds answered `deferred` (also counted in `unsent`). */
   let deferred = 0;
+  /** Removals held back for the unanswered adds. */
+  let held = 0;
+  /** An add batch had failed rows: the adds left are dropped and only the due
+   *  removals still go out. */
+  let removalsOnly = false;
 
   while (adds.length > 0 || removeIds.length > 0 || probe) {
     if (gen !== resetGen) break;
-    if (stopped.anilist || holdUntil.anilist > Date.now()) break;
+    // The hold a failed add batch set is for the adds, not for these.
+    if (stopped.anilist || (!removalsOnly && holdUntil.anilist > Date.now())) break;
     if (!stillSyncing("anilist", scope)) break;
     // The adds were picked when the pass began, and a later batch can leave
     // minutes after: one that left the Queue, was marked, started or deleted
@@ -1070,12 +1119,15 @@ async function passAnilist(
     // does for the removals.
     const addBatch = recheckAdds(rec, adds.splice(0, ANILIST_BATCH), (id) => id);
     const removeBatch: string[] = [];
-    // Removals go out only once every add is answered and recorded, never in
-    // the same call: an add can find ("exists") the very entry a removal
-    // names (a pick cleared back to the match it replaced, a second title of
-    // the same media), and only its record lets the heir check below keep it.
-    const dueRemovals = adds.length > 0 || addBatch.length > 0 ? [] : removeIds.splice(0, ANILIST_BATCH);
-    for (const id of recheckRemovals(recs, dueRemovals)) {
+    // Removals go out only after every add, never in the same call: an add
+    // can find ("exists") the very entry a removal names (a pick cleared back
+    // to the match it replaced, a second title of the same media), and only
+    // its record lets the heir check below keep it. While an add has no
+    // record yet they wait, for REMOVE_HOLD_MAX_MS at most.
+    const addsDone = adds.length === 0 && addBatch.length === 0;
+    if (addsDone && unanswered > 0) held += holdRemovals("anilist", removeIds);
+    const dueRemovals = addsDone ? removeIds.splice(0, ANILIST_BATCH) : [];
+    for (const id of recheckRemovals("anilist", recs, dueRemovals)) {
       const r = recs[id];
       // Two Queue titles can be one AniList media (a tt and a kitsu id of the
       // same show): the second add finds the entry the first one made and
@@ -1092,7 +1144,7 @@ async function passAnilist(
         // A started heir has graduated: the entry is the user's to keep.
         if (!libraryHasProgress(heir)) h.created = true;
         delete recs[id];
-        missingSince.delete(id);
+        missingSince.anilist.delete(id);
         continue;
       }
       removeBatch.push(id);
@@ -1159,19 +1211,20 @@ async function passAnilist(
           break;
         case "deleted":
           delete recs[row.key];
-          missingSince.delete(row.key);
+          missingSince.anilist.delete(row.key);
           rec.gone[row.key] = t;
           changed = true;
           break;
         case "kept":
           delete recs[row.key];
-          missingSince.delete(row.key);
+          missingSince.anilist.delete(row.key);
           break;
         case "deferred":
           // Not attempted (the title match could not ask this pass): nothing
           // recorded, no hold, no per-id backoff; a later pass asks again.
           deferred += 1;
           unsent += 1;
+          unanswered += 1;
           break;
         default:
           // "failed": nothing recorded, the retry asks again.
@@ -1180,11 +1233,21 @@ async function passAnilist(
     }
     persist(scope, rec, gen);
     const settled = settleBatch("anilist", parsed, [...addBatch, ...removeBatch]);
-    if (settled.stop) { unsent += settled.failed; break; }
+    if (settled.stop) {
+      unsent += settled.failed;
+      // As in passSimkl: adds can fail for hours (yuna.moe down with a large
+      // Queue), and a removal past its hold must not wait for them. AniList's
+      // own rate limit still stops everything.
+      if (addBatch.length === 0 || removeIds.length === 0 || parsed.rateLimited) break;
+      const dropped = adds.splice(0).length;
+      unsent += dropped;
+      unanswered += settled.failed + dropped;
+      removalsOnly = true;
+    }
   }
   return {
     changed,
-    waiting: adds.length + removeIds.length + unsent + tally.n,
+    waiting: adds.length + removeIds.length + held + unsent + tally.n,
     backoffUntil: tally.until,
     deferred,
   };
@@ -1298,14 +1361,22 @@ async function passSimkl(
       ids: item.ids,
     });
   }
+  /** Queued titles with no answer yet, as in passAnilist. A title with no
+   *  cached meta is not one: nothing is on its way that would answer it. */
+  let unanswered = tally.n;
   // Only an entry whose Simkl id the add recorded is ever deleted: the
   // removal names that id, so a row missing the title's own external ids
   // (a default all-items anime row has no kitsu) can never strand it.
   const removeIds = splitRemovals("simkl", recs, plannedSet, (r) => !!r.s, tally);
+  // The last-queued title first, as in passAnilist: a large first sync has
+  // only a few lookups per pass.
+  if (removeIds.length > 0) adds.reverse();
   if (Object.keys(recs).length === 0) simklProbe = false;
   let probe = simklProbe;
   /** Rows of a batch that went out but were not done. */
   let unsent = 0;
+  /** Removals held back for the unanswered adds. */
+  let held = 0;
   /** An add batch could not be finished now (failed rows, the lookup budget):
    *  the adds left are dropped and only the due removals still go out. */
   let removalsOnly = false;
@@ -1317,14 +1388,16 @@ async function passSimkl(
     if (!stillSyncing("simkl", scope)) break;
     // Adds re-read against the live Queue, as in passAnilist.
     const addBatch = recheckAdds(rec, adds.splice(0, SIMKL_BATCH), (a) => a.key);
-    // Removals never share a call with adds and wait for every add that can be
-    // answered now, as in passAnilist.
-    const dueRemovals = adds.length > 0 || addBatch.length > 0 ? [] : removeIds.splice(0, SIMKL_BATCH);
-    const removeBatch = recheckRemovals(recs, dueRemovals);
+    // Removals never share a call with adds and wait for the unanswered ones,
+    // REMOVE_HOLD_MAX_MS at most, as in passAnilist.
+    const addsDone = adds.length === 0 && addBatch.length === 0;
+    if (addsDone && unanswered > 0) held += holdRemovals("simkl", removeIds);
+    const dueRemovals = addsDone ? removeIds.splice(0, SIMKL_BATCH) : [];
+    const removeBatch = recheckRemovals("simkl", recs, dueRemovals);
     const remove: { key: string; simkl: string }[] = [];
     for (const id of removeBatch) {
       const r = recs[id];
-      if (!r?.s) { delete recs[id]; missingSince.delete(id); continue; }
+      if (!r?.s) { delete recs[id]; missingSince.simkl.delete(id); continue; }
       // Two Queue titles can be one Simkl entry (a tt and a kitsu id of the
       // same show). While another of them is still queued the entry stays,
       // and that title takes over the ownership, so ITS removal deletes it.
@@ -1336,7 +1409,7 @@ async function passSimkl(
         // A started heir has graduated: the entry is the user's to keep.
         if (!libraryHasProgress(heir)) recs[heir].created = true;
         delete recs[id];
-        missingSince.delete(id);
+        missingSince.simkl.delete(id);
         continue;
       }
       remove.push({ key: id, simkl: r.s });
@@ -1389,12 +1462,12 @@ async function passSimkl(
           break;
         case "deleted":
           delete recs[row.key];
-          missingSince.delete(row.key);
+          missingSince.simkl.delete(row.key);
           rec.gone[row.key] = t;
           break;
         case "kept":
           delete recs[row.key];
-          missingSince.delete(row.key);
+          missingSince.simkl.delete(row.key);
           break;
         default:
           // "failed": nothing recorded, the retry asks again.
@@ -1406,17 +1479,18 @@ async function passSimkl(
     if (settled.stop) {
       unsent += settled.failed;
       // A title on no Simkl list costs a lookup and Rust allows 100 a day, so
-      // a large first sync leaves adds unanswered for days: the removals must
-      // not wait for them. Every answered add is recorded above (the heir
-      // check sees it) and an unanswered one has found no entry. Simkl's own
-      // limits still stop everything.
+      // a large first sync leaves adds unanswered for days: a removal past its
+      // hold must not wait for them. Every answered add is recorded above (the
+      // heir check sees it). Simkl's own limits still stop everything.
       if (addBatch.length === 0 || removeIds.length === 0) break;
       if (parsed.rateLimited || parsed.quotaUntil > Date.now()) break;
-      unsent += adds.splice(0).length;
+      const dropped = adds.splice(0).length;
+      unsent += dropped;
+      unanswered += settled.failed + dropped;
       removalsOnly = true;
     }
   }
-  return { waiting: adds.length + removeIds.length + unsent + tally.n + noMeta, backoffUntil: tally.until };
+  return { waiting: adds.length + removeIds.length + held + unsent + tally.n + noMeta, backoffUntil: tally.until };
 }
 
 // ---------------------------------------------------------------------------
@@ -1456,6 +1530,7 @@ async function runPass(): Promise<void> {
   running = true;
   const scope = conn.scope;
   const gen = resetGen;
+  const passStart = Date.now();
   let workAt = Infinity;
   /** When deferred AniList adds are asked again (Infinity: none). */
   let deferredRetryAt = Infinity;
@@ -1465,8 +1540,10 @@ async function runPass(): Promise<void> {
     const planned = getPlannedQueue();
     const plannedSet = new Set(planned);
     // Forget "missing" marks for ids that came back.
-    for (const id of [...missingSince.keys()]) {
-      if (plannedSet.has(id)) missingSince.delete(id);
+    for (const missing of Object.values(missingSince)) {
+      for (const id of [...missing.keys()]) {
+        if (plannedSet.has(id)) missing.delete(id);
+      }
     }
     // A queued title the library shows started has graduated: record it
     // while the row is visible, since a later Library removal takes the row
@@ -1502,17 +1579,20 @@ async function runPass(): Promise<void> {
       noteRun("simkl", scope, await passSimkl(scope, rec, planned, gen));
     }
     if (gen === resetGen) {
-      // Drop stale missing marks (ids no longer recorded anywhere) and
+      // Drop stale missing marks (ids the service no longer records) and
       // backoffs for ids neither queued nor pending removal.
-      for (const id of [...missingSince.keys()]) {
-        if (!rec.anilist[id] && !rec.simkl[id]) missingSince.delete(id);
+      for (const s of ["anilist", "simkl"] as Service[]) {
+        for (const id of [...missingSince[s].keys()]) {
+          if (!rec[s][id]) missingSince[s].delete(id);
+        }
       }
       for (const key of [...failBackoff.keys()]) {
-        const id = key.slice(key.indexOf(":") + 1);
-        if (!plannedSet.has(id) && !missingSince.has(id)) failBackoff.delete(key);
+        const i = key.indexOf(":");
+        const id = key.slice(i + 1);
+        if (!plannedSet.has(id) && !missingSince[key.slice(0, i) as Service].has(id)) failBackoff.delete(key);
       }
       persist(scope, rec, gen);
-      workAt = Math.min(nextWorkAt(rec, plannedSet), deferredRetryAt);
+      workAt = Math.min(nextWorkAt(rec, plannedSet, passStart), deferredRetryAt);
     }
   } catch (e) {
     console.debug("[list-sync] pass failed:", errCode(e));
@@ -1554,7 +1634,7 @@ function onConnChange(): void {
   if (anilistChanged) { stopped.anilist = false; clearHold("anilist"); }
   if (simklChanged) { stopped.simkl = false; clearHold("simkl"); }
   if (scopeChanged) {
-    missingSince.clear();
+    clearMissing();
     failBackoff.clear();
     touchScope(c.scope);
     resetStatus();
@@ -1704,7 +1784,7 @@ function pauseServices(scope: string, services: Service[]): void {
  *  before its next batch and writes nothing back. */
 export function resetListSyncRecords(): void {
   resetGen += 1;
-  missingSince.clear();
+  clearMissing();
   failBackoff.clear();
   pendingSeeds.clear();
   pendingMarks.clear();
@@ -1772,7 +1852,7 @@ export function startListSync(options: ListSyncOptions = {}): () => void {
     if (timer !== null) { window.clearTimeout(timer); timer = null; }
     opts = {};
     again = false;
-    missingSince.clear();
+    clearMissing();
     failBackoff.clear();
     pendingSeeds.clear();
     pendingMarks.clear();

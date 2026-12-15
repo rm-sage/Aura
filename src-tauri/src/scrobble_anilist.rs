@@ -269,6 +269,10 @@ pub enum AnilistError {
     HttpStatus(u16),
     Decode(String),
     GraphQL(String),
+    /// AniList refused the request's document or variables (a 400, or a query
+    /// over its complexity limit): the same request is refused every time,
+    /// unlike a `GraphQL` error, which may be a passing server fault.
+    BadRequest(String),
     MissingData,
     /// A guarded write (`WriteCheck`) found that another Aura writer saved one
     /// of its ids after the caller's read, or that the read grew older than
@@ -287,6 +291,7 @@ impl std::fmt::Display for AnilistError {
             Self::HttpStatus(s)  => write!(f, "http {s}"),
             Self::Decode(s)      => write!(f, "decode: {s}"),
             Self::GraphQL(s)     => write!(f, "graphql: {s}"),
+            Self::BadRequest(s)  => write!(f, "graphql (refused): {s}"),
             Self::MissingData    => write!(f, "no data"),
             Self::Superseded     => write!(f, "superseded by a newer write"),
         }
@@ -745,8 +750,9 @@ pub async fn flush_on_shutdown<R: Runtime>(app: &AppHandle<R>, scope: &str, sess
 /// Map a GraphQL `errors[]` to an error. `http` is the HTTP status the body came
 /// with when it was not a 2xx (AniList answers a missing Media with a 404 and a
 /// bad token with a 400, each carrying an `errors[]` body). A 403 is AniList's
-/// "API temporarily disabled", not a refused token, and must not fall through
-/// to `GraphQL`, which the snapshot read takes for a refused query.
+/// "API temporarily disabled", not a refused token, and stays its own error: the
+/// snapshot read takes a `GraphQL` or `BadRequest` as a reason to read the
+/// separate way, and those reads would be refused too.
 fn classify_graphql_errors(errors: Vec<GraphQLError>, http: Option<u16>) -> AnilistError {
     let unauthorized = errors.iter().any(|e| {
         let msg = e.message.to_lowercase();
@@ -766,6 +772,8 @@ fn classify_graphql_errors(errors: Vec<GraphQLError>, http: Option<u16>) -> Anil
     if errors.iter().any(|e| matches!(e.status, Some(429))) || http == Some(429) {
         return AnilistError::RateLimited;
     }
+    let refused = http == Some(400)
+        || errors.iter().any(|e| e.status == Some(400) || e.message.to_lowercase().contains("query complexity"));
     let joined = errors
         .into_iter()
         .map(|e| e.message)
@@ -774,6 +782,7 @@ fn classify_graphql_errors(errors: Vec<GraphQLError>, http: Option<u16>) -> Anil
         .join("; ");
     match (joined.is_empty(), http) {
         (true, Some(code)) => AnilistError::HttpStatus(code),
+        _ if refused => AnilistError::BadRequest(joined),
         _ => AnilistError::GraphQL(joined),
     }
 }
@@ -2496,7 +2505,7 @@ mod tests {
         let refused = r#"{"data":null,"errors":[{"message":"Invalid token","status":403}]}"#;
         assert_eq!(classify_error_body(403, refused), AnilistError::Unauthorized);
         let validation = r#"{"data":null,"errors":[{"message":"validation","status":400,"validation":{"score":["too big"]}}]}"#;
-        assert_eq!(classify_error_body(400, validation), AnilistError::GraphQL("validation".into()));
+        assert_eq!(classify_error_body(400, validation), AnilistError::BadRequest("validation".into()));
         assert_eq!(classify_error_body(404, "<html>gateway</html>"), AnilistError::HttpStatus(404));
         assert_eq!(classify_error_body(400, ""), AnilistError::HttpStatus(400));
         assert_eq!(classify_error_body(418, r#"{"errors":[]}"#), AnilistError::HttpStatus(418));
@@ -2504,6 +2513,23 @@ mod tests {
         assert_eq!(classify_error_body(422, r#"{"errors":[{}]}"#), AnilistError::HttpStatus(422));
         // A 404 status in the body wins even under another HTTP status.
         assert_eq!(classify_error_body(400, not_found), AnilistError::NotFound);
+    }
+
+    #[test]
+    fn only_a_400_or_a_complexity_error_is_a_refused_request() {
+        let read = parse_success::<serde_json::Value>;
+        // A passing server fault, with or without a status, data or not.
+        for body in [
+            r#"{"data":null,"errors":[{"message":"Internal Server Error","status":500}]}"#,
+            r#"{"data":null,"errors":[{"message":"Internal Server Error"}]}"#,
+            r#"{"data":{"Viewer":{"id":1}},"errors":[{"message":"Internal Server Error","status":500}]}"#,
+        ] {
+            assert_eq!(read(body), Err(AnilistError::GraphQL("Internal Server Error".into())), "{body}");
+        }
+        let unknown_field = r#"{"errors":[{"message":"Cannot query field \"x\".","status":400}]}"#;
+        assert_eq!(read(unknown_field), Err(AnilistError::BadRequest("Cannot query field \"x\".".into())));
+        let complex = r#"{"errors":[{"message":"Max query complexity should be 500 but got 900."}]}"#;
+        assert!(matches!(read(complex), Err(AnilistError::BadRequest(_))));
     }
 
     #[test]

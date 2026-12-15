@@ -1505,7 +1505,8 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
   // over the resume target here: on the EOS path the snapshot-driven
   // activeVideo effect is gated on the live `openInStreamsMode` prop, which is
   // consumed on mount, so activeVideo comes from the resume target. Falls back
-  // to the first main season (what EpisodesPanel would land on). Episodes mode
+  // to the first main season, else 1 for a show with no season numbers (what
+  // EpisodesPanel would land on, and where a Fix match pick is kept). Episodes mode
   // keeps waiting for EpisodesPanel's own pick, so nothing flashes another
   // season first.
   useEffect(() => {
@@ -1523,9 +1524,9 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
         if (any == null || x.season < any) any = x.season;
         if (x.season > 0 && (main == null || x.season < main)) main = x.season;
       }
-      s = main ?? any;
+      s = main ?? any ?? 1;
     }
-    if (s != null) setSelectedSeason(s);
+    setSelectedSeason(s);
   }, [selectedSeason, isEpisodic, panelMode, detail?.videos, activeVideo, openEpisodeSnapshot, resumeVideoId]);
   // Notification deep-link selection ring — snapshot at mount + consume the
   // parent hint (mirrors scrollOnceTo) so a later unrelated open doesn't

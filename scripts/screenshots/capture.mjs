@@ -398,7 +398,10 @@ try {
   }
 } finally {
   await h.endPlayback().catch((e) => log(`endPlayback: ${e.message ?? e}`));
-  await setEmulation(false).catch((e) => log(`unemulate: ${e.message ?? e}`));
+  // Straight to unemulate, not setEmulation: a throw partway through emulate()
+  // leaves `emulating` false while the viewport and background are already set.
+  // unemulate undoes each step on its own and never rejects.
+  await unemulate(cdp).catch((e) => log(`unemulate: ${e.message ?? e}`));
 }
 
 console.log("");

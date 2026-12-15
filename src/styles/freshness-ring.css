@@ -98,6 +98,10 @@ html:not([data-glass="liquid"]) .aura-fresh-ring.is-busy {
    in a dimmer white. Not amber: nothing failed, the service said "not today".
    A colour change only, so it reads the same in Matte and Clear. */
 .aura-fresh-ring.is-held .aura-fresh-arc { stroke: rgb(255 255 255 / 0.40); }
+/* High Contrast: held is full white too (the generic High Contrast rule below
+   loses to the one above on specificity, so held needs its own). Busy and warn
+   keep their colours. */
+html:is([data-theme="contrast"], [data-theme="contrast-azure"]) .aura-fresh-ring.is-held:not(.is-busy):not(.is-warn) .aura-fresh-arc { stroke: #fff; }
 
 /* Done: the check mark springs in over the hidden ring; when it goes the ring
    (full again, the new read) springs back to size. */

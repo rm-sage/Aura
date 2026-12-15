@@ -10,29 +10,32 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import type { MetaDetail, VideoEntry } from "./types";
-import { getAnilistPick, type MatchPick } from "./anilistMatches";
+import { getTargetPick, pickSeasonOf, type MatchPick } from "./anilistMatches";
 import { seasonHasSharedAnilistId } from "./pickOverride";
 import { readSplitCour, splitCourQuery, type SplitCourAnswer, type SplitCourQuery } from "./skipCourSplit";
 
 /** The split-season step (`skip_detect` `cour`, skipCourSplit.ts): the cour
  *  and LOCAL episode of an episode of an IMDb season Fribb splits into several
- *  entries. Null when the call fails (read as not split: the cascade runs as
- *  before). Reads the in-memory Fribb map; the network only for a cour row
- *  with an AniList id and no MAL id. */
-export async function resolveSplitCour(q: SplitCourQuery): Promise<SplitCourAnswer | null> {
+ *  entries. A call that fails, or answers something unreadable, is the verb's
+ *  own `notReady` answer, never "not split": whether the season is split is
+ *  unknown, so the skip paths fail closed (no pick, no season-level id) and
+ *  the scrobble paths keep the user's pick. Reads the in-memory Fribb map; the
+ *  network only for a cour row with an AniList id and no MAL id. */
+export async function resolveSplitCour(q: SplitCourQuery): Promise<SplitCourAnswer> {
+  let answer: SplitCourAnswer | null = null;
   try {
-    return readSplitCour(await invoke<unknown>("skip_detect", {
+    answer = readSplitCour(await invoke<unknown>("skip_detect", {
       action: { op: "cour", imdb_id: q.imdb, season: q.season, episode: q.episode },
     }));
-  } catch {
-    return null;
-  }
+  } catch { /* no answer, below */ }
+  return answer ?? { split: true, malId: null, episode: null, notReady: true };
 }
 
 /** The parts of a playback target the cascade reads. */
 export interface SkipCourTarget {
   id: string;
   series_id?: string;
+  media_type?: string;
   season?: number;
   episode_num?: number;
 }
@@ -54,8 +57,9 @@ export interface SkipCour {
   laterSeasonTt: boolean;
   /** A tt-keyed season Fribb splits into several entries (Slime S2): the cour
    *  and `courEpisode` are the episode's own, from Step 0 or the split step
-   *  (none at all when that has no answer). The next episode can be in
-   *  another cour, so the Next-Up theme prefetch asks again for it. */
+   *  (none at all when that has no answer). Also set when the question could
+   *  not be answered (`notReady`), so `laterSeasonTt` is too. The next episode
+   *  can be in another cour, so the Next-Up theme prefetch asks again for it. */
   splitSeason: boolean;
   /** The id's last segment as a number (NaN when it is not one). */
   idEpisode: number;
@@ -147,7 +151,8 @@ export async function resolveSkipCour(
   }
   // The split-season answer (Step 1.25's `cour` query, with the episode),
   // asked at most once per resolve: Step 0.5 needs it before a pick applies,
-  // Step 1.25 reads the same answer. Undefined = not asked yet.
+  // Step 1.25 reads the same answer. Undefined = not asked yet; null = nothing
+  // to ask (a failed question is never null: resolveSplitCour).
   const splitQ = splitCourQuery(target);
   let splitAnswer: SplitCourAnswer | null | undefined;
   const askSplit = async (): Promise<SplitCourAnswer | null> => {
@@ -166,7 +171,10 @@ export async function resolveSkipCour(
   if (!malId) {
     const pick = skipCourPick(target, detail?.videos);
     if (pick && (await askSplit())?.split) {
-      if (log) console.info(`[aniskip] user match skipped: season s${splitQ?.season} is split into cours`);
+      if (log) {
+        console.info(`[aniskip] user match skipped: season s${splitQ?.season} `
+          + (splitAnswer?.notReady ? "cannot be told apart from a split one" : "is split into cours"));
+      }
     } else if (pick) {
       const viaPick = pick.m ?? await tryResolve("anilist", pick.a);
       if (viaPick) {
@@ -307,7 +315,8 @@ export async function resolveSkipCour(
 }
 
 /** The user's AniList pick that names this target's cour: the pick for the
- *  title's root and the target's season. A pick is keyed per season, so it
+ *  title's root and the target's season (`getTargetPick`, which also says what
+ *  an episode with no season reads). A pick is keyed per season, so it
  *  names that season's cour on any season above 0 (season 2 of a show whose
  *  later season Fribb does not list yet included). Season 0 never: a pick
  *  there is the title-level one (a movie). A season Fribb splits into cours
@@ -322,10 +331,9 @@ export function skipCourPick(
   target: SkipCourTarget,
   videos?: readonly VideoEntry[] | null,
 ): MatchPick | null {
-  const season = Number.isFinite(target.season as number) ? (target.season as number) : null;
-  if (season === 0) return null;
+  const season = pickSeasonOf(target, videos);
   if (season != null && seasonHasSharedAnilistId(videos, season)) return null;
-  return getAnilistPick(target.series_id ?? target.id, season);
+  return getTargetPick(target, videos);
 }
 
 /**

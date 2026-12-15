@@ -13,8 +13,9 @@
 // at the moment a row is pushed, by the SAME rules as the live stamp:
 //
 //   - the row's own pair (AIOMetadata's) wins: nothing is read then;
-//   - the pick for the title root and the row's season (title level for a
-//     movie, whose AniList episode is 1); never on season 0 (Specials);
+//   - the pick for the title root and the row's season, season 1 when the
+//     addon sends none (title level for a movie, whose AniList episode is 1);
+//     never on season 0 (Specials): `getTargetPick`;
 //   - never where AIOMetadata names the season itself (every video of it
 //     carries the same `anilist_id`: `seasonHasSharedAnilistId`, read from
 //     the given videos, else the cached detail; unknown leaves the pick);
@@ -24,7 +25,7 @@
 // With no pick the push goes out as before (Rust's id map / title chain).
 // ---------------------------------------------------------------------------
 
-import { getAnilistPick } from "./anilistMatches";
+import { getTargetPick, pickSeasonOf } from "./anilistMatches";
 import { peekCachedDetailById } from "./metaCache";
 import { seasonHasSharedAnilistId } from "./pickOverride";
 import { resolveSplitCour } from "./skipCour";
@@ -55,27 +56,32 @@ export async function sendPickPair(
 ): Promise<{ anilistId: number; anilistEpisode: number } | null> {
   if (row.anilistId != null) return null;
   const isMovie = (row.mediaType ?? "").toLowerCase() === "movie";
-  const season = isMovie ? null
-    : typeof row.season === "number" && Number.isFinite(row.season) ? row.season : null;
-  if (!isMovie && season === 0) return null;
   const episode = isMovie ? 1 : row.episode;
   if (typeof episode !== "number" || !Number.isInteger(episode) || episode <= 0) return null;
   // The title root the pick is keyed by: the series for an episode, the
   // movie itself. An episode row with no parent has no reliable root.
   const root = row.parentId || (isMovie ? row.id : null);
   if (!root) return null;
-  const pick = getAnilistPick(root, season);
+  const target = {
+    id: row.id, series_id: root, media_type: row.mediaType,
+    season: row.season ?? undefined, episode_num: episode,
+  };
+  // Most rows have no pick: the cached detail is looked up only for one that
+  // may (the list can only take a pick away, never add one).
+  if (!getTargetPick(target)) return null;
+  const vids = isMovie ? null : videos ?? peekCachedDetailById(root)?.videos;
+  const pick = getTargetPick(target, vids);
   if (!pick) return null;
-  if (!isMovie && season != null) {
-    const vids = videos ?? peekCachedDetailById(root)?.videos;
+  const season = pickSeasonOf(target, vids);
+  if (season != null) {
     if (seasonHasSharedAnilistId(vids, season)) return null;
-    const q = splitCourQuery({ id: row.id, series_id: root, season, episode_num: episode });
+    const q = splitCourQuery(target);
     if (q) {
       const key = `${q.imdb}:${q.season}`;
       let split = splitMemo?.get(key);
       if (!split) {
         split = resolveSplitCour({ ...q, episode: null })
-          .then((a) => a?.split === true && !a.notReady);
+          .then((a) => a.split && !a.notReady);
         splitMemo?.set(key, split);
       }
       if (await split) return null;

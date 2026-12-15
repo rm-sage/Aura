@@ -23,9 +23,9 @@ export interface SplitCourQuery {
 /** The verb's answer. `split` false: Fribb does not split the season, the
  *  cascade runs as before. `split` true with `malId` null: no answer, and no
  *  season-level id may be used. `malId` and `episode` are set together.
- *  `notReady`: that "no answer" is the id map not being loaded, not a real
- *  split (the skip paths still fail closed on it; the scrobble enrichment
- *  keeps the user's pick). */
+ *  `notReady`: that "no answer" is the id map not being loaded, or a call that
+ *  failed or could not be read, not a real split (the skip paths still fail
+ *  closed on it; the scrobble enrichment keeps the user's pick). */
 export interface SplitCourAnswer {
   split: boolean;
   malId: number | null;
@@ -58,7 +58,7 @@ export function splitCourQuery(target: CourTarget): SplitCourQuery | null {
 }
 
 /** Read the verb's reply defensively. Null for anything that is not a cour
- *  reply (the caller treats it as not split). A cour id without its local
+ *  reply (`resolveSplitCour` answers `notReady` then, never "not split"). A cour id without its local
  *  episode is no answer: a pair is used only whole. */
 export function readSplitCour(reply: unknown): SplitCourAnswer | null {
   if (!reply || typeof reply !== "object") return null;

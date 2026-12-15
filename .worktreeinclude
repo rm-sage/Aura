@@ -4,6 +4,8 @@
 .env.local
 src-tauri/lib/*.dll
 src-tauri/lib/*.exe
+src-tauri/shaders/*.glsl
+src-tauri/shaders/ravu.hook
 .claude/settings.json
 .claude/settings.local.json
 .claude/hooks/verify.cjs

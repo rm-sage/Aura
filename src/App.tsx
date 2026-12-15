@@ -45,7 +45,7 @@ import { isNewer } from "./updater";
 import { checkForUpdatePlugin, downloadAndInstallUpdatePlugin, type UpdateInfo } from "./updaterPlugin";
 import { advanceWatchedAfter } from "./autoAdvance";
 import { clearAutoBumpedForVideo, setAutoBumpedScope } from "./autoBumped";
-import { getAnilistPick, setAnilistMatchesScope } from "./anilistMatches";
+import { getTargetPick, setAnilistMatchesScope } from "./anilistMatches";
 import { mirrorWatchedFromCloud, pushItemWatched } from "./watchedSync";
 import { onWatchedSync } from "./manualWatched";
 import { useScrobble, type ActiveScrobbleTarget } from "./useScrobble";
@@ -4694,12 +4694,10 @@ export default function App() {
     const needAnilist = activeTarget.anilist_id == null && (isMovie || e != null);
     const targetId = activeTarget.id;
     const seriesId = activeTarget.series_id ?? targetId;
-    // Specials (season 0) never take a pick, as pickSend and skipCourPick
-    // refuse them: season 0 reads the title-level key, so a series'
-    // title-level pick would scrobble a special's number to the main entry.
-    const pick = needAnilist && (isMovie || s !== 0)
-      ? getAnilistPick(seriesId, isMovie ? null : s ?? null)
-      : null;
+    // Through the read pickSend and skipCourPick share, so an episode whose
+    // addon sends no season finds the season 1 pick the Detail page saved, and
+    // Specials (season 0) never take one.
+    const pick = needAnilist ? getTargetPick(activeTarget) : null;
     const pickAid = pick?.a ?? null;
     const pickAep = isMovie ? 1 : e;
     // A movie can only take a pick, so with no pick there is nothing to do.
@@ -4726,6 +4724,9 @@ export default function App() {
         pickSplitQ ? resolveSplitCour({ ...pickSplitQ, episode: null }) : Promise.resolve(null),
       ]);
       if (cancelled) return;
+      // Read again with the episode list: on a show that does list seasons, an
+      // episode without one is an extra and takes no season 1 pick.
+      const heldAid = pickAid != null ? getTargetPick(activeTarget, detail?.videos)?.a ?? null : null;
       // Only a REAL split refuses the pick. The id map not being loaded (the
       // cour verb's `notReady` "no answer", after its bounded wait, or for a
       // whole session whose map download failed) is not a split: the pick
@@ -4734,7 +4735,7 @@ export default function App() {
       // title search, the very wrong write the pick exists to prevent. (The
       // skip paths still fail closed on it: a wrong-cour AniSkip submit
       // cannot be undone.)
-      const usePick = pickSplit?.split === true && !pickSplit.notReady ? null : pickAid;
+      const usePick = pickSplit?.split === true && !pickSplit.notReady ? null : heldAid;
       if (!detail?.videos || detail.videos.length === 0) {
         // No videos to read a pair from: the pick still applies.
         if (needAnilist && usePick != null && pickAep != null) {

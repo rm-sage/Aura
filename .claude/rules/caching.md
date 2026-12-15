@@ -17,6 +17,9 @@ paths:
   - "src/views/AddonsView.tsx"
   - "src/anilistMatches.ts"
   - "src/anilistMatchWire.ts"
+  - "src/listSync.ts"
+  - "src/anilistStore.ts"
+  - "src/simklStore.ts"
   - "src-tauri/src/history_store.rs"
   - "src-tauri/src/sync.rs"
   - "src-tauri/src/backup.rs"
@@ -24,6 +27,8 @@ paths:
   - "src-tauri/src/addons.rs"
   - "src-tauri/src/stremio.rs"
   - "src-tauri/src/anilist_title_match.rs"
+  - "src-tauri/src/anilist_list.rs"
+  - "src-tauri/src/scrobble_simkl.rs"
 ---
 
 # Caching boundaries (full)
@@ -265,18 +270,24 @@ Bound every cache (see "Performance and memory" in the root CLAUDE.md).
   limit answers from the snapshot the same way; a write decision never does. A 2xx whose body was cut off is
   `NoAnswer` (`classify_body`), never an empty string: that parses as an empty library, which would blank the
   snapshot and let Queue sync move a Watching title to Plan to Watch.
-  When only the `extended=ids_only` half of a pull fails the rows are kept and marked (`ids_short`): the next
-  check asks for those ids again, then backs off to 30 min, and `simkl_add` answers `failed` for a title only
-  those ids could find (`default_row_names`: a `kitsu:` root, an anime known by its IMDb id alone): add-to-list would move a listed one.
+  When only the `extended=ids_only` half of a pull fails, or the daily limit refuses it, the rows are kept and
+  marked (`ids_short`): the next check asks for those ids again, then backs off to 30 min, and `simkl_add`
+  answers `failed` (`quota` while the limit holds) for a title only those ids could find (`default_row_names`: a `kitsu:` root, an anime known by its IMDb id alone): add-to-list would move a listed one.
   `aura:list-sync:v1:<scope>` (`src/listSync.ts`, localStorage, device-local, capped at 10000 ids per service, oldest evicted
   (far above a real Queue: a queued title with no record is re-sent on every pass),
   plus at most 1000 deletion tombstones of 30 days) records which planning entries Aura CREATED, which is
   what makes a Queue removal safe to mirror: a local clear or a backup restore resets it, so neither can
   count as a removal. A pass sends every add before its first removal, never both in one call: an add
   can find ("exists") the very entry a removal names, and only its stored record makes the title the
-  entry's heir. The one exception is Simkl's lookup budget (20 per 10 min, 100 a day): an add batch left
-  part unanswered ends the adds, and the due removals still go out in a call of their own (`removalsOnly`),
-  or a large first sync holds every removal for days. Simkl's own limits still stop both.
+  entry's heir. So on both services a due removal also waits while a queued title is unanswered (`deferred`,
+  `failed`, in its per-id backoff), and the last-queued titles are asked first while one is due. That wait
+  (`holdRemovals`) MUST stay bounded (`REMOVE_HOLD_MAX_MS`, 10 min from that service's first pass that saw
+  the title gone; a service hold comes first), on a clock per service (`missingSince`: shared, one service's
+  finished removal restarted the other's wait, for hours): Simkl's lookup budget (20 per 10 min, 100 a day)
+  leaves a large first sync's adds unanswered for days, and an AniList title search that always fails defers
+  for good. Past it the removals go out in a call of their own even after a half-answered add batch
+  (`removalsOnly`); an entry deleted too early is created again once its title is answered. Only the
+  services' own limits stop both (`scripts/check-listSyncRemovals.mjs`).
   Only the two most recently used scopes keep a record (`aura:list-sync-scopes:v1`;
   the scope is the auth key's prefix, which every Stremio sign-in rotates). Simkl ownership is bound to
   the Simkl account (`sa`, an opaque `account_key` hash from Rust): a reply from another account wipes
@@ -316,7 +327,7 @@ Bound every cache (see "Performance and memory" in the root CLAUDE.md).
 - **AniList strict title match** (Rust, `anilist_title_match.rs`, memory only): the answers of the
   title match `anilist_list.rs` runs after a real miss, keyed by the normalized (title, year, episodes,
   kind): cap 512, a match trusted 24 h, a no-match 6 h; at the cap expired answers go first, then the
-  oldest quarter. A failed request is NEVER cached (it starts a process-wide 60 s backoff instead,
+  oldest quarter. Several `root:season` keys can share one answer (index cap 1024). A failed request is NEVER cached (it starts a process-wide 60 s backoff instead,
   answered `notReady` / `deferred`, never a miss). A lookup the local pacer could not let go within
   3 s (its own queue and spacing, nothing sent, nothing refused) is deferred the same way but starts
   NO backoff: only a 429, a spent window or a real error does. A second index by root id + season (`by_root`)
