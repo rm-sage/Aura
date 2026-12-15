@@ -72,12 +72,16 @@
 //     and again right before each removal batch leaves (a later batch can go
 //     out minutes after the pass decided).
 //   - Removals go out after the adds. While a queued title is unanswered
-//     (deferred, failed, in backoff) they wait, until REMOVE_HOLD_MAX_MS
-//     after the service's first pass that saw their title gone: the
-//     unanswered one can be the same entry, and only its answer makes it the
-//     heir. Never longer (a service hold aside), since an add can stay
-//     unanswered for days. Each service counts for itself. While a removal is
-//     due the last-queued titles are asked first.
+//     (deferred, failed, in backoff, or its metadata not cached yet: an
+//     AniList miss asked without hints, a tt / tmdb id Simkl was not asked
+//     about) they wait, until REMOVE_HOLD_MAX_MS after the service's first
+//     pass that saw their title gone: the unanswered one can be the same
+//     entry, and only its answer makes it the heir. Never longer (a service
+//     hold aside), since a title can stay unanswered for days. A removal
+//     whose heir is already answered does not wait: the heir takes the entry
+//     over while it is still queued (started during the wait it would be no
+//     heir any more, and its entry deleted). Each service counts for itself.
+//     While a removal is due the last-queued titles are asked first.
 //   - Each batch first re-reads the connection: a service disconnected or its
 //     Queue sync switched off (or the account scope gone) mid-pass sends
 //     nothing more.
@@ -176,8 +180,10 @@ const REMOVE_GRACE_MS = 60 * 1000;
  *  titles with no answer yet (`holdRemovals`). One failed-add retry, so one
  *  that failed once is always asked again first (the longer backoffs are not
  *  waited out). Bounded because an answer can take days (Simkl's lookup
- *  budget) or never come (a title search that always fails); an entry deleted
- *  too early is created again once its title is answered. */
+ *  budget) or never come (a title search that always fails, metadata nothing
+ *  caches); an entry deleted too early is created again once its title is
+ *  answered. The pass that ends the hold still asks first every title whose
+ *  metadata was cached meanwhile. */
 const REMOVE_HOLD_MAX_MS = FAILED_RETRY_MS;
 const ANILIST_BATCH = 25;
 const SIMKL_BATCH = 50;
@@ -759,7 +765,7 @@ function serviceUsable(service: Service): boolean {
 
 /** When the next pass has something to do for a usable service: a pending
  *  removal past its grace, or past REMOVE_HOLD_MAX_MS when it waits for an
- *  unanswered add, or a backed-off id (still queued or pending removal) whose
+ *  unanswered title, or a backed-off id (still queued or pending removal) whose
  *  backoff ends, never before that service's hold ends (a due item of a held
  *  service must not wake a pass every few seconds). Infinity when nothing is
  *  due. */
@@ -905,11 +911,27 @@ function splitRemovals<T extends { created?: true }>(
   return toDelete;
 }
 
-/** Take the removals that still wait for an unanswered add
- *  (REMOVE_HOLD_MAX_MS) out of `ids`, in place. Returns how many. */
-function holdRemovals(service: Service, ids: string[]): number {
+/** Take the removals that still wait for an unanswered title
+ *  (REMOVE_HOLD_MAX_MS) out of `ids`, in place. Returns how many. One whose
+ *  entry (`entryOf`) a queued title's record names too is left in: the heir
+ *  check hands the entry over now, while that title is still queued. */
+function holdRemovals<T>(
+  service: Service,
+  recs: Record<string, T>,
+  ids: string[],
+  entryOf: (rec: T) => number | string | undefined,
+): number {
   const now = Date.now();
-  const due = ids.filter((id) => now - (missingSince[service].get(id) ?? 0) >= REMOVE_HOLD_MAX_MS);
+  const queued = new Set<number | string>();
+  for (const id of Object.keys(recs)) {
+    const entry = entryOf(recs[id]);
+    if (entry !== undefined && getManualWatchedState(id) === "planned") queued.add(entry);
+  }
+  const due = ids.filter((id) => {
+    if (now - (missingSince[service].get(id) ?? 0) >= REMOVE_HOLD_MAX_MS) return true;
+    const entry = recs[id] ? entryOf(recs[id]) : undefined;
+    return entry !== undefined && queued.has(entry);
+  });
   const held = ids.length - due.length;
   ids.splice(0, ids.length, ...due);
   return held;
@@ -1073,15 +1095,23 @@ async function passAnilist(
   const plannedSet = new Set(planned);
   const now = Date.now();
   const tally: BackoffTally = { n: 0, until: 0 };
+  /** Queued titles whose miss is hint-less (`nh`) and not due again. Not
+   *  waiting (they were sent), but unanswered. */
+  let unhinted = 0;
   const adds = planned.filter((id) => {
     const r = recs[id];
     if (isGone(rec, id, now)) return false;
-    if (r && !(r.miss === true && missDue(r, id, now))) return false;
+    if (r && !(r.miss === true && missDue(r, id, now))) {
+      if (r.nh) unhinted += 1;
+      return false;
+    }
     return !tallyBackoff("anilist", id, now, tally);
   });
-  /** Queued titles with no answer yet: in backoff, then the adds this pass
-   *  leaves deferred or failed. Removals wait for them (`holdRemovals`). */
-  let unanswered = tally.n;
+  /** Queued titles with no answer yet: in backoff or `unhinted`, then the adds
+   *  this pass leaves deferred, failed or with a hint-less miss. Removals wait
+   *  for them (`holdRemovals`). A miss of a title whose detail was cached is an
+   *  answer even when that detail gives no hints (not an anime, no year). */
+  let unanswered = tally.n + unhinted;
   const removeIds = splitRemovals("anilist", recs, plannedSet, (r) => !!r.aid && !!r.eid, tally);
   // A title queued again under another id is the last one in the Queue: asked
   // first, it is answered in time even behind a long list of title lookups.
@@ -1102,7 +1132,7 @@ async function passAnilist(
   let unsent = 0;
   /** Adds answered `deferred` (also counted in `unsent`). */
   let deferred = 0;
-  /** Removals held back for the unanswered adds. */
+  /** Removals held back for the unanswered titles. */
   let held = 0;
   /** An add batch had failed rows: the adds left are dropped and only the due
    *  removals still go out. */
@@ -1122,10 +1152,11 @@ async function passAnilist(
     // Removals go out only after every add, never in the same call: an add
     // can find ("exists") the very entry a removal names (a pick cleared back
     // to the match it replaced, a second title of the same media), and only
-    // its record lets the heir check below keep it. While an add has no
-    // record yet they wait, for REMOVE_HOLD_MAX_MS at most.
+    // its record lets the heir check below keep it. While a queued title is
+    // unanswered the ones with no heir yet wait, for REMOVE_HOLD_MAX_MS at
+    // most.
     const addsDone = adds.length === 0 && addBatch.length === 0;
-    if (addsDone && unanswered > 0) held += holdRemovals("anilist", removeIds);
+    if (addsDone && unanswered > 0) held += holdRemovals("anilist", recs, removeIds, (r) => r.aid);
     const dueRemovals = addsDone ? removeIds.splice(0, ANILIST_BATCH) : [];
     for (const id of recheckRemovals("anilist", recs, dueRemovals)) {
       const r = recs[id];
@@ -1208,6 +1239,7 @@ async function passAnilist(
           break;
         case "unmatched":
           recs[row.key] = hintless.has(row.key) ? { t, miss: true, nh: true } : { t, miss: true };
+          if (hintless.has(row.key)) unanswered += 1;
           break;
         case "deleted":
           delete recs[row.key];
@@ -1346,8 +1378,8 @@ async function passSimkl(
       // A tt or tmdb id with no cached meta waits for a later pass (no meta
       // fetch from here): neither says movie or show, so simklItemFor answers
       // null until the meta is cached. It counts as waiting, so the status
-      // never says "nothing waiting" over it. Only an id Simkl cannot take at
-      // all (no recognised id) is recorded as a miss.
+      // never says "nothing waiting" over it, and as unanswered. Only an id
+      // Simkl cannot take at all (no recognised id) is recorded as a miss.
       if (/^(tt\d+|tmdb:\d+)/i.test(id.trim())) noMeta += 1;
       else recs[id] = { t: now, miss: true };
       continue;
@@ -1362,8 +1394,8 @@ async function passSimkl(
     });
   }
   /** Queued titles with no answer yet, as in passAnilist. A title with no
-   *  cached meta is not one: nothing is on its way that would answer it. */
-  let unanswered = tally.n;
+   *  cached meta is one: never asked, it can be the entry a removal names. */
+  let unanswered = tally.n + noMeta;
   // Only an entry whose Simkl id the add recorded is ever deleted: the
   // removal names that id, so a row missing the title's own external ids
   // (a default all-items anime row has no kitsu) can never strand it.
@@ -1375,7 +1407,7 @@ async function passSimkl(
   let probe = simklProbe;
   /** Rows of a batch that went out but were not done. */
   let unsent = 0;
-  /** Removals held back for the unanswered adds. */
+  /** Removals held back for the unanswered titles. */
   let held = 0;
   /** An add batch could not be finished now (failed rows, the lookup budget):
    *  the adds left are dropped and only the due removals still go out. */
@@ -1388,10 +1420,11 @@ async function passSimkl(
     if (!stillSyncing("simkl", scope)) break;
     // Adds re-read against the live Queue, as in passAnilist.
     const addBatch = recheckAdds(rec, adds.splice(0, SIMKL_BATCH), (a) => a.key);
-    // Removals never share a call with adds and wait for the unanswered ones,
-    // REMOVE_HOLD_MAX_MS at most, as in passAnilist.
+    // Removals never share a call with adds, and the ones with no heir yet
+    // wait for the unanswered titles, REMOVE_HOLD_MAX_MS at most, as in
+    // passAnilist.
     const addsDone = adds.length === 0 && addBatch.length === 0;
-    if (addsDone && unanswered > 0) held += holdRemovals("simkl", removeIds);
+    if (addsDone && unanswered > 0) held += holdRemovals("simkl", recs, removeIds, (r) => r.s);
     const dueRemovals = addsDone ? removeIds.splice(0, SIMKL_BATCH) : [];
     const removeBatch = recheckRemovals("simkl", recs, dueRemovals);
     const remove: { key: string; simkl: string }[] = [];

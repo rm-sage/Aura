@@ -1756,7 +1756,8 @@ mod anilist_idmal_cache_tests {
         assert_eq!(anilist_idmal_cached(4_000_000_001), Some(Some(39551)));
         assert_eq!(anilist_idmal_cached(4_000_000_002), Some(None));
 
-        let old = Instant::now().checked_sub(Duration::from_secs(11 * 60)).unwrap();
+        // An Instant cannot go back past boot on Windows: skipped on a host that new.
+        let Some(old) = Instant::now().checked_sub(Duration::from_secs(11 * 60)) else { return };
         {
             let mut lock = anilist_idmal_cache().lock().unwrap();
             lock.insert(4_000_000_003, (None, old));

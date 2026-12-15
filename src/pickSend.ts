@@ -13,9 +13,12 @@
 // at the moment a row is pushed, by the SAME rules as the live stamp:
 //
 //   - the row's own pair (AIOMetadata's) wins: nothing is read then;
-//   - the pick for the title root and the row's season, season 1 when the
-//     addon sends none (title level for a movie, whose AniList episode is 1);
-//     never on season 0 (Specials): `getTargetPick`;
+//   - the pick for the title root and the row's season (title level for a
+//     movie, whose AniList episode is 1); never on season 0 (Specials):
+//     `getTargetPick`;
+//   - a row with no season: season 1 only when the title's episode list has no
+//     season numbers, so the list is loaded first, as the live stamp does. With
+//     no list to be had, the title-level pick only;
 //   - never where AIOMetadata names the season itself (every video of it
 //     carries the same `anilist_id`: `seasonHasSharedAnilistId`, read from
 //     the given videos, else the cached detail; unknown leaves the pick);
@@ -25,13 +28,15 @@
 // With no pick the push goes out as before (Rust's id map / title chain).
 // ---------------------------------------------------------------------------
 
-import { getTargetPick, pickSeasonOf } from "./anilistMatches";
-import { peekCachedDetailById } from "./metaCache";
+import { getTargetPick, holdAnilistPicks, pickSeasonOf } from "./anilistMatches";
+import { getMetaDetailFallback, peekCachedDetailById } from "./metaCache";
 import { seasonHasSharedAnilistId } from "./pickOverride";
 import { resolveSplitCour } from "./skipCour";
 import { splitCourQuery } from "./skipCourSplit";
 import type { HistoryEntry } from "./historyStore";
-import type { VideoEntry } from "./types";
+import type { AddonEntry, VideoEntry } from "./types";
+
+type PickVideos = readonly Pick<VideoEntry, "season" | "anilist_id">[];
 
 /** What a push needs to know about the row. */
 export interface PickSendRow {
@@ -43,15 +48,45 @@ export interface PickSendRow {
   anilistId?: number | null;
 }
 
-/** Split answers for one send (a bulk run asks each season once): key
- *  `imdb:season`, value whether the season is really split. */
-export type SplitMemo = Map<string, Promise<boolean>>;
+/** Answers for one send (a bulk run asks each once): `imdb:season`, whether
+ *  the season is really split; `list:root`, the title's episode list (null when
+ *  it could not be loaded). */
+export type SplitMemo = Map<string, Promise<boolean | PickVideos | null>>;
+
+const noAddons = (): AddonEntry[] => [];
+let readAddons = noAddons;
+
+/** App hands over its addon list, which loading an episode list needs. Returns
+ *  the way to take it back. */
+export function providePickSendAddons(read: () => AddonEntry[]): () => void {
+  readAddons = read;
+  return () => { readAddons = noAddons; };
+}
+
+/** The longest a send waits for a title's episode list: the walk asks one
+ *  addon after another, and a slow or rate-limited one can hold it longer. */
+const LIST_WAIT_MS = 20_000;
+
+/** The title's episode list through the meta cache, as the live stamp reads
+ *  it; null when no addon answers with one in time. */
+async function loadEpisodeList(root: string, mediaType: string): Promise<PickVideos | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), LIST_WAIT_MS); });
+  try {
+    const detail = await Promise.race([getMetaDetailFallback(readAddons(), mediaType, root), late]);
+    return detail?.videos?.length ? detail.videos : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /** The pick's pair for this row, or null (the row has its own pair, no pick
  *  applies, or the season refuses one). */
 export async function sendPickPair(
   row: PickSendRow,
-  videos?: readonly Pick<VideoEntry, "season" | "anilist_id">[] | null,
+  videos?: PickVideos | null,
   splitMemo?: SplitMemo,
 ): Promise<{ anilistId: number; anilistEpisode: number } | null> {
   if (row.anilistId != null) return null;
@@ -66,11 +101,27 @@ export async function sendPickPair(
     id: row.id, series_id: root, media_type: row.mediaType,
     season: row.season ?? undefined, episode_num: episode,
   };
-  // Most rows have no pick: the cached detail is looked up only for one that
-  // may (the list can only take a pick away, never add one).
-  if (!getTargetPick(target)) return null;
-  const vids = isMovie ? null : videos ?? peekCachedDetailById(root)?.videos;
-  const pick = getTargetPick(target, vids);
+  // Most rows have no pick: the episode list is looked up only for one that
+  // may. It can only take a pick away, except the season 1 pick, which a row
+  // with no season gets only from a list.
+  const noSeason = pickSeasonOf(target) === undefined;
+  // Held from before the first wait: the push keeps the account it was started
+  // for, whoever is signed in once the list arrives.
+  const held = holdAnilistPicks();
+  if (!getTargetPick(target, null, held) && !(noSeason && held(root, 1))) return null;
+  let vids: PickVideos | null | undefined = isMovie ? null : videos;
+  if (noSeason && !vids?.length) {
+    const key = `list:${root}`;
+    let list = splitMemo?.get(key);
+    if (!list) {
+      list = loadEpisodeList(root, row.mediaType || "series");
+      splitMemo?.set(key, list);
+    }
+    const loaded = await list;
+    vids = Array.isArray(loaded) ? loaded : null;
+  }
+  if (!isMovie) vids ??= peekCachedDetailById(root)?.videos;
+  const pick = getTargetPick(target, vids, held);
   if (!pick) return null;
   const season = pickSeasonOf(target, vids);
   if (season != null) {

@@ -5096,6 +5096,21 @@ pub async fn simkl_list(scope: String, action: SimklAction) -> Result<Value, Str
 mod tests {
     use super::*;
 
+    /// An `Instant` this long ago. `Instant::now() - d` panics on Windows when
+    /// the host has been up for less than `d`, so a test that needs the age
+    /// (nothing else stands in for it) returns early, saying so, instead.
+    macro_rules! backdated {
+        ($secs:expr) => {
+            match Instant::now().checked_sub(Duration::from_secs($secs)) {
+                Some(t) => t,
+                None => {
+                    eprintln!("skipped: host uptime is shorter than {} s", $secs);
+                    return;
+                }
+            }
+        };
+    }
+
     fn session(id: &str, media_type: &str) -> ScrobbleSession {
         ScrobbleSession {
             imdb_id: id.to_string(),
@@ -6230,9 +6245,11 @@ mod tests {
         assert!(first.due());
         let second = IdsShort::after(Some(first));
         assert!(!second.due());
-        assert!(IdsShort { fails: 2, tried: Instant::now() - Duration::from_secs(600) }.due());
         let mins = |n| ids_retry_gap(n).as_secs() / 60;
         assert_eq!([mins(1), mins(2), mins(3), mins(4), mins(5), mins(u32::MAX)], [0, 10, 20, 30, 30, 30]);
+        // Last: the rest needs no old instant, so it runs on a fresh boot too.
+        let long_ago = backdated!(600);
+        assert!(IdsShort { fails: 2, tried: long_ago }.due());
     }
 
     #[test]
@@ -6377,12 +6394,13 @@ mod tests {
             username: None,
         };
         let account = account_key(&token);
+        let old = backdated!(600);
         let snap = |stale| ListSnapshot {
             scope: scope.to_string(),
             account: account.clone(),
             activities: json!({}),
             items: Arc::new(Vec::new()),
-            checked: Instant::now() - Duration::from_secs(600),
+            checked: old,
             checked_wall_ms: 7,
             stale,
             ids_short: None,
@@ -6825,13 +6843,13 @@ mod tests {
             username: None,
         };
         let account = account_key(&token);
-        // An old snapshot, marked stale (a write that may have landed).
+        // A stale snapshot (a write that may have landed).
         let mut g = vec![ListSnapshot {
             scope: scope.to_string(),
             account: account.clone(),
             activities: json!({}),
             items: Arc::new(Vec::new()),
-            checked: Instant::now() - Duration::from_secs(3 * 3600),
+            checked: Instant::now(), // the hold answers before the age is read; `stale` is what matters
             checked_wall_ms: 1,
             stale: true,
             ids_short: None,
@@ -6974,14 +6992,14 @@ mod tests {
         }
     }
 
-    /// A snapshot of `ONE_ANIME` current to `t1`, last checked an hour ago.
-    fn anime_snapshot(scope: &str, ids_short: Option<IdsShort>) -> ListSnapshot {
+    /// A snapshot of `ONE_ANIME` current to `t1`, last checked at `checked`.
+    fn anime_snapshot(scope: &str, ids_short: Option<IdsShort>, checked: Instant) -> ListSnapshot {
         ListSnapshot {
             scope: scope.to_string(),
             account: account_key(&test_token()),
             activities: json!({ "all": "t1", "anime": { "watching": "a", "rated_at": "a", "removed_from_list": "a" } }),
             items: Arc::new(parse_all_items(ONE_ANIME).unwrap()),
-            checked: Instant::now() - Duration::from_secs(3600),
+            checked,
             checked_wall_ms: 7,
             stale: false,
             ids_short,
@@ -6999,7 +7017,8 @@ mod tests {
     fn a_delta_the_limit_cuts_short_keeps_whole_rows_only() {
         // Only the lists moved, and only the ids are missing: kept.
         let scope = "test-delta-short";
-        let mut g = vec![anime_snapshot(scope, None)];
+        let old = backdated!(600); // past ACTIVITIES_MIN_GAP
+        let mut g = vec![anime_snapshot(scope, None, old)];
         script(&[
             (ASK_ACTIVITIES, 200, 2, r#"{"all":"t2","anime":{"watching":"b","rated_at":"a","removed_from_list":"a"}}"#),
             (DELTA_LIBRARY, 200, 1, TWO_ANIME),
@@ -7022,7 +7041,7 @@ mod tests {
         let rated = r#"{"all":"t2","anime":{"watching":"b","rated_at":"b","removed_from_list":"a"}}"#;
         let removed = r#"{"all":"t2","anime":{"watching":"b","rated_at":"a","removed_from_list":"b"}}"#;
         for (scope, acts) in [("test-delta-no-ratings", rated), ("test-delta-no-removals", removed)] {
-            let mut g = vec![anime_snapshot(scope, None)];
+            let mut g = vec![anime_snapshot(scope, None, old)];
             script(&[(ASK_ACTIVITIES, 200, 1, acts), (DELTA_LIBRARY, 200, 0, TWO_ANIME)]);
             // The rows held before answer, with their old check time.
             assert!(matches!(
@@ -7046,7 +7065,7 @@ mod tests {
         let mut token = test_token();
         let account = account_key(&token);
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let fresh = || ListSnapshot { checked: Instant::now(), ..anime_snapshot(scope, Some(IdsShort::after(None))) };
+        let fresh = || anime_snapshot(scope, Some(IdsShort::after(None)), Instant::now());
         rt.block_on(async { snapshots().lock().await.push(fresh()) });
         script(&[]);
         let kitsu = |id: u32| SimklStatusQuery {

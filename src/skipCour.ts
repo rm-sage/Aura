@@ -10,7 +10,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import type { MetaDetail, VideoEntry } from "./types";
-import { getTargetPick, pickSeasonOf, type MatchPick } from "./anilistMatches";
+import { getAnilistPick, getTargetPick, pickSeasonOf, type MatchPick } from "./anilistMatches";
 import { seasonHasSharedAnilistId } from "./pickOverride";
 import { readSplitCour, splitCourQuery, type SplitCourAnswer, type SplitCourQuery } from "./skipCourSplit";
 
@@ -31,6 +31,21 @@ export async function resolveSplitCour(q: SplitCourQuery): Promise<SplitCourAnsw
   return answer ?? { split: true, malId: null, episode: null, notReady: true };
 }
 
+/** The cour of the next episode (`q`) when the playing one's season was read
+ *  as split, for the Next-Up theme prefetch: its own, since it may open the
+ *  next part. A season that answers "not split" here was read as split only
+ *  because its check had no answer then (`notReady`), so the playing cour
+ *  counted on by one episode (`playing`) stands, as in any unsplit season.
+ *  Null while there is still no answer. */
+export async function nextEpisodeCour(
+  q: SplitCourQuery,
+  playing: { malId: number; episode: number },
+): Promise<{ malId: number; episode: number } | null> {
+  const { split, malId, episode } = await resolveSplitCour(q);
+  if (!split) return playing;
+  return malId != null && episode != null ? { malId, episode } : null;
+}
+
 /** The parts of a playback target the cascade reads. */
 export interface SkipCourTarget {
   id: string;
@@ -38,6 +53,10 @@ export interface SkipCourTarget {
   media_type?: string;
   season?: number;
   episode_num?: number;
+  /** The pick App stamped on the playing target (useScrobble.ts), which only
+   *  `skipCourPick` reads, and only without an episode list. */
+  anilist_id?: number | null;
+  anilist_from_pick?: boolean;
 }
 
 export interface SkipCour {
@@ -325,6 +344,11 @@ export async function resolveSkipCour(
  *  `videos` all carry AIOMetadata's same `anilist_id`: that exact id beats a
  *  pick, as on the Detail row, which then offers no Fix match to clear it
  *  (Step 0 can still miss it when that AniList entry has no MAL id yet).
+ *  With no season and no list, App's stamp answers for the list it read when
+ *  the episode loaded: the AniSkip menu only peeks at the cached one, which can
+ *  expire mid-episode, and without the pick a submit there would go to the
+ *  automatic match. Only while it still names the season 1 pick: the stamp
+ *  outlives a pick changed or cleared since.
  *  Shared by the skip chain, the AniSkip menu and the Details tabs
  *  (animeExtras.ts). */
 export function skipCourPick(
@@ -332,6 +356,10 @@ export function skipCourPick(
   videos?: readonly VideoEntry[] | null,
 ): MatchPick | null {
   const season = pickSeasonOf(target, videos);
+  if (season === undefined && !videos?.length && target.anilist_from_pick) {
+    const first = getAnilistPick(target.series_id ?? target.id, 1);
+    if (first && first.a === target.anilist_id) return first;
+  }
   if (season != null && seasonHasSharedAnilistId(videos, season)) return null;
   return getTargetPick(target, videos);
 }

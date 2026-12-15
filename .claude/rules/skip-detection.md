@@ -119,7 +119,8 @@ after-credits scene on 10 of the 11 episodes that have one.
   `mal_episode` (Layer 1 loads THAT cour's AnimeThemes list) and the next-episode pre-scan (it
   resolves the NEXT episode through the same function, so S2E12 -> S2E13 crosses into Part 2). The
   AniSkip menu asks the same verb before its own chain. The Next-Up theme prefetch never counts on
-  from the playing cour in a split season (`skipCourRef.split`): it asks for the next episode's cour.
+  from the playing cour in a split season (`skipCourRef.split`): it asks for the next episode's cour, and counts on only when that answers "not
+  split" (the first check had failed: `nextEpisodeCour`).
   A split season with no cour for the episode (no episode number, two cours at one offset) has NO
   answer: the series MAL, the title search and the strict first-row pick are all skipped (they name
   the first cour: `laterSeasonTt` is set, and `resolve_mal_for_aniskip` returns null for a split

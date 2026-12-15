@@ -280,7 +280,12 @@ Bound every cache (see "Performance and memory" in the root CLAUDE.md).
   count as a removal. A pass sends every add before its first removal, never both in one call: an add
   can find ("exists") the very entry a removal names, and only its stored record makes the title the
   entry's heir. So on both services a due removal also waits while a queued title is unanswered (`deferred`,
-  `failed`, in its per-id backoff), and the last-queued titles are asked first while one is due. That wait
+  `failed`, in its per-id backoff, or its metadata not cached: an AniList miss asked without hints, `nh`, or a
+  tt / tmdb id Simkl was not asked about, `noMeta`), and the last-queued titles are asked first while one is
+  due. A miss asked with the detail cached is an answer, even when that detail gives no hints. Nothing wakes a
+  pass when metadata gets cached: the next pass, at the latest the one that ends the wait, asks first. A
+  removal whose heir is already answered never waits for the others: held, it would be a real delete once
+  that heir is started or marked (it leaves the Queue, so it is no heir any more). That wait
   (`holdRemovals`) MUST stay bounded (`REMOVE_HOLD_MAX_MS`, 10 min from that service's first pass that saw
   the title gone; a service hold comes first), on a clock per service (`missingSince`: shared, one service's
   finished removal restarted the other's wait, for hours): Simkl's lookup budget (20 per 10 min, 100 a day)
@@ -304,7 +309,9 @@ Bound every cache (see "Performance and memory" in the root CLAUDE.md).
   spec `docs/superpowers/specs/2026-12-08-anilist-title-match-and-fix-match-design.md`): USER DATA,
   not a cache. Per account, `aura:anilist-matches:<scope>` in localStorage with an in-memory mirror,
   swapped by `setAnilistMatchesScope` in App's `applySettingsScope` (an account switch never shows the
-  previous account's picks). Key `${seriesRootId}:${season}` (0 = a movie or the title level); value a
+  previous account's picks). Key `${seriesRootId}:${season}` (0 = a movie or the title level); an episode
+  with no season reads season 1 ONLY when its episode list is in hand and has no season numbers (with no
+  list the title level only, with numbers none: `getTargetPick`; a send loads the list first); value a
   pick `{ a, m, t (capped 120 chars), at }` or a tombstone `{ cleared }` written by "Use automatic
   match", so a clear syncs. Merge: newest entry per key wins, a clear wins a tie, two picks of the same
   ms take the higher AniList id; a missing key never removes anything, so an empty or unreadable side

@@ -940,8 +940,10 @@ mod tests {
         assert!(!prescanned_covers(&k), "the clear came after the pre-scan started");
         record_prescanned(k.clone(), rec());
         assert!(prescanned_covers(&k));
-        // A record past its age reads as absent and is dropped.
-        PRESCANNED.lock().unwrap()[0].1 = std::time::Instant::now() - PRESCANNED_MAX_AGE;
+        // A record past its age reads as absent and is dropped. (An Instant
+        // cannot go back past boot on Windows: skipped on a host that new.)
+        let Some(old) = std::time::Instant::now().checked_sub(PRESCANNED_MAX_AGE) else { return };
+        PRESCANNED.lock().unwrap()[0].1 = old;
         assert!(!prescanned_covers(&k));
         assert!(PRESCANNED.lock().unwrap().is_empty());
     }

@@ -327,7 +327,15 @@ const setEmulation = async (on) => {
   const key = on ? `${on.vw}x${on.vh}` : false;
   if (key === emulating) return;
   if (on) {
-    await emulate(cdp, { ...args, vw: on.vw, vh: on.vh });
+    try {
+      await emulate(cdp, { ...args, vw: on.vw, vh: on.vh });
+    } catch (e) {
+      // Partway through, some overrides are applied: undo them and say so, so
+      // neither a later setEmulation(false) nor a resize trusts a stale key.
+      await unemulate(cdp); // never rejects
+      emulating = false;
+      throw e;
+    }
     log(`CDP render: ${on.vw}x${on.vh} CSS px at ${args.scale}x`);
     await h.sleep(800); // the resize re-lays out every page and row window
   } else {

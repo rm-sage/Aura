@@ -229,7 +229,7 @@ export async function startScrobbleRun(
   };
 
   let cancelled = false;
-  /** Each split season asked once for the whole run (pickSend.ts). */
+  /** Each split season and episode list asked once for the whole run (pickSend.ts). */
   const splitMemo: SplitMemo = new Map();
   try {
     for (let i = 0; i < rowWork.length; i++) {

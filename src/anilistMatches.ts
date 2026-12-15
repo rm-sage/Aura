@@ -107,6 +107,19 @@ export function getAnilistPick(rootId: string, season: number | null): MatchPick
   return isPick(e) ? e : null;
 }
 
+/** `getAnilistPick` over the picks as they are now, for a send that waits
+ *  before it decides: its push goes out under the account it was started for,
+ *  and a sign-out or account switch meanwhile swaps the map. (Every change
+ *  replaces the map, none edits it in place.) */
+export function holdAnilistPicks(): typeof getAnilistPick {
+  ensureHydrated();
+  const held = _entries;
+  return (rootId, season) => {
+    const e = held[matchKey(rootId, season)];
+    return isPick(e) ? e : null;
+  };
+}
+
 /** The parts of a played or sent title a pick is looked up by. */
 export interface PickTarget {
   id: string;
@@ -116,41 +129,50 @@ export interface PickTarget {
   episode_num?: number | null;
 }
 
+const listsSeasons = (videos?: readonly { season?: number | null }[] | null): boolean =>
+  !!videos?.some((v) => typeof v.season === "number");
+
 /** The season a target's pick is keyed by; null is the title level (a movie,
  *  or the title itself rather than an episode). An episode's own season, else
- *  the one its IMDb-keyed id names (`tt..:S:E`), else 1: where the addon sends
- *  no season numbers the Detail page is on season 1 (EpisodesPanel's fallback)
- *  and saves the pick there. Not when `videos` does list seasons: an episode
- *  without one is then an extra (season 0 on the Detail page), never season 1. */
+ *  the one its IMDb-keyed id names (`tt..:S:E`), else 1 when `videos` (the
+ *  title's episode list) has no season numbers at all: the Detail page is on
+ *  season 1 there (EpisodesPanel's fallback) and saves the pick there.
+ *  Undefined when nothing names the season: the list has season numbers, so
+ *  the episode is an extra (season 0 on the Detail page), or it is missing or
+ *  empty, so nobody can tell. Never season 1 then. */
 export function pickSeasonOf(
   target: PickTarget,
   videos?: readonly { season?: number | null }[] | null,
-): number | null {
+): number | null | undefined {
   if ((target.media_type ?? "").toLowerCase() === "movie") return null;
   if (Number.isFinite(target.season as number)) return target.season as number;
   const inId = /^tt\d+:(\d+):\d+$/.exec(target.id);
   if (inId) return Number(inId[1]);
   const isEpisode = Number.isFinite(target.episode_num as number)
     || (!!target.series_id && target.series_id !== target.id);
-  if (!isEpisode || videos?.some((v) => typeof v.season === "number")) return null;
-  return 1;
+  if (!isEpisode) return null;
+  return videos?.length && !listsSeasons(videos) ? 1 : undefined;
 }
 
 /** The user's pick for what is playing or being sent: the ONE read of the live
  *  stamp (App), the sends (pickSend.ts) and the skip paths (`skipCourPick`).
  *  Its season's pick (`pickSeasonOf`); with no season sent, the title-level one
- *  after it, as Queue sync reads them (listSync.ts). Specials (season 0) never
- *  take a pick: season 0 is the title-level key, so a special's number would
- *  go to the main entry. */
+ *  after it unless `videos` has season numbers, as Queue sync reads them
+ *  (listSync.ts): the Detail page neither shows nor clears a title-level pick
+ *  there. So with no list an episode with no season reads the title level only.
+ *  Specials (season 0) never take a pick: season 0 is the title-level key, so a
+ *  special's number would go to the main entry. `read`: `holdAnilistPicks`. */
 export function getTargetPick(
   target: PickTarget,
   videos?: readonly { season?: number | null }[] | null,
+  read: typeof getAnilistPick = getAnilistPick,
 ): MatchPick | null {
   const root = target.series_id ?? target.id;
   const season = pickSeasonOf(target, videos);
   if (season === 0) return null;
-  return getAnilistPick(root, season)
-    ?? (Number.isFinite(target.season as number) ? null : getAnilistPick(root, null));
+  if (season === null) return read(root, null);
+  return (season !== undefined ? read(root, season) : null)
+    ?? (Number.isFinite(target.season as number) || listsSeasons(videos) ? null : read(root, null));
 }
 
 /** A time later than this key's current entry, so a pick or clear made right

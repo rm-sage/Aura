@@ -56,6 +56,7 @@ import { libraryItemSeriesId } from "./libraryNormalize";
 import { isWindowHidden, isWindowFocused, useWindowHidden, subscribeWindowVisibility } from "./windowVisibility";
 import { setManualWatchedScope, getManualWatchedState, setManualWatchedState, getPlannedQueue } from "./manualWatched";
 import { graduateListSync, startListSync } from "./listSync";
+import { providePickSendAddons } from "./pickSend";
 import { reconcileLibraryReleaseSignals, clearReleaseSignalStore, getReleaseSignal } from "./releaseSignalStore";
 import { syncPullAll, installSyncTriggers, startBackgroundPull, clearSyncEtags, setSyncActiveScope } from "./sync";
 import { runLegacyAudioPriorityRepair } from "./audioPriorityRepair";
@@ -94,7 +95,7 @@ import {
 import {
   CARD_ONLY_ED_MIN_DURATION_S, prescanCourEligible, prescanKinds, prescanLiveSettled, prescanWantsEarlyResolve,
 } from "./nextPrescan";
-import { resolveSplitCour } from "./skipCour";
+import { nextEpisodeCour, resolveSplitCour } from "./skipCour";
 import { splitCourQuery, type SplitCourQuery } from "./skipCourSplit";
 import { applyReducedMotionAttribute, loadAuraSettings, streamQueryAddons } from "./auraSettings";
 import { publishStatusAddons, useStatusPanelPhase } from "./serviceStatusStore";
@@ -1855,6 +1856,8 @@ export default function App() {
     let malEpisode: number | null = null;
     let how = "";
     let splitQuery: SplitCourQuery | null = null;
+    /** The playing cour, counted on to the next episode. */
+    let playing: { malId: number; episode: number } | null = null;
     if (nextVideo.mal_id && nextVideo.mal_episode) {
       malId = nextVideo.mal_id;
       malEpisode = nextVideo.mal_episode;
@@ -1865,10 +1868,12 @@ export default function App() {
         cur && cur.targetId === currentId && cur.courEpisode != null && cur.episodeNum != null
         && nextVideo.season === cur.season && nextVideo.episode === cur.episodeNum + 1
       ) {
+        playing = { malId: cur.malId, episode: cur.courEpisode + 1 };
         if (cur.split) {
           // A split season (Slime S2: Part 2 starts at S2E13, its own episode
           // 1): the next episode may open the next cour, so ask for its own
-          // cour rather than counting on from the playing one.
+          // cour rather than counting on from the playing one (unless the
+          // season turns out not to be split: nextEpisodeCour).
           splitQuery = splitCourQuery({
             id: nextVideo.id,
             season: nextVideo.season ?? undefined,
@@ -1876,19 +1881,20 @@ export default function App() {
           });
           how = "its split-season cour";
         } else {
-          malId = cur.malId;
-          malEpisode = cur.courEpisode + 1;
+          malId = playing.malId;
+          malEpisode = playing.episode;
           how = "the playing cour";
         }
       }
     }
     if (malId == null && splitQuery == null) return;
     void (async () => {
-      if (splitQuery) {
-        const split = await resolveSplitCour(splitQuery);
-        if (!split?.split || split.malId == null) return;
-        malId = split.malId;
-        malEpisode = split.episode;
+      if (splitQuery && playing) {
+        const cour = await nextEpisodeCour(splitQuery, playing);
+        if (!cour) return;
+        malId = cour.malId;
+        malEpisode = cour.episode;
+        if (cour === playing) how = "the playing cour";
       }
       const present = await runtimeDepPresent("ffmpeg.exe").catch(() => false);
       if (!present) return;
@@ -4388,6 +4394,11 @@ export default function App() {
     getManualScope: () => appliedScopeRef.current,
   }), []);
 
+  // ── Addon list for the scrobble sends (pickSend.ts) ──
+  // They start outside App (History, a bulk run, a skip), and a row with no
+  // season loads its title's episode list first.
+  useEffect(() => providePickSendAddons(() => addonsRef.current), []);
+
   // ── Auto-backup boot ──
   // Once on mount, register the scope-aware auto-snapshotter so any
   // user-data write fires a debounced create_user_backup. The backup
@@ -4694,9 +4705,9 @@ export default function App() {
     const needAnilist = activeTarget.anilist_id == null && (isMovie || e != null);
     const targetId = activeTarget.id;
     const seriesId = activeTarget.series_id ?? targetId;
-    // Through the read pickSend and skipCourPick share, so an episode whose
-    // addon sends no season finds the season 1 pick the Detail page saved, and
-    // Specials (season 0) never take one.
+    // Through the read pickSend and skipCourPick share, so Specials (season 0)
+    // never take one. An episode with no season number is read again below,
+    // once the episode list can say what that means (a season 1 pick or none).
     const pick = needAnilist ? getTargetPick(activeTarget) : null;
     const pickAid = pick?.a ?? null;
     const pickAep = isMovie ? 1 : e;
@@ -4724,9 +4735,11 @@ export default function App() {
         pickSplitQ ? resolveSplitCour({ ...pickSplitQ, episode: null }) : Promise.resolve(null),
       ]);
       if (cancelled) return;
-      // Read again with the episode list: on a show that does list seasons, an
-      // episode without one is an extra and takes no season 1 pick.
-      const heldAid = pickAid != null ? getTargetPick(activeTarget, detail?.videos)?.a ?? null : null;
+      // Read again with the episode list, whatever the first read found: an
+      // episode with no season takes the season 1 pick the Detail page saved
+      // when the list has no season numbers, and none as an extra of a show
+      // that has them. With no list (a failed fetch) never season 1's.
+      const heldAid = needAnilist ? getTargetPick(activeTarget, detail?.videos)?.a ?? null : null;
       // Only a REAL split refuses the pick. The id map not being loaded (the
       // cour verb's `notReady` "no answer", after its bounded wait, or for a
       // whole session whose map download failed) is not a split: the pick
@@ -4737,7 +4750,7 @@ export default function App() {
       // cannot be undone.)
       const usePick = pickSplit?.split === true && !pickSplit.notReady ? null : heldAid;
       if (!detail?.videos || detail.videos.length === 0) {
-        // No videos to read a pair from: the pick still applies.
+        // No videos to read a pair from: the pick read above still applies.
         if (needAnilist && usePick != null && pickAep != null) {
           setActiveTarget((prev) => {
             if (!prev || prev.id !== targetId || prev.anilist_id != null) return prev;
