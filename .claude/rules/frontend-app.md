@@ -1,0 +1,90 @@
+---
+paths:
+  - "src/**/*.{ts,tsx}"
+  - "src/**/*.css"
+  - "tailwind.config.ts"
+---
+
+# Frontend app rules
+
+> Moved verbatim out of the root CLAUDE.md (2026-12-14); the root keeps one line of each.
+
+### Library normalization at the loadLibrary boundary
+
+Earlier Aura builds wrote per-episode library entries (e.g. `_id: "tt0903747:1:5"`). Stremio's
+official client keys library records at the SERIES root with `state.video_id` storing the episode.
+`src/libraryNormalize.ts` collapses every per-episode row into one canonical series-rooted entry at
+`App.loadLibrary` so Library, Calendar, and Continue Watching all read clean data; none of them
+repeat the dedup logic. New writes use `target.series_id` from `targetForPlay`; legacy data is fixed
+up by the normalizer. Library state is shared through `LibraryContext`.
+
+### Continue Watching shape
+
+`ActiveScrobbleTarget` carries both `id` (stream-fetch target: episode id for series) and `series_id`
+(library record key: series root for series, equal to `id` for movies). `libraryWriteProgress`
+writes `_id = series_id ?? id` and stamps `state.video_id = id` when they differ.
+`libraryClearProgress` is Stremio's "Rewind": only zeroes `state.timeOffset`, preserving `video_id`
+and everything else. Two entry points, one path (`aura:cw-clear` in App.tsx): the CW card's X / "Remove
+from Continue Watching", and "Reset Progress" in the card menu of any title with `timeOffset > 0`, which
+asks first (`askConfirm`, Cancel focused) with copy that must match what `libraryClearProgress` keeps.
+The write is built from a FRESH `library_get` of the title's raw records, never the (up to 5 min old)
+snapshot; a title with no record left (removed on another device) is dropped locally and nothing is
+written, and a failed or empty read writes nothing and rolls back like a failed write.
+
+### Detail page exit fade
+
+`closeDetail` (App.tsx) is the ONLY place `selectedMeta` goes null. It stashes the leaving meta in
+`detailExit` and bumps `detailGenRef`, so the same DetailView instance stays mounted, inert and
+`closing`, for `DETAIL_EXIT_MS` (220 ms, DetailView.tsx) while it fades over the page beneath.
+DetailView is keyed `${media_type}:${id}:${gen}`: the gen keeps the key steady through the fade and
+gives any reopen a fresh instance. Play still drops the overlay instantly through the
+`!isPlayerActive` gate. Do not use the View Transitions API for this (its snapshot layer swallows
+input and freezes Liquid lenses).
+
+## Tailwind theme-scale gotchas (silent no-op classes)
+
+`tailwind.config.ts` REPLACES the `maxWidth` scale and EXTENDS `opacity`. Two classes of utility
+silently emit NO CSS (the JIT skips unrecognized scale values without warning), and both have bitten
+the UI:
+
+1. **maxWidth**: only `none` / `full` / `screen` survive. Every NAMED token (`max-w-md`, `max-w-6xl`,
+   `max-w-prose`, `max-w-screen-*`, fractions, ...) emits nothing, so the element gets no cap and
+   stretches to its parent. Arbitrary values (`max-w-[42rem]`, `max-w-[65ch]`, `max-w-[1800px]`) DO
+   emit. For the main scrollable pages use the shared inline cap:
+   `style={{ maxWidth: PAGE_CONTENT_MAX_W }}` from `src/pageLayout.ts` (Library, Queue, Discover,
+   Catalog, Search all route through it so the centered column can never drift again; Library's
+   row-windowing column math reads the same constant). For one-offs (modals, prose) use an arbitrary
+   value.
+2. **opacity**: the default scale is 5-point steps (`/5 /10 /15 ... /95 /100`). Any off-scale bare
+   modifier (`/8`, `/12`, `/6`, `/97`, ...) emits nothing: `bg-white/8` renders no fill and
+   `border border-white/8` falls back to the preflight gray-200 hairline instead of subtle white.
+   The fix is to register every off-scale value the app uses under `theme.extend.opacity`. The
+   current registered extras are `2 3 4 6 8 12 14 16 18 72 82 92 93 96 97 98`. When you introduce a
+   new off-scale opacity, ADD it there (or use an arbitrary `/[0.07]`), then rebuild and confirm it
+   emitted by grepping `dist/assets/index-*.css`.
+
+## Performance and memory (build every feature memory-conscious)
+
+RAM discipline is a standing requirement: Aura is a long-running WebView2 + libmpv app and memory
+creep degrades the experience. When adding ANY feature:
+
+- **Bound every cache.** A module-level `Map` / object cache needs a size cap AND eviction or TTL
+  (mirror `metaCache.ts`). Never ship a "never cleared" Map. Persisted blobs (localStorage) need a
+  cap too.
+- **Images are the top consumer.** Pass server-resize width hints (like `landscapeArt`'s `w=640`)
+  instead of pulling full-size masters into small tiles; keep offscreen images unmounted (the
+  `ImageLoader` IntersectionObserver pattern); virtualize / cap visible card counts
+  (`useRowWindow.ts`).
+- **Tear down idle native resources.** Do not keep a second resident libmpv (the thumb extractor is
+  on-demand create + idle teardown). Fetch runtime binaries on demand (`runtime_deps.rs`).
+- **Always clean up.** `addEventListener` / `setInterval` in an effect must return a cleanup;
+  `useSyncExternalStore` subscribers must unsubscribe. And never add `get_property` polling during
+  MPV state transitions (landmines).
+- **The playhead is not React state.** mpv's `time-pos` (~30 Hz) lives in `src/playbackClock.tsx`
+  (`setPlaybackTime` is written only by `usePlayback`). A component that draws it calls
+  `usePlaybackTime()` (PlayerOverlay) or wraps just that piece in `<PlaybackTimeView>`; per-tick logic
+  in App is a `usePlaybackClock(fn, deps)` subscription, and a callback reads `getPlaybackTime()`.
+  Never pass the position down from App as a prop or keep it in App state: that re-renders App and
+  everything under it on every tick.
+- **Tune buffers consciously.** The demuxer read-ahead and any in-memory stream buffer have deliberate
+  caps (see the engine init options); surface the UX tradeoff when changing them.

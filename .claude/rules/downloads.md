@@ -10,6 +10,25 @@ paths:
 
 > Moved verbatim out of the root CLAUDE.md (2026-11-17). Path-scoped: Claude Code loads it when a file matching `paths` is read or edited; for anything else, read it before changing: src-tauri/src/downloads/*, src-tauri/src/download_path.rs, src/Downloads*.tsx, src/downloads*.ts, src/DownloadRow.tsx.
 
+# Summary (moved verbatim out of the root CLAUDE.md, 2026-12-14)
+
+### Downloads: two landmines and one governing rule
+
+`src-tauri/src/downloads/`, `src-tauri/src/download_path.rs`, `src/Downloads*.tsx`, `src/downloads*.ts`.
+Full design and rules: `.claude/rules/downloads.md`.
+
+- **No download-job ffmpeg invocation may pass `-ss`, `-copyts`, `-t` or `-to`.** `-ss` on an HLS
+  segment boundary lands one segment early, silently duplicating it on every resume.
+- **A body that ends early looks exactly like success**: completion requires the promised byte count;
+  a resume without `ETag` / `Last-Modified` compares a 64 KiB tail hash; a 200 to a `Range` request is
+  the whole resource.
+- **`download_path.rs` emits only fixed points of Win32 path normalization** and never NFKC-normalizes
+  (that manufactures `/` and `:`).
+- Rust is authoritative (the store rehydrates from `downloads_list`); the queue is a pump, not a
+  Semaphore; pause/stall selects are `biased`.
+
+# Full rules
+
 ### Downloads: two landmines and one governing rule
 
 `src-tauri/src/downloads/` (engine) plus `src-tauri/src/download_path.rs` (path

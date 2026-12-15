@@ -13,6 +13,21 @@ paths:
 
 > Moved verbatim out of the root CLAUDE.md (2026-11-17). Path-scoped: Claude Code loads it when a file matching `paths` is read or edited; for anything else, read it before changing: src-tauri/src/arcs.rs, arc_align.rs, arc_art.rs, src/storyArcs.ts, the Arcs UI in src/views/DetailView.tsx.
 
+# Summary (moved verbatim out of the root CLAUDE.md, 2026-12-14)
+
+### Story arcs: NEVER join TMDB arcs to episodes by number
+
+TMDB arcs are sets of TMDB `(season, episode)` pairs; Aura's episodes come from Stremio meta addons, and
+the two numberings disagree by no constant (TMDB promotes a One Piece special into the main run at 590:
+a naive absolute join misplaces 49.6% of episodes and LOOKS correct). No season join, no absolute join,
+no offset, no air-date-only or title-only key. `arc_align.rs` (banded Needleman-Wunsch over air date +
+title, broadcast order as a hard constraint) is the answer; keep its tests, including the off-by-one
+regression. An arc with a sub-0.5-confidence pair is dropped and logged; season 0 is excluded. Never
+trust TMDB's arc NAME for filler status either: `arcKindSummary` (`src/storyArcs.ts`) derives it from
+Aura's per-episode data. Full write-up: `.claude/rules/story-arcs.md`.
+
+# Full rules
+
 ### Story arcs: NEVER join TMDB arcs to episodes by number
 
 Arcs come from TMDB episode groups (`type == 5`), which define an arc as a set of TMDB

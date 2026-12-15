@@ -15,6 +15,33 @@ paths:
 
 > Moved verbatim out of the root CLAUDE.md (2026-11-17). Path-scoped: Claude Code loads it when a file matching `paths` is read or edited; for anything else, read it before changing: src-tauri/src/stremio.rs (is_addon_error_item, catalog_is_hidden_from_home, search), src-tauri/src/addon_rate.rs, src/addonHints.ts, src/aiometadata.ts, src/views/HomeView.tsx catalog filters, src-tauri/src/service_status.rs nested status.
 
+# Summary (moved verbatim out of the root CLAUDE.md, 2026-12-14)
+
+### AIOMetadata wrapped inside AIOStreams
+
+Supported setup; full rules in `.claude/rules/aiostreams.md`, fork specs in
+`docs/superpowers/specs/2026-11-14-aiostreams-wrapped-aiometadata.md` and
+`docs/superpowers/specs/2026-11-15-aiostreams-nested-addon-status.md`.
+
+- **Error pseudo-metas are not titles**: AIOStreams answers any wrapped failure (a not-found included)
+  with HTTP 200 and an `aiostreamserror.<json>` item. `is_addon_error_item` (stremio.rs) turns it into
+  an error in `fetch_meta_detail` and drops it from catalog arrays.
+- **Hidden from Home**: `showInHome` when present, else a required extra whose ONLY option is `"None"`
+  (`catalog_is_hidden_from_home`). Wrapped catalog ids carry a 7-hex instance prefix.
+- **Capability hints come from the LIVE manifest** (`behaviorHints.wrappedAddons`, `landscapeArt`,
+  `addonStatus`) through `get_addon_manifest` / `src/addonHints.ts`, never `AddonEntry` fields:
+  stremio-core drops unknown hints when an official app re-saves the collection.
+- **Rate limits are read, never hard-coded**: `addon_rate.rs` keeps a bucket per (route kind, host)
+  from the live `RateLimit-*` headers. Over budget AIOStreams answers HTTP 200 with a "Rate Limit
+  Exceeded" error item, not a 429. Meta waits and retries (3 attempts, 30 s); search asks at most 12
+  catalogs at once (`SEARCH_CATALOG_CONCURRENCY`), paced by the "catalog" bucket, a refusal retried
+  once; a catalog still refused (or not answering) is reported `failed`, never folded into "no results",
+  and Search shows it as a one-line "did not answer" row whose Retry asks only that catalog
+  (`search_addon_grouped`'s `only`). Board catalogs are not gated.
+- AIOMetadata's manifest id is `aio-metadata` (`com.aio.metadata` unconfigured).
+
+# Full rules
+
 ### AIOMetadata wrapped inside AIOStreams
 
 A supported setup (the AIOStreams Android/TV clients want one addon): AIOMetadata added to AIOStreams as a

@@ -2,6 +2,62 @@
 
 > Moved verbatim out of the root CLAUDE.md (2026-11-17) to keep it under the size limit; the root keeps a short summary and links here. Read this before changing: anything: this is the per-module detail behind CLAUDE.md's short map.
 
+# Summary (moved verbatim out of the root CLAUDE.md, 2026-12-14)
+
+## Codebase map
+
+Rust ~27k LOC, frontend ~40k LOC. One line per area here; the per-module detail (commands, devlog
+labels, caches, provider rules) is in `docs/agents/codebase-map.md`.
+
+**Rust (`src-tauri/src/`)**
+- Engine + window: `mpv/` (engine, ffi, thumb, glass: the "Real glass over video" shader, SHELVED behind `REAL_GLASS_AVAILABLE` in `src/realGlass.ts` for dark spots / brightness / striping; code kept, one flag to restore), `win32.rs`, `window_logic.rs`, `player.rs`, `cinema.rs`.
+- Stremio + streaming: `stremio.rs` (catalog / search / meta / streams; the biggest module),
+  `streaming.rs` (bridge), `auth.rs`, `addon_rate.rs`, `sync.rs`, `addons.rs`, `oauth_callback.rs`
+  (RFC 8252 loopback landing on the bridge, incl. Simkl's PKCE redirect).
+- Metadata + ratings: `ratings.rs`, `tenrai.rs` (MyAnimeList), `theme_parse.rs`, `publicmetadb.rs`,
+  `anime_id_map.rs`, `silencedetect.rs` (only the ffmpeg resolver now), `trailer.rs`, `release_dates.rs`.
+- Skip / scrobble: `skipdetect/`, `aniskip.rs`, `introdb.rs`, `scrobble.rs`, `scrobble_auth.rs`,
+  `scrobble_anilist.rs`, `scrobble_simkl.rs`. **Trakt was REMOVED (2026-11-15, user's call): never
+  bring it back.**
+- Subtitles + media: `subtitles.rs`, `subsync.rs`, `media_controls.rs`, `per_title.rs`.
+- Story arcs + manga: `arcs.rs`, `arc_align.rs`, `arc_art.rs`, `manga_chapters.rs` (joins by AIR DATE,
+  never by number).
+- Casting + live TV: `cast/` (CASTV2, DLNA, HLS transcode, media server), `iptv.rs`.
+- Downloads: `downloads/`, `download_path.rs`.
+- Settings + infra: `settings.rs`, `api_keyring.rs`, `backup.rs`, `storage.rs`, `stats.rs`,
+  `crash_reporting.rs`, `runtime_deps.rs`, `tray.rs`, `popup_nav.rs`, `devlog.rs`, `log_export.rs`,
+  `perf_monitor.rs`, `history_store.rs` (watch history, user data, uncapped),
+  `service_status.rs` (title-bar status chip probes; fixed endpoint table, addon URLs never logged
+  unredacted or echoed).
+
+**Frontend (`src/`)**
+- Shell: `App.tsx` (~7.4k LOC orchestrator; pieces split out verbatim into `src/app/`: `usePlayback.ts`,
+  `playStream.ts` (handlePlayStream's body, the skip chain), `skipChain.ts`, `useNextEpisodePrescan.ts`,
+  `useStreamRecovery.ts`, `useCardContextMenu.tsx`, `useDiscordPresence.ts`, `useDeepLinkRouting.ts`,
+  `NotificationsBridge.tsx`, `PageColumn.tsx`, `appHelpers.ts`, `appVersion.ts`; App keeps every hook
+  call in its place and hands each a `ctx` of that render's values; the split lowers edit risk, not
+  re-renders: state in those hooks is still App's state, see `docs/agents/codebase-map.md`), `main.tsx` (installs the contextmenu suppressor BEFORE React
+  mounts), `TitleBar.tsx`, `NavSidebar.tsx` (the left rail: + `RailRow.tsx`, `railLayout.ts`, `styles/glass-rail.css`), `ThemeEngine.tsx` (+ `themeAccent.ts` / `accentColor.ts` /
+  `AccentColorSetting.tsx`: the per-theme custom accent), `ErrorBoundary.tsx`, `pageLayout.ts`.
+- Player: `PlayerOverlay.tsx`, `SourceSwitcher.tsx`, `SubtitlePicker.tsx`, `AniSkipMenu.tsx`,
+  `EosSpotlight.tsx`, `NextUpCta.tsx`, `ResumePrompt.tsx`, `PlaybackEngineGate.tsx`, `playerMenu.tsx`.
+- Views (`src/views/`): Home, Library, Queue, Discover, Live, Calendar, History, Detail, Search, Addons,
+  Settings, Onboarding, CatalogPage.
+- Subsystems: `iptv/`, `watchTogether/`, `cast.ts` + `useCastSession.ts`, `Notifications*.tsx`,
+  `updater*.ts`, `Downloads*.tsx` + `downloads*.ts`, `ServiceStatusChip.tsx` +
+  `serviceStatusStore.ts` + `nestedAddonStatus.ts`, `heroBackdrop.ts`, `heroAmbient.ts` + `HeroBleed.tsx` (the Home hero's
+  dithered underglow and ambient bleed; art colours read back through the `/img` proxy's CORS),
+  `cardGlow.ts` + `styles/glass-cards.css` (Home catalog / CW cards: cursor-lit bezel, real-frost poster
+  badges and tracks, faux frost on CW cards since round 12 for frame rate, the hovered card's dithered underglow),
+  `AuraLogo.tsx` + `brand/auraMark.ts` (the neon glass logo; the app icons and index.html's boot splash are
+  generated from the mark by `scripts/logo/`, never hand-edited).
+- Data: `metaCache.ts`, `persistentCache.ts`, `libraryNormalize.ts`, `auraSettings.ts`,
+  `settingsTransfer.ts`, `sessionRoute.ts`, `historyStore.ts`, `streamMeta.ts`, `aiometadata.ts`,
+  `mangaChapters.ts`, `addonElection.ts` (which addons answer what, in what order; the ONE place for
+  that decision).
+
+# Full rules
+
 ### Rust (`src-tauri/src/`)
 
 - **Engine + window**: `mpv/engine.rs` (FFI engine), `mpv/ffi.rs` (raw bindings), `mpv/thumb.rs`
@@ -348,7 +404,7 @@
   `aura-splash:css` block, the overlay (`SPLASH_FX_MARKUP`, auraMark.ts, also drawn by BootSplash.tsx) and the
   phase-lock script (`--check` fails when any of it drifts);
   `scripts/logo/overlay.mjs` compares the vector to the source artwork (stroke-mask IoU). The rules
-  (logo light tier, bevel, splash hand-off, idle motion): `.claude/rules/frontend-ui.md` "Logo surfaces".
+  (logo light tier, bevel, splash hand-off, idle motion): `.claude/rules/ui-logo.md` "Logo surfaces".
 - **Settings shared pieces** (used by Settings and the wizard): `settingsControls.tsx` (ToggleSwitch,
   SettingDropdown, SettingToggle, SettingText, AttachedSettings, SegmentedControl (the one glass
   segmented control: rim-lit track, thumb sprung on `--lg-springy`, a radiogroup), ChoiceList (radio

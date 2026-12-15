@@ -17,6 +17,53 @@ paths:
 
 > Moved verbatim out of the root CLAUDE.md (2026-11-17). Path-scoped: Claude Code loads it when a file matching `paths` is read or edited; for anything else, read it before changing: src-tauri/src/mpv/*, the playback commands in src-tauri/src/lib.rs, win32.rs, any frontend code that reads mpv properties (PlayerOverlay.tsx, App.tsx track reads, the chapter poll in src/app/skipChain.ts, the playback-update listener and stream health detectors in src/app/usePlayback.ts).
 
+# Summary (moved verbatim out of the root CLAUDE.md, 2026-12-14)
+
+### The MPV engine (`src-tauri/src/mpv/`)
+
+One engine, one DLL (`libmpv-2.dll`), one event channel, driven by direct FFI (`mpv/ffi.rs`,
+`mpv/engine.rs`). It is embedded with `--wid` into a black host child window of the main window at
+`HWND_BOTTOM`, below the WebView2, and renders with `vo=gpu-next` on d3d11 (real HDR passthrough via a
+per-file `target-colorspace-hint`). The engine thread owns the mpv handle, the `EngineCommand` channel
+(every playback Tauri command submits one), the event drain and the geometry pump (36 px title-bar
+inset windowed, 0 in fullscreen). Observed properties are ONLY `pause`, `time-pos`, `duration`,
+`volume`, `speed`, `frame-drop-count`, `decoder-frame-drop-count`; everything else is polled.
+`tauri-plugin-libmpv`, `libmpv-wrapper.dll` and the render-context path are gone for good (no
+`gpu-next`, so no HDR); `lib.rs` deletes their orphaned DLLs. The hover-thumbnail extractor
+(`mpv/thumb.rs`) is created on demand and torn down when idle: never a second resident libmpv. Init
+options, buffer tuning and the pump's tick tiers: `.claude/rules/mpv.md`.
+
+### MPV stability landmines (DO NOT re-introduce)
+
+Each has a hard-to-diagnose symptom; the full story of each is in `.claude/rules/mpv.md`.
+
+1. **Property writes use the typed set-property path** (`EngineCommand::SetProperty`), never
+   `command("set_property", ...)`, which silently no-ops on this build ("volume slider snaps back").
+2. **Never enable `audio-exclusive=yes` or `audio-spdif` by default**: it locks the WASAPI device
+   system-wide until reboot if Aura crashes.
+3. **No `get_property` during libmpv state transitions**: gate polling on `duration > 0`, never poll
+   during a seek, read tracks once after `duration > 0` + 1.5 s and again only on `aura:tracks-refresh`;
+   the `chapter-list` poll uses `string` format, never `node` (the same dispatch-table fault as
+   `track-list/node`).
+4. **Do not extend `observed_properties`**: `track-list (node)`, `aid`, `sid`, `core-idle`,
+   `paused-for-cache` each kill the ENTIRE event channel.
+5. **Do not reapply Mica on every pause** (the backdrop ends up over the mpv child).
+6. **Do not unmount `<TitleBar>` during windowed playback** (`opaque` prop; only true OS fullscreen
+   unmounts it; PlayerOverlay's top bar offsets 36 px windowed).
+7. **Title bar drag: no `data-tauri-drag-region`, never start a drag on `pointerdown`.** Arm on down,
+   drag on the first move past 4 px (keeps double-click-to-maximize); Win11 `startDragging()`, Win10 a
+   custom coalesced pointer drag gated by `is_windows_10`. Do not collapse either path.
+8. **Never set `glsl-shaders` (or any option list) via `set_property`**: `change-list glsl-shaders set
+   "<forward-slash path>"` with the `\\?\` prefix stripped.
+9. **Tear mpv down synchronously in `CloseRequested`** (not `spawn_blocking`), or WASAPI stays held.
+10. **Never reparent the mpv child to a top-level window**: libmpv's context does not survive it.
+11. **Never hand mpv a remote URL for `sub-add`, and never block the engine thread.** It is the sole
+    producer of `playback-update` and `cache-state`; a block freezes the UI while video keeps playing
+    and can falsely trip the stream-lost watchdog. Subtitles are downloaded to
+    `app_data_dir()/subtitles` first; keep `submit_get_property`'s `recv_timeout`.
+
+# Full rules
+
 ### The MPV engine (`src-tauri/src/mpv/`)
 
 One engine, one DLL (`libmpv-2.dll`), one event channel. Driven by direct FFI in

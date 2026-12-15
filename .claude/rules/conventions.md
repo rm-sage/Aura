@@ -27,6 +27,52 @@ paths:
 
 > Moved verbatim out of the root CLAUDE.md (2026-11-17). Path-scoped: Claude Code loads it when a file matching `paths` is read or edited; for anything else, read it before changing: keybindings, Esc layering, title-bar panels, wheel scrolling, Settings rows and sync, library loads, auto-remove, Performance Monitor, episode-list landing.
 
+# Summary (moved verbatim out of the root CLAUDE.md, 2026-12-14)
+
+## Conventions
+
+The full list (keybindings, Esc layering, title-bar panels, wheel scrolling, the Performance Monitor,
+Settings sync internals, library loads, auto-remove, episode-list landing) is in
+`.claude/rules/conventions.md`. The ones that apply to most changes:
+
+- **No em-dashes (or en-dashes) anywhere**: code comments, commit messages, UI copy, release notes,
+  prose. Use a hyphen, colon, parentheses, or a sentence break.
+- Any Settings-page change must be evaluated for export/import (`PORTABLE_AURA_FIELDS` /
+  `PORTABLE_BACKEND_FIELDS` in `settingsTransfer.ts`) and cloud-sync sharability.
+- A new Settings row is visible by default; a provider override or power-user knob goes in
+  `<AdvancedOnly>`. Every searchable row keeps `data-settings-row` / `data-settings-label` /
+  `data-settings-description` on its outermost element.
+- Write backend settings through `patchBackendSettings` (`src/backendSettings.ts`, shared by Settings and
+  onboarding): it diffs, fires the narrow side events and the changed-keys dispatch. Settings controls
+  (`SettingToggle`, `SettingDropdown`, ...) live in `src/settingsControls.tsx`, the AniList / Simkl row in
+  `src/ScrobbleAuthRow.tsx`, the language list in `src/languages.ts`, import in `applySettingsImport`.
+- ANY new `update_settings` or `set_theme` caller must dispatch `aura:backend-settings-changed`
+  (detail `{ keys?, fromCloud? }`) after the write lands, listing only keys that really changed.
+- A new search box only needs `data-aura-search` on its `<input>` (Ctrl+F). Never use WebView2's
+  `AreBrowserAcceleratorKeysEnabled` (it kills F5).
+- A layer above a page or the player takes Escape in a window CAPTURE listener with stopPropagation.
+- A new decorative animation loop that repaints belongs in the `data-aura-scrolling` pause list in
+  App.css (a list, never `*`). A slow drift (a sweep over many seconds) runs at about 30 `steps()` a
+  second, never per display frame: every damaged frame redraws every backdrop pass on the page
+  (`.claude/rules/frontend-ui.md` "Home performance"). Keep a bound Liquid filter's images small: a
+  backdrop filter's bitmaps are re-sent with every frame.
+- The logo's idle motion (the aurora tide) runs on the ONE shared JS clock in `src/logoIdle.ts`, never CSS
+  keyframes: a running CSS animation ticks the renderer and GPU at the display rate (1100 to 1900 ms/s
+  with the frame-rate limit off, against about 40 for the clock). `.claude/rules/frontend-ui.md` "Logo surfaces".
+- Themes are `data-theme` on `<html>`; the valid set lives only in `ThemeEngine.tsx`. A theme's accent
+  can be overridden per theme (`AuraSettings.themeAccents`, synced, drawn ONLY by `src/themeAccent.ts`
+  as inline `--ln-accent*` on `<html>`, plus `data-accent-light` for a very light one, which edges
+  the Matte switch knob): derive accent tokens from `--ln-accent-rgb`, never a colour
+  literal, and put text on a solid accent fill in `text-ln-accent-ink`, never `text-black`
+  (`.claude/rules/frontend-ui.md` "Custom accent colour").
+- FilterState's default year range is unbounded (-Infinity / Infinity): never JSON-serialize it as is.
+- F12 opens the DevConsole. Rust logs go through `crate::devlog!` with a `[label]`; grep the label (the
+  full label list is in `.claude/rules/conventions.md`). Log a request by addon label plus `{type}/{id}`,
+  never its URL.
+- Debugging a reported symptom: `docs/agents/symptoms.md` maps symptoms to the code to read first.
+
+# Full rules
+
 ## Conventions
 
 - Ctrl+F focuses the search box on screen and the native find bar is off (`src/searchHotkey.ts`,
@@ -110,7 +156,7 @@ paths:
   frost on poster marks and tracks (`.aura-frost`, `styles/glass-cards.css`), a 12 px backdrop pass each, bounded by
   the row virtualization; faux frost (no backdrop) with hardware acceleration off and, since round 12, on every
   Continue Watching card (measured: wheel scrolling 178 to 214 fps on Home at 2575 x 1038 with Cursor glow on,
-  frontend-ui.md "The Home cards"). Measure before adding frost anywhere else. Row stride is unrounded
+  ui-home-cards.md "The Home cards"). Measure before adding frost anywhere else. Row stride is unrounded
   (`parseFloat` of the computed height, never the rect, which includes a hover scale).
 - Settings sync. `aura:backend-settings-changed`, detail `{ keys?, fromCloud? }`, fires AFTER a backend write lands
   (`applyBackendPatch` in SettingsView, `ThemeEngine.setTheme`, onboarding, the trailer quality write, a reset with no
@@ -211,7 +257,7 @@ paths:
 - Themes are driven by `data-theme` on `<html>` (round-tripped through the Rust `set_theme` command).
   The valid set lives in `ThemeEngine.tsx`; do not hardcode it elsewhere. The user can override any
   theme's accent (`AuraSettings.themeAccents`, Settings > Theme > Accent colour, portable and synced);
-  see `.claude/rules/frontend-ui.md` "Custom accent colour".
+  see `.claude/rules/ui-accent.md` "Custom accent colour".
 - No em-dashes (or en-dashes) anywhere: code comments, commit messages, UI copy, release notes,
   prose. Use a hyphen, colon, parentheses, or a sentence break.
 - Any Settings-page change must be evaluated for export/import (`PORTABLE_AURA_FIELDS` /

@@ -1,0 +1,27 @@
+---
+name: screenshots
+description: Capture Aura screenshots for release notes or the README from the running dev app. Use when asked to take, refresh or update release-note or README images.
+argument-hint: "[shots or surfaces, and the release version]"
+---
+
+# Aura screenshots
+
+Request: $ARGUMENTS
+
+Read `scripts/screenshots/README.md` first: it has the commands, the shot table, the options and the
+full safety rules. What gets forgotten:
+
+- The app must be launched with `$env:AURA_CDP_PORT=9333; pnpm tauri dev`, with Aura fully closed first.
+  If it is already running without the port, ask the user to relaunch it. Never kill it.
+- It is signed in to the user's real account. Navigation only: nothing that rates, favourites, adds,
+  removes, marks watched or scrobbles.
+- Open titles by id (`--set detail=movie:tt...`), never by name: a name is saved to the synced searches.
+- Playback shots only on a title ALREADY WATCHED, muted first, and the volume put back before exiting.
+- Everything except playback is a CDP render (1600 x 900 at 2x, WebP). Never a 1x window grab.
+- Filler data in anything public: no addon instance names, watch stats, account names or expiry. A new shot
+  that shows any of these adds a mask in `shots.mjs`. Never put the user's name in a script.
+- Live TV and Watch Party come from `scripts/screenshots/demo/capture-demo.mjs`.
+
+Release images go in `docs/release-notes/img/vX.Y.Z/` (`--release vX.Y.Z`), one per line in the notes with
+a blank line before and after. Look at every image before using it, then send them to the user. Say what
+was played, if anything, and which shots were skipped.

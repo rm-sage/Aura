@@ -26,6 +26,33 @@ paths:
 
 > Moved verbatim out of the root CLAUDE.md (2026-11-17). Path-scoped: Claude Code loads it when a file matching `paths` is read or edited; for anything else, read it before changing: src-tauri/src/skipdetect/*, src/skipWindows.ts, src/nextUpGate.ts, src/skipSource.ts, src/skipMatchProgress.ts, src/nextPrescan.ts, src/NextUpCta.tsx, the skip notice and SkipController in src/PlayerOverlay.tsx, the skip chain (handlePlayStream's body, src/app/playStream.ts, the composeSkipWindows caller; its module-level helpers such as mergeChapterSkipWindows in src/app/skipChain.ts), the skip-mode re-stamp and the Next-Up card and pin in src/App.tsx, the next-episode pre-scan in src/app/useNextEpisodePrescan.ts, src/introdb.ts, src-tauri/src/aniskip.rs, introdb.rs, publicmetadb.rs.
 
+# Summary (moved verbatim out of the root CLAUDE.md, 2026-12-14)
+
+### Skip detection: layered, and an ED end is never EOF
+
+`src-tauri/src/skipdetect/` (one tagged command `skip_detect`) plus `src/skipWindows.ts` and
+`src/nextUpGate.ts`. **Read `.claude/rules/skip-detection.md` before touching any of it, including
+the frontend files**: every threshold there was measured against a frame-verified corpus. The rules
+most often broken:
+
+- Layer 1 (AnimeThemes theme match) is high trust; its gates (30 s run, BER <= 0.35, margin >= 0.15,
+  soft42 >= 0.85) are measured: never loosen one to make an episode match. Layer 3 (loudness
+  continuity) is prompt-only. Layer 2 is not shipped. The `animethemes-swap` source is rated
+  Risky (prompt-only, shown only with the player controls), its end is never a trusted ending end
+  for Next-Up, and its false-match rate is unmeasured.
+- **An ED window end is NEVER the file / container duration**: it ends where the theme ends (Layer 1)
+  or at a trailing silence (Layer 3), clamped to the MEDIA end. Never borrow an ED from neighbour
+  episodes, never gate an ED on a "last N seconds" band.
+- `composeSkipWindows` (`src/skipWindows.ts`) is the ONE stamp function (the skip chain in `src/app/playStream.ts` and the e2e harness).
+  Per-kind Layer 1 state is structured (`L1State`): never parse a note string.
+- Risky is ALWAYS prompt-only, and a Verified skip must never cut story: re-measure before moving any
+  window into Verified.
+- The Next-Up card has NO countdown; unattended advance happens only at end of stream.
+- ffmpeg: one detector ffmpeg at a time, CPU work on the blocking pool, nothing on the engine thread;
+  with `-copyts` never bound with `-t` (see Native dependencies).
+
+# Full rules
+
 ### Skip detection: layered, and an ED end is never EOF
 
 `src-tauri/src/skipdetect/` (Rust, one tagged command `skip_detect` with `detect` / `cancel` /

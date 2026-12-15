@@ -56,6 +56,7 @@ logs/
 # ─── AI assistants ─────────────────────────────────────────────────────────
 .claude/*
 !.claude/rules/
+!.claude/skills/
 .cursor/
 
 # ─── Internal planning artifacts (not part of the shipped product) ─────────

@@ -12,6 +12,41 @@ paths:
 
 > Moved verbatim out of the root CLAUDE.md (2026-11-17). Path-scoped: Claude Code loads it when a file matching `paths` is read or edited; for anything else, read it before changing: src-tauri/src/win32.rs, window_logic.rs, tray.rs, lib.rs window setup, src/TitleBar.tsx.
 
+# Summary (moved verbatim out of the root CLAUDE.md, 2026-12-14)
+
+## Windowing: fullscreen, minimize, tray
+
+Full measurements and the refuted experiments: `.claude/rules/windowing.md` (read it before
+investigating anything about restore animation or latency; do not re-run the refuted A/B tests).
+
+- Fullscreen goes through `win32::enter_native_fullscreen` (monitor `rcMonitor`, `WS_POPUP`); Tauri's
+  `setFullscreen` stops at the work area. Windowed mode clips the mpv child to keep it off a hardware
+  overlay plane (true black on OLED).
+- 1 ms timer resolution is scoped to a loaded file (`win32::set_high_timer_resolution`); never re-pin
+  `timeBeginPeriod(1)` at startup.
+- Off-focus frame drops are the NVIDIA "Background Application Max Frame Rate" setting, not Aura.
+- **Every path that shows the main window calls `window_logic::unpark_main_webview` BEFORE `show()` /
+  `unminimize()`**, and every park / unpark / re-park runs on the main thread. A restore site on another
+  thread (the OAuth landing in `oauth_callback.rs` is a tokio handler) does the whole unpark + `show()`
+  + `unminimize()` sequence in ONE `run_on_main_thread` closure, or a close-to-tray can park in between
+  and leave a blank window with no tray icon. Restore order is `show()` THEN `unminimize()`.
+- Close-to-tray parks the webview (WebView2 `IsVisible = false`: 48.5% of a core in the tray unparked,
+  0.2% parked) only when `window_logic::park_blocker()` returns None (a loaded file, a watch-together
+  room, casting, a History scrobble run block it). A parked page's timers are clamped, so a new feature
+  that must keep running while the window is in the tray adds itself to `park_blocker`, and any path
+  that clears a blocker calls `window_logic::repark_if_tray_hidden`.
+- **Every webview is built in Rust with `lib.rs::webview_browser_args()`**: every webview sharing the
+  main user data folder needs the SAME WebView2 arguments (WebView2 refuses a second environment with
+  different options, so the window silently fails to open while Hardware acceleration is off). Never use
+  the JS `new Webview()` / `new WebviewWindow()` API; popups go through `open_oauth_popup_webview`. wry
+  ignores `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`.
+- **A thread that owns a child of the main window never sleeps without a message wait**
+  (`MsgWaitForMultipleObjects`); the mpv pump sleeping in `park_timeout` is what broke the restore
+  animation. The main webview's auto-resize is off (`fit_main_webview` skips the minimize resize) and
+  `install_iconic_frame_guard` handles `WM_NCCALCSIZE` while iconic.
+
+# Full rules
+
 ## Win32 fullscreen reality check
 
 `win32::enter_native_fullscreen` is the canonical fullscreen path: Tauri's `setFullscreen` lands at

@@ -30,6 +30,34 @@ paths:
 
 > Moved verbatim out of the root CLAUDE.md (2026-11-17). Path-scoped: Claude Code loads it when a file matching `paths` is read or edited; for anything else, read it before changing: any cache, persisted store, history_store.rs / historyStore.ts, sync.ts, backup.rs, addon manifest refresh and Stremio collection writes.
 
+# Summary (moved verbatim out of the root CLAUDE.md, 2026-12-14)
+
+## Caching and stored data
+
+Every cache is bounded (size cap AND eviction or TTL). The full list of caches, keys, TTLs and caps,
+and the long rules below, are in `.claude/rules/caching.md`: read it before touching any cache, sync.ts,
+backups, history or the Stremio collection write. Rules that cause data loss when broken:
+
+- **Watch history is user data, not a cache, and is uncapped.** Rust owns it (`history_store.rs`, one
+  gzip file per scope); an unreadable file is NEVER an empty history; anything that treats the list as
+  authoritative awaits `historyReady()`, and an empty pre-hydration list is never pushed.
+- **Stremio collection writes** (add, remove, reorder, manifest refresh) hold `COLLECTION_WRITE_LOCK`,
+  refuse partial reads, and the shown addon list is never shrunk by an unconfirmed read. One manifest
+  stremio-core cannot parse locks the user's addon list in every official app.
+- Cloud sync: a push with no etag sends a null If-Match (an unconditional overwrite), so it is held
+  unless the last pull answered 404.
+- Machine-local settings (`download_dir`, `screenshot_dir`, and `gpu_acceleration`, `hdr_mode`,
+  `hdr_enabled`, `hdr_target_peak_nits`, whose home is `render.json`) never sync. Leaving a key out of `PORTABLE_*_FIELDS` is NOT enough (those gate file
+  export / import only, and `update_settings` shallow-merges whatever the cloud sends): a new
+  machine-local key is deleted from the outbound blob in `readSettingsBlob`, pinned to the LOCAL value in
+  `writeSettingsBlob`'s patch, and listed in `MACHINE_LOCAL_BACKEND_KEYS` (all in `sync.ts`).
+- Skip detection result cache: any path that deletes `skipdetect-v1.json` must call `forget_prescanned`.
+- A failed TMDB release-date lookup is never cached long. "Is it aired" reads go through `releasedMs`,
+  never a bare `Date.parse(v.released)`.
+- A `removeItem` under a live `PersistentCache` is written back; clear it through `clearPersistentCache`.
+
+# Full rules
+
 ## Caching boundaries
 
 Bound every cache (see "Performance and memory" in the root CLAUDE.md).

@@ -15,6 +15,51 @@ paths:
 
 > Moved verbatim out of the root CLAUDE.md (2026-11-17). Path-scoped: Claude Code loads it when a file matching `paths` is read or edited; for anything else, read it before changing: fetch_streams / sanitize_stream in src-tauri/src/stremio.rs, src/nextUp.ts, src/streamFreshness.ts, handlePlayStream (its body is src/app/playStream.ts), the auto-retry re-resolve in src/app/useStreamRecovery.ts, src/streamMeta.ts, the stream rows in src/views/DetailView.tsx.
 
+# Summary (moved verbatim out of the root CLAUDE.md, 2026-12-14)
+
+### Streaming bridge (`src-tauri/src/streaming.rs`) - the bypasses are intentional
+
+An **in-process** axum server on `:11471`, started by `streaming::start_in_process()` in `lib.rs`
+setup (no sidecar; the old `aura-bridge.exe` was internalised). `resolve_stream` routes by scheme:
+
+- **`magnet:`** -> bridge `/magnet/*` endpoint -> **permanently `501 NOT_IMPLEMENTED`.** Aura is
+  Stremio-addon-only with Debrid; there is no torrent engine and none is planned. Do not try to wire
+  one.
+- **HLS (`.m3u8` / `.m3u`, ANY scheme including plain HTTP)** -> **DIRECT to MPV.** A proxied
+  manifest breaks mpv's relative segment-URI resolution (absolute-path segments like
+  `/live/.../seg.ts` would resolve against `127.0.0.1` -> 404) and trips provider User-Agent gating.
+- **`https://`** -> **DIRECT to MPV.** Many addon hosts (e.g. `stremthru.animasec.dev`) have TLS
+  certs that do not match `127.0.0.1`; bypassing also avoids double-buffering through the local
+  server.
+- **`http://`** -> bridge `/proxy/*` (byte-range forwarding, preserves the client User-Agent so
+  mpv's Lavf UA reaches the host), EXCEPT when a per-file `via_proxy` flag is set (live-TV playlists
+  that mpv tunnels via its own `http-proxy` setting) in which case it goes direct.
+- Anything else -> passthrough (mpv decides).
+
+Do not undo either the HTTPS or the HLS bypass.
+
+### Stream lists: what auto-advance depends on
+
+Full rules and history: `.claude/rules/streams.md`.
+
+1. **Every `StreamEntry` that reaches the frontend is playable**: `sanitize_stream` filters the url
+   (scheme, length) BEFORE the "url or infoHash" gate, never after.
+2. **`fetch_streams` returns ADDON order, deterministically** (tasks tagged by addon index and sorted;
+   `JoinSet::join_next` yields completion order).
+3. So `pickFirstStreamForEpisode` (`src/nextUp.ts`) takes `streams[0]`, full stop: no filtering or
+   re-ranking (for AIOStreams users that order IS their sort), scoped through `streamQueryAddons`.
+4. **Stale urls**: an addon url is re-read before it plays when older than `STREAM_URL_MAX_AGE_MS`
+   (2 h, `src/streamFreshness.ts`; Rust stamps `resolved_at_ms`); while it is re-read the row that
+   started it shows a pending pill and a repeat play of the same source is ignored. A load that piles up decode errors
+   with no PLAYBACK_RESTART (`playback-undecodable`) is re-resolved at once, never re-sent.
+
+Stream chips (`src/streamMeta.ts`): split each line into glyph SEGMENTS (`splitSegments`); never
+dispatch on a line's first character. A fallback that fills a field with a WRONG value is worse than
+an empty one. Keep parsing both old and new TamTaro shapes (pin glyphs by codepoint). AIOStreams'
+structured `streamData` facts beat the lossy text. The stream row never wraps a chip line.
+
+# Full rules
+
 ### Two stream-list invariants that auto-advance depends on
 
 The source switcher and the Next-Up pre-resolve issue SEPARATE `fetch_streams` calls for the same

@@ -1,0 +1,10 @@
+# Git-ignored files a new Claude Code worktree needs to build and behave like
+# the main checkout (gitignore syntax; only ignored files are copied).
+# aura-updater.key is left out on purpose: releases are cut from main.
+.env.local
+src-tauri/lib/*.dll
+src-tauri/lib/*.exe
+.claude/settings.json
+.claude/settings.local.json
+.claude/hooks/verify.cjs
+.claude/agents/*.md
