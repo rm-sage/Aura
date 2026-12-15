@@ -185,6 +185,20 @@ usually means a modest one, a patch). Bump the minor only when the notes' lead s
 the user could not do at all before. Never pick a major autonomously. Borderline: ask. The examples and
 the never-list are in `docs/agents/versioning.md`.
 
+## Subagents: set effort and model per task
+
+Standing instruction from the user: pass `effort` on every Agent call and workflow `agent()` stage
+without being asked. Judge the task itself; when torn between two levels, take the higher.
+
+| Effort | Task | Model |
+|---|---|---|
+| `low` | Mechanical: find files, list usages, run a command | `sonnet` |
+| `medium` | Summarize code or docs, routine checks, small well-defined edits | `sonnet` |
+| `high` | Find and verify bugs, ordinary features and fixes | `sonnet` to find or verify, session model to write code |
+| `xhigh` | Hard debugging, design, disputed findings, and anything touching mpv, watch history, sync, collection writes or downloads | session model |
+
+`max` only when the user asks for it. A fork always runs at the session's own effort.
+
 ## Subsystem docs
 
 Read the matching file before changing that area. `App.tsx` is in almost no `paths` list though it
