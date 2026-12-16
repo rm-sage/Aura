@@ -283,7 +283,7 @@ Bound every cache (see "Performance and memory" in the root CLAUDE.md).
   watched / in progress, every record naming it (`aid` / `s`) loses `created` (`graduate`), so the order ids are
   looked at never matters. ONE gate holds that for every deletion, `releaseStarted`: it runs right before each
   call that could carry a removal, with no await in between, and reads live what is started or marked among the
-  titles queued now, gone from the Queue since the last pass or while a removal is pending (`queuedBefore`) and
+  titles queued now, gone from the Queue while Aura owns any entry (`queuedBefore`) and
   recorded. `onQueueChange` fills that set on every change of the Queue or the connections, and graduates (on disk)
   a title that left started or marked right there, not in passes alone: none runs while the services are held, a
   cloud pull takes a title out with no per-id diff, and the app can close before the next pass. It also ends the
@@ -308,6 +308,7 @@ Bound every cache (see "Performance and memory" in the root CLAUDE.md).
   more started titles with no cached details AND slow addons (5 s a load) outlast the wait for details, so the last
   ones are not asked. A row with progress that another device removes before any pass here saw it protects nothing.
   A Fix match pick set or cleared drops the twin's AniList answer (`askTwinAnew`): it was given without the pick.
+  More than 20 such titles Simkl never answered use up its lookups, so a removal then waits the full 10 minutes.
   A title that has a RECORD and left the Queue started is not asked again, so a pick made after that protects nothing.
   What such a removal can delete is an entry
   Aura made that is still Planning / Plan to Watch with no user data (Rust checks).

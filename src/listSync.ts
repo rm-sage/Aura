@@ -46,8 +46,8 @@
 //     it can still be started later.
 //     One gate holds this for every deletion: `releaseStarted`, right before
 //     each call that could carry a removal, reads live what is started or
-//     marked among the titles queued now, gone from the Queue while a removal
-//     is pending, and recorded. Nothing decided earlier in the pass counts: a
+//     marked among the titles queued now, gone from the Queue while Aura owns
+//     an entry, and recorded. Nothing decided earlier in the pass counts: a
 //     call can take minutes. Progress whose library row is about to go is
 //     noted before it does: when a title leaves the Queue (a Library removal
 //     drops the row, and `library_get` never returns removed rows) and just
