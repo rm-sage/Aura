@@ -34,7 +34,7 @@ import { ConfirmDialogHost } from "./ConfirmDialog";
 import { safeSetItem } from "./storageQuota";
 import FlyUpToastHost, { showFlyUpToast } from "./FlyUpToast";
 import { runtimeDepPresent, ensureRuntimeDep } from "./runtimeDeps";
-import PartyToastHost from "./PartyToast";
+import PartyToastHost, { showPartyToast } from "./PartyToast";
 import SourcePopupHost from "./SourcePopup";
 import DevConsole from "./DevConsole";
 import PerfMonitorHost from "./PerfMonitor";
@@ -79,7 +79,7 @@ import WatchTogetherPanel from "./WatchTogetherPanel";
 import PlayerPartyHud from "./PlayerPartyHud";
 import PartyVotesOverlay from "./PartyVotesOverlay";
 import {
-  setPlaybackBridge, notifyLocalControl, notifyLocalVideo, resyncToRoom, startPartyStream, setLocalStaging, getWatchState, leaveRoom,
+  setPlaybackBridge, notifyLocalControl, notifyLocalVideo, resyncToRoom, startPartyStream, setLocalStaging, getWatchState, isPartyPlaybackLive, leaveRoom,
 } from "./watchTogether/store";
 import { useWatchTogether } from "./watchTogether/useWatchTogether";
 import { resolveNextEpisode, probeNextEpisode, pickFirstStreamForEpisode, findNextEpisode, findPreviousEpisode, resolveCanonSkipTarget, autoSkipApplies, formatEpisodeTag } from "./nextUp";
@@ -592,9 +592,10 @@ export default function App() {
   // keep playing while hidden — staying in sync with the party. A paused follower
   // desyncs (drift ticks can't resume it); a paused leader falls behind the
   // still-playing room and snaps everyone back on restore (and stops ticking).
-  // User-chosen policy: both roles keep playing while minimized.
-  const partyKeepAlive =
-    reactiveParty.status === "connected" && reactiveParty.inSync;
+  // User-chosen policy: both roles keep playing while minimized. It holds through
+  // a reconnect too: a host minimising during a relay blip would pause locally,
+  // and their return would then pause the whole room.
+  const partyKeepAlive = isPartyPlaybackLive();
   // Wider than keep-alive: in (or joining, or reconnecting to) ANY room, in sync
   // or not. Rust keeps the page visible in the tray while this is true, because
   // the room's WebSocket keepalive, reconnect backoff and drift ticks are page
@@ -688,14 +689,23 @@ export default function App() {
   // loadfile critical section.
   useEffect(() => {
     if (!firstFrameSeen) return;
-    if (wtPendingStageRef.current) {
-      // Leader establishing a NEW party stream — pause + stage it for the party.
-      wtPendingStageRef.current = false;
+    const w = getWatchState();
+    const leading = w.status === "connected" && w.isLeader;
+    const pendingStage = wtPendingStageRef.current;
+    wtPendingStageRef.current = false;
+    if (leading && (pendingStage || (w.amStaging && w.inSync))) {
+      // Leader establishing a NEW party stream, or reloading / swapping the source
+      // of the one they are still holding: pause + stage it for the party.
       if (!wtIntendedPausedRef.current) {
         togglePause();
         wtIntendedPausedRef.current = true;
       }
       startPartyStream();
+    } else if (leading) {
+      // The leader reloaded or swapped the source of the running party stream.
+      // The room follows THEM, so tell it where they came back and which source
+      // it is now, and never snap them to a room state they wrote themselves.
+      if (w.inSync) notifyLocalControl();
     } else {
       // A member who just joined the party's title — now that the stream has a
       // decodable frame, snap to the room's live state (pause if staging, or
@@ -722,6 +732,16 @@ export default function App() {
     const w = getWatchState();
     return w.status === "connected" && !w.isLeader && w.inSync;
   }, []);
+  /** True when this player may not change episode on its own: a synced follower
+   *  would fall off the party's title with no way back but Join, and nobody
+   *  moves on while the room is held. Says why, since the press came from a
+   *  button that otherwise works. */
+  const partyHoldsEpisode = useCallback(() => {
+    const follower = wtFollowerLocked();
+    if (!follower && !wtStagedHold()) return false;
+    showPartyToast(follower ? "The host picks what plays next" : "Start the party first");
+    return true;
+  }, [wtStagedHold, wtFollowerLocked]);
   const wtTogglePause = useCallback(() => {
     if (wtStagedHold() || wtFollowerLocked()) return;
     const next = !wtIntendedPausedRef.current;
@@ -2134,6 +2154,7 @@ export default function App() {
   // so both carry the identical History/scrobble + target-build + swap path.
   const advanceToEpisode = useCallback(async (ep: VideoEntry, picked: StreamEntry) => {
     if (!activeTarget || advancingRef.current) return;
+    if (partyHoldsEpisode()) return;
     const seriesId = activeTarget.series_id ?? activeTarget.id;
 
     // A pick from the episode's EMBEDDED streams is re-read first. It was made
@@ -2315,6 +2336,8 @@ export default function App() {
   // canon episode. Only wired when `nextUpInfo.canon` is present.
   const onNextUpSkip = useCallback(async (auto = false) => {
     if (!nextUpInfo?.canon) return;
+    // Before the marks below: a refused skip must not tag the run as skipped.
+    if (partyHoldsEpisode()) return;
     const skippedEps = nextUpInfo.canon.skipped;
     if (skippedEps.length > 0 && activeTarget) {
       // `userInitiated` is the scrobble gate, and an UNATTENDED countdown is
@@ -5123,7 +5146,7 @@ export default function App() {
     // A party follower must not move its own episode: changing our videoKey
     // drops us off the room title with no recovery path. Nobody steps while
     // the room is staged either. Same gate wtTogglePause uses.
-    if (wtStagedHold() || wtFollowerLocked()) return;
+    if (partyHoldsEpisode()) return;
     const isSeries = target.media_type === "series" || target.media_type === "anime";
     if (!isSeries) {
       // Movies / non-episodic: there's no "previous episode" semantic,

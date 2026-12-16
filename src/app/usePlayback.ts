@@ -9,7 +9,7 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
-import { notifyLocalBuffer, getWatchState } from "../watchTogether/store";
+import { notifyLocalBuffer, isPartyPlaybackLive } from "../watchTogether/store";
 import { eosEnd } from "../nextUpGate";
 import { setPlaybackTime, usePlaybackClock } from "../playbackClock";
 import { useWindowHidden } from "../windowVisibility";
@@ -968,10 +968,7 @@ export function usePlayback(playerActive: boolean, isTrailer: boolean) {
     // but-playing member whose debrid stream breaks never surfaces recovery and
     // sits frozen. Snapshot is fine: the effect re-arms on the windowHidden flip
     // (the minimise transition), which is exactly when this matters.
-    const wParty = getWatchState();
-    const partyPlayingWhileHidden =
-      wParty.status === "connected" && wParty.inSync;
-    if (windowHidden && !partyPlayingWhileHidden) return;
+    if (windowHidden && !isPartyPlaybackLive()) return;
     const BROKEN_STALE_MS = 8000;
     // Fast path: when playback was already within the last few seconds
     // of the metadata duration, a stale heartbeat is end-of-stream, not
@@ -1206,7 +1203,9 @@ export function usePlayback(playerActive: boolean, isTrailer: boolean) {
   // window is long enough that slow CDNs handing over the first 4K
   // frame don't false-positive.
   useEffect(() => {
-    if (firstFrameSeen || windowHidden) return;
+    // A party member keeps playing while hidden, so their retries must be able to
+    // fail too: with this off, recovery stopped after the first reload.
+    if (firstFrameSeen || (windowHidden && !isPartyPlaybackLive())) return;
     const LOAD_TIMEOUT_MS = 45000;
     const id = window.setInterval(() => {
       const start = loadStartedAtRef.current;
@@ -1238,7 +1237,7 @@ export function usePlayback(playerActive: boolean, isTrailer: boolean) {
   // episode never leaks onto the next one. Only an error that stays dead for the
   // whole grace surfaces the recovery modal.
   useEffect(() => {
-    if (windowHidden) return;
+    if (windowHidden && !isPartyPlaybackLive()) return;
     const id = window.setInterval(() => {
       const errAt = loadErrorAtRef.current;
       if (errAt === 0) return;

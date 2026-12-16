@@ -7,8 +7,8 @@
 //   • owns the room connection + the config (relay URL / name / token),
 //   • relays LOCAL play/pause/seek to the room (notifyLocalControl),
 //   • applies REMOTE play/pause/seek to local playback via a PlaybackBridge,
-//   • keeps everyone drift-corrected (the lowest-id member is the "leader"
-//     and emits a position tick every few seconds),
+//   • keeps everyone drift-corrected (the relay names the leader, who emits a
+//     position tick every few seconds),
 //   • gates all sync on title agreement (same videoKey) — debrid URLs are
 //     per-user, so each peer resolves its OWN stream for the shared title.
 //
@@ -66,6 +66,18 @@ function getClientSecret(): string {
 const DRIFT_THRESHOLD_S = 1.5;
 const TICK_MS = 4000;
 const RECONNECT_MAX = 4;
+/** Retries for a connect the relay has never answered with a `welcome`: a wrong
+ *  address, token or full room fails the same way every time, so give up sooner. */
+const FIRST_CONNECT_RETRIES = 2;
+/** Dead-socket check while in a room. A paused party sends nothing, so a
+ *  connection that died without a close frame (sleep, a dropped NAT mapping)
+ *  would look healthy until the next play went nowhere. */
+const HEARTBEAT_MS = 20_000;
+/** Close codes the relay refuses a connect with (a rejected upgrade reaches a
+ *  browser only as 1006, with no reason). */
+const CLOSE_UNAUTHORIZED = 4401;
+const CLOSE_ROOM_FULL = 4403;
+const CLOSE_NOT_FOUND = 4404;
 /** Coalesce applied remote seeks so a flood of control/tick frames (a buggy or
  *  malicious peer) can't thrash the local playhead. */
 const APPLY_MIN_INTERVAL_MS = 300;
@@ -147,7 +159,15 @@ let reconnectAttempts = 0;
 let reconnecting = false; // the live connect() came from the reconnect path, not a user action
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let bridge: PlaybackBridge | null = null;
+let everWelcomed = false; // has the relay admitted us since the user's own connect?
+let sessionIntent: "join" | "create" = "join"; // what the user asked for
+let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+let relayAnswersPings = false; // an older relay ignores pings: no verdict then
+let awaitingPong = false;
 let lastApplyAt = 0; // throttles applied remote seeks (APPLY_MIN_INTERVAL_MS)
+// The newest remote target the throttle held back, applied when it opens.
+let pendingApply: { paused: boolean; position: number; speed: number; videoKey: string | null } | null = null;
+let pendingApplyTimer: ReturnType<typeof setTimeout> | null = null;
 let localStaging = false; // are WE currently holding a stream for the party?
 let lastRoomState: RoomState | null = null; // for snap-to-room on becoming in-sync
 // Buffer-broadcast throttle: we send our buffer stat at most every
@@ -221,7 +241,11 @@ export function getAppToken(): string {
 }
 export function setWatchConfig(cfg: { relayUrl?: string; displayName?: string; appToken?: string }): void {
   try {
-    if (cfg.relayUrl !== undefined) localStorage.setItem(LS_URL, cfg.relayUrl.trim());
+    if (cfg.relayUrl !== undefined) {
+      // Blank means the built-in relay; never pin the address this version ships.
+      const url = cfg.relayUrl.trim();
+      localStorage.setItem(LS_URL, url === DEFAULT_RELAY_URL ? "" : url);
+    }
     if (cfg.displayName !== undefined) localStorage.setItem(LS_NAME, cfg.displayName.trim().slice(0, 40));
     if (cfg.appToken !== undefined) localStorage.setItem(LS_TOKEN, cfg.appToken.trim());
   } catch { /* ignore */ }
@@ -291,19 +315,28 @@ export function leaveRoom(): void {
   // userLeft and won't reconnect to reclaim.
   if (ws && ws.readyState === WebSocket.OPEN) send({ t: "bye" });
   userLeft = true;
-  localStaging = false;
   teardown();
+  resetSession();
   ui.status = "idle";
   ui.roomCode = null;
+  ui.pendingCode = null;
+  ui.error = null;
+  emit();
+}
+
+/** Forget everything that belongs to one party. Run on leaving, and before a
+ *  fresh connect: a session that ended in "error" or "not-found" never went
+ *  through leaveRoom, and its staging hold or votes must not reach the next. */
+function resetSession() {
+  localStaging = false;
+  lastRoomState = null;
   ui.selfId = null;
   ui.members = [];
   ui.leaderId = null;
-  ui.pendingCode = null;
   Object.assign(ui, BLANK_ROOM);
   ui.amStaging = false;
   ui.inSync = false;
   ui.isLeader = false;
-  ui.error = null;
   ui.activeVotes = [];
   ui.wonVotes = [];
   ui.voteError = null;
@@ -312,7 +345,6 @@ export function leaveRoom(): void {
   toastedMembers = new Set();
   lastBufferSentAt = 0;
   lastBufferStalled = false;
-  emit();
 }
 
 function connect(code: string, intent: "join" | "create", isReconnect = false): boolean {
@@ -328,7 +360,12 @@ function connect(code: string, intent: "join" | "create", isReconnect = false): 
   // internal reconnect path passes isReconnect=true so it keeps counting down.
   // Without this a NEW party inherits an exhausted counter from a prior failed
   // session and gets zero reconnects on its first transient drop.
-  if (!isReconnect) reconnectAttempts = 0;
+  if (!isReconnect) {
+    reconnectAttempts = 0;
+    everWelcomed = false;
+    sessionIntent = intent;
+    resetSession();
+  }
   reconnecting = isReconnect;
   ui.status = "connecting";
   ui.roomCode = code;
@@ -361,47 +398,100 @@ function connect(code: string, intent: "join" | "create", isReconnect = false): 
     emit();
   };
   ws.onmessage = (ev) => {
+    if (ev.data === "pong") {
+      relayAnswersPings = true;
+      awaitingPong = false;
+      return;
+    }
     try { handleMessage(ev.data as string); } catch { /* ignore bad frame */ }
   };
   ws.onerror = () => {
     // onclose follows; surface a hint there.
   };
   ws.onclose = (ev) => {
-    stopLeaderTimer();
     if (userLeft || roomNotFound) return;
     // A join to a room nobody is hosting is closed by the relay with the app
-    // code 4404 — settle into not-found (don't reconnect, which would auto-
+    // code 4404: settle into not-found (don't reconnect, which would auto-
     // create). This is the reliable signal even if the room-not-found frame
     // didn't flush before the close.
-    if (ev.code === 4404) { handleNotFound(ui.roomCode); return; }
-    // Clear the SHARED staging/sync flags so the pause gate (wtStagedHold reads
-    // ui.staging && ui.inSync) lifts in lock-step with the banner hiding during
-    // the "connecting" window — otherwise the host sees the banner vanish (it's
-    // gated on status==="connected") while the gate stays stale-active, then it
-    // snaps back on reconnect. localStaging/amStaging are KEPT (the relay
-    // re-ingests staging on welcome; the leader's re-assert below reconciles it).
-    ui.staging = false;
-    ui.inSync = false;
-    emit();
-    // Unexpected drop — try a few reconnects before giving up.
-    if (reconnectAttempts < RECONNECT_MAX && ui.roomCode) {
-      reconnectAttempts += 1;
-      ui.status = "connecting";
-      emit();
-      // Reconnect with the intent appropriate to OUR role: a former leader /
-      // creator re-establishes the room ("create"); a follower rejoins ("join")
-      // so that if the host has since closed the room the relay's 4404 fires and
-      // we settle into "no one is hosting" — instead of resurrecting a dead room
-      // with "create" and silently becoming its new (blank) leader.
-      const reIntent = ui.isLeader ? "create" : "join";
-      reconnectTimer = setTimeout(() => connect(ui.roomCode as string, reIntent, true), 1500 * reconnectAttempts);
-    } else {
-      ui.status = "error";
-      ui.error = ui.error ?? "Lost the watch party connection.";
-      emit();
-    }
+    if (ev.code === CLOSE_NOT_FOUND) { handleNotFound(ui.roomCode); return; }
+    const refusal =
+      ev.code === CLOSE_ROOM_FULL ? "That watch party is full."
+      : ev.code === CLOSE_UNAUTHORIZED ? "The relay refused the app token. Check it under Relay settings."
+      : null;
+    handleDrop(refusal);
   };
   return true;
+}
+
+/** The connection is gone and nobody asked for that: retry a few times, then
+ *  say so. `refusal` is the relay's own reason when it gave one. */
+function handleDrop(refusal: string | null) {
+  stopLeaderTimer();
+  stopHeartbeat();
+  clearPendingApply();
+  // Clear the SHARED staging/sync flags so the pause gate (wtStagedHold reads
+  // ui.staging && ui.inSync) lifts in lock-step with the banner hiding during
+  // the "connecting" window. Otherwise the host sees the banner vanish (it's
+  // gated on status==="connected") while the gate stays stale-active, then it
+  // snaps back on reconnect. localStaging/amStaging are KEPT (the relay
+  // re-ingests staging on welcome; the leader's re-assert there reconciles it).
+  ui.staging = false;
+  ui.inSync = false;
+  const retries = everWelcomed ? RECONNECT_MAX : refusal ? 0 : FIRST_CONNECT_RETRIES;
+  if (reconnectAttempts < retries && ui.roomCode) {
+    const room = ui.roomCode;
+    reconnectAttempts += 1;
+    ui.status = "connecting";
+    // Reconnect with the intent appropriate to OUR role: a former leader /
+    // creator re-establishes the room ("create"); a follower rejoins ("join")
+    // so that if the host has since closed the room the relay's 4404 fires and
+    // we settle into "no one is hosting", instead of resurrecting a dead room
+    // with "create" and silently becoming its new (blank) leader. A create the
+    // relay never answered is still a create: there is no role to read yet.
+    const reIntent = ui.isLeader || (!everWelcomed && sessionIntent === "create") ? "create" : "join";
+    reconnectTimer = setTimeout(() => connect(room, reIntent, true), 1500 * reconnectAttempts);
+  } else {
+    ui.status = "error";
+    ui.error = refusal ?? (everWelcomed
+      ? "Lost the watch party connection."
+      : "Couldn't connect to the watch party. The relay may be unreachable, the party may be full, or the app token may be wrong.");
+  }
+  emit();
+}
+
+function startHeartbeat() {
+  stopHeartbeat();
+  const ping = () => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    awaitingPong = true;
+    // A bare text frame: the relay answers it without waking the room, and an
+    // older relay drops it as malformed.
+    try { ws.send("ping"); } catch { /* the close handler takes it from here */ }
+  };
+  heartbeatTimer = setInterval(() => {
+    if (!awaitingPong) { ping(); return; }
+    // No answer to the very first ping means a relay that cannot answer one.
+    if (!relayAnswersPings) { stopHeartbeat(); return; }
+    console.warn("[watch] the relay stopped answering, reconnecting");
+    dropSocket();
+    handleDrop(null);
+  }, HEARTBEAT_MS);
+  ping();
+}
+
+function stopHeartbeat() {
+  if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
+  relayAnswersPings = false;
+  awaitingPong = false;
+}
+
+/** Let go of the socket without hearing from it again. */
+function dropSocket() {
+  if (!ws) return;
+  ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
+  try { ws.close(); } catch { /* ignore */ }
+  ws = null;
 }
 
 function buildUrl(base: string, code: string, intent: "join" | "create"): string {
@@ -430,6 +520,8 @@ function buildUrl(base: string, code: string, intent: "join" | "create"): string
 
 function teardown() {
   stopLeaderTimer();
+  stopHeartbeat();
+  clearPendingApply();
   clearPendingLeaves(); // stale deferred-leave toasts must not fire across a (re)connect
   ui.memberStats = {}; // transient buffer stats don't survive a (re)connect — they repopulate
   if (statEmitTimer) { clearTimeout(statEmitTimer); statEmitTimer = null; }
@@ -437,11 +529,7 @@ function teardown() {
   // A pending vote-error timeout would otherwise fire into a torn-down / re-
   // connected room, emitting a stale error. Clear it with the rest.
   if (voteErrorTimer) { clearTimeout(voteErrorTimer); voteErrorTimer = null; ui.voteError = null; }
-  if (ws) {
-    ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
-    try { ws.close(); } catch { /* ignore */ }
-    ws = null;
-  }
+  dropSocket();
 }
 
 function setError(msg: string) {
@@ -498,7 +586,12 @@ function handleMessage(data: string) {
   const msg = JSON.parse(data) as ServerMsg;
   switch (msg.t) {
     case "welcome": {
-      reconnectAttempts = 0; // proven-healthy connection — re-arm the cap
+      reconnectAttempts = 0; // proven-healthy connection: re-arm the cap
+      everWelcomed = true;
+      startHeartbeat();
+      // A poll decided or expired while we were away is not re-sent. The relay
+      // follows this frame with the open ones, when there are any.
+      ui.activeVotes = [];
       ui.selfId = msg.selfId;
       ui.leaderId = msg.leaderId ?? null;
       serverClockOffset = msg.serverNow - Date.now();
@@ -604,6 +697,9 @@ function handleMessage(data: string) {
     case "control": {
       const prevKey = ui.roomVideoKey;
       ingestRoomState(msg);
+      // We never hear our own frames, so one that lifts the hold means the relay
+      // released it (the host who held it left or handed the crown over).
+      if (!msg.staging) { localStaging = false; ui.amStaging = false; }
       // The host just selected / changed the party stream — call attention to
       // it for followers who aren't on it yet (a once-per-change toast; the pill
       // also animates while roomVideoKey is set but we're not in sync).
@@ -690,10 +786,22 @@ function ingestRoomState(state: RoomState, drive = true) {
  *  from the current leader — this rejects a stale ex-leader's in-flight tick
  *  during a membership change and a non-leader peer spamming forged ticks. */
 function applyTick(position: number, paused: boolean, speed: number | undefined, driverId: string | null) {
-  if (!ui.inSync || !bridge || paused) return;
+  if (paused || !Number.isFinite(position)) return;
   if (!driverId || driverId !== effectiveLeaderId()) return;
+  const tickSpeed = Number.isFinite(speed) && (speed as number) > 0 ? (speed as number) : null;
+  // The freshest word on where the room is. The last control frame alone drifts
+  // by every stall the leader has had since, and a member who joins or reloads
+  // now starts from this.
+  if (lastRoomState) {
+    lastRoomState = {
+      ...lastRoomState, paused: false, position,
+      speed: tickSpeed ?? lastRoomState.speed,
+      updatedAt: Date.now() + serverClockOffset,
+    };
+  }
+  if (!ui.inSync || !bridge) return;
   const local = bridge.getLocal();
-  const spd = Number.isFinite(speed) && (speed as number) > 0 ? (speed as number) : local.speed;
+  const spd = tickSpeed ?? local.speed;
   // Self-heal a locally-paused follower while the room is PLAYING (we passed the
   // `paused` guard above, and the leader only ticks when it is itself playing).
   // A pause that did not come from a leader control frame (a minimize-edge, a
@@ -737,9 +845,31 @@ function applyRemote(paused: boolean, position: number, speed = 1) {
   const spd = Number.isFinite(speed) && speed > 0 ? speed : local.speed;
   const speedChanged = Math.abs(spd - local.speed) > 0.01;
   const now = Date.now();
-  if (paused === local.paused && !speedChanged && now - lastApplyAt < APPLY_MIN_INTERVAL_MS) return;
+  const wait = APPLY_MIN_INTERVAL_MS - (now - lastApplyAt);
+  if (paused === local.paused && !speedChanged && wait > 0) {
+    // Hold the newest target and apply it when the throttle opens. Dropping it
+    // left a PAUSED follower on the wrong frame until the next play: nothing
+    // ticks while the leader is paused.
+    pendingApply = { paused, position, speed: spd, videoKey: ui.roomVideoKey };
+    pendingApplyTimer ??= setTimeout(flushPendingApply, wait);
+    return;
+  }
+  clearPendingApply();
   lastApplyAt = now;
   bridge.apply(paused, position, spd);
+}
+
+function flushPendingApply() {
+  const p = pendingApply;
+  clearPendingApply();
+  if (!p || !bridge || !ui.inSync || p.videoKey !== ui.roomVideoKey) return;
+  lastApplyAt = Date.now();
+  bridge.apply(p.paused, p.position, p.speed);
+}
+
+function clearPendingApply() {
+  if (pendingApplyTimer) { clearTimeout(pendingApplyTimer); pendingApplyTimer = null; }
+  pendingApply = null;
 }
 
 function recomputeSync() {
@@ -767,7 +897,19 @@ function recomputeLeader() {
     return;
   }
   const isLeader = ui.selfId === effectiveLeaderId();
+  const wasLeader = ui.isLeader;
   ui.isLeader = isLeader;
+  // The staging hold belongs to whoever wears the crown. A host who hands it
+  // over mid-hold gives up "Start now" with it, and the new host takes it over:
+  // otherwise one has a button that does nothing and the other no button at all.
+  if (wasLeader && !isLeader) {
+    localStaging = false;
+    ui.amStaging = false;
+  } else if (!wasLeader && isLeader && ui.staging && ui.roomVideoKey != null
+      && bridge?.getLocal().videoKey === ui.roomVideoKey) {
+    localStaging = true;
+    ui.amStaging = true;
+  }
   if (isLeader) startLeaderTimer();
   else stopLeaderTimer();
 }
@@ -865,6 +1007,12 @@ function broadcastControl(paused: boolean, position: number, speed?: number) {
   ui.roomPaused = paused;
   ui.staging = staging;
   ui.amStaging = localStaging;
+  // Mirrored too: it is what a later hand-over or reload reads, and we never
+  // hear our own frames back.
+  lastRoomState = {
+    paused, position, speed: spd, videoKey, metaId, mediaType, title, streamLabel, streamKey,
+    staging, updatedAt: Date.now() + serverClockOffset, driverId: ui.selfId,
+  };
   recomputeSync();
   send({
     t: "control", paused, position, speed: spd,
@@ -880,7 +1028,9 @@ function broadcastControl(paused: boolean, position: number, speed?: number) {
 export function startPartyStream(): void {
   if (ui.status !== "connected" || !bridge || !ui.isLeader) return;
   localStaging = true;
-  broadcastControl(true, 0);
+  // Where the host really is: a resumed episode is held at its resume point, so
+  // members who join during the hold buffer there and not at the start.
+  broadcastControl(true, bridge.getLocal().position);
 }
 
 /** LEADER ONLY — clear the party's selected stream so the NEXT stream the
@@ -893,6 +1043,7 @@ export function clearPartyStream(): void {
   send({ t: "clear-stream" });
   // We never receive our own frames — blank the local room state optimistically.
   Object.assign(ui, BLANK_ROOM);
+  lastRoomState = null;
   ui.amStaging = false;
   recomputeSync();
   emit();
@@ -963,10 +1114,20 @@ export function notifyLocalVideo(): void {
 
 /** Snap local playback to the current room state — call once the local stream
  *  has its first frame (so the seek/pause actually lands). Safe no-op unless we
- *  are in sync on the room's title with a known room state. */
+ *  are in sync on the room's title with a known room state. Never for the
+ *  leader: the room follows them, not the other way round. */
 export function resyncToRoom(): void {
-  if (!bridge || !ui.inSync || !lastRoomState) return;
+  if (!bridge || !ui.inSync || ui.isLeader || !lastRoomState) return;
   applyRemote(lastRoomState.paused, expectedPosition(lastRoomState), lastRoomState.speed ?? 1);
+}
+
+/** Is our player showing the party's title right now, reconnects included? The
+ *  keep-playing-while-minimised policy reads this: `inSync` alone drops during a
+ *  relay blip, and a host minimising in that window would pause for everyone. */
+export function isPartyPlaybackLive(): boolean {
+  if (ui.status === "connected") return ui.inSync;
+  if (ui.status !== "connecting" || ui.roomVideoKey == null) return false;
+  return bridge?.getLocal().videoKey === ui.roomVideoKey;
 }
 
 /** The party's current synced position (extrapolated from the last room state),

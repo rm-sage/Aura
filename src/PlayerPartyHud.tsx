@@ -102,12 +102,13 @@ function PlayerPartyHud({ onStart, isFullscreen, controlsVisible }: Props) {
             return (
               <span
                 key={m.id}
-                title={`${m.name}${m.id === w.selfId ? " (you)" : ""}${isLeader ? " · host" : ""}${onTitle(m.videoKey) ? "" : " · different title"}`}
+                title={`${m.name}${m.id === w.selfId ? " (you)" : ""}${isLeader ? " · host" : ""}${!w.roomVideoKey || onTitle(m.videoKey) ? "" : " · different title"}`}
                 className={[
                   "relative w-6 h-6 rounded-full flex items-center justify-center text-[10px] font-semibold uppercase",
                   "ring-2 ring-black/60",
                   isLeader ? "z-10" : "",
-                  onTitle(m.videoKey) ? "bg-emerald-500/40 text-emerald-50" : "bg-amber-500/40 text-amber-50",
+                  onTitle(m.videoKey) ? "bg-emerald-500/40 text-emerald-50"
+                    : w.roomVideoKey ? "bg-amber-500/40 text-amber-50" : "bg-white/20 text-white/90",
                 ].join(" ")}
               >
                 {(m.name || "?").slice(0, 2)}

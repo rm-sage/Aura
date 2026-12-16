@@ -14,6 +14,7 @@
 import { memo, useEffect, useReducer } from "react";
 import { useWindowHidden } from "./windowVisibility";
 import { useWatchTogether } from "./watchTogether/useWatchTogether";
+import { shrinkPoster } from "./posterSize";
 import {
   castVote, dismissWonVote, haveVoted, voteRemainingMs, VOTE_TOTAL_MS,
 } from "./watchTogether/store";
@@ -68,7 +69,7 @@ function Poster({ src }: { src: string | null }) {
   return (
     <div className="w-10 h-[60px] flex-shrink-0 rounded-lg overflow-hidden bg-white/8 border border-white/10">
       {src
-        ? <img src={src} alt="" className="w-full h-full object-cover" loading="lazy" decoding="async" />
+        ? <img src={shrinkPoster(src, 120) ?? src} alt="" className="w-full h-full object-cover" loading="lazy" decoding="async" />
         : <div className="w-full h-full flex items-center justify-center text-white/25 text-[18px]">🎬</div>}
     </div>
   );
@@ -91,9 +92,9 @@ function ActiveCard({ vote, memberCount }: { vote: VotePoll; memberCount: number
                     aura-vote-won-pop">
       <Poster src={vote.poster} />
       <div className="flex-1 min-w-0">
-        <p className="text-white/45 text-[9.5px] uppercase tracking-[0.12em] font-semibold">Vote to watch</p>
+        <p className="text-white/60 text-[9.5px] uppercase tracking-[0.12em] font-semibold">Vote to watch</p>
         <p className="text-white text-[13px] font-semibold leading-tight line-clamp-2 mt-0.5">{vote.title}</p>
-        <p className="text-white/45 text-[11px] mt-0.5 truncate">
+        <p className="text-white/60 text-[11px] mt-0.5 truncate">
           {vote.proposedByName} · <span className="text-ln-accent/90 tabular-nums">{Math.min(vote.yes, memberCount)}/{memberCount}</span> yes
         </p>
         {!voted ? (
@@ -151,7 +152,12 @@ function WonCard({ vote }: { vote: VotePoll }) {
       onClick={open}
       role="button"
       tabIndex={0}
-      onKeyDown={(e) => { if (e.key === "Enter") open(); }}
+      onKeyDown={(e) => {
+        // The card's own keys only: Enter on the Dismiss button bubbles here.
+        if (e.target !== e.currentTarget || (e.key !== "Enter" && e.key !== " ")) return;
+        e.preventDefault();
+        open();
+      }}
       title="Open details"
     >
       <VoteBurst />

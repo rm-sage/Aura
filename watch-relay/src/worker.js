@@ -50,6 +50,31 @@ const MAX_POSTER = 1024;
 const MAX_VOTES = 3;
 const VOTE_TTL_MS = 60 * 1000;
 
+// Close codes a refused connect ends with. A rejected upgrade (401 / 503)
+// reaches a browser only as a bare 1006, so the socket is accepted just long
+// enough to say why. Mirrored in src/watchTogether/store.ts.
+const CLOSE_UNAUTHORIZED = 4401;
+const CLOSE_ROOM_FULL = 4403;
+
+// A member whose client pings (every 20 s) and then goes quiet this long is
+// gone, whatever the socket says. Generous: a sleeping laptop's timers stall.
+const STALE_MEMBER_MS = 150 * 1000;
+const STALE_SWEEP_MS = 30 * 1000;
+
+/** Answer an upgrade with a socket that only carries a close code. It never
+ *  joins a room's hibernation roster, so it has no other effect. */
+function refuse(code, reason, frame) {
+  const pair = new WebSocketPair();
+  const client = pair[0];
+  const server = pair[1];
+  server.accept();
+  // Belt: the frame, for clients that read it. Suspenders: the close CODE
+  // always reaches the browser's onclose even when the frame does not flush.
+  if (frame) { try { server.send(JSON.stringify(frame)); } catch { /* closing */ } }
+  try { server.close(code, reason); } catch { /* already closing */ }
+  return new Response(null, { status: 101, webSocket: client });
+}
+
 export default {
   /** @param {Request} request @param {{ ROOM: DurableObjectNamespace, APP_TOKEN?: string }} env */
   async fetch(request, env) {
@@ -72,7 +97,7 @@ export default {
 
     // Optional shared-token gate (only Aura clients that know APP_TOKEN connect).
     if (env.APP_TOKEN && url.searchParams.get("t") !== env.APP_TOKEN) {
-      return new Response("unauthorized", { status: 401 });
+      return refuse(CLOSE_UNAUTHORIZED, "unauthorized");
     }
 
     const code = m[1].toUpperCase();
@@ -98,6 +123,10 @@ export class Room {
     // ~0.5/s, controls on user action) never approaches the budget.
     /** @type {Map<WebSocket, { tokens: number, last: number }>} */
     this.rates = new Map();
+    this.lastSweep = 0;
+    // Answer a client's heartbeat without waking the room. The runtime also
+    // stamps each socket with its last ping, which sweepStale() reads.
+    this.state.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
   }
 
   /** @param {Request} request */
@@ -105,28 +134,17 @@ export class Room {
     const url = new URL(request.url);
     await this.ensureMeta();
 
-    const pair = new WebSocketPair();
-    const client = pair[0];
-    const server = pair[1];
+    await this.sweepStale(true);
 
     // A `join`-intent connect to a room NObody is currently hosting must NOT
-    // auto-create — tell the client so it can offer "create it instead". Accept
-    // the socket transiently OUTSIDE the hibernation roster (server.accept, not
-    // state.acceptWebSocket) so there are zero side effects (no roster slot, no
-    // webSocketClose, no state/meta mutation), deliver the frame, and close.
-    // A missing intent (old client) keeps the legacy auto-create behaviour.
+    // auto-create: tell the client so it can offer "create it instead". The
+    // refusal has zero side effects (no roster slot, no webSocketClose, no
+    // state/meta mutation). A missing intent (old client) keeps the legacy
+    // auto-create behaviour.
     const openCount = this.state.getWebSockets().filter((s) => s.readyState === 1).length;
     if (url.searchParams.get("intent") === "join" && openCount === 0) {
       const codeMatch = url.pathname.match(/\/room\/([A-Za-z0-9]{4,16})/);
-      server.accept();
-      // Belt: send a frame for clients that read it. Suspenders: close with the
-      // app code 4404 — the frame might not flush before close, but the close
-      // CODE always reaches the browser's onclose (event.code), so the client
-      // reliably distinguishes "nobody hosting this code" from a transport drop
-      // (1006) without depending on frame delivery.
-      try { server.send(JSON.stringify({ t: "room-not-found", code: codeMatch ? codeMatch[1].toUpperCase() : "" })); } catch { /* closing */ }
-      try { server.close(4404, "room not found"); } catch { /* already closing */ }
-      return new Response(null, { status: 101, webSocket: client });
+      return refuse(4404, "room not found", { t: "room-not-found", code: codeMatch ? codeMatch[1].toUpperCase() : "" });
     }
 
     // Stable per-install id (cid) so a reconnect reclaims the same roster slot +
@@ -170,7 +188,7 @@ export class Room {
     // Count OPEN sockets only: a just-departed member's socket can linger in
     // CLOSING (see roster()) and would otherwise lock a rejoin out of a full room.
     if (this.state.getWebSockets().filter((s) => s.readyState === 1).length >= MAX_MEMBERS) {
-      return new Response("room full", { status: 503 });
+      return refuse(CLOSE_ROOM_FULL, "room full");
     }
     // Bind on first use (persisted by saveMeta below). Only once admitted: a
     // refused connect never joins `order`, so its secret would escape the GC.
@@ -180,7 +198,10 @@ export class Room {
       name: str(url.searchParams.get("name"), MAX_NAME) || "Guest",
       videoKey: str(url.searchParams.get("video"), MAX_VIDEOKEY),
     };
-    // Attachment survives hibernation — the roster is rebuilt from live sockets.
+    const pair = new WebSocketPair();
+    const client = pair[0];
+    const server = pair[1];
+    // Attachment survives hibernation: the roster is rebuilt from live sockets.
     server.serializeAttachment(member);
 
     this.state.acceptWebSocket(server);
@@ -240,6 +261,7 @@ export class Room {
     }
     const me = ws.deserializeAttachment() || {};
     await this.ensureMeta(); // leader gating + transfer need the meta loaded
+    await this.sweepStale();
 
     // All peer input is length-capped/coerced; a malformed or oversized frame
     // degrades to a no-op instead of bloating storage or throwing in this
@@ -296,8 +318,7 @@ export class Room {
           break;
         }
         case "clear-stream": {
-          // Leader-only, server-enforced (a destructive room-wide reset). The
-          // leader is the lowest member id — the same rule the client uses.
+          // Leader-only, server-enforced (a destructive room-wide reset).
           if (!this.isLeader(me.id)) break;
           // Leader resets the party stream to blank so the next leader play
           // re-establishes it. Written EXPLICITLY (not via the control case,
@@ -328,6 +349,10 @@ export class Room {
           if (stForXfer.videoKey != null && targetMember.videoKey !== stForXfer.videoKey) break;
           this.meta.leaderId = target;
           await this.saveMeta();
+          // A hold belongs to the host who placed it, and "Start now" renders on
+          // their client only. Release it with the crown, or nobody can start.
+          // Before the roster, so a client that inherits a hold sees none left.
+          if (stForXfer.staging) await this.releaseStaging(stForXfer);
           this.broadcastMembers(); // carries the new leaderId to everyone
           break;
         }
@@ -447,9 +472,7 @@ export class Room {
       if (roster.length > 0) {
         const st = await this.loadState();
         if (st.staging && (!st.driverId || !roster.some((m) => m.id === st.driverId))) {
-          const fixed = { ...st, staging: false, driverId: this.effectiveLeader(), updatedAt: Date.now() };
-          await this.saveState(fixed);
-          this.broadcast({ t: "control", ...fixed });
+          await this.releaseStaging(st);
         }
       }
     } catch { /* keep the room alive */ }
@@ -486,6 +509,32 @@ export class Room {
     if (r.tokens < 1) return false;
     r.tokens -= 1;
     return true;
+  }
+
+  /** Drop members whose client used to ping and has stopped. Their socket can
+   *  stay OPEN here long after the machine is gone, and a ghost host keeps the
+   *  crown while everyone else is locked out. Clients that never ping (older
+   *  versions) have no timestamp and are left alone. */
+  async sweepStale(force = false) {
+    const now = Date.now();
+    if (!force && now - this.lastSweep < STALE_SWEEP_MS) return;
+    this.lastSweep = now;
+    for (const s of this.state.getWebSockets()) {
+      if (s.readyState !== 1) continue;
+      const at = this.state.getWebSocketAutoResponseTimestamp(s);
+      if (!at || now - at.getTime() < STALE_MEMBER_MS) continue;
+      try { s.close(4000, "no heartbeat"); } catch { /* already closing */ }
+      // A dead peer answers no close handshake, so run the departure here.
+      await this.webSocketClose(s);
+    }
+  }
+
+  /** Clear the staging hold, hand the state to the current leader and tell
+   *  everyone. @param {RoomState} st */
+  async releaseStaging(st) {
+    const fixed = { ...st, staging: false, driverId: this.effectiveLeader(), updatedAt: Date.now() };
+    await this.saveState(fixed);
+    this.broadcast({ t: "control", ...fixed });
   }
 
   roster() {

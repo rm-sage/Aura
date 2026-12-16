@@ -19,6 +19,7 @@ import {
   openRoomVideo, clearPartyStream, getRelayUrl, getDisplayName, getAppToken,
 } from "./watchTogether/store";
 import { peekRichestCachedDetailById } from "./metaCache";
+import { shrinkPoster } from "./posterSize";
 import { scheduleHoverOpen, scheduleHoverClose, closeHoverNow } from "./catalogHoverStore";
 import type { MetaPreview } from "./types";
 import type { MemberStat } from "./watchTogether/types";
@@ -205,11 +206,15 @@ const WatchTogetherPanelBody = memo(function WatchTogetherPanelBody({ open, onCl
   const horizontal = anchor.side === "left" ? { left: anchor.left } : { right: anchor.right };
   const transformOrigin = anchor.side === "left" ? "top left" : "top right";
 
-  const configured = relayUrl.trim().length > 0;
   const inRoom = w.status === "connected" || w.status === "connecting";
-  const showConfig = !configured || editingConfig;
 
-  const persistConfig = () => setWatchConfig({ relayUrl, displayName: name, appToken: token });
+  // Re-read what was stored: a blank relay field saves as the built-in one.
+  const closeConfig = () => {
+    setRelayUrl(getRelayUrl());
+    setName(getDisplayName());
+    setToken(getAppToken());
+    setEditingConfig(false);
+  };
 
   const copyCode = () => {
     if (!w.roomCode) return;
@@ -260,16 +265,19 @@ const WatchTogetherPanelBody = memo(function WatchTogetherPanelBody({ open, onCl
           <p className="text-rose-300/90 text-[12.5px] mb-3 leading-snug">{w.error}</p>
         )}
 
-        {showConfig ? (
+        {editingConfig ? (
           <ConfigNotice
-            firstTime={!configured}
             relayUrl={relayUrl}
             name={name}
             token={token}
             onRelayUrl={setRelayUrl}
             onName={setName}
             onToken={setToken}
-            onSave={() => { persistConfig(); setEditingConfig(false); }}
+            onSave={() => {
+              setWatchConfig({ relayUrl, displayName: name, appToken: token });
+              closeConfig();
+            }}
+            onBack={closeConfig}
           />
         ) : !inRoom ? (
           <Lobby
@@ -318,27 +326,25 @@ const WatchTogetherPanelBody = memo(function WatchTogetherPanelBody({ open, onCl
 // ── Sub-views ───────────────────────────────────────────────────────────────
 
 function ConfigNotice({
-  firstTime, relayUrl, name, token, onRelayUrl, onName, onToken, onSave,
+  relayUrl, name, token, onRelayUrl, onName, onToken, onSave, onBack,
 }: {
-  firstTime: boolean; relayUrl: string; name: string; token: string;
+  relayUrl: string; name: string; token: string;
   onRelayUrl: (v: string) => void; onName: (v: string) => void;
-  onToken: (v: string) => void; onSave: () => void;
+  onToken: (v: string) => void; onSave: () => void; onBack: () => void;
 }) {
   return (
     <div className="space-y-3">
-      {firstTime && (
-        <p className="text-white/60 text-[12.5px] leading-relaxed">
-          Aura ships with a default relay, so you normally only need a room
-          code. Point this at your own deployed Cloudflare Worker (see{" "}
-          <span className="text-white/85">watch-relay/README.md</span>) if you
-          would rather not use the shared one.
-        </p>
-      )}
+      <p className="text-white/60 text-[12.5px] leading-relaxed">
+        Aura ships with a default relay, so you normally only need a room
+        code. Point this at your own deployed Cloudflare Worker (see{" "}
+        <span className="text-white/85">watch-relay/README.md</span>) if you
+        would rather not use the shared one.
+      </p>
       <Field label="Relay URL">
         <input
           value={relayUrl}
           onChange={(e) => onRelayUrl(e.target.value)}
-          placeholder="wss://aura-watch-relay.you.workers.dev"
+          placeholder="Leave blank for the default relay"
           className={inputCls}
         />
       </Field>
@@ -353,9 +359,10 @@ function ConfigNotice({
           className={inputCls}
         />
       </Field>
-      <button type="button" onClick={onSave} className={primaryBtn} disabled={!relayUrl.trim()}>
-        Save
-      </button>
+      <div className="flex gap-2">
+        <button type="button" onClick={onBack} className={secondaryBtn}>Back</button>
+        <button type="button" onClick={onSave} className={primaryBtn}>Save</button>
+      </div>
     </div>
   );
 }
@@ -522,11 +529,12 @@ function Room({
             return (
               <li
                 key={m.id}
-                className="aura-glass-row group flex items-center gap-2 text-[13.5px] rounded-xl px-2 py-1.5 -mx-2"
+                className="aura-glass-row group relative flex items-center gap-2 text-[13.5px] rounded-xl px-2 py-1.5 -mx-2"
               >
                 <span
-                  className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${onTitle ? "bg-emerald-400" : "bg-amber-400/70"}`}
-                  title={onTitle ? "Watching the party title" : "On a different title"}
+                  className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${
+                    onTitle ? "bg-emerald-400" : roomVideoKey ? "bg-amber-400/70" : "bg-white/30"}`}
+                  title={onTitle ? "Watching the party title" : roomVideoKey ? "On a different title" : undefined}
                 />
                 <span className="text-white/90 truncate flex items-center gap-1.5 min-w-0">
                   <span className="truncate">{m.name}{m.id === selfId ? " (you)" : ""}</span>
@@ -535,17 +543,18 @@ function Room({
                   )}
                 </span>
                 {/* Buffer is the LAST element so it's always flush-right and
-                    aligned across every row. "Make host" is `hidden` (zero
-                    layout) at rest — so an invisible button never shifts a
-                    member's buffer bar — and appears to the LEFT of the buffer
-                    on hover, leaving the buffer's right edge fixed. */}
+                    aligned across every row. "Make host" is out of flow and
+                    transparent at rest, so it never shifts a member's buffer
+                    bar, and appears to the LEFT of the buffer on hover or
+                    keyboard focus. Never `hidden`: that cannot take focus. */}
                 <div className="ml-auto flex items-center gap-2 flex-shrink-0">
                   {canTransfer && (
                     <button
                       type="button"
                       onClick={() => onTransfer(m.id)}
                       title={`Make ${m.name} the host`}
-                      className="aura-glass-flat flex-shrink-0 hidden group-hover:inline-flex focus:inline-flex
+                      className="aura-glass-flat flex-shrink-0 inline-flex absolute right-0 opacity-0
+                                 group-hover:static group-hover:opacity-100 focus:static focus:opacity-100
                                  text-[11.5px] font-medium px-2 py-0.5 rounded-md text-white/85
                                  hover:text-white"
                     >
@@ -601,7 +610,7 @@ function PartyMediaCard({
       className="flex items-center gap-2.5 cursor-default"
     >
       {poster ? (
-        <img src={poster} alt="" loading="lazy"
+        <img src={shrinkPoster(poster, 100) ?? poster} alt="" loading="lazy"
              className="w-9 h-[54px] rounded-md object-cover flex-shrink-0 bg-white/5 border border-white/10" />
       ) : (
         <div className="w-9 h-[54px] rounded-md flex-shrink-0 bg-white/[0.06] border border-white/10" />
@@ -618,15 +627,17 @@ function cap(s: string): string {
   return s.charAt(0).toUpperCase() + s.slice(1);
 }
 
-/** Parse "S{season}E{episode}" from a series videoKey like "tt0903747:1:5". */
+/** "S1E5" from a series videoKey like "tt0903747:1:5", "E7" from one with no
+ *  season in it ("kitsu:46474:7", where the middle part is the title's id). */
 function episodeLabel(videoKey: string | null, mediaType: string | null): string | null {
   if (!videoKey || mediaType === "movie") return null;
   const parts = videoKey.split(":");
-  if (parts.length >= 3) {
-    const s = parts[parts.length - 2], e = parts[parts.length - 1];
-    if (/^\d+$/.test(s) && /^\d+$/.test(e)) return `S${s}E${e}`;
-  }
-  return null;
+  if (parts.length < 3) return null;
+  const s = parts[parts.length - 2], e = parts[parts.length - 1];
+  if (!/^\d+$/.test(e)) return null;
+  const hasSeason = parts.length >= 4 || /^tt\d+$/.test(parts[0]);
+  if (!hasSeason) return `E${e}`;
+  return /^\d+$/.test(s) ? `S${s}E${e}` : null;
 }
 
 /** Per-member buffer readout: a stall pill while paused-for-cache, otherwise a
