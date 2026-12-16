@@ -63,7 +63,20 @@ export interface CastSession {
   stopCasting: () => void;
   togglePlayPause: () => void;
   seekBy: (deltaSec: number) => void;
+  /** Is the local player sitting paused where a cast of its title began? From the
+   *  hand-off until the cast has ended and it has been put where the TV was, or
+   *  until it plays again. Read live. */
+  isParked: () => boolean;
+  /** Where the TV is by now, null with nothing on it. Read live. */
+  tvPosition: () => number | null;
+  /** Start the TV again if it is paused. */
+  resumeTv: () => void;
 }
+
+/** A poll sent this soon after a command may still answer with the old state. */
+const COMMAND_SETTLE_MS = 1500;
+/** Skips pressed in a row go to the TV as one seek. */
+const SEEK_GATHER_MS = 250;
 
 /** Seconds as m:ss or h:mm:ss, for the resume toast. */
 function clock(sec: number): string {
@@ -102,6 +115,30 @@ export function useCastSession({
   itemRef.current = itemId;
   // What the TV is playing. The local player can have moved on to another title.
   const castItemRef = useRef<string | null>(null);
+  // The title whose local player is parked behind the cast (see isParked).
+  const parkedItemRef = useRef<string | null>(null);
+  useEffect(() => { if (!paused) parkedItemRef.current = null; }, [paused]);
+  const isParked = useCallback(
+    () => parkedItemRef.current != null && parkedItemRef.current === itemRef.current, [],
+  );
+  // The TV as last heard, and as changed since by our own commands. The rendered
+  // `status` is up to 2 s old, and stands still while the window is hidden.
+  const tvRef = useRef<{ state: string; position: number; at: number } | null>(null);
+  const commandAtRef = useRef(Number.NEGATIVE_INFINITY);
+  const seekTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const tvPosition = useCallback(() => {
+    const tv = tvRef.current;
+    if (!tv) return null;
+    return tv.state === "playing" ? tv.position + (performance.now() - tv.at) / 1000 : tv.position;
+  }, []);
+  const noteTv = useCallback((state: string, position: number) => {
+    tvRef.current = { state, position, at: performance.now() };
+    commandAtRef.current = performance.now();
+  }, []);
+  const dropPendingSeek = useCallback(() => {
+    if (seekTimerRef.current) { clearTimeout(seekTimerRef.current); seekTimerRef.current = null; }
+  }, []);
+  useEffect(() => dropPendingSeek, [dropPendingSeek]);
   // Generation counter: a stop/new-pick supersedes in-flight loads.
   const genRef = useRef(0);
 
@@ -154,7 +191,9 @@ export function useCastSession({
   const startCast = useCallback((device: CastDeviceInfo, url: string) => {
     const gen = ++genRef.current;
     const itemAtPick = itemRef.current;
-    const now = getTimeRef.current();
+    dropPendingSeek();
+    // On to another TV: from where this one is, not where the player was parked.
+    const now = (isParked() ? tvPosition() : null) ?? getTimeRef.current();
     const startSeconds = now > 1 ? now : 0;
     setConnectingId(device.id);
     setConnectingStage("connecting");
@@ -175,6 +214,8 @@ export function useCastSession({
         if (!pausedRef.current) {
           invoke("toggle_pause").catch(() => {});
         }
+        parkedItemRef.current = itemAtPick;
+        noteTv("playing", res?.resume_failed ? 0 : startSeconds);
         if (res?.resume_failed) {
           showAppToast(
             `${device.name} would not jump to ${clock(startSeconds)}, so it is playing from the start. Seek with the cast controls.`,
@@ -189,7 +230,7 @@ export function useCastSession({
       .finally(() => {
         if (genRef.current === gen) setConnectingId(null);
       });
-  }, []);
+  }, [dropPendingSeek, isParked, noteTv, tvPosition]);
 
   const pickDevice = useCallback((device: CastDeviceInfo) => {
     const url = urlRef.current;
@@ -234,12 +275,19 @@ export function useCastSession({
     setStatus(null);
     const castItem = castItemRef.current;
     castItemRef.current = null;
+    dropPendingSeek();
+    const lastHeard = tvRef.current?.position ?? 0;
+    tvRef.current = null;
+    const gen = genRef.current;
     castStop()
-      .then((lastPos) => {
+      .catch(() => 0)
+      .then((stoppedAt) => {
         // Only the title that was on the TV: its position means nothing to
         // another one, and that one was never parked.
         if (castItem == null || castItem !== itemRef.current) return;
-        // Resume locally where the TV left off.
+        // Resume locally where the TV left off. One that is gone, or has closed
+        // the film, answers 0: then where it last was.
+        const lastPos = stoppedAt > 1 || !isParked() ? stoppedAt : lastHeard;
         if (Number.isFinite(lastPos) && lastPos > 1) {
           invoke("seek_absolute", { time: lastPos }).catch(() => {});
         }
@@ -248,18 +296,35 @@ export function useCastSession({
         }
       })
       .catch(() => {})
-      .finally(() => window.dispatchEvent(new CustomEvent("aura:cast-resumed")));
-  }, []);
+      .finally(() => {
+        if (genRef.current === gen) parkedItemRef.current = null; // else another cast began
+        window.dispatchEvent(new CustomEvent("aura:cast-resumed"));
+      });
+  }, [dropPendingSeek, isParked]);
 
   const togglePlayPause = useCallback(() => {
-    const playing = status?.player_state === "playing";
+    const playing = tvRef.current?.state === "playing";
+    noteTv(playing ? "paused" : "playing", tvPosition() ?? 0);
     (playing ? castPause() : castPlay()).catch((e) => setError(String(e)));
-  }, [status?.player_state]);
+  }, [noteTv, tvPosition]);
+
+  const resumeTv = useCallback(() => {
+    if (tvRef.current?.state === "paused") togglePlayPause();
+  }, [togglePlayPause]);
 
   const seekBy = useCallback((deltaSec: number) => {
-    const pos = (status?.position_sec ?? 0) + deltaSec;
-    castSeek(Math.max(0, pos)).catch((e) => setError(String(e)));
-  }, [status?.position_sec]);
+    const tv = tvRef.current;
+    if (!tv) return;
+    noteTv(tv.state, Math.max(0, (tvPosition() ?? 0) + deltaSec));
+    dropPendingSeek();
+    seekTimerRef.current = setTimeout(() => {
+      seekTimerRef.current = null;
+      const to = tvPosition();
+      if (to == null) return;
+      commandAtRef.current = performance.now();
+      castSeek(to).catch((e) => setError(String(e)));
+    }, SEEK_GATHER_MS);
+  }, [dropPendingSeek, noteTv, tvPosition]);
 
   // 2 s device-status poll while a session is active, with two auto-recovery
   // guards. Both route through stopCasting() — which tears down the Rust
@@ -294,15 +359,23 @@ export function useCastSession({
       if (isWindowHidden()) return;
       // Loading the next pick ends this session first, so its silence is expected.
       if (connectingRef.current) return;
+      const askedAt = performance.now();
       castStatus()
         .then((s) => {
-          if (connectingRef.current) return;
+          if (ended || connectingRef.current) return;
           failures = 0;
           setStatus(s);
           const live =
             s.player_state === "playing" ||
             s.player_state === "paused" ||
             s.player_state === "buffering";
+          if (seekTimerRef.current == null && askedAt - commandAtRef.current > COMMAND_SETTLE_MS && tvRef.current) {
+            // A film that has ended or failed reports 0: keep where it was.
+            tvRef.current = {
+              state: s.player_state, at: performance.now(),
+              position: live ? s.position_sec : tvPosition() ?? 0,
+            };
+          }
           if (live) {
             becameLive = true;
           } else if (!becameLive) {
@@ -338,8 +411,8 @@ export function useCastSession({
           }
         });
     }, 2000);
-    return () => window.clearInterval(id);
-  }, [activeDevice, stopCasting]);
+    return () => { ended = true; window.clearInterval(id); };
+  }, [activeDevice, stopCasting, tvPosition]);
 
   return {
     menuOpen,
@@ -356,5 +429,8 @@ export function useCastSession({
     stopCasting,
     togglePlayPause,
     seekBy,
+    isParked,
+    tvPosition,
+    resumeTv,
   };
 }

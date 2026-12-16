@@ -88,7 +88,8 @@ function PartyVotesOverlay({ suppressed = false, inPlayer = false, atEnd = false
       className="fixed right-5 top-20 z-[10000] flex flex-col items-end gap-3 w-[300px] max-w-[85vw]
                  pointer-events-none"
     >
-      {w.wonVotes.map((v) => <WonCard key={v.id} vote={v} burst={burst.current} />)}
+      {/* What needs an answer first: won cards stay until closed, and a tall
+          stack of them pushed an open poll below the window's edge. */}
       {activeLive.map((v) => (
         <ActiveCard key={v.id} vote={v} memberCount={w.members.length} />
       ))}
@@ -98,6 +99,7 @@ function PartyVotesOverlay({ suppressed = false, inPlayer = false, atEnd = false
           {w.voteError}
         </div>
       )}
+      {w.wonVotes.map((v) => <WonCard key={v.id} vote={v} burst={burst.current} />)}
     </div>
     </>
   );

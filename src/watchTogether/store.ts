@@ -192,6 +192,7 @@ let leaderTimer: ReturnType<typeof setInterval> | null = null;
 let userLeft = false; // distinguishes a deliberate leave from a dropped socket
 let roomNotFound = false; // set on a `room-not-found` frame so onclose doesn't reconnect
 let reconnectAttempts = 0;
+let notFoundTries = 0; // not-found answers to a reconnect, since the last welcome
 let reconnecting = false; // the live connect() came from the reconnect path, not a user action
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let bridge: PlaybackBridge | null = null;
@@ -442,6 +443,7 @@ export function rejoinRoom(): boolean {
     return ok;
   }
   reconnectAttempts = 0;
+  notFoundTries = 0;
   return connect(ui.roomCode, ui.isLeader ? "create" : "join", true);
 }
 
@@ -536,6 +538,7 @@ function connect(code: string, intent: "join" | "create", isReconnect = false): 
   // session and gets zero reconnects on its first transient drop.
   if (!isReconnect) {
     reconnectAttempts = 0;
+    notFoundTries = 0;
     everWelcomed = false;
     sessionIntent = intent;
     resetSession();
@@ -739,15 +742,16 @@ function setError(msg: string) {
  *  socket together and every member retries on the same 1.5 s step, so a
  *  follower reaching the empty DO first would strand on "no one is hosting"
  *  while the host re-creates the room a moment later. Retry (still as a join,
- *  never resurrecting the room) within the normal budget before settling. */
+ *  never resurrecting the room) as often as after a drop before settling. Counted
+ *  apart: a network that was slow to return has used up tries of its own. */
 function handleNotFound(code: string | null) {
-  if (reconnecting && reconnectAttempts < RECONNECT_MAX && ui.roomCode) {
+  if (reconnecting && notFoundTries < RECONNECT_MAX && ui.roomCode) {
     const room = ui.roomCode;
     teardown(); // nulls the handlers, so the trailing 4404 close is not handled twice
-    reconnectAttempts += 1;
+    notFoundTries += 1;
     ui.status = "connecting";
     emit();
-    reconnectTimer = setTimeout(() => connect(room, "join", true), 1500 * reconnectAttempts);
+    reconnectTimer = setTimeout(() => connect(room, "join", true), 1500 * notFoundTries);
     return;
   }
   enterNotFound(code);
@@ -787,6 +791,7 @@ function handleMessage(data: string, goneMs: number) {
       // A transport that opens then drops at once (a DO recycle, a proxy that
       // 101s then resets) never gets here, so it cannot retry forever.
       reconnectAttempts = 0;
+      notFoundTries = 0;
       const returning = everWelcomed;
       const reloaded = reloadedFrom != null;
       const heldKey = ui.roomVideoKey; // the room's title as we last knew it

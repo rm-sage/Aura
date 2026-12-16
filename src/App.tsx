@@ -79,7 +79,7 @@ import WatchTogetherPanel from "./WatchTogetherPanel";
 import PlayerPartyHud from "./PlayerPartyHud";
 import PartyVotesOverlay from "./PartyVotesOverlay";
 import {
-  setPlaybackBridge, notifyLocalControl, notifyLocalVideo, resyncToRoom, startPartyStream, setLocalStaging, getWatchState, isPartyPlaybackLive, leaveRoom,
+  setPlaybackBridge, notifyLocalControl, notifyLocalVideo, resyncToRoom, startPartyStream, setLocalStaging, getWatchState, isPartyPlaybackLive, leaveRoom, getPartyStartPosition,
 } from "./watchTogether/store";
 import { useWatchTogether } from "./watchTogether/useWatchTogether";
 import { resolveNextEpisode, probeNextEpisode, pickFirstStreamForEpisode, findNextEpisode, findPreviousEpisode, resolveCanonSkipTarget, autoSkipApplies, formatEpisodeTag } from "./nextUp";
@@ -598,6 +598,14 @@ export default function App() {
   // What was playing here when the running cast started (null with no cast).
   const castTitleRef = useRef<string | null>(null);
   const castSessionRef = useRef<CastSession | null>(null);
+  /** The party's hands are off this player: its title is going to the TV, or is
+   *  on it with this player parked behind. */
+  const castHoldsPlayer = () => {
+    const c = castSessionRef.current;
+    if (c == null) return false;
+    if (c.connectingId != null) return castTitleRef.current != null && castTitleRef.current === wtTargetRef.current?.id;
+    return c.activeDevice != null && c.isParked();
+  };
   const wtStalledRef = useRef(buffering); wtStalledRef.current = buffering;
   // handleExitPlayback, declared far below. The bridge is registered once.
   const wtExitPlaybackRef = useRef<() => void>(() => {});
@@ -673,7 +681,7 @@ export default function App() {
           // And behind a cast of this title: the player is parked where the cast
           // began, so a reconnect must not call the room back there.
           loading: !positionOwnedRef.current || !wtFirstFrameRef.current
-            || (prescanCastingRef.current && castTitleRef.current != null && castTitleRef.current === t?.id),
+            || castHoldsPlayer() || castSessionRef.current?.isParked() === true,
           speed: wtSpeedRef.current,
           videoKey: isLive ? null : (t?.id ?? null),
           metaId: isLive ? null : (t?.series_id ?? t?.id ?? null),
@@ -688,7 +696,7 @@ export default function App() {
         // here would play the sound twice. It catches up when the cast ends.
         // Only for the title on the TV: a cast left running across a title
         // change must not cut this player off from the room.
-        if (prescanCastingRef.current && castTitleRef.current === wtTargetRef.current?.id) return;
+        if (castHoldsPlayer()) return;
         if (Math.abs(wtTimeRef.current - position) > 0.4) wtSeekRef.current(position);
         // The host is replaying, or went back: the end screen would stay over it.
         // Against the MEDIA end, where the end screen came up: a container can run
@@ -820,14 +828,24 @@ export default function App() {
   }, [wtStagedHold, wtFollowerLocked]);
   /** The party's title is on this member's TV, and this player is parked where
    *  that began: its own controls would start it beside the TV and take the room
-   *  back there. While the TV is still connecting it is the live player. */
-  const wtBehindCast = useCallback(() => {
+   *  back there. Still so while that cast ends or moves to another TV. */
+  const wtBehindCast = useCallback(
+    () => castSessionRef.current?.isParked() === true && isPartyPlaybackLive(), [],
+  );
+  /** The cast those controls drive instead, once it is up. */
+  const wtLiveCast = () => {
     const c = castSessionRef.current;
-    return c?.activeDevice != null && c.connectingId == null && castTitleRef.current != null
-      && castTitleRef.current === wtTargetRef.current?.id && isPartyPlaybackLive();
-  }, []);
+    return c?.activeDevice != null && c.connectingId == null ? c : null;
+  };
+  /** Start the room from a player parked behind a cast: where the TV is. */
+  const startRoomFromCast = () => {
+    const c = wtLiveCast();
+    c?.resumeTv();
+    notifyLocalControl({ paused: false, position: c?.tvPosition() ?? getPartyStartPosition() ?? wtPosition() });
+  };
   const castHintAtRef = useRef(0);
   const showCastHint = useCallback(() => {
+    if (!wtLiveCast()) return; // ending, or on its way to another TV: it is over in a moment
     const now = performance.now();
     if (castHintAtRef.current > 0 && now - castHintAtRef.current < 4000) return;
     castHintAtRef.current = now;
@@ -835,7 +853,13 @@ export default function App() {
   }, []);
   const wtTogglePause = useCallback(() => {
     if (wtStagedHold() || wtFollowerLocked()) return;
-    if (wtBehindCast()) { castSessionRef.current?.togglePlayPause(); return; }
+    if (wtBehindCast()) {
+      const w = getWatchState();
+      // The room was paused before the cast began, and only its host can start it.
+      if (w.status === "connected" && w.isLeader && w.roomPaused && wtLiveCast()) startRoomFromCast();
+      else wtLiveCast()?.togglePlayPause();
+      return;
+    }
     const next = !wtIntendedPausedRef.current;
     togglePause();
     wtIntendedPausedRef.current = next;
@@ -849,7 +873,7 @@ export default function App() {
   }, [seekAbsolute, wtStagedHold, wtFollowerLocked, wtBehindCast, showCastHint]);
   const wtSeekRelative = useCallback((d: number) => {
     if (wtStagedHold() || wtFollowerLocked()) return;
-    if (wtBehindCast()) { castSessionRef.current?.seekBy(d); return; }
+    if (wtBehindCast()) { wtLiveCast()?.seekBy(d); return; }
     const w = getWatchState();
     const target = Math.max(0, wtPosition() + d);
     // Leading the party: an exact seek, like the one the others make. A relative
@@ -887,7 +911,8 @@ export default function App() {
   const wtStartParty = useCallback(() => {
     setLocalStaging(false);
     // Behind a cast this player stays parked: it resumes when the cast ends.
-    if (wtIntendedPausedRef.current && !wtBehindCast()) {
+    if (wtBehindCast()) { startRoomFromCast(); return; }
+    if (wtIntendedPausedRef.current) {
       togglePause();
       wtIntendedPausedRef.current = false;
     }
