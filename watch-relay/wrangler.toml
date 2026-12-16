@@ -19,4 +19,4 @@ new_sqlite_classes = ["Room"]
 
 # Optional access token — set it as a SECRET, not here:
 #   npx wrangler secret put APP_TOKEN
-# then put the same value in Aura → Settings → Watch Together.
+# then put the same value in Aura's Watch Party panel, under Relay settings.

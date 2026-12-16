@@ -31,6 +31,8 @@ import { isWindowHidden } from "./windowVisibility";
 interface UseCastSessionArgs {
   /** Raw URL of the currently-playing stream (null = nothing playing). */
   streamUrl: string | null;
+  /** Id of what the local player is on, episode included. */
+  itemId: string | null;
   /** Display title for the receiver ("Frieren — S01E05"). */
   title: string | null;
   /** Reads the live local playback clock (seconds). Read when a cast starts,
@@ -70,7 +72,7 @@ function clock(sec: number): string {
 }
 
 export function useCastSession({
-  streamUrl, title, getCurrentTime, paused,
+  streamUrl, itemId, title, getCurrentTime, paused,
 }: UseCastSessionArgs): CastSession {
   const [menuOpen, setMenuOpen] = useState(false);
   const [devices, setDevices] = useState<CastDeviceInfo[]>([]);
@@ -91,6 +93,10 @@ export function useCastSession({
   urlRef.current = streamUrl;
   const titleRef = useRef(title);
   titleRef.current = title;
+  const itemRef = useRef(itemId);
+  itemRef.current = itemId;
+  // What the TV is playing. The local player can have moved on to another title.
+  const castItemRef = useRef<string | null>(null);
   // Generation counter: a stop/new-pick supersedes in-flight loads.
   const genRef = useRef(0);
 
@@ -146,6 +152,7 @@ export function useCastSession({
     // second or two, and a user toggling local playback meanwhile must
     // not make the post-load handoff re-toggle the wrong way.
     const pausedAtPick = pausedRef.current;
+    const itemAtPick = itemRef.current;
     const now = getTimeRef.current();
     const startSeconds = now > 1 ? now : 0;
     setConnectingId(device.id);
@@ -159,6 +166,7 @@ export function useCastSession({
     })
       .then((res) => {
         if (genRef.current !== gen) return;
+        castItemRef.current = itemAtPick;
         setActiveDevice(device);
         setMenuOpen(false);
         // Hand off: quiet the local player while the TV plays.
@@ -218,8 +226,13 @@ export function useCastSession({
     genRef.current++;
     setActiveDevice(null);
     setStatus(null);
+    const castItem = castItemRef.current;
+    castItemRef.current = null;
     castStop()
       .then((lastPos) => {
+        // Only the title that was on the TV: its position means nothing to
+        // another one, and that one was never parked.
+        if (castItem == null || castItem !== itemRef.current) return;
         // Resume locally where the TV left off.
         if (Number.isFinite(lastPos) && lastPos > 1) {
           invoke("seek_absolute", { time: lastPos }).catch(() => {});

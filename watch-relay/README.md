@@ -33,8 +33,8 @@ URL to paste. If you're self-hosting your own relay, set `DEFAULT_RELAY_URL` to
 your deployed Worker (with the `wss://` scheme,
 `wss://aura-watch-relay.<your-subdomain>.workers.dev`).
 
-Individual installs can still override it at runtime in the player's **More
-menu → Watch Together → Relay settings**.
+Individual installs can still override it at runtime: open the **Watch Party**
+panel (before joining a room) and use the **Relay settings** link at the bottom.
 
 That's it — create a room in the player and share the code.
 
@@ -48,7 +48,8 @@ token:
 npx wrangler secret put APP_TOKEN     # paste any long random string
 ```
 
-Then put the **same** string in Aura → Settings → Watch Together → *App token*.
+Then put the **same** string in Aura's **Watch Party** panel → **Relay settings** →
+*App token*.
 The Worker rejects any socket whose token doesn't match.
 
 ## Cost / plan note
@@ -67,7 +68,9 @@ sit far below any meaningful limit for personal watch parties.
 npx wrangler dev      # runs the relay locally on http://127.0.0.1:8787
 ```
 
-Point Aura's Relay URL at `ws://127.0.0.1:8787` to try it before deploying.
+Point Aura's Relay URL at `ws://127.0.0.1:8787` to try it before deploying. This
+works in a dev build (`pnpm tauri dev`) only: an installed Aura refuses a plain
+`ws://` address.
 
 ## Health check
 

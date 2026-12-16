@@ -5467,6 +5467,7 @@ export default function App() {
     : null;
   const cast = useCastSession({
     streamUrl: activeStreamUrl,
+    itemId: activeTarget?.id ?? null,
     title: castTitle,
     getCurrentTime: getPlaybackTime,
     paused,
@@ -5483,12 +5484,14 @@ export default function App() {
   // has resumed this player ("aura:cast-resumed"), which takes a TV that has
   // gone away up to half a minute.
   useEffect(() => {
-    if (castBusy) { castTitleRef.current ??= wtTargetRef.current?.id ?? null; return; }
+    // Per pick: the next title can go to the TV without stopping the last cast.
+    if (cast.connectingId != null) castTitleRef.current = wtTargetRef.current?.id ?? null;
+    if (castBusy) return;
     if (castTitleRef.current == null) return;
     castTitleRef.current = null;
     const t = setTimeout(resyncToRoom, 500);
     return () => clearTimeout(t);
-  }, [castBusy]);
+  }, [castBusy, cast.connectingId]);
   useEffect(() => {
     let t: ReturnType<typeof setTimeout> | undefined;
     const onResumed = () => { clearTimeout(t); t = setTimeout(resyncToRoom, 500); };

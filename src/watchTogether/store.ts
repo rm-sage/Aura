@@ -91,6 +91,9 @@ const ROSTER_EMIT_MS = 250;
  *  one count when it closes. */
 const ROSTER_TOAST_MAX = 2;
 const ROSTER_TOAST_WINDOW_MS = 5000;
+/** A host on another title this long is not just changing it. The crown can land
+ *  on a member who is watching something else, and nothing drives the room then. */
+const HOST_OFF_TITLE_MS = 10_000;
 
 export type WatchStatus = "idle" | "connecting" | "connected" | "error" | "not-found";
 
@@ -123,8 +126,9 @@ export interface WatchUiState {
   /** True when local playback is on the room's title (sync is active). */
   inSync: boolean;
   isLeader: boolean;
-  /** We are on the party's title but the host has left their player (browsing,
-   *  live TV), so nobody is driving: our own controls come back until they do. */
+  /** We are on the party's title but the host is not (browsing, live TV, or
+   *  settled on another title), so nobody is driving: our own controls come back
+   *  until somebody does. */
   hostAway: boolean;
   error: string | null;
   /** The connection to `roomCode` was lost for good: offer the way back. */
@@ -192,11 +196,19 @@ let lastRoomState: RoomState | null = null; // for snap-to-room on becoming in-s
 // comes back leads from where they are; one who inherited a room they were not
 // watching has to catch up to it first (joinsParty).
 let droveKey: string | null = null;
-// When the last OTHER member on the room's title left it (server clock), null
-// while somebody is. Nobody is playing it from then on, so its position stops.
+// When the last OTHER member on the room's title left it (server clock). Nobody
+// is playing it from then on, so its position stops, until a control or tick
+// newer than this says where it is: a roster entry that comes back is only a
+// player that has started to load.
 let watchersLeftAt: number | null = null;
 let roomWatched = false;
 let hostAwayAnnounced = false; // one "host left" toast per absence, reconnects included
+let hostOffTitle = false; // the host has been on another title for HOST_OFF_TITLE_MS
+let hostOffTitleTimer: ReturnType<typeof setTimeout> | null = null;
+function clearHostOffTitle() {
+  if (hostOffTitleTimer) { clearTimeout(hostOffTitleTimer); hostOffTitleTimer = null; }
+  hostOffTitle = false;
+}
 // Buffer-broadcast throttle: we send our buffer stat at most every
 // BUFFER_SEND_INTERVAL_MS, plus immediately when the stall state flips so a
 // member buffering shows up promptly.
@@ -524,6 +536,7 @@ function handleDrop(refusal: string | null) {
   stopLeaderTimer();
   stopHeartbeat();
   clearPendingApply();
+  clearHostOffTitle();
   // Clear the SHARED staging/sync flags so the pause gate (wtStagedHold reads
   // ui.staging && ui.inSync) lifts in lock-step with the banner hiding during
   // the "connecting" window. Otherwise the host sees the banner vanish (it's
@@ -620,6 +633,7 @@ function teardown() {
   stopLeaderTimer();
   stopHeartbeat();
   clearPendingApply();
+  clearHostOffTitle();
   clearPendingLeaves(); // stale deferred-leave toasts must not fire across a (re)connect
   ui.memberStats = {}; // transient buffer stats don't survive a (re)connect — they repopulate
   if (statEmitTimer) { clearTimeout(statEmitTimer); statEmitTimer = null; }
@@ -722,6 +736,9 @@ function handleMessage(data: string) {
       const ownerReconnect =
         ui.isLeader && local != null && local.videoKey != null
         && local.videoKey === (roomForgot ? heldKey : msg.state.videoKey);
+      // Somebody else moved the room while we were gone. A host who was out of
+      // the player then catches up to it like anyone else (joinsParty).
+      if (!ownerReconnect && msg.state.driverId !== msg.selfId) droveKey = null;
       // The title may have changed since the address of this socket was built.
       const selfEntry = msg.members.find((m) => m.id === msg.selfId);
       if (local && selfEntry && (selfEntry.videoKey ?? null) !== local.videoKey) {
@@ -818,6 +835,9 @@ function handleMessage(data: string) {
       break;
     }
     case "control": {
+      // Our own frames never come back, so one in our name is the relay lifting
+      // the last host's hold on our behalf. We have written the room since.
+      if (msg.driverId != null && msg.driverId === ui.selfId && lastRoomState?.driverId === ui.selfId) break;
       const prevKey = ui.roomVideoKey;
       // The relay lifting a hold whose host is gone: the same state, only no
       // longer staged. Anyone still held is already paused right there, and
@@ -965,7 +985,8 @@ function expectedPosition(state: RoomState): number {
   if (state.paused) return state.position;
   // Only while somebody is playing it. A room left at 10:00 is still at 10:00
   // forty minutes later, not past the end of the episode.
-  const until = roomWatched ? Date.now() + serverClockOffset : (watchersLeftAt ?? state.updatedAt);
+  const until = watchersLeftAt != null && state.updatedAt <= watchersLeftAt ? watchersLeftAt
+    : roomWatched ? Date.now() + serverClockOffset : state.updatedAt;
   const elapsed = Math.max(0, (until - state.updatedAt) / 1000);
   // The room playhead advances at the leader's SPEED, so a non-1x leader moved
   // `elapsed * speed` seconds since updatedAt. Extrapolating raw wall-seconds
@@ -1016,15 +1037,33 @@ function recomputeSync() {
   ui.inSync = ui.roomVideoKey != null && local != null && local === ui.roomVideoKey;
   const watched = ui.roomVideoKey != null
     && ui.members.some((m) => m.id !== ui.selfId && m.videoKey === ui.roomVideoKey);
-  if (watched) watchersLeftAt = null;
-  else if (roomWatched) watchersLeftAt = Date.now() + serverClockOffset;
+  if (watchersLeftAt == null || (lastRoomState?.updatedAt ?? 0) > watchersLeftAt) {
+    if (watched) watchersLeftAt = null;
+    else if (roomWatched) watchersLeftAt = Date.now() + serverClockOffset;
+  }
   roomWatched = watched;
-  const host = ui.members.find((m) => m.id === effectiveLeaderId());
-  ui.hostAway = ui.inSync && !ui.isLeader && host != null && host.videoKey == null;
-  if (!ui.hostAway) hostAwayAnnounced = false;
-  else if (!hostAwayAnnounced) {
+  const host = ui.inSync && !ui.isLeader ? ui.members.find((m) => m.id === effectiveLeaderId()) : undefined;
+  const offTitle = host?.videoKey != null && host.videoKey !== ui.roomVideoKey;
+  if (!offTitle) clearHostOffTitle();
+  else if (ui.hostAway) hostOffTitle = true; // out of the player before: still away
+  else if (!hostOffTitle) {
+    hostOffTitleTimer ??= setTimeout(() => {
+      hostOffTitleTimer = null;
+      hostOffTitle = true;
+      recomputeSync();
+      emit();
+    }, HOST_OFF_TITLE_MS);
+  }
+  ui.hostAway = host != null && (host.videoKey == null || hostOffTitle);
+  if (!ui.hostAway) {
+    if (!offTitle) hostAwayAnnounced = false;
+  } else if (!hostAwayAnnounced) {
     hostAwayAnnounced = true;
-    showPartyToast("The host left the player. Your controls are back", { tone: "leader" });
+    showPartyToast(
+      offTitle ? "The host is on another title. Your controls are back"
+        : "The host left the player. Your controls are back",
+      { tone: "leader" },
+    );
   }
 }
 
@@ -1061,10 +1100,20 @@ function recomputeLeader() {
   if (wasLeader && !isLeader) {
     localStaging = false;
     ui.amStaging = false;
-  } else if (!wasLeader && isLeader && ui.staging && ui.roomVideoKey != null
-      && bridge?.getLocal().videoKey === ui.roomVideoKey) {
-    localStaging = true;
-    ui.amStaging = true;
+  } else if (!wasLeader && isLeader && ui.roomVideoKey != null) {
+    const local = bridge?.getLocal();
+    if (local?.videoKey === ui.roomVideoKey) {
+      const paused = local.intendedPaused ?? local.paused;
+      // While the host was away everyone had their own controls, so nobody is
+      // where the room says. The room follows the new host from here: a paused
+      // one sends nothing else, and the others are locked again.
+      const free = ui.hostAway;
+      if (ui.staging && (!free || paused)) {
+        localStaging = true;
+        ui.amStaging = true;
+      }
+      if (free && !local.loading) broadcastControl(paused, local.position);
+    }
   }
   if (isLeader) startLeaderTimer();
   else stopLeaderTimer();
@@ -1282,7 +1331,11 @@ export function notifyLocalVideo(): void {
  *  behind the room by the whole load. */
 export function resyncToRoom(asHeir = false): void {
   if (!bridge || !ui.inSync || ui.hostAway || (ui.isLeader && !asHeir) || !lastRoomState) return;
-  applyRemote(lastRoomState.paused, expectedPosition(lastRoomState), lastRoomState.speed ?? 1);
+  const { paused, speed = 1 } = lastRoomState;
+  const position = expectedPosition(lastRoomState);
+  applyRemote(paused, position, speed);
+  // The new host leads from here: whoever went on alone before has to hear it.
+  if (ui.isLeader && Number.isFinite(position)) broadcastControl(paused, position, speed);
 }
 
 /** Would playing `videoKey` now be joining the party, so that it starts where the

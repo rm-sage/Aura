@@ -1447,7 +1447,19 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
     }
     return rawResumeVideoId;
   }, [rawResumeVideoId, isEpisodic, detail]);
-  const resumeVideoId = ignoreResumeHint ? null : effectiveResumeVideoId;
+  // A NEVER-cleared mount snapshot of the open-episode hint. `scrollOnceTo`
+  // gets nulled once the scroll lands, and the `openOnEpisodeId` PROP is
+  // consumed on mount (onConsumeOpenHint → parent sets it null next tick), so
+  // neither survives long enough to drive the stream fetch / activeVideo
+  // resolution for a watch-party "Join & sync" (where the episode comes only
+  // from this hint). This snapshot does.
+  const [openEpisodeSnapshot] = useState<string | null>(openOnEpisodeId ?? null);
+  // Same for the streams-mode hint, also consumed on mount.
+  const [openedInStreams] = useState(!!openInStreamsMode);
+  // An open that named its episode has no resume target: the library still names
+  // the one just left, and its streams would show until the episode list lands.
+  const resumeVideoId =
+    ignoreResumeHint || (openedInStreams && openEpisodeSnapshot) ? null : effectiveResumeVideoId;
 
   // For movies, the unified panel starts in "streams" mode (no episode picker).
   // For series/anime, "episodes" first; activating one flips to "streams".
@@ -1482,15 +1494,6 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
   // null and the EpisodesPanel landed on the top of the list instead
   // of the just-played episode.
   const [scrollOnceTo, setScrollOnceTo] = useState<string | null>(openOnEpisodeId ?? null);
-  // A NEVER-cleared mount snapshot of the open-episode hint. `scrollOnceTo`
-  // gets nulled once the scroll lands, and the `openOnEpisodeId` PROP is
-  // consumed on mount (onConsumeOpenHint → parent sets it null next tick), so
-  // neither survives long enough to drive the stream fetch / activeVideo
-  // resolution for a watch-party "Join & sync" (where the episode comes only
-  // from this hint). This snapshot does.
-  const [openEpisodeSnapshot] = useState<string | null>(openOnEpisodeId ?? null);
-  // Same for the streams-mode hint, also consumed on mount.
-  const [openedInStreams] = useState(!!openInStreamsMode);
   useEffect(() => {
     if (openOnEpisodeId) onConsumeOpenHint?.();
     // eslint-disable-next-line react-hooks/exhaustive-deps

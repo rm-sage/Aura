@@ -328,7 +328,10 @@ export async function playStream(
         !isLive && (party.status === "connected" || party.status === "connecting") &&
         party.isLeader && target.id !== party.roomVideoKey;
       wtPendingStageRef.current = establishingParty;
-      wtJoinLoadRef.current = isPartyJoin;
+      // A join stays one until a frame has used it: the second source of a title
+      // whose first never opened is still catching up to the room.
+      wtJoinLoadRef.current =
+        isPartyJoin || (wtJoinLoadRef.current && activeTargetRef.current?.id === target.id);
     }
 
     const raw = stream.url ?? `magnet:?xt=urn:btih:${stream.info_hash}`;

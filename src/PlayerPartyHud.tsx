@@ -52,7 +52,9 @@ function PlayerPartyHud({ onStart, isFullscreen, controlsVisible }: Props) {
     };
   }, []);
 
-  if (w.status === "idle") return null;
+  // Nothing to go back to: a mistyped code, or a party that has ended, would
+  // otherwise mark every later playback.
+  if (w.status !== "connected" && w.status !== "connecting" && !w.canRejoin) return null;
   const openPanel = () => window.dispatchEvent(new CustomEvent("aura:open-watch-together"));
 
   // Off the party, but this pill is the player's only way to the panel: say so
@@ -172,7 +174,7 @@ function PlayerPartyHud({ onStart, isFullscreen, controlsVisible }: Props) {
           <div>
             <p className={`text-white text-[13px] font-semibold leading-tight ${TEXT_SHADOW}`}>
               {w.amStaging ? "Waiting for the party to join…"
-                : w.hostAway ? "The host left the player" : "Waiting for the host to start…"}
+                : w.hostAway ? "The host is away" : "Waiting for the host to start…"}
             </p>
             <p className={`text-white/70 text-[11.5px] leading-tight tabular-nums ${TEXT_SHADOW}`}>
               {readyHere} of {total} here{w.roomTitle ? ` · ${w.roomTitle}` : ""}

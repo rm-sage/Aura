@@ -9,10 +9,13 @@
 // rooms; the DO sleeps (hibernates) while a party is paused/idle.
 //
 // Deploy: see ../README.md (wrangler deploy). Aura connects to
-//   wss://<your-worker-host>/room/<CODE>?name=<n>&video=<key>&t=<token>
+//   wss://<your-worker-host>/room/<CODE>?name=<n>&cid=<id>&cs=<secret>&intent=<join|create>&video=<key>&t=<token>
+// A bare text "ping" is answered "pong" without waking the room. Refusals and
+// removals come as close codes: 4401 token, 4403 full, 4404 nobody hosting,
+// 4000 replaced by a newer connection, or no heartbeat.
 //
 // Optional access control: set an APP_TOKEN secret (wrangler secret put
-// APP_TOKEN) and the same value in Aura's Watch-Together settings; the Worker
+// APP_TOKEN) and the same value in Aura's Relay settings (Watch Party panel); the Worker
 // then rejects any socket whose `t` query param doesn't match. Room codes are
 // the primary gate — you need the code to address a room — but APP_TOKEN keeps
 // randoms who find the open Worker URL from opening rooms at all.
@@ -364,9 +367,13 @@ export class Room {
           // deliberate Leave is a one-way handoff, unlike a transient drop). The
           // socket close follows and re-broadcasts the roster.
           if (this.isLeader(me.id)) {
-            const open = this.roster().map((m) => m.id);
-            const next = this.meta.order.find((c) => c !== me.id && open.includes(c))
-              ?? open.find((c) => c !== me.id) ?? null;
+            // A member on the party's title first: one who is on something else
+            // drives nothing, and everyone watching is locked to them.
+            const others = this.roster().filter((m) => m.id !== me.id);
+            const { videoKey } = await this.loadState();
+            const onTitle = videoKey == null ? [] : others.filter((m) => m.videoKey === videoKey);
+            const open = (onTitle.length > 0 ? onTitle : others).map((m) => m.id);
+            const next = this.meta.order.find((c) => open.includes(c)) ?? open[0] ?? null;
             this.meta.leaderId = next;
             await this.saveMeta();
             this.broadcastMembers();
