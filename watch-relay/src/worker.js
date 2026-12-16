@@ -270,8 +270,10 @@ export class Room {
       switch (msg.t) {
         case "hello": {
           // Update name / current video, then refresh the roster for everyone.
+          const was = `${me.name}\n${me.videoKey}`;
           if (typeof msg.name === "string") me.name = str(msg.name, MAX_NAME) || me.name;
           if ("videoKey" in msg) me.videoKey = str(msg.videoKey, MAX_VIDEOKEY);
+          if (`${me.name}\n${me.videoKey}` === was) break; // nothing to tell anyone
           ws.serializeAttachment(me);
           this.broadcastMembers();
           break;
@@ -373,7 +375,9 @@ export class Room {
         }
         case "video": {
           // A member switched what they're watching.
-          me.videoKey = str(msg.videoKey, MAX_VIDEOKEY);
+          const key = str(msg.videoKey, MAX_VIDEOKEY);
+          if (key === (me.videoKey ?? null)) break; // nothing to tell anyone
+          me.videoKey = key;
           ws.serializeAttachment(me);
           this.broadcast(
             { t: "video", from: me.id, videoKey: me.videoKey, title: str(msg.title, MAX_TITLE) },

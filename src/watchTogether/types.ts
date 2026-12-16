@@ -99,6 +99,12 @@ export type ServerMsg =
 /** A snapshot of LOCAL playback the store reads to broadcast / tick. */
 export interface LocalPlayback {
   paused: boolean;
+  /** What the user last asked for. `paused` follows mpv's own event and lags a
+   *  press by tens of milliseconds, long enough for a leader tick to go out
+   *  saying "playing" after the pause. */
+  intendedPaused: boolean;
+  /** The picture is waiting for data (a seek or the network). */
+  stalled: boolean;
   position: number;
   /** True while a load is in flight and `position` is therefore not a real
    *  playhead. mpv has not confirmed the new file open yet, so the host

@@ -81,6 +81,16 @@ const CLOSE_NOT_FOUND = 4404;
 /** Coalesce applied remote seeks so a flood of control/tick frames (a buggy or
  *  malicious peer) can't thrash the local playhead. */
 const APPLY_MIN_INTERVAL_MS = 300;
+/** No leader tick this soon after a control frame: the playhead we would read
+ *  may predate the seek or pause that frame announced. */
+const TICK_QUIET_MS = 1000;
+/** Roster frames re-render and log at most this often. They are free to send,
+ *  so one peer could otherwise keep every player in the room re-rendering. */
+const ROSTER_EMIT_MS = 250;
+/** Joins and leaves: this many are announced by name per window, the rest as
+ *  one count when it closes. */
+const ROSTER_TOAST_MAX = 2;
+const ROSTER_TOAST_WINDOW_MS = 5000;
 
 export type WatchStatus = "idle" | "connecting" | "connected" | "error" | "not-found";
 
@@ -113,6 +123,9 @@ export interface WatchUiState {
   /** True when local playback is on the room's title (sync is active). */
   inSync: boolean;
   isLeader: boolean;
+  /** We are on the party's title but the host has left their player (browsing,
+   *  live TV), so nobody is driving: our own controls come back until they do. */
+  hostAway: boolean;
   error: string | null;
   /** "Vote to Watch" polls currently open (relay-authoritative, ≤3). */
   activeVotes: VotePoll[];
@@ -142,6 +155,7 @@ const ui: WatchUiState = {
   amStaging: false,
   inSync: false,
   isLeader: false,
+  hostAway: false,
   error: null,
   activeVotes: [],
   wonVotes: [],
@@ -168,6 +182,7 @@ let lastApplyAt = 0; // throttles applied remote seeks (APPLY_MIN_INTERVAL_MS)
 // The newest remote target the throttle held back, applied when it opens.
 let pendingApply: { paused: boolean; position: number; speed: number; videoKey: string | null } | null = null;
 let pendingApplyTimer: ReturnType<typeof setTimeout> | null = null;
+let lastControlAt = 0; // when we last broadcast a control frame (TICK_QUIET_MS)
 let localStaging = false; // are WE currently holding a stream for the party?
 let lastRoomState: RoomState | null = null; // for snap-to-room on becoming in-sync
 // Buffer-broadcast throttle: we send our buffer stat at most every
@@ -203,6 +218,59 @@ function clearPendingLeaves() {
 // only when its deferred "left" toast actually fires, so a genuine rejoin
 // re-toasts.
 let toastedMembers = new Set<string>();
+// Roster emits, coalesced (ROSTER_EMIT_MS).
+let lastRosterEmitAt = 0;
+let rosterEmitTimer: ReturnType<typeof setTimeout> | null = null;
+function emitRoster() {
+  if (rosterEmitTimer) return;
+  const wait = ROSTER_EMIT_MS - (Date.now() - lastRosterEmitAt);
+  if (wait > 0) { rosterEmitTimer = setTimeout(flushRoster, wait); return; }
+  flushRoster();
+}
+function flushRoster() {
+  if (rosterEmitTimer) { clearTimeout(rosterEmitTimer); rosterEmitTimer = null; }
+  lastRosterEmitAt = Date.now();
+  // Diagnostic: the staging "X of Y ready" + the follower's sync gate both
+  // hinge on each member's videoKey matching the room's. A mismatch (e.g.
+  // the leader and a member resolve different episode-id schemes for the
+  // SAME episode) leaves the leader stuck "1 of N" and the follower never
+  // in-sync. Log the comparison so a 2-device test shows exactly which key
+  // diverges.
+  console.info(
+    `[watch] roster (${ui.members.length}) roomVideoKey=${ui.roomVideoKey ?? "none"} ` +
+      `members=[${ui.members.map((m) => `${m.name}=${m.videoKey ?? "none"}${m.videoKey === ui.roomVideoKey ? "✓" : "✗"}`).join(", ")}]`,
+  );
+  emit();
+}
+// Join / leave toasts, coalesced (ROSTER_TOAST_*).
+let rosterToastTimer: ReturnType<typeof setTimeout> | null = null;
+let rosterToastCount = 0;
+let heldJoins = 0;
+let heldLeaves = 0;
+function rosterToast(kind: "joined" | "left", name: string) {
+  rosterToastTimer ??= setTimeout(closeRosterToastWindow, ROSTER_TOAST_WINDOW_MS);
+  if (rosterToastCount < ROSTER_TOAST_MAX) {
+    rosterToastCount += 1;
+    showPartyToast(`${name} ${kind} the party`, { tone: kind === "joined" ? "success" : "default" });
+  } else if (kind === "joined") heldJoins += 1;
+  else heldLeaves += 1;
+}
+function closeRosterToastWindow() {
+  rosterToastTimer = null;
+  const parts: string[] = [];
+  if (heldJoins) parts.push(`${heldJoins} more joined`);
+  if (heldLeaves) parts.push(`${heldLeaves} more left`);
+  heldJoins = heldLeaves = 0;
+  if (parts.length === 0) { rosterToastCount = 0; return; }
+  // Still busy: the next window opens already spent, so a steady churn is one
+  // quiet count per window and never a stream of names.
+  rosterToastTimer = setTimeout(closeRosterToastWindow, ROSTER_TOAST_WINDOW_MS);
+  showPartyToast(parts.join(", "), { quiet: true });
+}
+function clearRosterToasts() {
+  if (rosterToastTimer) { clearTimeout(rosterToastTimer); rosterToastTimer = null; }
+  rosterToastCount = heldJoins = heldLeaves = 0;
+}
 
 // ── Pub/sub ────────────────────────────────────────────────────────────────
 const subs = new Set<() => void>();
@@ -337,6 +405,7 @@ function resetSession() {
   ui.amStaging = false;
   ui.inSync = false;
   ui.isLeader = false;
+  ui.hostAway = false;
   ui.activeVotes = [];
   ui.wonVotes = [];
   ui.voteError = null;
@@ -388,15 +457,9 @@ function connect(code: string, intent: "join" | "create", isReconnect = false): 
     return false;
   }
 
-  ws.onopen = () => {
-    // NB: do NOT reset reconnectAttempts here — a transport that opens then
-    // immediately drops (CF DO recycle, a proxy that 101s then resets) would
-    // otherwise loop forever. The counter is cleared only once a `welcome`
-    // proves the DO fully accepted us (handleMessage).
-    ui.status = "connected";
-    ui.error = null;
-    emit();
-  };
+  // No onopen: an open socket is not a room yet. `welcome` is what proves the
+  // relay accepted us (a refusal also arrives on an open socket), so that is
+  // where we turn "connected" and re-arm the retry budget.
   ws.onmessage = (ev) => {
     if (ev.data === "pong") {
       relayAnswersPings = true;
@@ -438,6 +501,7 @@ function handleDrop(refusal: string | null) {
   // re-ingests staging on welcome; the leader's re-assert there reconciles it).
   ui.staging = false;
   ui.inSync = false;
+  ui.hostAway = false;
   const retries = everWelcomed ? RECONNECT_MAX : refusal ? 0 : FIRST_CONNECT_RETRIES;
   if (reconnectAttempts < retries && ui.roomCode) {
     const room = ui.roomCode;
@@ -489,7 +553,7 @@ function stopHeartbeat() {
 /** Let go of the socket without hearing from it again. */
 function dropSocket() {
   if (!ws) return;
-  ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
+  ws.onmessage = ws.onerror = ws.onclose = null;
   try { ws.close(); } catch { /* ignore */ }
   ws = null;
 }
@@ -525,6 +589,8 @@ function teardown() {
   clearPendingLeaves(); // stale deferred-leave toasts must not fire across a (re)connect
   ui.memberStats = {}; // transient buffer stats don't survive a (re)connect — they repopulate
   if (statEmitTimer) { clearTimeout(statEmitTimer); statEmitTimer = null; }
+  if (rosterEmitTimer) { clearTimeout(rosterEmitTimer); rosterEmitTimer = null; }
+  clearRosterToasts();
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
   // A pending vote-error timeout would otherwise fire into a torn-down / re-
   // connected room, emitting a stale error. Clear it with the rest.
@@ -586,8 +652,14 @@ function handleMessage(data: string) {
   const msg = JSON.parse(data) as ServerMsg;
   switch (msg.t) {
     case "welcome": {
-      reconnectAttempts = 0; // proven-healthy connection: re-arm the cap
+      // A transport that opens then drops at once (a DO recycle, a proxy that
+      // 101s then resets) never gets here, so it cannot retry forever.
+      reconnectAttempts = 0;
+      const returning = everWelcomed;
+      const heldKey = ui.roomVideoKey; // the room's title as we last knew it
       everWelcomed = true;
+      ui.status = "connected";
+      ui.error = null;
       startHeartbeat();
       // A poll decided or expired while we were away is not re-sent. The relay
       // follows this frame with the open ones, when there are any.
@@ -608,8 +680,19 @@ function handleMessage(data: string) {
       // owning the title, so a fresh room isn't auto-seeded with whatever we're
       // watching. If we're now playing, staging is over — clear it.
       const local = bridge?.getLocal();
+      // The relay forgets a room once its last socket closes, so a host who was
+      // alone in it, or whose whole party dropped together, comes back to a
+      // blank one. It is still their title: put it back.
+      const roomForgot = returning && heldKey != null && msg.state.videoKey == null;
       const ownerReconnect =
-        ui.isLeader && local != null && local.videoKey != null && local.videoKey === msg.state.videoKey;
+        ui.isLeader && local != null && local.videoKey != null
+        && local.videoKey === (roomForgot ? heldKey : msg.state.videoKey);
+      // The title may have changed since the address of this socket was built.
+      const selfEntry = msg.members.find((m) => m.id === msg.selfId);
+      if (local && selfEntry && (selfEntry.videoKey ?? null) !== local.videoKey) {
+        send({ t: "video", videoKey: local.videoKey, title: local.title });
+        selfEntry.videoKey = local.videoKey;
+      }
       ingestRoomState(msg.state, !ownerReconnect);
       if (ownerReconnect && local) {
         if (!local.paused) { localStaging = false; ui.amStaging = false; }
@@ -633,6 +716,8 @@ function handleMessage(data: string) {
     }
     case "members": {
       const prevLeader = ui.leaderId;
+      // Nothing changed: a peer re-sent its name or title.
+      if ((msg.leaderId ?? null) === prevLeader && sameRoster(msg.members, ui.members)) break;
       ui.leaderId = msg.leaderId ?? null;
       // Diff against the last roster (by stable id) to toast true joins/leaves —
       // never for self, never on the initial welcome (seeded there).
@@ -650,7 +735,7 @@ function handleMessage(data: string) {
           toastedMembers.add(m.id); // returned within grace — still present
         } else if (!toastedMembers.has(m.id)) {
           toastedMembers.add(m.id);
-          showPartyToast(`${m.name} joined the party`, { tone: "success" });
+          rosterToast("joined", m.name);
         }
       }
       // Leaves — DEFERRED so a transient reconnect (the member reappears within
@@ -662,22 +747,12 @@ function handleMessage(data: string) {
           pendingLeaveTimers.delete(id);
           toastedMembers.delete(id); // truly gone — a later rejoin re-toasts
           delete ui.memberStats[id]; // drop their buffer readout too
-          if (ui.status === "connected") showPartyToast(`${name} left the party`, { tone: "default" });
+          if (ui.status === "connected") rosterToast("left", name);
         }, 6000);
         pendingLeaveTimers.set(id, timer);
       }
       previousMemberIds = newIds;
       ui.members = msg.members;
-      // Diagnostic: the staging "X of Y ready" + the follower's sync gate both
-      // hinge on each member's videoKey matching the room's. A mismatch (e.g.
-      // the leader and a member resolve different episode-id schemes for the
-      // SAME episode) leaves the leader stuck "1 of N" and the follower never
-      // in-sync. Log the comparison so a 2-device test shows exactly which key
-      // diverges.
-      console.info(
-        `[watch] roster (${msg.members.length}) roomVideoKey=${ui.roomVideoKey ?? "none"} ` +
-          `members=[${msg.members.map((m) => `${m.name}=${m.videoKey ?? "none"}${m.videoKey === ui.roomVideoKey ? "✓" : "✗"}`).join(", ")}]`,
-      );
       // Drop buffer stats for members who left.
       for (const id of Object.keys(ui.memberStats)) {
         if (!newIds.has(id)) delete ui.memberStats[id];
@@ -691,7 +766,7 @@ function handleMessage(data: string) {
       }
       recomputeLeader();
       recomputeSync();
-      emit();
+      emitRoster();
       break;
     }
     case "control": {
@@ -812,6 +887,10 @@ function applyTick(position: number, paused: boolean, speed: number | undefined,
     applyRemote(false, position, spd);
     return;
   }
+  // Waiting for data already. Another seek throws away what has arrived and
+  // starts the request over, so a source that needs longer than a tick to
+  // refill would never play again. The tick after it recovers catches it up.
+  if (local.loading || local.stalled) return;
   if (Math.abs(local.position - position) > DRIFT_THRESHOLD_S) {
     applyRemote(false, position, spd);
   } else if (Math.abs(spd - local.speed) > 0.01) {
@@ -875,6 +954,17 @@ function clearPendingApply() {
 function recomputeSync() {
   const local = bridge?.getLocal().videoKey ?? null;
   ui.inSync = ui.roomVideoKey != null && local != null && local === ui.roomVideoKey;
+  const wasAway = ui.hostAway;
+  const host = ui.members.find((m) => m.id === effectiveLeaderId());
+  ui.hostAway = ui.inSync && !ui.isLeader && host != null && host.videoKey == null;
+  if (ui.hostAway && !wasAway) {
+    showPartyToast("The host left the player. Your controls are back", { tone: "leader" });
+  }
+}
+
+function sameRoster(a: WatchMember[], b: WatchMember[]): boolean {
+  return a.length === b.length && a.every((m, i) =>
+    m.id === b[i].id && m.name === b[i].name && (m.videoKey ?? null) === (b[i].videoKey ?? null));
 }
 
 /** Fallback leader = lowest member id (deterministic across clients). Used only
@@ -925,7 +1015,8 @@ function startLeaderTimer() {
     // videoKey guard does NOT cover this - activeTarget still names the
     // OUTGOING episode for the whole load, so an in-place source swap (which
     // never changes it at all) would otherwise tick a 0 at the room.
-    if (local.paused || local.loading) return;
+    if (local.paused || local.intendedPaused || local.loading) return;
+    if (Date.now() - lastControlAt < TICK_QUIET_MS) return;
     if (local.videoKey == null || local.videoKey !== ui.roomVideoKey) return;
     send({ t: "tick", position: local.position, paused: false, speed: local.speed });
   }, TICK_MS);
@@ -1014,6 +1105,7 @@ function broadcastControl(paused: boolean, position: number, speed?: number) {
     staging, updatedAt: Date.now() + serverClockOffset, driverId: ui.selfId,
   };
   recomputeSync();
+  lastControlAt = Date.now();
   send({
     t: "control", paused, position, speed: spd,
     videoKey, metaId, mediaType, title, streamLabel, streamKey, staging,
@@ -1027,6 +1119,7 @@ function broadcastControl(paused: boolean, position: number, speed?: number) {
  *  stream loads (paused). */
 export function startPartyStream(): void {
   if (ui.status !== "connected" || !bridge || !ui.isLeader) return;
+  if (bridge.getLocal().videoKey == null) return;
   localStaging = true;
   // Where the host really is: a resumed episode is held at its resume point, so
   // members who join during the hold buffer there and not at the start.
@@ -1115,9 +1208,11 @@ export function notifyLocalVideo(): void {
 /** Snap local playback to the current room state — call once the local stream
  *  has its first frame (so the seek/pause actually lands). Safe no-op unless we
  *  are in sync on the room's title with a known room state. Never for the
- *  leader: the room follows them, not the other way round. */
-export function resyncToRoom(): void {
-  if (!bridge || !ui.inSync || ui.isLeader || !lastRoomState) return;
+ *  leader (the room follows them, not the other way round), except `asHeir`: a
+ *  member handed the crown while their join was still loading, whose playhead is
+ *  behind the room by the whole load. */
+export function resyncToRoom(asHeir = false): void {
+  if (!bridge || !ui.inSync || (ui.isLeader && !asHeir) || !lastRoomState) return;
   applyRemote(lastRoomState.paused, expectedPosition(lastRoomState), lastRoomState.speed ?? 1);
 }
 

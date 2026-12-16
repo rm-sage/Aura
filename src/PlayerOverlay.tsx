@@ -1230,6 +1230,8 @@ interface Props {
    *  live. The handlers are also no-ops in this state (gated in App), so this is
    *  purely the visual/affordance half. */
   partyFollower?: boolean;
+  /** The party's stream is held until the host starts it: nothing can seek yet. */
+  partyHeld?: boolean;
 
   /** Mirrors the overlay's auto-hide `controlsVisible` to the parent, so the
    *  sibling PlayerPartyHud pill can fade in lockstep with the player chrome. */
@@ -1481,6 +1483,7 @@ export default function PlayerOverlay({
   onSetTrailerQuality,
   duration, paused, volume, speed, buffering, bufferPct, seekLoading = false, firstFrameSeen,
   partyFollower = false,
+  partyHeld = false,
   onControlsVisibleChange,
   castActive = false,
   togglePause, seekRelative, seekAbsolute, commitVolume, commitSpeed,
@@ -2857,7 +2860,7 @@ export default function PlayerOverlay({
         controlsVisible={controlsVisible}
         ready={tracksReady}
         skipModes={skipModes}
-        partyFollower={partyFollower}
+        partyLocked={partyFollower || partyHeld}
         offersSkip={!isLive && !isTrailer}
       />
 
@@ -5424,10 +5427,11 @@ const SKIP_SEEK_HOLD_MAX_MS = 20_000;
  *  timer. */
 function SkipController({
   time, duration, seekAbsolute, isFullscreen, loadKey, skipKey, controlsVisible, ready, skipModes,
-  partyFollower = false, offersSkip = true,
+  partyLocked = false, offersSkip = true,
 }: {
-  /** A Watch Party follower: the notice's Skip button is greyed out. */
-  partyFollower?: boolean;
+  /** A Watch Party follower, or anyone while the stream is held for the party:
+   *  no seek lands, so the notice's Skip button is greyed out. */
+  partyLocked?: boolean;
   /** False for live TV and trailers, which never offered a skip button. */
   offersSkip?: boolean;
   /** The Skip Segment binding (useKeybindings spec). */
@@ -5545,8 +5549,8 @@ function SkipController({
   useEffect(() => { timeRef.current     = time; },     [time]);
   useEffect(() => { durationRef.current = duration; }, [duration]);
   // Read by skipNow, which is created once (see there).
-  const partyFollowerRef = useRef(partyFollower);
-  partyFollowerRef.current = partyFollower;
+  const partyLockedRef = useRef(partyLocked);
+  partyLockedRef.current = partyLocked;
 
   // Auto-skip: when entering a window with auto=true, fire seek to end.
   // Midpoint grace mirrors the Lua script — if the user resumed past
@@ -5561,8 +5565,9 @@ function SkipController({
     // A Watch Party follower cannot seek (the host's player drives theirs):
     // an auto-skip here moved nothing yet toasted "Skipped", held the notice
     // for SKIP_SEEK_HOLD_MAX_MS and marked the window fired. Not marked, so
-    // the window still behaves normally if they become the host inside it.
-    if (partyFollowerRef.current) return;
+    // the window still behaves normally if they become the host inside it. The
+    // host's own hold before "Start now" refuses seeks the same way.
+    if (partyLockedRef.current) return;
     const span = active.end - active.start;
     // One line per decision: the auto-skip used to leave no trace anywhere
     // but a transient toast, so a wrong seek could only be reconstructed
@@ -5601,7 +5606,7 @@ function SkipController({
     // every poll tick. The midpoint check above runs once per entry.
     // `duration` is settled before `ready` opens the gate above.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active?.start, active?.end, active?.auto, loadKey]);
+  }, [active?.start, active?.end, active?.auto, loadKey, partyLocked]);
 
   // The Skip Segment key: skips the window playing NOW, whatever its mode.
   // It used to answer only a visible prompt, so inside an auto window the
@@ -5624,7 +5629,7 @@ function SkipController({
   // SKIP_SEEK_HOLD_MAX_MS, a "Skipped" toast shown over a playhead that never
   // moved, and the Next Up card pinned over the host's after-credits scene.
   const skipNow = useCallback((a: AuraSkipWindow): void => {
-    if (partyFollowerRef.current) return;
+    if (partyLockedRef.current) return;
     const pending = skipSeekRef.current;
     if (pending && handledIn([pending.w], a) && Date.now() - pending.at < SKIP_SEEK_HOLD_MAX_MS) return;
     if (!handledIn(firedRef.current, a)) firedRef.current.push({ type: a.type, start: a.start, end: a.end });
@@ -5744,7 +5749,7 @@ function SkipController({
       reserveSlot={reserveSlot}
       matchRows={matchRows}
       onSkip={offersSkip && canSkip ? onNoticeSkip : null}
-      skipDisabled={partyFollower}
+      skipDisabled={partyLocked}
       onDismiss={onNoticeDismiss}
     />
   );

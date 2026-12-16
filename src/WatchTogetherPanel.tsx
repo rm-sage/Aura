@@ -208,10 +208,11 @@ const WatchTogetherPanelBody = memo(function WatchTogetherPanelBody({ open, onCl
 
   const inRoom = w.status === "connected" || w.status === "connecting";
 
-  // Re-read what was stored: a blank relay field saves as the built-in one.
+  // Re-read what was stored: a blank relay field saves as the built-in one. Not
+  // the name: the Lobby shares that field and stores it on Create or Join, so
+  // Back must not undo one typed there.
   const closeConfig = () => {
     setRelayUrl(getRelayUrl());
-    setName(getDisplayName());
     setToken(getAppToken());
     setEditingConfig(false);
   };

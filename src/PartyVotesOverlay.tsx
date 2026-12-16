@@ -11,10 +11,11 @@
 // something to show. Navigation reuses the existing `aura:open-meta` event.
 // ---------------------------------------------------------------------------
 
-import { memo, useEffect, useReducer } from "react";
+import { memo, useEffect, useMemo, useReducer } from "react";
 import { useWindowHidden } from "./windowVisibility";
 import { useWatchTogether } from "./watchTogether/useWatchTogether";
 import { shrinkPoster } from "./posterSize";
+import { peekRichestCachedDetailById } from "./metaCache";
 import {
   castVote, dismissWonVote, haveVoted, voteRemainingMs, VOTE_TOTAL_MS,
 } from "./watchTogether/store";
@@ -65,7 +66,28 @@ function PartyVotesOverlay({ suppressed = false }: { suppressed?: boolean }) {
   );
 }
 
-function Poster({ src }: { src: string | null }) {
+/** Image hosts a vote's own poster may come from. The address is chosen by
+ *  another member, and loading it from a server of theirs would tell them
+ *  everyone's IP address. */
+const POSTER_HOSTS = new Set([
+  "image.tmdb.org", "images.metahub.space", "artworks.thetvdb.com",
+  "media.kitsu.app", "media.kitsu.io", "s4.anilist.co", "cdn.myanimelist.net",
+]);
+
+function votePoster(vote: VotePoll): string | null {
+  const own = peekRichestCachedDetailById(vote.metaId)?.poster;
+  if (own) return own;
+  try {
+    const u = new URL(vote.poster ?? "");
+    if (u.protocol === "https:" && !u.port && POSTER_HOSTS.has(u.hostname)) return u.href;
+  } catch { /* none, or not an address */ }
+  const tt = /^tt\d+/.exec(vote.metaId)?.[0];
+  return tt ? `https://images.metahub.space/poster/medium/${tt}/img` : null;
+}
+
+function Poster({ vote }: { vote: VotePoll }) {
+  // Fixed for the card: it re-renders four times a second for the countdown.
+  const src = useMemo(() => votePoster(vote), [vote.metaId, vote.poster]);
   return (
     <div className="w-10 h-[60px] flex-shrink-0 rounded-lg overflow-hidden bg-white/8 border border-white/10">
       {src
@@ -90,7 +112,7 @@ function ActiveCard({ vote, memberCount }: { vote: VotePoll; memberCount: number
     // Over the mpv video: the player material (no backdrop pass).
     <div className="aura-glass-player pointer-events-auto w-full rounded-2xl p-3 flex gap-3 items-start
                     aura-vote-won-pop">
-      <Poster src={vote.poster} />
+      <Poster vote={vote} />
       <div className="flex-1 min-w-0">
         <p className="text-white/60 text-[9.5px] uppercase tracking-[0.12em] font-semibold">Vote to watch</p>
         <p className="text-white text-[13px] font-semibold leading-tight line-clamp-2 mt-0.5">{vote.title}</p>
@@ -161,7 +183,7 @@ function WonCard({ vote }: { vote: VotePoll }) {
       title="Open details"
     >
       <VoteBurst />
-      <Poster src={vote.poster} />
+      <Poster vote={vote} />
       <div className="flex-1 min-w-0">
         <p className="text-ln-accent text-[9.5px] uppercase tracking-[0.12em] font-bold flex items-center gap-1">
           <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden>

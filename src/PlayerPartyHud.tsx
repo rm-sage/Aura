@@ -39,7 +39,8 @@ function PlayerPartyHud({ onStart, isFullscreen, controlsVisible }: Props) {
   const [wake, setWake] = useState(false);
   const wakeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
-    const onToast = () => {
+    const onToast = (e: Event) => {
+      if ((e as CustomEvent<{ quiet?: boolean }>).detail?.quiet) return;
       setWake(true);
       if (wakeTimer.current) clearTimeout(wakeTimer.current);
       wakeTimer.current = setTimeout(() => setWake(false), 4200);
@@ -142,7 +143,8 @@ function PlayerPartyHud({ onStart, isFullscreen, controlsVisible }: Props) {
         >
           <div>
             <p className={`text-white text-[13px] font-semibold leading-tight ${TEXT_SHADOW}`}>
-              {w.amStaging ? "Waiting for the party to join…" : "Waiting for the host to start…"}
+              {w.amStaging ? "Waiting for the party to join…"
+                : w.hostAway ? "The host left the player" : "Waiting for the host to start…"}
             </p>
             <p className={`text-white/70 text-[11.5px] leading-tight tabular-nums ${TEXT_SHADOW}`}>
               {readyHere} of {total} here{w.roomTitle ? ` · ${w.roomTitle}` : ""}

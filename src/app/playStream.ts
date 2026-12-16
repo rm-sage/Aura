@@ -123,6 +123,7 @@ export interface PlayStreamCtx {
   skipDetectSettledSeqRef: RefObject<number | null>;
   skipModesRef: RefObject<{ op: "off" | "prompt" | "auto"; ed: "off" | "prompt" | "auto"; recap: "off" | "prompt" | "auto"; }>;
   watchedAtStartRef: RefObject<{ id: string; wasWatched: boolean; } | null>;
+  wtJoinLoadRef: RefObject<boolean>;
   wtPendingStageRef: RefObject<boolean>;
   wtStreamRef: RefObject<{ label: string | null; key: string | null; }>;
 }
@@ -139,8 +140,8 @@ export async function playStream(
     linkRefreshRef, liveSkipStampRef, logLoadEvent, nextUpTimingRef, notifyNewLoad, playRequestRef,
     positionOwnedRef, selectedMeta, setActiveScoringMeta, setActiveStreamUrl, setActiveTarget,
     setCurrentStream, setLinkRefresh, setPendingResume, setSkipDetectSettledTick, skipChainSeqRef,
-    skipCourRef, skipDetectSettledSeqRef, skipModesRef, watchedAtStartRef, wtPendingStageRef,
-    wtStreamRef,
+    skipCourRef, skipDetectSettledSeqRef, skipModesRef, watchedAtStartRef, wtJoinLoadRef,
+    wtPendingStageRef, wtStreamRef,
   } = ctx;
   // The same play is already re-reading its old link (a second click on
   // the row while every addon is asked again): let that one finish. Any
@@ -324,9 +325,13 @@ export async function playStream(
         target.media_type === "tv" ||
         target.id.startsWith("iptv:") ||
         target.id.startsWith("trailer:");
+      // A host mid-reconnect is still the host: the stage goes out when they
+      // are back (App's effects).
       const establishingParty =
-        !isLive && party.status === "connected" && party.isLeader && target.id !== party.roomVideoKey;
+        !isLive && (party.status === "connected" || party.status === "connecting") &&
+        party.isLeader && target.id !== party.roomVideoKey;
       wtPendingStageRef.current = establishingParty;
+      wtJoinLoadRef.current = isPartyFollowerJoin;
     }
 
     const raw = stream.url ?? `magnet:?xt=urn:btih:${stream.info_hash}`;
@@ -1755,6 +1760,7 @@ export async function playStream(
     console.error("Stream load failed", e);
     // Never leave party staging armed for a load that failed.
     wtPendingStageRef.current = false;
+    wtJoinLoadRef.current = false;
     // Nor the position seal. notifyNewLoad closed it on the assumption a
     // loadfile would follow; if the throw happened before mpv got one, no
     // `playback-file-loaded` is coming and whatever is still on screen

@@ -586,6 +586,12 @@ export default function App() {
   // Set when the leader starts a party stream — staging is armed once the
   // first frame lands (see the effect below).
   const wtPendingStageRef = useRef(false);
+  // Set when a member opens the party's own stream: their start position was
+  // read before the load, so the room has moved on by the first frame.
+  const wtJoinLoadRef = useRef(false);
+  const wtStalledRef = useRef(buffering); wtStalledRef.current = buffering;
+  // handleExitPlayback, declared far below. The bridge is registered once.
+  const wtExitPlaybackRef = useRef<() => void>(() => {});
   const reactiveParty = useWatchTogether();
   // Tell Rust whether we're an in-sync party MEMBER (leader OR follower), so the
   // pause-on-minimise and minimize-to-tray paths SKIP the pause for us and we
@@ -634,6 +640,8 @@ export default function App() {
           (t.media_type === "tv" || t.id.startsWith("iptv:") || t.id.startsWith("trailer:"));
         return {
           paused: wtPausedRef.current,
+          intendedPaused: wtIntendedPausedRef.current,
+          stalled: wtStalledRef.current,
           // Safe to call here even though this bridge is registered ONCE:
           // wtPosition reads refs only, so it never freezes a stale `time`.
           position: wtPosition(),
@@ -652,6 +660,9 @@ export default function App() {
         };
       },
       apply: (remotePaused: boolean, position: number, speed: number) => {
+        // The TV is playing and this player is parked behind it: resuming it
+        // here would play the sound twice. It catches up when the cast ends.
+        if (prescanCastingRef.current) return;
         if (Math.abs(wtTimeRef.current - position) > 0.4) wtSeekRef.current(position);
         if (wtIntendedPausedRef.current !== remotePaused) {
           wtTogglePauseRef.current();
@@ -666,17 +677,29 @@ export default function App() {
         }
       },
       openVideo: ({ metaId, mediaType, videoKey, title }) => {
-        // Land the member directly on the title's stream picker. Drop any
-        // active playback target first — DetailView only mounts when
-        // selectedMeta is set AND the player is inactive, so a member who's
-        // already watching something must leave that first or the Join no-ops.
-        setActiveTarget(null);
+        // Land the member directly on the title's stream picker. DetailView
+        // only mounts while the player is inactive, so a member who is already
+        // watching something leaves that first, through the REAL exit: it alone
+        // ends fullscreen, stops mpv and saves their progress.
+        if (wtTargetRef.current) {
+          setEosEpisodesOpen(false);
+          setNextUpInfo(null);
+          wtExitPlaybackRef.current();
+        }
+        // After the exit has read it: the exit is still awaiting stop_video, and
+        // must not replace the hint below with the episode being left.
+        episodeHintSeqRef.current += 1;
+        // A new generation even for the title already open: its page takes
+        // these hints only as it mounts.
+        detailGenRef.current += 1;
         setSelectedRect(null);
         setSelectedMeta({
           id: metaId, name: title ?? "", media_type: mediaType ?? "movie",
           poster: null, background: null, fanart: null, backdrop: null,
           logo: null, release_info: null, description: null, imdb_rating: null, genres: [],
         });
+        // The party's episode, not the one this member was last on.
+        setIgnoreResumeOnNextOpen(true);
         if (videoKey) setLastPlayedEpisodeId(videoKey);
         setOpenInStreamsMode(true);
         setWatchPanelOpen(false);
@@ -684,28 +707,42 @@ export default function App() {
     });
     return () => setPlaybackBridge(null);
   }, []);
+  // Pause and hold this stream for the party. Offline only the pause lands: the
+  // welcome, or the effect below, tells the room once we are back.
+  const wtHoldForParty = () => {
+    if (!wtIntendedPausedRef.current) {
+      togglePause();
+      wtIntendedPausedRef.current = true;
+    }
+    startPartyStream();
+  };
   // Stage the leader's stream once it's actually showing (pause + tell the
   // party). Pausing on the first frame rather than at load avoids racing the
   // loadfile critical section.
   useEffect(() => {
     if (!firstFrameSeen) return;
     const w = getWatchState();
-    const leading = w.status === "connected" && w.isLeader;
+    // A host whose socket is reconnecting is still the host. Read as a member,
+    // a held stream that reloaded in that window came back playing, and the
+    // reconnect then released the hold for everyone.
+    const leading = w.isLeader && (w.status === "connected" || w.status === "connecting");
     const pendingStage = wtPendingStageRef.current;
-    wtPendingStageRef.current = false;
-    if (leading && (pendingStage || (w.amStaging && w.inSync))) {
+    const joined = wtJoinLoadRef.current;
+    wtJoinLoadRef.current = false;
+    if (!leading || w.status === "connected") wtPendingStageRef.current = false;
+    if (leading && (pendingStage || ((w.amStaging || w.staging) && isPartyPlaybackLive()))) {
       // Leader establishing a NEW party stream, or reloading / swapping the source
-      // of the one they are still holding: pause + stage it for the party.
-      if (!wtIntendedPausedRef.current) {
-        togglePause();
-        wtIntendedPausedRef.current = true;
-      }
-      startPartyStream();
+      // of the one they are still holding (or were handed mid-hold, while it
+      // loaded): pause + stage it for the party.
+      wtHoldForParty();
     } else if (leading) {
       // The leader reloaded or swapped the source of the running party stream.
       // The room follows THEM, so tell it where they came back and which source
       // it is now, and never snap them to a room state they wrote themselves.
-      if (w.inSync) notifyLocalControl();
+      // A member crowned while their join was loading is the exception: the
+      // room is ahead of them, so they catch up to it first.
+      if (joined) resyncToRoom(true);
+      else if (w.inSync) notifyLocalControl();
     } else {
       // A member who just joined the party's title — now that the stream has a
       // decodable frame, snap to the room's live state (pause if staging, or
@@ -713,6 +750,12 @@ export default function App() {
       resyncToRoom();
     }
   }, [firstFrameSeen]);
+  // The first frame landed while the host was reconnecting: stage it now.
+  useEffect(() => {
+    if (reactiveParty.status !== "connected" || !firstFrameSeen || !wtPendingStageRef.current) return;
+    wtPendingStageRef.current = false;
+    if (getWatchState().isLeader && activeTarget) wtHoldForParty();
+  }, [reactiveParty.status]);
   // While the party is staging AND we're on the staged title, normal
   // play/pause/seek must NOT override the "Start now" hold — only wtStartParty
   // (the host's "Start now" / the auto-start) releases it. A member off watching
@@ -720,7 +763,7 @@ export default function App() {
   // it's always fresh (no stale-closure dep needed).
   const wtStagedHold = useCallback(() => {
     const w = getWatchState();
-    return w.staging && w.inSync;
+    return w.staging && w.inSync && !w.hostAway;
   }, []);
   // A NON-leader in sync with the party is locked out of transport entirely —
   // the leader controls playback. Suppress the LOCAL action too (not just the
@@ -730,7 +773,7 @@ export default function App() {
   // playback.
   const wtFollowerLocked = useCallback(() => {
     const w = getWatchState();
-    return w.status === "connected" && !w.isLeader && w.inSync;
+    return w.status === "connected" && !w.isLeader && w.inSync && !w.hostAway;
   }, []);
   /** True when this player may not change episode on its own: a synced follower
    *  would fall off the party's title with no way back but Join, and nobody
@@ -759,6 +802,15 @@ export default function App() {
     seekRelative(d);
     notifyLocalControl({ paused: wtIntendedPausedRef.current, position: wtPosition() + d });
   }, [seekRelative, wtStagedHold, wtFollowerLocked, wtPosition]);
+  // mpv pauses itself to step a frame, so the room has to hear a pause. Once:
+  // the key repeats, and the resume carries the final position anyway.
+  const wtFrameStep = useCallback((forward: boolean) => {
+    if (wtStagedHold() || wtFollowerLocked()) return;
+    invoke("frame_step", { forward }).catch(() => {});
+    if (wtIntendedPausedRef.current) return;
+    wtIntendedPausedRef.current = true;
+    notifyLocalControl({ paused: true, position: wtPosition() });
+  }, [wtStagedHold, wtFollowerLocked, wtPosition]);
   // Playback-speed change. A follower is locked out (the leader controls
   // playback); the leader broadcasts the new speed so everyone matches it —
   // otherwise followers stay at 1x and constantly re-seek to chase the host.
@@ -940,7 +992,7 @@ export default function App() {
         playRequestRef, positionOwnedRef, selectedMeta, setActiveScoringMeta, setActiveStreamUrl,
         setActiveTarget, setCurrentStream, setLinkRefresh, setPendingResume,
         setSkipDetectSettledTick, skipChainSeqRef, skipCourRef, skipDetectSettledSeqRef,
-        skipModesRef, watchedAtStartRef, wtPendingStageRef, wtStreamRef,
+        skipModesRef, watchedAtStartRef, wtJoinLoadRef, wtPendingStageRef, wtStreamRef,
       }, requested, target, opts),
     [closeDetail, selectedMeta, library]
   );
@@ -5041,13 +5093,10 @@ export default function App() {
         // (and applyTick can't resume a follower past a self-inflicted pause).
         // The wrapped transport controls already gate on this; the keybinding
         // path must too. Also blocked during a staged hold.
-        if (wtStagedHold() || wtFollowerLocked()) return;
-        invoke("frame_step", { forward: false }).catch(() => {});
+        wtFrameStep(false);
       },
       "frame-step-forward": () => {
-        if (!isPlayerActive) return;
-        if (wtStagedHold() || wtFollowerLocked()) return;
-        invoke("frame_step", { forward: true }).catch(() => {});
+        if (isPlayerActive) wtFrameStep(true);
       },
       "screenshot": () => {
         if (!isPlayerActive) return;
@@ -5224,7 +5273,7 @@ export default function App() {
       console.warn("[smtc] step episode failed:", err);
     }
   }, [addons, activeTarget, activeScoringMeta, handlePlayStream, advanceToQueueNext,
-      wtStagedHold, wtFollowerLocked]);
+      wtFrameStep]);
 
   // ── In-player source switcher ──────────────────────────────────────────
   // Swap the stream SOURCE for the currently-playing item without leaving the
@@ -5424,6 +5473,16 @@ export default function App() {
   useEffect(() => {
     prescanCastingRef.current = castBusy;
     setPrescanCasting(castBusy);
+  }, [castBusy]);
+  // A synced member's player ignored the room for the length of the cast. Once
+  // stopCasting has resumed it, put it back where the party is.
+  const wasCastingRef = useRef(false);
+  useEffect(() => {
+    const was = wasCastingRef.current;
+    wasCastingRef.current = castBusy;
+    if (castBusy || !was) return;
+    const t = setTimeout(resyncToRoom, 1500);
+    return () => clearTimeout(t);
   }, [castBusy]);
 
   useEffect(() => {
@@ -6078,6 +6137,7 @@ export default function App() {
       setLastPlayedEpisodeId(playedEpisodeId);
     }
   }, [session, flushProgress, activeTarget, isLivePlayback, isTrailerPlayback]);
+  wtExitPlaybackRef.current = handleExitPlayback;
 
   // ── Live / VOD auto-retry + truncated-stream recovery (src/app/useStreamRecovery.ts) ──
   const { liveReconnecting, vodReconnecting, breakWasTruncation } = useStreamRecovery({
@@ -7014,7 +7074,9 @@ export default function App() {
           // True when we're a non-leader synced to the party — the transport
           // controls (play/pause/seek/skip/speed) disable with a "Leader
           // controls playback" hint; local-only controls stay live.
-          partyFollower={reactiveParty.status === "connected" && !reactiveParty.isLeader && reactiveParty.inSync}
+          partyFollower={reactiveParty.status === "connected" && !reactiveParty.isLeader
+            && reactiveParty.inSync && !reactiveParty.hostAway}
+          partyHeld={reactiveParty.staging && reactiveParty.inSync && !reactiveParty.hostAway}
           onControlsVisibleChange={setPlayerControlsVisible}
           castActive={castBusy}
           togglePause={wtTogglePause}

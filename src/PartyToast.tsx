@@ -30,6 +30,8 @@ export type PartyToastTone = "default" | "success" | "leader";
 interface ShowOptions {
   duration?: number;
   tone?: PartyToastTone;
+  /** Do not bring the in-player pill up for this one. */
+  quiet?: boolean;
 }
 
 interface ToastEntry {
@@ -37,6 +39,7 @@ interface ToastEntry {
   message: string;
   tone: PartyToastTone;
   duration: number;
+  quiet: boolean;
 }
 
 let nextId = 1;
@@ -51,6 +54,7 @@ export function showPartyToast(message: string, opts?: ShowOptions) {
         id: nextId++,
         message,
         tone: opts?.tone ?? "default",
+        quiet: opts?.quiet ?? false,
         duration: Math.max(800, opts?.duration ?? DEFAULT_DURATION_MS),
       },
     }),
