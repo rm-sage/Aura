@@ -32,6 +32,7 @@
 import { localIsoDay } from "./calendarDay";
 import { invoke } from "@tauri-apps/api/core";
 
+import { showAppToast } from "./AppToast";
 import { isAnimeMeta } from "./aiometadata";
 import { getManualWatchedState, setManualWatchedMany } from "./manualWatched";
 import { isSkipped, setSkipped } from "./skipMarks";
@@ -39,7 +40,7 @@ import { addHistoryEntries, type HistoryEntry } from "./historyStore";
 import { markScrobbled, markScrobbledMany } from "./scrobbledStore";
 import { HISTORY_COMMAND, type RowHistoryService, type ScrobbleService } from "./scrobbleConn";
 import { pushSimklHistory, simklCanIdentify, type SimklHistoryItem } from "./scrobbleSimkl";
-import { sendPickPair, type SplitMemo } from "./pickSend";
+import { newSendMemo, PICK_LIST_FAILED, sendPickPair } from "./pickSend";
 
 /** One episode being marked skipped, with everything History and the scrobble
  *  services need. Callers assemble these from a VideoEntry plus the series. */
@@ -173,14 +174,27 @@ export async function markEpisodesSkipped(
   }
 
   // The user's Fix match pick, read at push time for a target with no pair
-  // of its own (pickSend.ts: the live stamp's rules). Only the PUSH carries
-  // it: the History rows above keep no pick pair, so a later change or clear
-  // of the pick still applies to them.
-  const splitMemo: SplitMemo = new Map();
-  targets = await Promise.all(targets.map(async (t) => {
-    const pair = await sendPickPair(t, null, splitMemo);
-    return pair ? { ...t, anilistId: pair.anilistId, anilistEpisode: pair.anilistEpisode } : t;
-  }));
+  // of its own (pickSend.ts). Only the PUSH carries it: the History rows above
+  // keep no pick pair, so a later change or clear of the pick still applies to
+  // them. A target whose pick cannot be placed ("unknown") goes to no service:
+  // its History row can be sent later, which one toast for the skip says.
+  const memo = newSendMemo();
+  const pairs = await Promise.all(targets.map((t) => sendPickPair(t, null, memo)));
+  const unplaced = targets.find((_, i) => pairs[i] === "unknown");
+  if (unplaced) {
+    showAppToast(
+      `${unplaced.name}: skip not scrobbled, its episode list could not be loaded. Send it from History later.`,
+      { tone: "danger", duration: 6000 },
+    );
+  }
+  targets = targets.flatMap((t, i) => {
+    const pair = pairs[i];
+    if (pair === "unknown") {
+      console.warn(`[skip] ${t.id} not scrobbled. ${PICK_LIST_FAILED}`);
+      return [];
+    }
+    return [pair ? { ...t, anilistId: pair.anilistId, anilistEpisode: pair.anilistEpisode } : t];
+  });
 
   const push = async (t: SkipTarget, service: RowHistoryService) => {
     try {

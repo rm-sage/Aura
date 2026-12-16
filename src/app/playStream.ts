@@ -1414,7 +1414,8 @@ export async function playStream(
         };
         // Resolve the COUR-SPECIFIC MAL id (resolveSkipCour, skipCour.ts: the
         // cascade from the addon's per-video pair down to the title search,
-        // with its rules for a tt-keyed later season). The next-episode
+        // with its rules for a tt-keyed later season, and the episode list
+        // it loads when the user's pick waits for one). The next-episode
         // pre-scan runs the same function, so both name the same cour and the
         // detector's result cache serves this load. The cascade logs; the
         // load's side effects (markAnimeId, skipCourRef) stay below.

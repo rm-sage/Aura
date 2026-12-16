@@ -138,6 +138,15 @@ after-credits scene on 10 of the 11 episodes that have one.
   series-level id stands in for it either. Fail closed on purpose:
   a wrong-cour AniSkip submit cannot be undone. Cost: with no map for the whole session, tt-keyed
   anime get no AniSkip / theme match / pre-scan until the next load after it arrives.
+- **NO EPISODE LIST is not "no pick" either (`skipPickDetail`, `src/skipCour.ts`).** An episode with no
+  season number takes the user's season 1 Fix match pick only once its title's episode list shows no
+  season numbers (`pickSeasonOf`). When such a pick is held and the list is missing or empty,
+  `resolveSkipCour` (the live chain and the pre-scan) and the AniSkip menu load it first, at most 5 s
+  with one fresh try past the meta cache's 90 s miss. With none to be had there is no answer, as for a
+  split season: no MAL id from any step (not the anime-prefix id, the detail's ids or the title
+  search: they name the entry the pick replaced), so no AniSkip entry, vote or submit, no theme match
+  and no pre-scan for that load. Opening the menu again tries again. Never asked when App's stamped
+  pick answers (`skipCourPick`), and a title with no season 1 pick never loads anything here.
 - **Layer 3 (low trust): loudness continuity** between silences. Only when the cour's OWN AnimeThemes
   list has no theme of the kind ("Over" themes count; a sibling cour's themes that did not match do
   not), or there is no MAL id. Prompt-only, never auto, never a Next-Up trigger, and dropped at stamp

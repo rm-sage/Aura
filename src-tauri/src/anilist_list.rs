@@ -163,6 +163,11 @@ pub struct TitleRef {
     /// The season's video count (series only).
     #[serde(default)]
     pub episodes: Option<u32>,
+    /// planSync only: name the entry this title is and create nothing. The
+    /// title resolves exactly as an add, then answers `exists` with its entry,
+    /// or `absent` (with the id an add would create) when none is on the list.
+    #[serde(default)]
+    pub ask: bool,
 }
 
 /// A Queue removal: delete `entryId` only while it is still PLANNING.
@@ -3015,6 +3020,30 @@ fn first_existing<'a>(map: &'a HashMap<u64, Option<EntryRef>>, ids: &[u64]) -> O
     ids.iter().find_map(|id| map.get(id).and_then(|e| e.as_ref()).map(|e| (*id, e)))
 }
 
+/// The row of a resolved add that the entry read (`map`) answers by itself,
+/// or None when an entry has to be created on `target`. Never None for an
+/// `ask`: it has no way to the write.
+fn read_answer(r: &TitleRef, all: &[u64], target: Option<u64>, map: &HashMap<u64, Option<EntryRef>>) -> Option<PlanResult> {
+    // Already on the list (any candidate, whatever the status): never touched.
+    if let Some((aid, entry)) = first_existing(map, all) {
+        return Some(exists_row(&r.key, aid, entry));
+    }
+    if r.ask {
+        return Some(plan_row(&r.key, "absent", target));
+    }
+    match target {
+        // Ambiguous candidates and no entry on any: nothing to write.
+        None => Some(plan_row(&r.key, "unmatched", None)),
+        // AniList does not know this id.
+        Some(aid) if !map.contains_key(&aid) => Some(plan_row(&r.key, "unmatched", Some(aid))),
+        Some(_) => None,
+    }
+}
+
+fn exists_row(key: &str, aid: u64, entry: &EntryRef) -> PlanResult {
+    PlanResult { entry_id: Some(entry.id), status: Some(entry.status.clone()), ..plan_row(key, "exists", Some(aid)) }
+}
+
 /// Who a planSync reply was made for (`account`): a short hash of the AniList
 /// grant, never the token. listSync binds its AniList records to it, so a
 /// reconnect to another account (or a fresh grant) never leaves the old
@@ -3070,11 +3099,7 @@ async fn action_plan_sync(
         }
     }
     let (mut created, mut exists, mut unmatched, mut failed, mut deferred) = (0u32, 0u32, 0u32, 0u32, 0u32);
-    let exists_row = |key: &str, aid: u64, entry: &EntryRef| PlanResult {
-        entry_id: Some(entry.id),
-        status: Some(entry.status.clone()),
-        ..plan_row(key, "exists", Some(aid))
-    };
+    let mut absent = 0u32;
     for (i, (r, plan)) in add.iter().zip(&plans).enumerate() {
         // Not a miss: listSync asks again on its next pass.
         if let Some(row) = unresolved_plan_row(&r.key, plan) {
@@ -3103,24 +3128,17 @@ async fn action_plan_sync(
             results.push(plan_row(&r.key, "failed", target));
             continue;
         };
-        // Already on the list (any candidate, whatever the status): never touched.
-        if let Some((aid, entry)) = first_existing(map, all) {
-            exists += 1;
-            results.push(exists_row(&r.key, aid, entry));
+        // An ask always ends here: nothing below this runs for one.
+        if let Some(row) = read_answer(r, all, target, map) {
+            match row.outcome {
+                "exists" => exists += 1,
+                "absent" => absent += 1,
+                _ => unmatched += 1,
+            }
+            results.push(row);
             continue;
         }
-        // Ambiguous candidates and no entry on any: nothing to write.
-        let Some(aid) = target else {
-            unmatched += 1;
-            results.push(plan_row(&r.key, "unmatched", None));
-            continue;
-        };
-        // AniList does not know this id.
-        if !map.contains_key(&aid) {
-            unmatched += 1;
-            results.push(plan_row(&r.key, "unmatched", Some(aid)));
-            continue;
-        }
+        let Some(aid) = target else { continue };
         // No entry on any candidate: create PLANNING. The write lock is held
         // across the last check and the save, so no other Aura writer (the
         // scrobbler, a rating) slips in between; an id Aura saved since the
@@ -3395,7 +3413,7 @@ async fn action_plan_sync(
 
     crate::devlog!(
         info, LOG,
-        "planSync: created={created} exists={exists} unmatched={unmatched} deleted={deleted} kept={kept} failed={failed} deferred={deferred}{}",
+        "planSync: created={created} exists={exists} absent={absent} unmatched={unmatched} deleted={deleted} kept={kept} failed={failed} deferred={deferred}{}",
         if rate_limited { " (rate-limited)" } else { "" },
     );
     let mut out = json!({ "results": results, "account": plan_account(token) });
@@ -4155,6 +4173,7 @@ mod tests {
             title: None,
             year: None,
             episodes: None,
+            ask: false,
         }
     }
 
@@ -4630,7 +4649,10 @@ mod tests {
         assert!(matches!(a, AnilistAction::Snapshot));
         let a: AnilistAction = serde_json::from_value(json!({
             "kind": "planSync",
-            "add": [{ "key": "tt1", "id": "tt1", "mediaType": "series", "season": null }],
+            "add": [
+                { "key": "tt1", "id": "tt1", "mediaType": "series", "season": null },
+                { "key": "tt3", "id": "tt3", "season": null, "ask": true }
+            ],
             "remove": [{ "key": "tt2", "anilistId": 5, "entryId": 9 }]
         }))
         .unwrap();
@@ -4638,6 +4660,7 @@ mod tests {
             AnilistAction::PlanSync { add, remove } => {
                 assert_eq!(add[0].media_type.as_deref(), Some("series"));
                 assert_eq!(add[0].season, None);
+                assert_eq!((add[0].ask, add[1].ask), (false, true));
                 assert_eq!((remove[0].anilist_id, remove[0].entry_id), (Some(5), Some(9)));
             }
             _ => panic!("planSync"),
@@ -4902,6 +4925,39 @@ mod tests {
             AddPlan::Ids { all, target } => assert_eq!((all, target), (vec![137662], Some(137662))),
             _ => panic!("a title match is planned"),
         }
+    }
+
+    #[test]
+    fn an_ask_names_the_entry_and_never_creates_one() {
+        let entry = |id: u64, status: &str| Some(EntryRef { id, status: status.into(), ..Default::default() });
+        // On the list: 5 (Planning) and 6 (Watching). Known and not listed: 7.
+        let map: HashMap<u64, Option<EntryRef>> =
+            [(5, entry(50, "PLANNING")), (6, entry(60, "CURRENT")), (7, None)].into_iter().collect();
+        let add = tref("tt1", Some("series"), None, None);
+        let ask = TitleRef { ask: true, ..add.clone() };
+        let row = |r: &TitleRef, all: &[u64], target: Option<u64>| {
+            read_answer(r, all, target, &map).map(|row| serde_json::to_value(row).unwrap())
+        };
+        // Listed: the same answer as an add's, whichever candidate holds it.
+        let listed = json!({ "key": "tt1", "outcome": "exists", "anilistId": 5, "entryId": 50, "status": "PLANNING" });
+        assert_eq!(row(&ask, &[5], Some(5)), Some(listed.clone()));
+        assert_eq!(row(&add, &[5], Some(5)), Some(listed));
+        assert_eq!(row(&ask, &[7, 6], Some(7)).unwrap()["anilistId"], json!(6));
+        // Not listed: an add goes on to create its target, an ask names it.
+        assert_eq!(row(&add, &[7], Some(7)), None);
+        assert_eq!(row(&ask, &[7], Some(7)), Some(json!({ "key": "tt1", "outcome": "absent", "anilistId": 7 })));
+        // Whatever it resolved to (ambiguous, an id AniList does not know), an
+        // ask has its answer here and never reaches the write.
+        for (all, target) in [(&[7u64, 8][..], None), (&[8][..], Some(8)), (&[8, 7][..], Some(8))] {
+            assert_eq!(row(&ask, all, target).unwrap()["outcome"], json!("absent"));
+        }
+        // It picks the target an add would (the first season, never a later one).
+        let seasons = || Ok(vec![c(6, Some(2)), c(7, Some(1))]);
+        for r in [&add, &ask] {
+            assert!(matches!(add_plan(r, seasons()), AddPlan::Ids { target: Some(7), .. }));
+        }
+        // Unresolved, it reads like an add: never an answer about the list.
+        assert_eq!(unresolved_plan_row("tt1", &add_plan(&ask, Err(NotReady::TitleDeferred))).unwrap().outcome, "deferred");
     }
 
     #[tokio::test]

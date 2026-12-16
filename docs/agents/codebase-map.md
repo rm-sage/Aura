@@ -161,8 +161,15 @@ labels, caches, provider rules) is in `docs/agents/codebase-map.md`.
   user's score format to and from AniList's 0-100 `scoreRaw`), `src/listSync.ts` (Queue -> AniList
   Planning / Simkl Plan to Watch, with a per-scope record of what Aura created so a Queue removal
   can delete only that; Simkl records carry the created Simkl id and are bound to the Simkl account
-  the planSync reply names, a title started while queued is graduated (never deleted), and an
-  entry this device deleted is tombstoned for 30 days against a cloud-pull resurrection),
+  the planSync reply names, a title started while queued is graduated (its record gives up the
+  ownership a delete needs), and an
+  entry this device deleted is tombstoned for 30 days against a cloud-pull resurrection; a title
+  started with no answer yet is remembered (`twins`: only for a service with Queue sync on or an entry
+  Aura created, and an id it can take; forgotten once Aura owns no entry there and no queued title can
+  still make one, when it is queued again here, or after 30 days), and while a
+  removal is pending the service is asked which entry it is, with a planSync add carrying `ask` that both Rust modules resolve as an
+  add but never write (`exists` / `absent`); titles that cannot be asked without their details have
+  them loaded then, and only then (`loadDetails`); checked by `scripts/check-listSyncRemovals.mjs`),
   `src/anilistImport.ts` (the manual import), `src/ScorePicker.tsx` (the
   rating popover, every score format, plus the AniList Favourite switch and the split-season Part
   switch), `src/AnilistDetailBlock.tsx` (the AniList hero dock, the second
@@ -178,7 +185,9 @@ labels, caches, provider rules) is in `docs/agents/codebase-map.md`.
   consumer refuses it (the skip chain, AniSkip menu, Details tabs and list import through the
   import-free `src/pickOverride.ts`, checked by `scripts/check-pickOverride.mjs`);
   History rows never store a pick's pair: manual skip pushes and History sends read the current
-  pick at send time through `src/pickSend.ts`, by the live stamp's rules),
+  pick at send time through `src/pickSend.ts`, by the live stamp's rules, except that an episode
+  with no season number is refused when a season 1 pick is held and no episode list can be had, where
+  the live stamp, after its retries, falls back to the title-level pick if there is one),
   `src/titleMatchHints.ts` (which titles may send title-match hints, a movie only with an Animation or
   Anime genre or an anime-database id; Queue sync also needs `isAnimeMeta`;
   `scripts/check-titleMatchHints.mjs`),

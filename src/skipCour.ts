@@ -9,8 +9,9 @@
 // skipCourRef the theme prefetch reads) stay at the live call site.
 
 import { invoke } from "@tauri-apps/api/core";
-import type { MetaDetail, VideoEntry } from "./types";
-import { getAnilistPick, getTargetPick, pickSeasonOf, type MatchPick } from "./anilistMatches";
+import type { AddonEntry, MetaDetail, VideoEntry } from "./types";
+import { getAnilistPick, getTargetPick, pickSeasonOf, type MatchPick, type PickTarget } from "./anilistMatches";
+import { getMetaDetailFallback, peekCachedDetailById } from "./metaCache";
 import { seasonHasSharedAnilistId } from "./pickOverride";
 import { readSplitCour, splitCourQuery, type SplitCourAnswer, type SplitCourQuery } from "./skipCourSplit";
 
@@ -46,6 +47,97 @@ export async function nextEpisodeCour(
   return malId != null && episode != null ? { malId, episode } : null;
 }
 
+// ---- the episode list a season 1 pick waits for ----------------------------
+//
+// An episode with no season number takes the user's season 1 pick only once
+// its title's list shows no season numbers (`pickSeasonOf`). A list that cannot
+// be had, or that has no episodes, leaves that UNKNOWN, which is never "no
+// pick": the automatic match is what the pick replaced. So the sends refuse the
+// row (pickSend.ts) and the skip paths name no AniSkip entry.
+
+const noAddons = (): AddonEntry[] => [];
+let readAddons = noAddons;
+
+/** App hands over its addon list, which loading an episode list needs. Returns
+ *  the way to take it back. */
+export function provideListAddons(read: () => AddonEntry[]): () => void {
+  readAddons = read;
+  return () => { readAddons = noAddons; };
+}
+
+/** Whether only the episode list can say which pick `target` takes: nothing
+ *  names its season, `videos` is missing or empty, and a season 1 pick is held
+ *  (`read`). A title-level pick beside that one does not answer instead: a
+ *  loaded list gives the season 1 pick or none (`getTargetPick`). */
+export function pickNeedsList(
+  target: PickTarget,
+  videos?: readonly unknown[] | null,
+  read: typeof getAnilistPick = getAnilistPick,
+): boolean {
+  return !videos?.length && pickSeasonOf(target) === undefined
+    && read(target.series_id ?? target.id, 1) != null;
+}
+
+/** At most `waitMs` in all, with one more try after each of `pausesMs`. */
+export interface ListWait {
+  waitMs: number;
+  pausesMs: readonly number[];
+  /** Ends the wait at once. */
+  signal?: AbortSignal;
+}
+
+/** The title's detail WITH an episode list, through the meta cache (as the live
+ *  stamp reads it); null when there is none to be had in time. Never rejects.
+ *  The cache keeps a miss for 90 s, so each further try asks for a zero age. */
+export async function loadListDetail(root: string, mediaType: string, wait: ListWait): Promise<MetaDetail | null> {
+  let over = false;
+  let end = () => {};
+  const ended = new Promise<null>((resolve) => { end = () => { over = true; resolve(null); }; });
+  const deadline = setTimeout(end, wait.waitMs);
+  let pause: ReturnType<typeof setTimeout> | undefined;
+  wait.signal?.addEventListener("abort", end);
+  if (wait.signal?.aborted) end();
+  const tries = async (): Promise<MetaDetail | null> => {
+    for (let i = 0; !over; i++) {
+      const load = i === 0
+        ? getMetaDetailFallback(readAddons(), mediaType, root)
+        : getMetaDetailFallback(readAddons(), mediaType, root, { maxAgeMs: 0 });
+      const detail = await load.catch(() => null);
+      if (detail?.videos?.length) return detail;
+      const cached = peekCachedDetailById(root);
+      if (cached?.videos?.length) return cached;
+      if (over || i >= wait.pausesMs.length) break;
+      await Promise.race([ended, new Promise<void>((resolve) => { pause = setTimeout(resolve, wait.pausesMs[i]); })]);
+    }
+    return null;
+  };
+  try {
+    return await Promise.race([ended, tries()]);
+  } finally {
+    over = true;
+    clearTimeout(deadline);
+    clearTimeout(pause);
+    wait.signal?.removeEventListener("abort", end);
+  }
+}
+
+/** The skip windows wait for this one, so it is short. The second try is the
+ *  real one when the first is answered by a cached miss. */
+const SKIP_LIST_WAIT: ListWait = { waitMs: 5_000, pausesMs: [0] };
+
+/** The detail the skip paths place the pick with: `detail` itself, unless the
+ *  pick waits for an episode list it lacks, which is then loaded. `unknown`: it
+ *  could not be, so no AniSkip entry may be named (a wrong submit cannot be
+ *  undone). Not asked when App's stamp answers (`skipCourPick`). */
+export async function skipPickDetail(
+  target: SkipCourTarget,
+  detail: MetaDetail | null,
+): Promise<{ detail: MetaDetail | null; unknown: boolean }> {
+  if (!pickNeedsList(target, detail?.videos) || stampedSeasonOnePick(target)) return { detail, unknown: false };
+  const loaded = await loadListDetail(target.series_id ?? target.id, target.media_type || "series", SKIP_LIST_WAIT);
+  return { detail: loaded ?? detail, unknown: loaded == null };
+}
+
 /** The parts of a playback target the cascade reads. */
 export interface SkipCourTarget {
   id: string;
@@ -72,13 +164,15 @@ export interface SkipCour {
   courEpisode: number | null;
   /** The series-level steps (2 and 3) were skipped, since every one of them
    *  names the first cour: a tt-keyed season > 1, or a tt-keyed season Fribb
-   *  splits into several cours (`splitSeason`, any season number). */
+   *  splits into several cours (`splitSeason`, any season number). Every step
+   *  was, when the pick's episode list could not be had (`skipPickDetail`). */
   laterSeasonTt: boolean;
   /** A tt-keyed season Fribb splits into several entries (Slime S2): the cour
    *  and `courEpisode` are the episode's own, from Step 0 or the split step
    *  (none at all when that has no answer). Also set when the question could
-   *  not be answered (`notReady`), so `laterSeasonTt` is too. The next episode
-   *  can be in another cour, so the Next-Up theme prefetch asks again for it. */
+   *  not be answered (`notReady`, or no episode list for the pick), so
+   *  `laterSeasonTt` is too. The next episode can be in another cour, so the
+   *  Next-Up theme prefetch asks again for it. */
   splitSeason: boolean;
   /** The id's last segment as a number (NaN when it is not one). */
   idEpisode: number;
@@ -104,7 +198,9 @@ export interface SkipCour {
  *   0.5. The user's AniList "Fix match" pick for this title and season
  *      (`skipCourPick`): its MAL id (else its AniList id resolved) with the
  *      season's episode number. Before Step 2, so a wrong addon id never wins.
- *      Never on a split season (Step 1.25 decides those).
+ *      Never on a split season (Step 1.25 decides those). When only the episode
+ *      list can say whether it applies, a missing one is loaded before Step 0,
+ *      and with none to be had NO step runs (`skipPickDetail`).
  *   1. Anime-prefix video id (kitsu/mal/anidb/anilist): extract the
  *      cour-specific show id from target.id and resolve via yuna.moe.
  *      AIOMetadata's cour-aggregation patch encodes the cour-specific provider
@@ -129,6 +225,15 @@ export async function resolveSkipCour(
   opts: { log?: boolean } = {},
 ): Promise<SkipCour> {
   const log = opts.log !== false;
+  const list = await skipPickDetail(target, detail);
+  detail = list.detail;
+  if (list.unknown) {
+    if (log) console.info(`[aniskip] no episode list for ${target.id}, so the user match cannot be placed; no AniSkip entry`);
+    return {
+      malId: null, malSource: null, courEpisode: null, laterSeasonTt: true, splitSeason: true,
+      ...skipCourEpisodes(target, null),
+    };
+  }
   let malId: number | null = null;
   const tryResolve = async (src: "kitsu" | "anidb" | "anilist", id: number | null | undefined) => {
     if (!id) return null;
@@ -333,6 +438,14 @@ export async function resolveSkipCour(
   return { malId, malSource, courEpisode, laterSeasonTt, splitSeason, ...skipCourEpisodes(target, courEpisode) };
 }
 
+/** The season 1 pick, when App stamped it on the playing target (which it does
+ *  only with the episode list in hand) and it is still the one held. */
+function stampedSeasonOnePick(target: SkipCourTarget): MatchPick | null {
+  if (!target.anilist_from_pick) return null;
+  const first = getAnilistPick(target.series_id ?? target.id, 1);
+  return first && first.a === target.anilist_id ? first : null;
+}
+
 /** The user's AniList pick that names this target's cour: the pick for the
  *  title's root and the target's season (`getTargetPick`, which also says what
  *  an episode with no season reads). A pick is keyed per season, so it
@@ -345,10 +458,10 @@ export async function resolveSkipCour(
  *  pick, as on the Detail row, which then offers no Fix match to clear it
  *  (Step 0 can still miss it when that AniList entry has no MAL id yet).
  *  With no season and no list, App's stamp answers for the list it read when
- *  the episode loaded: the AniSkip menu only peeks at the cached one, which can
- *  expire mid-episode, and without the pick a submit there would go to the
- *  automatic match. Only while it still names the season 1 pick: the stamp
- *  outlives a pick changed or cleared since.
+ *  the episode loaded: the cached one can expire mid-episode. Only while it
+ *  still names the season 1 pick: the stamp outlives a pick changed or cleared
+ *  since. With no such stamp the skip chain and the menu load the list first
+ *  (`skipPickDetail`).
  *  Shared by the skip chain, the AniSkip menu and the Details tabs
  *  (animeExtras.ts). */
 export function skipCourPick(
@@ -356,9 +469,9 @@ export function skipCourPick(
   videos?: readonly VideoEntry[] | null,
 ): MatchPick | null {
   const season = pickSeasonOf(target, videos);
-  if (season === undefined && !videos?.length && target.anilist_from_pick) {
-    const first = getAnilistPick(target.series_id ?? target.id, 1);
-    if (first && first.a === target.anilist_id) return first;
+  if (season === undefined && !videos?.length) {
+    const first = stampedSeasonOnePick(target);
+    if (first) return first;
   }
   if (season != null && seasonHasSharedAnilistId(videos, season)) return null;
   return getTargetPick(target, videos);

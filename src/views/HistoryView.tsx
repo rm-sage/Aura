@@ -19,7 +19,7 @@ import {
   type ScrobbleService,
 } from "../scrobbleConn";
 import { pushSimklHistory, simklCanIdentify, simklItemFromEntry } from "../scrobbleSimkl";
-import { historyEntryForSend } from "../pickSend";
+import { historyEntryForSend, PICK_LIST_FAILED } from "../pickSend";
 import type { MetaPreview } from "../types";
 import {
   getHistory,
@@ -1963,6 +1963,10 @@ const HistoryCard = memo(function HistoryCard({
       // snake_case params (parent_id, media_type, played_at, ...).
       // The user's Fix match pick, read now (a row never stores its pair).
       const sendEntry = await historyEntryForSend(entry);
+      if (!sendEntry) {
+        showAppToast(PICK_LIST_FAILED, { tone: "danger", duration: 6000 });
+        return;
+      }
       const message = await invoke<string>(HISTORY_COMMAND[service], {
         id:        entry.id,
         parentId:  entry.parent_id ?? null,
@@ -2003,7 +2007,12 @@ const HistoryCard = memo(function HistoryCard({
     if (rowPushes.has(pushKey)) return;
     setBusy("simkl");
     try {
-      const [result] = await pushSimklHistory(conn.scope, [simklItemFromEntry(await historyEntryForSend(entry))]);
+      const sendEntry = await historyEntryForSend(entry);
+      if (!sendEntry) {
+        showAppToast(PICK_LIST_FAILED, { tone: "danger", duration: 6000 });
+        return;
+      }
+      const [result] = await pushSimklHistory(conn.scope, [simklItemFromEntry(sendEntry)]);
       if (result.status === "added") {
         markScrobbled(conn.scope, "simkl", entry.id, entry.played_at);
         showAppToast(result.message, { tone: "success" });

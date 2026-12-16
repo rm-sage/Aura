@@ -275,22 +275,72 @@ Bound every cache (see "Performance and memory" in the root CLAUDE.md).
   answers `failed` (`quota` while the limit holds) for a title only those ids could find (`default_row_names`: a `kitsu:` root, an anime known by its IMDb id alone): add-to-list would move a listed one.
   `aura:list-sync:v1:<scope>` (`src/listSync.ts`, localStorage, device-local, capped at 10000 ids per service, oldest evicted
   (far above a real Queue: a queued title with no record is re-sent on every pass),
-  plus at most 1000 deletion tombstones of 30 days) records which planning entries Aura CREATED, which is
+  plus at most 1000 deletion tombstones of 30 days and, per service, at most 500 `twins` of 30 days) records which planning entries Aura CREATED, which is
   what makes a Queue removal safe to mirror: a local clear or a backup restore resets it, so neither can
   count as a removal. A pass sends every add before its first removal, never both in one call: an add
   can find ("exists") the very entry a removal names, and only its stored record makes the title the
-  entry's heir. So on both services a due removal also waits while a queued title is unanswered (`deferred`,
-  `failed`, in its per-id backoff, or its metadata not cached: an AniList miss asked without hints, `nh`, or a
-  tt / tmdb id Simkl was not asked about, `noMeta`), and the last-queued titles are asked first while one is
-  due. A miss asked with the detail cached is an answer, even when that detail gives no hints. Nothing wakes a
-  pass when metadata gets cached: the next pass, at the latest the one that ends the wait, asks first. A
-  removal whose heir is already answered never waits for the others: held, it would be a real delete once
-  that heir is started or marked (it leaves the Queue, so it is no heir any more). That wait
-  (`holdRemovals`) MUST stay bounded (`REMOVE_HOLD_MAX_MS`, 10 min from that service's first pass that saw
+  entry's heir. The ENTRY graduates, not the id: once any id of it is started (library progress) or marked
+  watched / in progress, every record naming it (`aid` / `s`) loses `created` (`graduate`), so the order ids are
+  looked at never matters. ONE gate holds that for every deletion, `releaseStarted`: it runs right before each
+  call that could carry a removal, with no await in between, and reads live what is started or marked among the
+  titles queued now, gone from the Queue since the last pass or while a removal is pending (`queuedBefore`) and
+  recorded. `onQueueChange` fills that set on every change of the Queue or the connections, and graduates (on disk)
+  a title that left started or marked right there, not in passes alone: none runs while the services are held, a
+  cloud pull takes a title out with no per-id diff, and the app can close before the next pass. It also ends the
+  `missingSince` clock of a title back in the Queue, so one queued again and taken out between two passes gets its
+  minute of grace anew. Never decide
+  "started" earlier in a pass: a call takes minutes, and the other service's counts too. A
+  second id merely taken out of the Queue protects nothing, but its record stays while Aura owns the entry: it
+  can be started later. A title started or marked with NO answer names no entry: it is kept in `twins`, and while
+  a removal is pending the service is asked which entry it is, with a planSync add carrying `ask: true`, which
+  Rust resolves as an add and which must never reach a write (`read_answer` in `anilist_list.rs`, the two `ask`
+  branches of `simkl_plan_sync`): `exists` / `absent` plus the id. Only the same entry's removal is called off.
+  Asks go before the adds (a long first sync would spend their lookups) and never create or record an add.
+  A twin is a fact, not a guess from what is still visible: a library row or Queue mark that goes later (the
+  auto-remove sweep drops rows first and marks after) takes nothing back, and a title that a cloud pull alone
+  brings back stays one. It goes when the title is queued again HERE (`pendingMarks` keeps every mark, in
+  order, and writes them to disk at once), when Aura owns no entry on that service and no queued title can still
+  make one (`dropTwins`, only after a pass that was not cut short), or by cap and age; until then the title is not
+  added either (`recheckAdds`). Known limits: a title forgotten that way does not protect an entry Aura makes later,
+  and one that left the Queue unanswered AND unstarted is known in memory only (`queuedBefore`, the newest 500 while
+  Aura owns any entry, `trimQueuedBefore`), so it protects nothing when it is started after a restart. Never forget it
+  merely because no removal is pending: it can leave minutes before the title whose removal it must stop. About 60 or
+  more started titles with no cached details AND slow addons (5 s a load) outlast the wait for details, so the last
+  ones are not asked. A row with progress that another device removes before any pass here saw it protects nothing.
+  A Fix match pick set or cleared drops the twin's AniList answer (`askTwinAnew`): it was given without the pick.
+  A title that has a RECORD and left the Queue started is not asked again, so a pick made after that protects nothing.
+  What such a removal can delete is an entry
+  Aura made that is still Planning / Plan to Watch with no user data (Rust checks).
+  Simkl gets no twin for an id it cannot take (`takesId`: a `yt_id:` or `tvdb:` root): it could never be asked, and
+  its open question would hold every removal. At the cap, a started title still queued (every pass finds it again)
+  never pushes out one that has left the Queue.
+  On both services a due removal also waits while the service owes an answer (`owesAnswer`, read live: any queued
+  title with none, whatever kept it, except one under a tombstone, which a pull alone brought back; or a failed
+  ask, retried after 90 s, doubling), and the last-queued titles are
+  asked first while one is due. A miss asked with the detail cached is an answer, even when that detail gives no
+  hints. Titles that cannot be asked without details (an AniList miss sent without hints, `nh`; a `tmdb:` id whose
+  type neither the cache nor the library row names; a tt id needs none, Rust finds it by that id alone) have them
+  LOADED while a removal is pending, and only then (`loadDetails`: no pass waits for it, 40 at a time, 3 at once, 6 s
+  each, addons from `startListSync`'s `getAddons`); a pass then asks them and records the answer, so each is loaded
+  once. Started titles load first, then the newest-queued, and that order is live: titles join a running load, and
+  it is called after EACH service's half of a pass. A started title waiting behind 40 slow loads, or for Simkl's
+  calls to end, was left out when the wait was over. A load that gave nothing is remembered in memory for an hour (`detailTried`) and
+  holds no removal; with no addon list yet, or offline at ANY moment of the load (`offlineCount`, not only the state
+  at its end), nothing counts as tried, and the load asks with `maxAgeMs: 0`, since metaCache keeps an offline miss
+  for 90 s. Each such title holds a removal for `DETAIL_HOLD_MS` (100 s) at most, from when it turned up without
+  them (`detailWait`, per service and title) or was started, never from when the first one did: a second id queued
+  a minute into the wait, behind slow calls, would be left out. One whose load ended holds nothing, so a removal goes
+  out within about 2 min of leaving the Queue, later only when more such titles turn up meanwhile. A
+  hold of the service starts that wait anew (`clearHold`), since the titles can only be asked after it: a hold can
+  outlast `REMOVE_HOLD_MAX_MS` by hours (Simkl's daily limit), and the first pass after it must load and ask before
+  it deletes. Past the bound it is waited ONCE per removal (`late` in `missingSince`), so holds that repeat or
+  titles that keep coming cannot stretch it. A removal whose heir is already answered never waits. The wait for the
+  service's own answers (`holdRemovals`) MUST stay bounded (`REMOVE_HOLD_MAX_MS`, 10 min from that service's first pass that saw
   the title gone; a service hold comes first), on a clock per service (`missingSince`: shared, one service's
   finished removal restarted the other's wait, for hours): Simkl's lookup budget (20 per 10 min, 100 a day)
   leaves a large first sync's adds unanswered for days, and an AniList title search that always fails defers
-  for good. Past it the removals go out in a call of their own even after a half-answered add batch
+  for good. At its end a started title whose ask failed is asked once more whatever its backoff (`lastCall`), in the
+  same pass, before the removal. Past it the removals go out in a call of their own even after a half-answered add batch
   (`removalsOnly`); an entry deleted too early is created again once its title is answered. Only the
   services' own limits stop both (`scripts/check-listSyncRemovals.mjs`).
   Only the two most recently used scopes keep a record (`aura:list-sync-scopes:v1`;
@@ -311,7 +361,9 @@ Bound every cache (see "Performance and memory" in the root CLAUDE.md).
   swapped by `setAnilistMatchesScope` in App's `applySettingsScope` (an account switch never shows the
   previous account's picks). Key `${seriesRootId}:${season}` (0 = a movie or the title level); an episode
   with no season reads season 1 ONLY when its episode list is in hand and has no season numbers (with no
-  list the title level only, with numbers none: `getTargetPick`; a send loads the list first); value a
+  list the title level only, with numbers none: `getTargetPick`; a send loads the list first, and with a
+  season 1 pick held and no list to be had it is refused, even when a title-level pick exists:
+  `pickNeedsList`); value a
   pick `{ a, m, t (capped 120 chars), at }` or a tombstone `{ cleared }` written by "Use automatic
   match", so a clear syncs. Merge: newest entry per key wins, a clear wins a tie, two picks of the same
   ms take the higher AniList id; a missing key never removes anything, so an empty or unreadable side

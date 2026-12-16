@@ -3402,6 +3402,12 @@ pub struct SimklPlanAdd {
     pub year: Option<i64>,
     #[serde(default)]
     pub ids: Map<String, Value>,
+    /// Name the entry this title is and create nothing: it resolves exactly as
+    /// an add (the snapshot's own ids first, then a lookup within the same
+    /// budget), then answers `exists` with that entry's Simkl id, or `absent`
+    /// when the title is on no list.
+    #[serde(default)]
+    pub ask: bool,
 }
 
 #[derive(Deserialize, Debug)]
@@ -4378,7 +4384,8 @@ fn remove_target(items: &[SimklItem], r: &SimklPlanRemove) -> Result<String, Opt
 /// never the token), which listSync stores beside its records; removals run
 /// only when the request's `account` is that same account. Two adds that
 /// resolve to one Simkl id are sent once: the first owns the entry, the other
-/// takes its verdict as "exists".
+/// takes its verdict as "exists". An add with `ask` is resolved the same way
+/// but never queued as a write: "exists" or "absent".
 async fn simkl_plan_sync(
     client_id: &str,
     scope: &str,
@@ -4429,6 +4436,11 @@ async fn simkl_plan_sync(
         // its own: no row with it means absent. Sent alone, so no other key
         // can make Simkl pick a different title.
         if let Some(simkl) = ids.get("simkl").and_then(id_text) {
+            if a.ask {
+                results[idx].outcome = "absent";
+                results[idx].simkl = Some(simkl);
+                continue;
+            }
             let sent = [("simkl".to_string(), simkl_json(&simkl))].into_iter().collect();
             to_send.push((idx, bucket, sent, Recheck::Add(ai)));
         } else {
@@ -4510,6 +4522,12 @@ async fn simkl_plan_sync(
         simkl_ids.sort_unstable();
         simkl_ids.dedup();
         match (simkl_ids.as_slice(), found.first()) {
+            // An ask is never queued as a write, so no re-check or re-send
+            // can create its entry either.
+            ([simkl], Some(_)) if a.ask => {
+                results[idx].outcome = "absent";
+                results[idx].simkl = Some(simkl.to_string());
+            }
             ([simkl], Some(first)) => {
                 let bucket = add_bucket(first.kind).unwrap_or("shows");
                 let sent = [("simkl".to_string(), simkl_json(simkl))].into_iter().collect();
@@ -4775,8 +4793,8 @@ async fn simkl_plan_sync(
     let count = |o: &str| results.iter().filter(|r| r.outcome == o).count();
     crate::devlog!(
         info, "scrobble",
-        "Simkl planSync: created={} exists={} unmatched={} deleted={} kept={} failed={}{}{}",
-        count("created"), count("exists"), count("unmatched"), count("deleted"), count("kept"), count("failed"),
+        "Simkl planSync: created={} exists={} absent={} unmatched={} deleted={} kept={} failed={}{}{}",
+        count("created"), count("exists"), count("absent"), count("unmatched"), count("deleted"), count("kept"), count("failed"),
         if stop == Some(Stop::Quota) { " (daily allowance used up)" } else { "" },
         if budget_spent { " (lookup budget for today used up)" } else { "" },
     );
@@ -5862,7 +5880,14 @@ mod tests {
         .unwrap();
         assert_eq!(remove_target(&after, &rm), Err(Some("completed".to_string())));
         // An add held the same way becomes "exists" once the row is there.
-        let a = SimklPlanAdd { key: "k".into(), kind: "movie".into(), title: None, year: None, ids: ids(&[("kitsu", json!(1))]) };
+        let a = SimklPlanAdd {
+            key: "k".into(),
+            kind: "movie".into(),
+            title: None,
+            year: None,
+            ids: ids(&[("kitsu", json!(1))]),
+            ask: false,
+        };
         let sent = ids(&[("simkl", json!(7))]);
         assert!(add_blocker(&before, &a, &ids(&[("simkl", json!(8))])).is_none());
         assert_eq!(add_blocker(&after, &a, &sent).map(|h| h.status.as_str()), Some("completed"));
@@ -5880,6 +5905,7 @@ mod tests {
             title: None,
             year: None,
             ids: ids(pairs),
+            ask: false,
         };
         let none = Map::new();
         // The title names the row.
@@ -6071,7 +6097,10 @@ mod tests {
         assert!(matches!(a, SimklAction::Rate { rating: 8, .. }));
         let a: SimklAction = serde_json::from_value(json!({
             "kind": "planSync",
-            "add": [{ "key": "tt1", "kind": "show", "title": "T", "year": 2020, "ids": { "imdb": "tt1" } }],
+            "add": [
+                { "key": "tt1", "kind": "show", "title": "T", "year": 2020, "ids": { "imdb": "tt1" } },
+                { "key": "tt3", "kind": "show", "ids": { "imdb": "tt3" }, "ask": true }
+            ],
             "remove": [{ "key": "tt2", "kind": "movie", "ids": { "imdb": "tt2" }, "simkl": "37089" }],
             "account": "0123456789abcdef"
         }))
@@ -6079,7 +6108,7 @@ mod tests {
         assert!(matches!(
             a,
             SimklAction::PlanSync { ref add, ref remove, ref account }
-                if add.len() == 1 && remove.len() == 1
+                if add.len() == 2 && !add[0].ask && add[1].ask && remove.len() == 1
                     && remove[0].simkl == Some(json!("37089"))
                     && account.as_deref() == Some("0123456789abcdef")
         ));
@@ -7088,12 +7117,52 @@ mod tests {
             title: None,
             year: None,
             ids: ids(&[("kitsu", json!(id))]),
+            ask: false,
         };
         let out = rt
             .block_on(simkl_plan_sync("cid", scope, &account, &mut token, vec![plan(990_007), plan(990_008)], vec![], None))
             .unwrap();
         assert_eq!((&out["results"][0]["outcome"], &out["results"][0]["status"]), (&json!("exists"), &json!("completed")));
         assert_eq!((&out["results"][1]["outcome"], &out["quota"]), (&json!("failed"), &json!(true)));
+        rt.block_on(drop_snapshot(scope));
+    }
+
+    #[test]
+    fn an_ask_names_the_listed_entry_and_never_writes() {
+        let scope = "test-ask";
+        let mut token = test_token();
+        let account = account_key(&token);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        // The library holds Simkl id 5 (MAL 1). Any request panics: no lookup
+        // where the snapshot or the cache answers, and never a write.
+        rt.block_on(async { snapshots().lock().await.push(anime_snapshot(scope, None, Instant::now())) });
+        script(&[]);
+        resolve_cache_put("kitsu=990101".into(), vec![Resolved { simkl: "5".into(), kind: "anime" }]);
+        resolve_cache_put("kitsu=990102".into(), vec![Resolved { simkl: "77".into(), kind: "anime" }]);
+        resolve_cache_put("kitsu=990103".into(), vec![]);
+        let ask = |key: &str, from: &str, id: u32| SimklPlanAdd {
+            key: key.into(),
+            kind: "anime".into(),
+            title: None,
+            year: None,
+            ids: ids(&[(from, json!(id))]),
+            ask: true,
+        };
+        let asks = vec![
+            ask("by its own id", "mal", 1),
+            ask("by a lookup", "kitsu", 990_101),
+            ask("on no list", "kitsu", 990_102),
+            ask("by its Simkl id, on no list", "simkl", 78),
+            ask("not on Simkl", "kitsu", 990_103),
+        ];
+        let out = rt.block_on(simkl_plan_sync("cid", scope, &account, &mut token, asks, vec![], None)).unwrap();
+        let got: Vec<(&str, &str)> = out["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| (r["outcome"].as_str().unwrap(), r["simkl"].as_str().unwrap_or("")))
+            .collect();
+        assert_eq!(got, [("exists", "5"), ("exists", "5"), ("absent", "77"), ("absent", "78"), ("unmatched", "")]);
         rt.block_on(drop_snapshot(scope));
     }
 

@@ -10,7 +10,8 @@
 // `anilist_from_pick`). A History row never stores that pair (historyStore.ts),
 // so a changed or cleared pick still applies to old rows and none of them
 // freezes an entry the user rejected; the pair is therefore filled in here,
-// at the moment a row is pushed, by the SAME rules as the live stamp:
+// at the moment a row is pushed, by the live stamp's rules, except where the
+// episode list cannot be had:
 //
 //   - the row's own pair (AIOMetadata's) wins: nothing is read then;
 //   - the pick for the title root and the row's season (title level for a
@@ -18,7 +19,13 @@
 //     `getTargetPick`;
 //   - a row with no season: season 1 only when the title's episode list has no
 //     season numbers, so the list is loaded first, as the live stamp does. With
-//     no list to be had, the title-level pick only;
+//     no list to be had, a row a season 1 pick may belong to is REFUSED
+//     ("unknown", `pickNeedsList`): it is not sent, whatever title-level pick
+//     there is, and stays unmarked for a later send. Sent without its pick it
+//     would go to the automatic match, the very wrong write the pick exists to
+//     prevent. (The live stamp cannot wait for a later run: once its retries
+//     fail it takes the title-level pick, if there is one.) With no season 1
+//     pick the title-level one applies;
 //   - never where AIOMetadata names the season itself (every video of it
 //     carries the same `anilist_id`: `seasonHasSharedAnilistId`, read from
 //     the given videos, else the cached detail; unknown leaves the pick);
@@ -29,12 +36,15 @@
 // ---------------------------------------------------------------------------
 
 import { getTargetPick, holdAnilistPicks, pickSeasonOf } from "./anilistMatches";
-import { getMetaDetailFallback, peekCachedDetailById } from "./metaCache";
+import { peekCachedDetailById } from "./metaCache";
 import { seasonHasSharedAnilistId } from "./pickOverride";
-import { resolveSplitCour } from "./skipCour";
+import { loadListDetail, pickNeedsList, resolveSplitCour } from "./skipCour";
 import { splitCourQuery } from "./skipCourSplit";
 import type { HistoryEntry } from "./historyStore";
-import type { AddonEntry, VideoEntry } from "./types";
+import type { VideoEntry } from "./types";
+
+/** App's addon list, for the episode list a send loads (skipCour.ts). */
+export { provideListAddons as providePickSendAddons } from "./skipCour";
 
 type PickVideos = readonly Pick<VideoEntry, "season" | "anilist_id">[];
 
@@ -48,47 +58,66 @@ export interface PickSendRow {
   anilistId?: number | null;
 }
 
-/** Answers for one send (a bulk run asks each once): `imdb:season`, whether
- *  the season is really split; `list:root`, the title's episode list (null when
- *  it could not be loaded). */
-export type SplitMemo = Map<string, Promise<boolean | PickVideos | null>>;
+/** What a user reads about a refused row. */
+export const PICK_LIST_FAILED =
+  "Not sent: the episode list your Fix match needs could not be loaded. Try again later.";
 
-const noAddons = (): AddonEntry[] => [];
-let readAddons = noAddons;
-
-/** App hands over its addon list, which loading an episode list needs. Returns
- *  the way to take it back. */
-export function providePickSendAddons(read: () => AddonEntry[]): () => void {
-  readAddons = read;
-  return () => { readAddons = noAddons; };
+/** Answers for one send or one bulk run, shared by all its rows. */
+export interface SendMemo {
+  /** `imdb:season`: whether the season is really split. */
+  splits: Map<string, Promise<boolean>>;
+  /** Title root: its episode list (null when it could not be loaded, at
+   *  `failedAt`) and how often it was loaded. */
+  lists: Map<string, { list: Promise<PickVideos | null>; loads: number; failedAt: number | null }>;
+  /** Ends a wait for a list at once (a cancelled run). */
+  signal?: AbortSignal;
 }
 
-/** The longest a send waits for a title's episode list: the walk asks one
- *  addon after another, and a slow or rate-limited one can hold it longer. */
-const LIST_WAIT_MS = 20_000;
+export function newSendMemo(signal?: AbortSignal): SendMemo {
+  return { splits: new Map(), lists: new Map(), signal };
+}
 
-/** The title's episode list through the meta cache, as the live stamp reads
- *  it; null when no addon answers with one in time. */
-async function loadEpisodeList(root: string, mediaType: string): Promise<PickVideos | null> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const late = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), LIST_WAIT_MS); });
-  try {
-    const detail = await Promise.race([getMetaDetailFallback(readAddons(), mediaType, root), late]);
-    return detail?.videos?.length ? detail.videos : null;
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
+/** The longest a send waits for a title's episode list, its retries included:
+ *  the walk asks one addon after another, and a slow or rate-limited one can
+ *  hold it longer. */
+const LIST_WAIT_MS = 20_000;
+const LIST_PAUSES_MS = [1_500, 5_000];
+/** A list that failed is loaded again by a later row of the same run, this long
+ *  after and this many times in all: every other row of a dead title is refused
+ *  without a wait. */
+const LIST_RELOAD_MS = 60_000;
+const LIST_LOADS_MAX = 3;
+
+/** `needed`: the row is refused without the list, so a failed load is tried
+ *  again. A title-level pick alone answers without one. */
+function episodeList(
+  root: string, mediaType: string, memo: SendMemo, needed: boolean,
+): Promise<PickVideos | null> {
+  const had = memo.lists.get(root);
+  if (had && (
+    !needed || had.failedAt === null || had.loads >= LIST_LOADS_MAX || Date.now() - had.failedAt < LIST_RELOAD_MS
+  )) return had.list;
+  const list = loadListDetail(root, mediaType, {
+    waitMs: LIST_WAIT_MS, pausesMs: needed ? LIST_PAUSES_MS : [], signal: memo.signal,
+  }).then((detail) => {
+    if (!detail) entry.failedAt = Date.now();
+    return detail?.videos ?? null;
+  });
+  const entry: { list: typeof list; loads: number; failedAt: number | null } =
+    { list, loads: (had?.loads ?? 0) + 1, failedAt: null };
+  memo.lists.set(root, entry);
+  return list;
 }
 
 /** The pick's pair for this row, or null (the row has its own pair, no pick
- *  applies, or the season refuses one). */
+ *  applies, or the season refuses one). "unknown": a season 1 pick may apply
+ *  and the episode list that would say so could not be loaded; the row must
+ *  not be sent. */
 export async function sendPickPair(
   row: PickSendRow,
   videos?: PickVideos | null,
-  splitMemo?: SplitMemo,
-): Promise<{ anilistId: number; anilistEpisode: number } | null> {
+  memo: SendMemo = newSendMemo(),
+): Promise<{ anilistId: number; anilistEpisode: number } | "unknown" | null> {
   if (row.anilistId != null) return null;
   const isMovie = (row.mediaType ?? "").toLowerCase() === "movie";
   const episode = isMovie ? 1 : row.episode;
@@ -111,16 +140,10 @@ export async function sendPickPair(
   if (!getTargetPick(target, null, held) && !(noSeason && held(root, 1))) return null;
   let vids: PickVideos | null | undefined = isMovie ? null : videos;
   if (noSeason && !vids?.length) {
-    const key = `list:${root}`;
-    let list = splitMemo?.get(key);
-    if (!list) {
-      list = loadEpisodeList(root, row.mediaType || "series");
-      splitMemo?.set(key, list);
-    }
-    const loaded = await list;
-    vids = Array.isArray(loaded) ? loaded : null;
+    vids = await episodeList(root, row.mediaType || "series", memo, held(root, 1) != null);
   }
   if (!isMovie) vids ??= peekCachedDetailById(root)?.videos;
+  if (pickNeedsList(target, vids, held)) return "unknown";
   const pick = getTargetPick(target, vids, held);
   if (!pick) return null;
   const season = pickSeasonOf(target, vids);
@@ -129,11 +152,11 @@ export async function sendPickPair(
     const q = splitCourQuery(target);
     if (q) {
       const key = `${q.imdb}:${q.season}`;
-      let split = splitMemo?.get(key);
+      let split = memo.splits.get(key);
       if (!split) {
         split = resolveSplitCour({ ...q, episode: null })
           .then((a) => a.split && !a.notReady);
-        splitMemo?.set(key, split);
+        memo.splits.set(key, split);
       }
       if (await split) return null;
     }
@@ -142,8 +165,9 @@ export async function sendPickPair(
 }
 
 /** A History row with the pick's pair filled in for one push (the stored row
- *  is never changed). */
-export async function historyEntryForSend(entry: HistoryEntry, splitMemo?: SplitMemo): Promise<HistoryEntry> {
+ *  is never changed). Null: the row must not be sent now (`sendPickPair`'s
+ *  "unknown"; PICK_LIST_FAILED says why), and is never marked ineligible. */
+export async function historyEntryForSend(entry: HistoryEntry, memo?: SendMemo): Promise<HistoryEntry | null> {
   const pair = await sendPickPair({
     id: entry.id,
     parentId: entry.parent_id ?? null,
@@ -151,6 +175,7 @@ export async function historyEntryForSend(entry: HistoryEntry, splitMemo?: Split
     season: entry.season,
     episode: entry.episode,
     anilistId: entry.anilist_id,
-  }, null, splitMemo);
+  }, null, memo);
+  if (pair === "unknown") return null;
   return pair ? { ...entry, anilist_id: pair.anilistId, anilist_episode: pair.anilistEpisode } : entry;
 }

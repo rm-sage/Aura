@@ -42,8 +42,7 @@ const COMPLETE_THRESHOLD = 0.80;
  * Frieren got flipped from unwatched → watched on AniList while the
  * user was still picking a stream. 120 s gives the user a longer
  * "preview window" to verify they actually want to commit to the
- * stream before any cloud state changes hands. Power users can lower
- * this back to 30 in Settings → Scrobbling.
+ * stream before any cloud state changes hands. No setting changes it.
  */
 const START_WARMUP_S_DEFAULT = 120;
 /**
@@ -164,9 +163,8 @@ interface Options {
    *  derives it from the active session before mounting the hook. */
   scope: string;
   /** Optional override for the start warmup, in seconds. Defaults to
-   *  START_WARMUP_S_DEFAULT (120). Surfaced as a Settings knob so
-   *  users hitting addon-side over-scrobbling can lengthen the
-   *  preview window without rebuilding. Clamped to [0, 600]. */
+   *  START_WARMUP_S_DEFAULT (120). Not a setting: App, the only caller,
+   *  passes none, so the default always applies. Clamped to [0, 600]. */
   startWarmupSecs?: number;
   /** Optional override for the auto-complete warmup. Defaults to
    *  COMPLETE_WARMUP_S_DEFAULT (300). */

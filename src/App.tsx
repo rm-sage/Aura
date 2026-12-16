@@ -95,7 +95,7 @@ import {
 import {
   CARD_ONLY_ED_MIN_DURATION_S, prescanCourEligible, prescanKinds, prescanLiveSettled, prescanWantsEarlyResolve,
 } from "./nextPrescan";
-import { nextEpisodeCour, resolveSplitCour } from "./skipCour";
+import { nextEpisodeCour, pickNeedsList, resolveSplitCour } from "./skipCour";
 import { splitCourQuery, type SplitCourQuery } from "./skipCourSplit";
 import { applyReducedMotionAttribute, loadAuraSettings, streamQueryAddons } from "./auraSettings";
 import { publishStatusAddons, useStatusPanelPhase } from "./serviceStatusStore";
@@ -4387,11 +4387,13 @@ export default function App() {
   }, []);
 
   // ── Queue to AniList Planning / Simkl Plan to Watch (listSync.ts) ──
-  // Started once; it reads the library and the applied manual-watched scope
-  // through the always-current refs, so it never re-runs on a library change.
+  // Started once; it reads the library, the applied manual-watched scope and
+  // the addons (for details a pending removal waits for) through the
+  // always-current refs, so it never re-runs on a library change.
   useEffect(() => startListSync({
     getLibrary: () => libraryRef.current,
     getManualScope: () => appliedScopeRef.current,
+    getAddons: () => addonsRef.current,
   }), []);
 
   // ── Addon list for the scrobble sends (pickSend.ts) ──
@@ -4728,10 +4730,20 @@ export default function App() {
     // season episode number to it (S1E13 as progress 13 on Part 1). Asked
     // only for a series with a pick on an IMDb-keyed episode id.
     const pickSplitQ = !isMovie && pickAid != null ? splitCourQuery(activeTarget) : null;
+    // An episode with no season whose season 1 pick waits for the episode list:
+    // a load that failed is tried again after each of these waits, with a zero
+    // age, since the meta cache keeps a miss for 90 s. The scrobbler reads the
+    // pair once, at 2 minutes watched (START_WARMUP_S_DEFAULT, useScrobble.ts;
+    // no setting changes it), and without it the episode goes to the automatic
+    // match the pick replaced. The waits end before that at normal speed; a
+    // stamp that comes later (slow loads, faster playback) no longer reaches
+    // that scrobble.
+    const retryWaitsMs = [10_000, 30_000, 40_000];
+    let retryTimer: number | undefined;
     let cancelled = false;
-    (async () => {
+    const stamp = async (tries: number) => {
       const [detail, pickSplit] = await Promise.all([
-        getMetaDetailFallback(addons, mediaType, seriesId).catch(() => null),
+        getMetaDetailFallback(addons, mediaType, seriesId, tries > 0 ? { maxAgeMs: 0 } : undefined).catch(() => null),
         pickSplitQ ? resolveSplitCour({ ...pickSplitQ, episode: null }) : Promise.resolve(null),
       ]);
       if (cancelled) return;
@@ -4750,6 +4762,10 @@ export default function App() {
       // cannot be undone.)
       const usePick = pickSplit?.split === true && !pickSplit.notReady ? null : heldAid;
       if (!detail?.videos || detail.videos.length === 0) {
+        if (needAnilist && pickNeedsList(activeTarget) && tries < retryWaitsMs.length) {
+          retryTimer = window.setTimeout(() => void stamp(tries + 1), retryWaitsMs[tries]);
+          return;
+        }
         // No videos to read a pair from: the pick read above still applies.
         if (needAnilist && usePick != null && pickAep != null) {
           setActiveTarget((prev) => {
@@ -4799,8 +4815,9 @@ export default function App() {
         }
         return next;
       });
-    })();
-    return () => { cancelled = true; };
+    };
+    void stamp(0);
+    return () => { cancelled = true; window.clearTimeout(retryTimer); };
   }, [activeTarget, addons]);
 
   // ── Scrobble lifecycle (no-ops while activeTarget is null) ──

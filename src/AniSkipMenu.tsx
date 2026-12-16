@@ -42,7 +42,7 @@ import {
   introDbPrimaryNumbering, submitToIntroDb,
 } from "./introdb";
 import { peekCachedDetailById } from "./metaCache";
-import { resolveSplitCour, skipCourPick } from "./skipCour";
+import { resolveSplitCour, skipCourPick, skipPickDetail } from "./skipCour";
 import { splitCourQuery } from "./skipCourSplit";
 import {
   skipConfidenceInfo, skipHeldReason, skipKindLabel, skipSourceHint, skipSourceLabel,
@@ -211,30 +211,49 @@ export default function AniSkipMenu({
       // as a whole pair. Without this the menu and the stamped windows could
       // name different AniSkip entries for a tt-keyed later season.
       const seriesKey = activeTarget.series_id ?? activeTarget.id;
-      const cachedVideos = peekCachedDetailById(seriesKey)?.videos ?? null;
-      const video = cachedVideos?.find((v) => v.id === activeTarget.id) ?? null;
+      let detail = peekCachedDetailById(seriesKey);
       // A pick App stamped on the target is not the video's pair: it waits
       // for the split check below (App keeps a pick while the id map is not
       // loaded; a wrong-cour submit cannot be undone).
       const stamped = activeTarget.anilist_from_pick ? null : activeTarget;
-      const anilistId = video?.anilist_id ?? stamped?.anilist_id ?? null;
-      const anilistEpisode = video?.anilist_episode ?? stamped?.anilist_episode ?? null;
-      let pair: { mal: number; episode: number } | null = null;
-      if (video?.mal_id && video.mal_episode) {
-        pair = { mal: video.mal_id, episode: video.mal_episode };
-      } else if (anilistId && anilistEpisode) {
+      const readPair = async (own: typeof stamped): Promise<{ mal: number; episode: number } | null> => {
+        const video = detail?.videos?.find((v) => v.id === activeTarget.id) ?? null;
+        if (video?.mal_id && video.mal_episode) return { mal: video.mal_id, episode: video.mal_episode };
+        const anilistId = video?.anilist_id ?? own?.anilist_id ?? null;
+        const anilistEpisode = video?.anilist_episode ?? own?.anilist_episode ?? null;
+        if (!anilistId || !anilistEpisode) return null;
         try {
           const m = await invoke<number | null>("resolve_mal_id", { source: "anilist", id: anilistId });
-          if (typeof m === "number") pair = { mal: m, episode: anilistEpisode };
-        } catch { /* fall through to the chain below */ }
+          return typeof m === "number" ? { mal: m, episode: anilistEpisode } : null;
+        } catch { return null; }
+      };
+      let pair = await readPair(stamped);
+      if (cancelled) return;
+      // An episode with no season may have the season 1 pick, which only the
+      // episode list can say: loaded here when it is not cached, and with none
+      // to be had there is no AniSkip entry, as in resolveSkipCour (the chain
+      // below would name the one the pick replaced). Opening the menu again
+      // tries again. Asked whenever no pair named the entry, the target's own
+      // pair with no MAL id included; a loaded list may hold the video's pair.
+      if (!pair) {
+        const list = await skipPickDetail(activeTarget, detail);
+        if (cancelled) return;
+        if (list.unknown) {
+          console.info("[aniskip] menu: no episode list to place the user match; no AniSkip entry");
+          setMalResolving(false);
+          return;
+        }
+        if (list.detail !== detail) {
+          detail = list.detail;
+          pair = await readPair(null);
+          if (cancelled) return;
+        }
       }
       if (pair) {
         console.info(`[aniskip] menu: per-episode ids from the addon -> mal=${pair.mal} ep=${pair.episode}`);
-        if (!cancelled) {
-          setMalId(pair.mal);
-          setPairEpisode(pair.episode);
-          setMalResolving(false);
-        }
+        setMalId(pair.mal);
+        setPairEpisode(pair.episode);
+        setMalResolving(false);
         return;
       }
       // The skip pipeline's split-season step (resolveSkipCour's Step 1.25):
@@ -263,7 +282,7 @@ export default function AniSkipMenu({
       // the season's episode number. Never over AIOMetadata's exact season id
       // (its pair can miss above when that entry has no MAL id yet): a submit
       // to the overridden pick's entry cannot be undone.
-      const pick = skipCourPick(activeTarget, cachedVideos);
+      const pick = skipCourPick(activeTarget, detail?.videos);
       if (pick) {
         let m: number | null = pick.m;
         if (m == null) {

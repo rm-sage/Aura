@@ -37,14 +37,43 @@
 //   - Never demote: a title already on a list is left alone ("exists").
 //   - Deletes are narrow: only an entry THIS device created, still planning,
 //     for a title that left the Queue without being started. Graduation
-//     (watched / in progress / library progress) just forgets the record.
-//     Library progress is read while it can still be seen: every pass, for
-//     each queued title, the moment a title leaves the Queue (a Library
-//     removal drops the row, and `library_get` never returns removed rows),
-//     and just before the bulk auto-remove sweep drops its rows; any of them
-//     strips `created` from its records. Switching a service's Queue sync
-//     off strips `created` from all of that service's records too, so
-//     switching it back on never deletes what left the Queue meanwhile.
+//     (marked watched / in progress, or library progress) just forgets the
+//     record. It is the ENTRY that graduates: one show can be recorded under
+//     several ids (a tt and a kitsu id), and once any of them is started or
+//     marked every record naming that entry loses `created`, whichever id is
+//     looked at first (`graduate`). A second id merely taken out of the Queue
+//     protects nothing, but its record is kept while Aura owns the entry, since
+//     it can still be started later.
+//     One gate holds this for every deletion: `releaseStarted`, right before
+//     each call that could carry a removal, reads live what is started or
+//     marked among the titles queued now, gone from the Queue while a removal
+//     is pending, and recorded. Nothing decided earlier in the pass counts: a
+//     call can take minutes. Progress whose library row is about to go is
+//     noted before it does: when a title leaves the Queue (a Library removal
+//     drops the row, and `library_get` never returns removed rows) and just
+//     before the bulk auto-remove sweep (`graduateListSync`). Switching a
+//     service's Queue sync off strips `created` from all of its records too,
+//     so switching it back on never deletes what left the Queue meanwhile.
+//   - A title started or marked with no answer yet names no entry. It is
+//     remembered (`twins`), and while a removal is pending the service is asked
+//     which entry it is: a planSync add with `ask`, resolved as an add, that
+//     never creates anything ("exists" / "absent" with the entry's id). Only
+//     when that is the removal's own entry does the entry stay; an unrelated
+//     title's removal still goes out. Asks go before the adds, so a long first
+//     sync cannot spend the lookups they need. Simkl is never asked about an
+//     id it cannot take (`takesId`: `yt_id:`, `tvdb:`), so none waits for it.
+//     Every title the Queue holds is noted as the Queue changes, and one that
+//     left it started or marked is remembered right then (`onQueueChange`): no
+//     pass runs while the services are held, and a pull brings no diff. One
+//     that left unanswered AND unstarted is known while Aura owns any entry
+//     (`trimQueuedBefore`: the newest TWIN_CAP, in memory only): started after
+//     that, or after a restart, it protects nothing.
+//     Having been started is a fact: a library row or a Queue mark that goes
+//     later takes nothing back. It is forgotten when the title is queued again
+//     HERE, when Aura owns no entry there and no queued title can still make
+//     one (`dropTwins`), or by age and cap (TWIN_TTL_MS, TWIN_CAP); until then
+//     the title is not added either. So it does not protect an entry Aura
+//     makes only after it was forgotten.
 //   - Simkl ownership is bound to the Simkl account: each planSync reply names
 //     it (`account`, an opaque hash from Rust, never the token), and a reply
 //     from another account wipes the Simkl records (Rust refuses removals sent
@@ -59,29 +88,44 @@
 //     add created (`s`), and when another queued title is the same Simkl entry
 //     that title inherits the ownership instead of the entry being deleted.
 //     AniList does the same by media id (`aid`): a second queued title of the
-//     same media reads "exists", and inherits `eid` and `created` (unless it
-//     has library progress) when the creator leaves the Queue.
+//     same media reads "exists", and inherits `eid` and `created` when the
+//     creator leaves the Queue (one that was started: then neither owns it).
 //   - An entry this device deleted is not re-created when its title merely
 //     reappears in the Queue through a cloud pull (the manual-state merge is a
 //     union): a tombstone (`gone`, 30 days) holds its adds back until the user
-//     queues it again HERE (a local mark, seen through `onWatchedSync`).
+//     queues it again HERE (a local mark, seen through `onWatchedSync`). It
+//     holds no removal meanwhile either (unless it is started).
 //   - A title has to be missing from the Queue for a minute before its entry
 //     is deleted, so a transient state (a cloud pull mid-merge, progress that
-//     lands a beat after the Queue prune) never deletes anything. Progress is
-//     re-checked on every pass of that minute, never decided at first sight,
-//     and again right before each removal batch leaves (a later batch can go
-//     out minutes after the pass decided).
-//   - Removals go out after the adds. While a queued title is unanswered
-//     (deferred, failed, in backoff, or its metadata not cached yet: an
-//     AniList miss asked without hints, a tt / tmdb id Simkl was not asked
-//     about) they wait, until REMOVE_HOLD_MAX_MS after the service's first
-//     pass that saw their title gone: the unanswered one can be the same
-//     entry, and only its answer makes it the heir. Never longer (a service
-//     hold aside), since a title can stay unanswered for days. A removal
-//     whose heir is already answered does not wait: the heir takes the entry
-//     over while it is still queued (started during the wait it would be no
-//     heir any more, and its entry deleted). Each service counts for itself.
-//     While a removal is due the last-queued titles are asked first.
+//     lands a beat after the Queue prune) never deletes anything. The minute
+//     starts anew each time it leaves, whether a pass saw it back or not.
+//   - Removals go out after the adds. While the service owes a title's answer
+//     (a queued one deferred, failed or in backoff, or a failed ask) they
+//     wait, until REMOVE_HOLD_MAX_MS after the service's first pass that saw
+//     their title gone: that title can be the same entry, and only its answer
+//     tells. Never longer (a service hold and the one wait for details below
+//     aside), since a title can stay unanswered for days; a started title
+//     whose ask failed is asked once more right before. A removal whose heir
+//     is already answered does not wait: the heir takes the entry over
+//     (`takeRemovals`). Each service counts for itself. While a removal is due
+//     the last-queued titles are asked first.
+//   - Some titles cannot be asked without their details (an AniList miss sent
+//     without hints, a tmdb id whose type nothing names; a tt id needs none).
+//     From the first pass that sees a removal pending those details are loaded
+//     in the background (`loadDetails`: 40 at a time, 3 at once, 6 s each,
+//     started titles first, then newest-queued first), and a pass then asks the titles; the answers are
+//     recorded, so each is loaded once. A title whose load gave nothing holds
+//     no removal and is not loaded again for an hour. Each title has
+//     DETAIL_HOLD_MS for it, from when it turned up without them (one queued or
+//     started late in the wait too), so a removal goes out within about two
+//     minutes, later only when more such titles turn up meanwhile. Past
+//     REMOVE_HOLD_MAX_MS a removal waits for details once more at most, for
+//     DETAIL_HOLD_MS, and only for titles that had no such time before (they
+//     turned up just then, or the service was held: that can outlast the bound
+//     by hours, and the first pass after it would delete unasked). With no
+//     addon list yet, or offline, nothing loads and only REMOVE_HOLD_MAX_MS
+//     ends the wait; offline at any moment of a title's load, that title does
+//     not count as tried. No removal pending: no load.
 //   - Each batch first re-reads the connection: a service disconnected or its
 //     Queue sync switched off (or the account scope gone) mid-pass sends
 //     nothing more.
@@ -100,8 +144,8 @@
 // (a movie's title-level pick; a series' season-1 pick, else its title-level
 // one only while the series lists no numeric season, never over
 // AIOMetadata's own season-1 id), else the strict title match's hints from
-// the CACHED detail only (`peekCachedDetailById`, never a meta fetch), and
-// only for an anime: the Queue holds every kind of title. A
+// the CACHED detail only (`peekCachedDetailById`; a pass never fetches one,
+// only a pending removal has them loaded, above), and only for an anime: the Queue holds every kind of title. A
 // `deferred` row (the title match could not ask this pass: over Rust's
 // per-call cap, a failed lookup, its backoff) is not attempted: nothing is
 // recorded, no hold, no per-id backoff, and a later pass asks again
@@ -114,15 +158,17 @@
 //   aura:list-sync:v1:<scope> = { anilist: { [auraId]: { aid?, eid?, created?, t, miss? } },
 //                                 simkl:   { [auraId]: { created?, t, miss?, k?, s? } },
 //                                 sa?: <Simkl account>, aa?: <AniList account>,
-//                                 gone?: { [auraId]: t }, missRev?: 2 }
-// capped at 10000 ids per service (oldest `t` evicted) and 1000 tombstones.
+//                                 gone?: { [auraId]: t }, missRev?: 2,
+//                                 twins?: { anilist, simkl: { [auraId]: { t, e?, nh? } } } }
+// capped at 10000 ids per service (oldest `t` evicted), 1000 tombstones and
+// 500 `twins` per service (30 days, gone once no entry of Aura's is left).
 // The Stremio auth key (so the scope) changes on every sign-in, so only the
 // two most recently used scopes keep a record (`aura:list-sync-scopes:v1`).
 // ---------------------------------------------------------------------------
 
 import { useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import type { LibraryItem } from "./types";
+import type { AddonEntry, LibraryItem } from "./types";
 import {
   getManualWatchedState,
   getPlannedQueue,
@@ -131,7 +177,7 @@ import {
   type WatchedSyncDiff,
 } from "./manualWatched";
 import { getScrobbleConnections, subscribeScrobbleConnections } from "./scrobbleConn";
-import { peekCachedDetailById } from "./metaCache";
+import { getMetaDetailFallback, peekCachedDetailById } from "./metaCache";
 import { safeSetItem } from "./storageQuota";
 import { isAnimeMeta } from "./aiometadata";
 import {
@@ -176,15 +222,30 @@ const MISS_REV = 2;
 const DEFERRED_RETRY_MS = 90 * 1000;
 /** How long a title must have been out of the Queue before its entry goes. */
 const REMOVE_GRACE_MS = 60 * 1000;
-/** How long a title may be out of the Queue while its removal waits for queued
- *  titles with no answer yet (`holdRemovals`). One failed-add retry, so one
+/** How long a title may be out of the Queue while its removal waits for titles
+ *  the service has not answered (`holdRemovals`). One failed-add retry, so one
  *  that failed once is always asked again first (the longer backoffs are not
  *  waited out). Bounded because an answer can take days (Simkl's lookup
- *  budget) or never come (a title search that always fails, metadata nothing
- *  caches); an entry deleted too early is created again once its title is
- *  answered. The pass that ends the hold still asks first every title whose
- *  metadata was cached meanwhile. */
+ *  budget) or never come (a title search that always fails); an entry deleted
+ *  too early is created again once its title is answered. The last resort:
+ *  titles that only miss their details hold it for DETAIL_HOLD_MS. */
 const REMOVE_HOLD_MAX_MS = FAILED_RETRY_MS;
+/** The details a pending removal waits for (`loadDetails`): titles per chunk,
+ *  loads at a time, how long one title may take, and how long a title that
+ *  was tried is not loaded again. */
+const DETAIL_CHUNK = 40;
+const DETAIL_CONCURRENCY = 3;
+const DETAIL_TIMEOUT_MS = 6_000;
+const DETAIL_RETRY_MS = 60 * 60 * 1000;
+/** How long a title whose details are missing holds a removal, from when it
+ *  turned up (`detailWait`). A chunk that all time out takes 84 s. */
+const DETAIL_HOLD_MS = 100 * 1000;
+/** With no addon list yet, or offline, the load is tried again after this. */
+const DETAIL_BLOCKED_RETRY_MS = 60 * 1000;
+/** `twins` kept per service (newest), and for how long. Above any real number of
+ *  started titles still queued: past it one is not asked about. */
+const TWIN_CAP = 500;
+const TWIN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const ANILIST_BATCH = 25;
 const SIMKL_BATCH = 50;
 /** The per-id backoff after repeated "failed" rows tops out here. */
@@ -203,6 +264,13 @@ const MAX_SCOPES = 2;
 interface AnilistRec { aid?: number; eid?: number; created?: true; t: number; miss?: true; nh?: true }
 /** `s`: the Simkl id of the entry the add created or found. */
 interface SimklRec { created?: true; t: number; miss?: true; k?: SimklKind; s?: string }
+/** Either service's record, where the code does not care which. */
+type EntryRec = AnilistRec & SimklRec;
+/** A title started or marked while the service had no answer for it. It may be
+ *  the very entry Aura created under another id, so a removal asks for its
+ *  entry first. `e`: the entry the service named since ("": none). `nh`: when
+ *  it was asked without hints for want of its details, and missed. */
+interface Twin { t: number; e?: string; nh?: number }
 interface SyncRecord {
   anilist: Record<string, AnilistRec>;
   simkl: Record<string, SimklRec>;
@@ -214,12 +282,16 @@ interface SyncRecord {
   aa?: string;
   /** auraId -> when this device deleted its entry (see GONE_TTL_MS). */
   gone: Record<string, number>;
+  /** Titles started or marked with no answer (`Twin`), while the service has
+   *  an entry of Aura's a removal could delete. */
+  twins: Record<Service, Record<string, Twin>>;
   /** MISS_REV once the record's AniList misses were made under the strict
    *  title match rules (absent: an older record, its misses are dropped). */
   missRev?: number;
 }
 
 type Service = "anilist" | "simkl";
+const SERVICES: readonly Service[] = ["anilist", "simkl"];
 
 export interface ListSyncOptions {
   /** The normalized library (App's `libraryRef.current`): a title with
@@ -228,6 +300,9 @@ export interface ListSyncOptions {
   /** The manual-watched store's active scope (App's applied scope,
    *  `user-<auth_key 12>`). The pass waits until it matches the account. */
   getManualScope?: () => string | null;
+  /** The installed addons (App's `addonsRef.current`): where the details a
+   *  pending removal waits for are loaded from. Empty until they are known. */
+  getAddons?: () => AddonEntry[];
 }
 
 // ---------------------------------------------------------------------------
@@ -248,7 +323,7 @@ function isToken(v: unknown): v is string {
 }
 
 function loadRecord(scope: string): SyncRecord {
-  const out: SyncRecord = { anilist: {}, simkl: {}, gone: {}, missRev: MISS_REV };
+  const out: SyncRecord = { anilist: {}, simkl: {}, gone: {}, twins: { anilist: {}, simkl: {} }, missRev: MISS_REV };
   try {
     const raw = localStorage.getItem(storageKey(scope));
     if (!raw) return out;
@@ -289,6 +364,17 @@ function loadRecord(scope: string): SyncRecord {
         if (typeof t === "number" && Number.isFinite(t)) out.gone[id] = t;
       }
     }
+    for (const s of SERVICES) {
+      const twins = isObj(parsed.twins) ? parsed.twins[s] : null;
+      if (!isObj(twins)) continue;
+      for (const [id, v] of Object.entries(twins)) {
+        if (!isObj(v) || typeof v.t !== "number" || !takesId(s, id)) continue;
+        const twin: Twin = { t: v.t };
+        if (v.e === "" || isToken(v.e)) twin.e = v.e;
+        if (typeof v.nh === "number") twin.nh = v.nh;
+        out.twins[s][id] = twin;
+      }
+    }
   } catch { /* corrupted: start over (each pass re-derives "exists") */ }
   return out;
 }
@@ -318,10 +404,23 @@ function capService<T extends { t: number }>(recs: Record<string, T>): void {
   for (const id of ids.slice(CAP_PER_SERVICE)) delete recs[id];
 }
 
+/** The newest TWIN_CAP of `twins` still within their TTL. One still queued goes
+ *  before one that left: every pass finds it again (`graduate`). */
+function capTwins(twins: Record<string, Twin>): Record<string, Twin> {
+  const now = Date.now();
+  const live = Object.entries(twins).filter(([, w]) => now - w.t < TWIN_TTL_MS);
+  if (live.length > TWIN_CAP) {
+    const queued = new Set(live.map(([id]) => id).filter((id) => getManualWatchedState(id) === "planned"));
+    live.sort(([a, x], [b, y]) => Number(queued.has(a)) - Number(queued.has(b)) || y.t - x.t);
+  }
+  return Object.fromEntries(live.slice(0, TWIN_CAP));
+}
+
 function saveRecord(scope: string, rec: SyncRecord): void {
   capService(rec.anilist);
   capService(rec.simkl);
   rec.gone = capGone(rec.gone);
+  for (const s of SERVICES) rec.twins[s] = capTwins(rec.twins[s]);
   safeSetItem(storageKey(scope), JSON.stringify(rec));
 }
 
@@ -365,14 +464,26 @@ const holdUntil: Record<Service, number> = { anilist: 0, simkl: 0 };
 /** A service told us it is signed out / not connected / not set up: no more
  *  passes for it until the connection changes. */
 const stopped: Record<Service, boolean> = { anilist: false, simkl: false };
-/** id -> the service's first pass that saw it out of the Queue (per scope, in
- *  memory). One map each: a service that is done with an id, or runs while the
- *  other is held, must not move the other's grace or removal hold. */
-const missingSince: Record<Service, Map<string, number>> = { anilist: new Map(), simkl: new Map() };
+/** A title out of the Queue whose removal is open. `at`: the service's first
+ *  pass that saw it gone. `until`: what `holdRemovals` last made it wait for
+ *  ends then. `late`: when its one wait for details past REMOVE_HOLD_MAX_MS
+ *  began. */
+interface Missing { at: number; until?: number; late?: number }
+/** Per scope, in memory. One map each: a service that is done with an id, or
+ *  runs while the other is held, must not move the other's grace or removal
+ *  hold. */
+const missingSince: Record<Service, Map<string, Missing>> = { anilist: new Map(), simkl: new Map() };
+
+/** Every title the Queue holds or held (`noteQueue`), the ones that left first.
+ *  One a cloud pull took out came with no diff (`onQueueDiff`), and any of them
+ *  can be started later: `releaseStarted` still finds it here. Not for ever:
+ *  `trimQueuedBefore` ends every pass. */
+let queuedBefore = new Set<string>();
 
 function clearMissing(): void {
   missingSince.anilist.clear();
   missingSince.simkl.clear();
+  queuedBefore = new Set();
 }
 
 // ---------------------------------------------------------------------------
@@ -418,6 +529,8 @@ function setHold(service: Service, until: number, reason: ListSyncHoldReason): v
 }
 
 function clearHold(service: Service): void {
+  // What a removal waits for could not be asked during the hold.
+  if (holdUntil[service] > 0) detailWait[service].clear();
   holdUntil[service] = 0;
   holdReason[service] = null;
   backoffUntil[service] = 0;
@@ -486,11 +599,15 @@ let resetGen = 0;
  *  record by the next load or save (so a pass in flight cannot overwrite
  *  them). Emptied as it is merged. */
 const pendingSeeds = new Map<string, Map<string, number>>();
-/** scope -> (auraId -> what a local Queue change showed): "started" (it left
- *  the Queue with library progress: graduated, never deleted) or "queued"
- *  (queued again on this device: its tombstone goes). Merged like the seeds,
- *  capped at CAP_PER_SERVICE per scope. */
-const pendingMarks = new Map<string, Map<string, "started" | "queued">>();
+/** What a local change showed of a title: "started" (it left the Queue with
+ *  library progress or a mark: graduated, never deleted), "swept" (its started
+ *  library row is about to go: the same, if the Queue or a record knows the
+ *  title) or "queued" (queued again on this device: its tombstone goes, and so
+ *  does having been started before). */
+type QueueMark = "started" | "swept" | "queued";
+/** scope -> the marks in the order they came (a later one never replaces an
+ *  earlier one). Merged like the seeds, the newest CAP_PER_SERVICE per scope. */
+const pendingMarks = new Map<string, [string, QueueMark][]>();
 /** scope -> services whose Queue sync is switched off: every entry recorded
  *  for them loses `created` (reads as "exists", never deleted), so switching
  *  the sync back on never deletes a title that left the Queue while it was
@@ -567,10 +684,14 @@ function tallyBackoff(service: Service, id: string, now: number, tally: BackoffT
   return true;
 }
 
-function noteFailed(service: Service, id: string): void {
+function inBackoff(service: Service, id: string): boolean {
+  return (failBackoff.get(backoffKey(service, id))?.until ?? 0) > Date.now();
+}
+
+function noteFailed(service: Service, id: string, firstWait = FAILED_RETRY_MS): void {
   const key = backoffKey(service, id);
   const n = (failBackoff.get(key)?.n ?? 0) + 1;
-  const wait = Math.min(FAILED_RETRY_MS * 2 ** (n - 1), FAILED_BACKOFF_MAX_MS);
+  const wait = Math.min(firstWait * 2 ** (n - 1), FAILED_BACKOFF_MAX_MS);
   failBackoff.delete(key);
   failBackoff.set(key, { n, until: Date.now() + wait });
   while (failBackoff.size > FAILED_BACKOFF_CAP) {
@@ -584,15 +705,83 @@ function noteAnswered(service: Service, id: string): void {
   failBackoff.delete(backoffKey(service, id));
 }
 
-/** Graduation: the title was started, so neither service's entry is ever
- *  deleted for it (the records stay, as "exists"). Returns whether it
- *  changed anything. */
-function graduate(rec: SyncRecord, id: string): boolean {
+/** The entry a record names (undefined for a miss, or a Simkl add whose reply
+ *  named none). Two ids of one show name the same one. */
+function entryOf(r: Partial<EntryRec> | undefined): string | undefined {
+  return r?.aid !== undefined ? String(r.aid) : r?.s;
+}
+
+/** Strip `created` from every record naming one of `entries`: they are the
+ *  user's. Returns whether any had it. */
+function disownEntries(recs: Record<string, Partial<EntryRec>>, entries: ReadonlySet<string>): boolean {
   let changed = false;
-  const a = rec.anilist[id];
-  if (a?.created) { delete a.created; changed = true; }
-  const s = rec.simkl[id];
-  if (s?.created) { delete s.created; changed = true; }
+  if (entries.size === 0) return changed;
+  for (const r of Object.values(recs)) {
+    if (!r.created) continue;
+    const entry = entryOf(r);
+    if (entry !== undefined && entries.has(entry)) { delete r.created; changed = true; }
+  }
+  return changed;
+}
+
+/** Whether `service` can be asked about `id` at all. Simkl knows a title by a tt,
+ *  tmdb or anime id alone (`simklItemFor`, here for any type), so one under
+ *  another root (`yt_id:`, `tvdb:`) has no answer to wait for. */
+function takesId(service: Service, id: string): boolean {
+  return service === "anilist" || simklItemFor(id, "series") !== null;
+}
+
+/** Graduation: these titles were started or marked, so no entry of theirs (or
+ *  of a title remembered as started) is ever deleted. That goes for the ENTRY,
+ *  not the id: every record naming it loses `created` (they stay, as
+ *  "exists"). A title the service has not answered names none: it is kept in
+ *  `twins`. One still queued is found again by every pass, so it takes a free
+ *  place only and never pushes out one that has left. Returns whether it
+ *  changed anything. */
+function graduate(rec: SyncRecord, ids: readonly string[]): boolean {
+  let changed = false;
+  for (const service of SERVICES) {
+    const recs: Record<string, Partial<EntryRec>> = rec[service];
+    const twins = rec.twins[service];
+    const keep = syncOn(service) || Object.values(recs).some((r) => r.created);
+    const entries = new Set<string>();
+    for (const w of Object.values(twins)) if (w.e) entries.add(w.e);
+    for (const id of ids) {
+      const r = recs[id];
+      const entry = entryOf(r);
+      if (entry !== undefined) entries.add(entry);
+      else if (r?.created) { delete r.created; changed = true; }
+      else if (keep && (!r || r.nh) && !twins[id] && takesId(service, id)) {
+        if (getManualWatchedState(id) === "planned" && Object.keys(twins).length >= TWIN_CAP) continue;
+        twins[id] = { t: Date.now() };
+        // The wait after its failed add is not its ask's.
+        noteAnswered(service, id);
+        changed = true;
+      }
+    }
+    changed = disownEntries(recs, entries) || changed;
+  }
+  return changed;
+}
+
+/** Fold Queue marks into `rec`, in the order they came. Returns whether it
+ *  changed. */
+function mergeMarks(rec: SyncRecord, marks: readonly [string, QueueMark][]): boolean {
+  let changed = false;
+  for (let i = 0; i < marks.length;) {
+    const mark = marks[i][1];
+    const ids: string[] = [];
+    for (; i < marks.length && marks[i][1] === mark; i += 1) ids.push(marks[i][0]);
+    if (mark !== "queued") {
+      const known = (id: string) => queuedBefore.has(id) || !!rec.anilist[id] || !!rec.simkl[id];
+      changed = graduate(rec, mark === "started" ? ids : ids.filter(known)) || changed;
+      continue;
+    }
+    for (const id of ids) {
+      if (rec.gone[id] !== undefined) { delete rec.gone[id]; changed = true; }
+      for (const s of SERVICES) if (rec.twins[s][id]) { delete rec.twins[s][id]; changed = true; }
+    }
+  }
   return changed;
 }
 
@@ -627,25 +816,29 @@ function mergeSeeds(scope: string, rec: SyncRecord): boolean {
       for (const r of Object.values(rec[service])) {
         if (r.created) { delete r.created; changed = true; }
       }
+      if (Object.keys(rec.twins[service]).length > 0) { rec.twins[service] = {}; changed = true; }
     }
   }
   const unpick = pendingUnpick.get(scope);
   if (unpick) {
     pendingUnpick.delete(scope);
-    for (const [id, aids] of unpick) changed = retargetForClear(rec, id, aids) || changed;
+    for (const [id, aids] of unpick) {
+      changed = retargetForClear(rec, id, aids) || changed;
+      changed = askTwinAnew(rec, id) || changed;
+    }
   }
   const unmiss = pendingUnmiss.get(scope);
   if (unmiss) {
     pendingUnmiss.delete(scope);
-    for (const id of unmiss) changed = retargetForPick(rec, id) || changed;
+    for (const id of unmiss) {
+      changed = retargetForPick(rec, id) || changed;
+      changed = askTwinAnew(rec, id) || changed;
+    }
   }
   const marks = pendingMarks.get(scope);
   if (marks) {
     pendingMarks.delete(scope);
-    for (const [id, mark] of marks) {
-      if (mark === "started") changed = graduate(rec, id) || changed;
-      else if (rec.gone[id] !== undefined) { delete rec.gone[id]; changed = true; }
-    }
+    changed = mergeMarks(rec, marks) || changed;
   }
   const seeds = pendingSeeds.get(scope);
   if (!seeds) return changed;
@@ -687,6 +880,17 @@ function dropRecordFor(rec: SyncRecord, id: string, want: number | null): boolea
   }
   delete rec.anilist[id];
   missingSince.anilist.delete(id);
+  return true;
+}
+
+/** A Fix match pick of `id` was set, changed or cleared: what AniList said a
+ *  started title is (`twins`) was asked without it, so it is asked again.
+ *  Returns whether `rec` changed. */
+function askTwinAnew(rec: SyncRecord, id: string): boolean {
+  const twin = rec.twins.anilist[id];
+  if (!twin || (twin.e === undefined && twin.nh === undefined)) return false;
+  delete twin.e;
+  delete twin.nh;
   return true;
 }
 
@@ -744,14 +948,15 @@ function schedule(delay = DEBOUNCE_MS): void {
 
 /** One wake-up for the earliest retry: a held service, or `workAt` (the
  *  earliest time a pending removal or a backed-off id a usable service holds
- *  becomes due, from the last pass; Infinity for none). A removal or a retry
- *  no usable service can act on arms nothing: a reconnect schedules a pass
- *  through onConnChange. */
-function scheduleRetry(workAt = Infinity): void {
+ *  becomes due, from the last pass; Infinity for none). A hold that ended
+ *  while that pass ran (after `passStart`) kept its service out of it, so it
+ *  is due now. A removal or a retry no usable service can act on arms nothing:
+ *  a reconnect schedules a pass through onConnChange. */
+function scheduleRetry(workAt = Infinity, passStart = Date.now()): void {
   const now = Date.now();
-  const waits = (["anilist", "simkl"] as Service[])
-    .map((s) => holdUntil[s] - now)
-    .filter((w) => w > 0);
+  const waits = SERVICES
+    .filter((s) => holdUntil[s] > passStart && (holdUntil[s] > now || (syncOn(s) && !stopped[s])))
+    .map((s) => Math.max(0, holdUntil[s] - now));
   const work = Number.isFinite(workAt) ? Math.max(0, workAt - now) + 1000 : Infinity;
   const wait = Math.min(...waits, work);
   if (Number.isFinite(wait)) schedule(Math.max(DEBOUNCE_MS, wait));
@@ -764,11 +969,11 @@ function serviceUsable(service: Service): boolean {
 }
 
 /** When the next pass has something to do for a usable service: a pending
- *  removal past its grace, or past REMOVE_HOLD_MAX_MS when it waits for an
- *  unanswered title, or a backed-off id (still queued or pending removal) whose
- *  backoff ends, never before that service's hold ends (a due item of a held
- *  service must not wake a pass every few seconds). Infinity when nothing is
- *  due. */
+ *  removal past its grace and the end of what it waits for (`holdRemovals`), a
+ *  title it waits for that can be asked again, or a backed-off id (still queued
+ *  or pending removal) whose backoff ends, never before that service's hold
+ *  ends (a due item of a held service must not wake a pass every few seconds).
+ *  Infinity when nothing is due. */
 function nextWorkAt(rec: SyncRecord, planned: Set<string>, passStart: number): number {
   let at = Infinity;
   // Only a time after this pass BEGAN counts: something already due then that
@@ -779,12 +984,15 @@ function nextWorkAt(rec: SyncRecord, planned: Set<string>, passStart: number): n
   const services: Service[] = (["anilist", "simkl"] as Service[]).filter(serviceUsable);
   if (services.length === 0) return at;
   for (const s of services) {
-    for (const [id, since] of missingSince[s]) {
+    for (const [id, gone] of missingSince[s]) {
       if (!rec[s][id]) continue;
       const b = failBackoff.get(backoffKey(s, id));
-      const free = Math.max(b ? b.until : 0, holdUntil[s]);
-      consider(Math.max(since + REMOVE_GRACE_MS, free));
-      consider(Math.max(since + REMOVE_HOLD_MAX_MS, free));
+      consider(Math.max(gone.at + REMOVE_GRACE_MS, gone.until ?? 0, b ? b.until : 0, holdUntil[s]));
+    }
+    if (!deletesPending(s, rec[s])) continue;
+    for (const id of openTwins(s, rec)) {
+      const b = failBackoff.get(backoffKey(s, id));
+      if (b) consider(Math.max(b.until, holdUntil[s]));
     }
   }
   for (const [key, b] of failBackoff) {
@@ -825,6 +1033,24 @@ function libraryHasProgress(id: string): boolean {
   return itemHasProgress((opts.getLibrary?.() ?? []).find((i) => i.id === id));
 }
 
+/** Every title the library shows started, for a check of many ids. */
+function progressIds(): Set<string> {
+  return new Set((opts.getLibrary?.() ?? []).filter(itemHasProgress).map((i) => i.id));
+}
+
+/** Started in the library, or marked watched / in progress by hand. */
+function isStarted(id: string, progress: ReadonlySet<string>): boolean {
+  const state = getManualWatchedState(id);
+  return (state !== null && state !== "planned") || progress.has(id);
+}
+
+/** The media type a library row gives its title, when it is one the addons and
+ *  Simkl know. */
+function rowType(item: LibraryItem | undefined): string | null {
+  const type = (item?.media_type ?? "").toLowerCase();
+  return type === "series" || type === "anime" || type === "movie" ? type : null;
+}
+
 /** The active account scope when the manual-watched store holds its marks,
  *  else null (a guest's or the previous account's Queue is not this one's). */
 function activeScope(): string | null {
@@ -833,17 +1059,58 @@ function activeScope(): string | null {
   return opts.getManualScope?.() === `user-${conn.scope}` ? conn.scope : null;
 }
 
+/** Note what the Queue holds; a title in it is not missing. On every change of
+ *  it or of the connections, not only in a pass: none runs while the services
+ *  are held, for hours at times. A title queued and pulled out again in that
+ *  time would be known to nobody, and one taken out again would still count as
+ *  missing since the first time, so its removal got no minute of grace. */
+function noteQueue(): void {
+  if (activeScope() === null || !SERVICES.some(syncOn)) return;
+  for (const id of getPlannedQueue()) {
+    queuedBefore.add(id);
+    for (const s of SERVICES) missingSince[s].delete(id);
+  }
+}
+
+/** Forget the titles that left the Queue unstarted once Aura owns no entry at
+ *  all; until then the newest TWIN_CAP stay. Not merely while a removal is
+ *  pending: a title can leave minutes before the one its entry is named after,
+ *  or in a pass that looked for removals already, and be started after both. */
+function trimQueuedBefore(rec: SyncRecord): void {
+  const owns = SERVICES.some((s) => Object.values(rec[s]).some((r) => r.created));
+  const left = owns ? [...queuedBefore].filter((id) => getManualWatchedState(id) !== "planned").slice(-TWIN_CAP) : [];
+  queuedBefore = new Set(left);
+  noteQueue();
+}
+
+/** The Queue, the marks or the connections changed. A title that left the Queue
+ *  started or marked through a pull has no diff (`onQueueDiff`), so it is
+ *  graduated here, and on disk: the app can close, or the next pull can bring
+ *  the Queue mark back, before any pass. */
+function onQueueChange(): void {
+  const left = [...queuedBefore].filter((id) => getManualWatchedState(id) !== "planned");
+  if (left.length > 0 && activeScope() !== null) {
+    const progress = progressIds();
+    const started = left.filter((id) => isStarted(id, progress));
+    for (const id of started) queuedBefore.delete(id);
+    addMarks(started.map((id): [string, QueueMark] => [id, "started"]));
+  }
+  noteQueue();
+  schedule();
+}
+
 /** A local Queue change (never a cloud pull: that reloads the store without
  *  per-id diffs). A title that leaves the Queue is checked for library
  *  progress NOW, while its Library row is still in the snapshot (a Library
  *  removal clears the planned mark in the same tick it filters the row out,
- *  before the re-render that drops it from the library ref). A title queued
- *  here again loses its tombstone. */
+ *  before the re-render that drops it from the library ref). One marked
+ *  watched or in progress counts as started. A title queued here again loses
+ *  its tombstone. */
 function onQueueDiff(diffs: WatchedSyncDiff[]): void {
-  const found: [string, "started" | "queued"][] = [];
+  const found: [string, QueueMark][] = [];
   for (const d of diffs) {
     if (d.oldState === "planned" && d.newState !== "planned") {
-      if (libraryHasProgress(d.id)) found.push([d.id, "started"]);
+      if (d.newState !== null || libraryHasProgress(d.id)) found.push([d.id, "started"]);
     } else if (d.newState === "planned" && d.oldState !== "planned") {
       found.push([d.id, "queued"]);
     }
@@ -855,132 +1122,469 @@ function onQueueDiff(diffs: WatchedSyncDiff[]): void {
  *  the rows are gone (the bulk auto-remove sweep clears them after its cloud
  *  write): a started one graduates now, while its progress can be read. */
 export function graduateListSync(items: readonly LibraryItem[]): void {
-  addMarks(items.filter(itemHasProgress).map((i) => [i.id, "started"] as [string, "started"]));
+  addMarks(items.filter(itemHasProgress).map(
+    (i): [string, QueueMark] => [i.id, getManualWatchedState(i.id) === "planned" ? "started" : "swept"],
+  ));
 }
 
-/** Queue marks for the active scope, written now when no pass holds the
- *  record, else merged by that pass's next save. */
-function addMarks(found: readonly [string, "started" | "queued"][]): void {
+/** Queue marks for the active scope, written to the stored record now: a quit
+ *  must not lose them. A pass that runs holds its own copy of the record and
+ *  saves over it, so they wait for that one too. */
+function addMarks(found: readonly [string, QueueMark][]): void {
   if (found.length === 0) return;
   const scope = activeScope();
   if (!scope) return;
-  const marks = pendingMarks.get(scope) ?? new Map<string, "started" | "queued">();
-  pendingMarks.set(scope, marks);
-  for (const [id, mark] of found) {
-    marks.delete(id);
-    marks.set(id, mark);
-  }
-  while (marks.size > CAP_PER_SERVICE) {
-    const oldest = marks.keys().next().value;
-    if (oldest === undefined) break;
-    marks.delete(oldest);
-  }
-  // Written now when no pass holds the record (a restart before the next
-  // pass must not lose a graduation); else that pass's next save merges it.
-  if (running) return;
+  const marks = [...(pendingMarks.get(scope) ?? []), ...found];
+  pendingMarks.set(scope, marks.slice(-CAP_PER_SERVICE));
   const rec = loadRecord(scope);
-  if (mergeSeeds(scope, rec)) saveRecord(scope, rec);
+  if (running ? mergeMarks(rec, found) : mergeSeeds(scope, rec)) saveRecord(scope, rec);
 }
 
-/** The removal half shared by both services: which recorded ids left the
- *  Queue, split into forgotten (graduated / never created) and to-delete
- *  (created here, past the grace). Mutates `recs` for the forgotten ones. */
-function splitRemovals<T extends { created?: true }>(
+/** The gate every deletion passes: each service's pass begins with it, and runs
+ *  it again whenever it could send a removal next, with no wait in between.
+ *  What is started or marked is read live, for every title the Queue holds or
+ *  held (`queuedBefore`) and every record, after the marks that came meanwhile:
+ *  a call can take minutes, the other service's too. A title found here that
+ *  has no answer becomes one to ask (`twins`), and the asks go out first. */
+function releaseStarted(scope: string, rec: SyncRecord): void {
+  mergeSeeds(scope, rec);
+  noteQueue();
+  const progress = progressIds();
+  const known = new Set([...queuedBefore, ...Object.keys(rec.anilist), ...Object.keys(rec.simkl)]);
+  graduate(rec, [...known].filter((id) => isStarted(id, progress)));
+}
+
+/** The removal half shared by both services, after `releaseStarted`: which
+ *  recorded ids left the Queue, split into forgotten (started, or never
+ *  created) and to-delete (created here, past the grace). Mutates the records
+ *  for the forgotten ones. Another id of an entry Aura still owns is not
+ *  forgotten: started later, only its record tells that the entry is the
+ *  user's. */
+function splitRemovals(
   service: Service,
-  recs: Record<string, T>,
-  planned: Set<string>,
-  canDelete: (rec: T) => boolean,
+  rec: SyncRecord,
+  canDelete: (r: Partial<EntryRec>) => boolean,
   tally: BackoffTally,
 ): string[] {
   const now = Date.now();
   const missing = missingSince[service];
+  const recs: Record<string, Partial<EntryRec>> = rec[service];
   const toDelete: string[] = [];
+  const owned = new Set(Object.values(recs).filter((r) => r.created && canDelete(r)).map(entryOf));
+  owned.delete(undefined);
   for (const id of Object.keys(recs)) {
-    if (planned.has(id)) continue;
-    const rec = recs[id];
-    if (getManualWatchedState(id) !== null || libraryHasProgress(id) || !rec.created || !canDelete(rec)) {
-      delete recs[id];
+    // Live: the other service's half of the pass may have taken minutes.
+    if (getManualWatchedState(id) === "planned") continue;
+    const r = recs[id];
+    if (!r.created || !canDelete(r)) {
+      if (!owned.has(entryOf(r))) delete recs[id];
       continue;
     }
-    const since = missing.get(id);
-    if (since === undefined) { missing.set(id, now); continue; }
+    const gone = missing.get(id);
+    if (!gone) { missing.set(id, { at: now }); continue; }
     // Inside the grace a removal is not due yet (not waiting); a due one in
     // backoff is waiting.
-    if (now - since >= REMOVE_GRACE_MS && !tallyBackoff(service, id, now, tally)) toDelete.push(id);
+    if (now - gone.at >= REMOVE_GRACE_MS && !tallyBackoff(service, id, now, tally)) toDelete.push(id);
   }
   return toDelete;
 }
 
-/** Take the removals that still wait for an unanswered title
- *  (REMOVE_HOLD_MAX_MS) out of `ids`, in place. Returns how many. One whose
- *  entry (`entryOf`) a queued title's record names too is left in: the heir
- *  check hands the entry over now, while that title is still queued. */
-function holdRemovals<T>(
-  service: Service,
-  recs: Record<string, T>,
-  ids: string[],
-  entryOf: (rec: T) => number | string | undefined,
-): number {
-  const now = Date.now();
-  const queued = new Set<number | string>();
+/** The entries the queued titles' records name. */
+function queuedEntries(recs: Record<string, Partial<EntryRec>>): Set<string> {
+  const out = new Set<string>();
   for (const id of Object.keys(recs)) {
     const entry = entryOf(recs[id]);
-    if (entry !== undefined && getManualWatchedState(id) === "planned") queued.add(entry);
-  }
-  const due = ids.filter((id) => {
-    if (now - (missingSince[service].get(id) ?? 0) >= REMOVE_HOLD_MAX_MS) return true;
-    const entry = recs[id] ? entryOf(recs[id]) : undefined;
-    return entry !== undefined && queued.has(entry);
-  });
-  const held = ids.length - due.length;
-  ids.splice(0, ids.length, ...due);
-  return held;
-}
-
-/** splitRemovals' check again, right before a removal batch is built: a later
- *  batch can leave minutes after the pass decided, so a title queued again
- *  since keeps its record (and is not deleted), and one marked or started
- *  since, or whose record lost `created` (a merged mark or pause), is
- *  forgotten as splitRemovals would. Returns the ids still to delete. */
-function recheckRemovals<T extends { created?: true }>(
-  service: Service,
-  recs: Record<string, T>,
-  ids: readonly string[],
-): string[] {
-  const out: string[] = [];
-  for (const id of ids) {
-    const rec = recs[id];
-    if (!rec) continue;
-    const state = getManualWatchedState(id);
-    if (state === "planned") { missingSince[service].delete(id); continue; }
-    if (state !== null || libraryHasProgress(id) || !rec.created) {
-      delete recs[id];
-      continue;
-    }
-    out.push(id);
+    if (entry !== undefined && getManualWatchedState(id) === "planned") out.add(entry);
   }
   return out;
 }
 
-/** The add half of recheckRemovals: the adds a pass picked, re-read right
- *  before their batch is sent. One no longer queued (removed, marked watched),
- *  started since, or deleted here since (a tombstone) is dropped; it is picked
- *  again by a later pass if it is queued again. */
-function recheckAdds<T>(rec: SyncRecord, items: readonly T[], keyOf: (item: T) => string): T[] {
+/** Whether a title out of the Queue still has an entry of Aura's to delete
+ *  (one no queued title takes over). Only then is anything asked or loaded
+ *  for its sake. */
+function deletesPending(service: Service, recs: Record<string, Partial<EntryRec>>): boolean {
+  const ids = [...missingSince[service].keys()].filter((id) => recs[id]?.created && getManualWatchedState(id) === null);
+  if (ids.length === 0) return false;
+  const queued = queuedEntries(recs);
+  return ids.some((id) => !queued.has(entryOf(recs[id]) ?? ""));
+}
+
+/** The `twins` the service has named no entry for yet, newest first. */
+function openTwins(service: Service, rec: SyncRecord): string[] {
+  const twins = rec.twins[service];
+  return Object.keys(twins).filter((id) => twins[id].e === undefined).sort((a, b) => twins[b].t - twins[a].t);
+}
+
+/** Forget the `twins` once `service` has no entry of Aura's left that a removal
+ *  could delete. Only after a pass that ran its course and left no queued title
+ *  waiting to make one: one cut short (the account changed) reads another Queue.
+ *  One still queued stays: started, it is not to be added (`recheckAdds`), also
+ *  when its library row is gone. */
+function dropTwins(service: Service, rec: SyncRecord): void {
+  if (Object.values(rec[service]).some((r) => r.created)) return;
+  for (const id of Object.keys(rec.twins[service])) {
+    if (getManualWatchedState(id) !== "planned") delete rec.twins[service][id];
+  }
+}
+
+/** Whether a removal waits for no answer any more: REMOVE_HOLD_MAX_MS is over,
+ *  and so is its one wait for details past that, if that began. */
+function lastCall(service: Service, rec: SyncRecord): boolean {
+  const now = Date.now();
+  return [...missingSince[service]].some(([id, gone]) =>
+    gone.at + REMOVE_HOLD_MAX_MS <= now && (gone.late ?? 0) + DETAIL_HOLD_MS <= now
+    && rec[service][id]?.created && getManualWatchedState(id) === null && !inBackoff(service, id));
+}
+
+/** The `twins` to ask for their entry now: a removal is pending, and they can
+ *  be asked (`askable`: their details are not what is missing). One whose ask
+ *  failed waits out its backoff, but is asked once more before a removal that
+ *  waits no longer (`lastCall`). */
+function twinsToAsk(
+  service: Service,
+  rec: SyncRecord,
+  asked: ReadonlySet<string>,
+  askable: (id: string) => boolean,
+): string[] {
+  if (!deletesPending(service, rec[service])) return [];
+  const last = lastCall(service, rec);
+  return openTwins(service, rec).filter((id) => !asked.has(id) && (last || !inBackoff(service, id)) && askable(id));
+}
+
+/** Note the entry each asked title is. An ask that failed or was deferred
+ *  backs off for that title alone (the adds have their own answers), and one
+ *  that missed for want of details (`hintless`) is asked again with them.
+ *  Returns whether the service's own limit stops the pass. */
+function settleAsks(
+  service: Service,
+  rec: SyncRecord,
+  parsed: ParsedResults,
+  ids: readonly string[],
+  hintless: ReadonlySet<string>,
+): boolean {
+  const rows = new Map(parsed.rows.map((row) => [row.key, row] as const));
+  for (const id of ids) {
+    const twin = rec.twins[service][id];
+    if (!twin) continue;
+    const row = rows.get(id);
+    if (row?.outcome === "exists" || row?.outcome === "absent") {
+      twin.e = entryOf({ aid: row.anilistId, s: row.simkl }) ?? "";
+    } else if (row?.outcome === "unmatched") {
+      if (hintless.has(id)) twin.nh = Date.now();
+      else twin.e = "";
+    } else {
+      noteFailed(service, id, DEFERRED_RETRY_MS);
+      continue;
+    }
+    noteAnswered(service, id);
+  }
+  if (parsed.rateLimited) handleError(service, "rate_limited");
+  else if (parsed.quotaUntil > Date.now()) handleError(service, "quota", parsed.quotaUntil);
+  else return false;
+  return true;
+}
+
+/** Whether the service still owes a queued title its answer (`due`: it has none,
+ *  or one to be asked again), whatever kept it: a failure, a backoff, the pass
+ *  that stopped, or that it was queued since the pass began. Not the ones that
+ *  only miss their details (`noDetail`), nor a started title. */
+function owesAnswer(service: Service, rec: SyncRecord, due: (id: string) => boolean, noDetail: ReadonlySet<string>): boolean {
+  const now = Date.now();
+  const progress = progressIds();
+  return getPlannedQueue().some((id) =>
+    due(id) && !noDetail.has(id) && !rec.twins[service][id] && !progress.has(id) && !isGone(rec, id, now));
+}
+
+/** Take the removals that still wait for an answer out of `ids`, in place: one
+ *  the service owes (a queued title's, `owesAnswer`, or a failed ask's;
+ *  REMOVE_HOLD_MAX_MS at most) or one that needs a title's details first (the
+ *  queued `noDetail` and the open `twins`). Returns how many.
+ *
+ *  The wait for details ends DETAIL_HOLD_MS after it began: with the removal,
+ *  the end of a hold of the service, or the last title that turned up without
+ *  them (`detailWait`) or was started since, and at REMOVE_HOLD_MAX_MS whatever
+ *  it waits for. One that is fresh by then (the service was held, so nothing
+ *  could be asked before, or its title is new) is let run its time, ONCE per
+ *  removal (`late`). A hold an add set in this very pass would
+ *  keep the service from asking with them, so it ends with that wait. With no
+ *  addon list or offline nothing loads, and only REMOVE_HOLD_MAX_MS counts.
+ *
+ *  One whose entry a queued title's record names too is left in: takeRemovals
+ *  hands the entry over now, while that title is still queued. So is one that
+ *  lost `created`: it is forgotten there. */
+function holdRemovals(
+  service: Service,
+  rec: SyncRecord,
+  ids: string[],
+  due: (id: string) => boolean,
+  noDetail: ReadonlySet<string>,
+): number {
+  if (ids.length === 0) return 0;
+  const recs: Record<string, Partial<EntryRec>> = rec[service];
+  const twins = rec.twins[service];
+  const open = openTwins(service, rec);
+  const owed = owesAnswer(service, rec, due, noDetail) || open.some((id) => inBackoff(service, id));
+  const bare = [...noDetail, ...open].filter((id) => !inBackoff(service, id) && detailOpen(id));
+  if (!owed && bare.length === 0) return 0;
+  waitForDetails(service, bare);
+  const since = detailWait[service];
+  const turnedUp = Math.max(0, ...bare.map((id) => Math.max(since.get(id) ?? 0, twins[id]?.t ?? 0)));
+  const now = Date.now();
+  const queued = queuedEntries(recs);
+  const go = ids.filter((id) => {
+    const gone = missingSince[service].get(id);
+    if (!gone || !recs[id]?.created || queued.has(entryOf(recs[id]) ?? "")) return true;
+    const last = gone.at + REMOVE_HOLD_MAX_MS;
+    let until = owed ? last : 0;
+    if (bare.length > 0) {
+      const end = since.size === 0 ? last : Math.max(gone.at, turnedUp) + DETAIL_HOLD_MS;
+      if (now >= last && now < end) gone.late ??= now;
+      until = Math.max(until, gone.late === undefined ? Math.min(end, last) : gone.late + DETAIL_HOLD_MS);
+    }
+    if (now >= until) return true;
+    gone.until = until;
+    if (gone.late !== undefined && holdUntil[service] > until) setHold(service, until, holdReason[service] ?? "failed");
+    return false;
+  });
+  const held = ids.length - go.length;
+  ids.splice(0, ids.length, ...go);
+  return held;
+}
+
+/** The entry of `id` was deleted: no record naming it is true any more, so
+ *  another id of it queued since is added anew. */
+function forgetDeleted(service: Service, recs: Record<string, Partial<EntryRec>>, id: string): void {
+  const entry = entryOf(recs[id]);
+  delete recs[id];
+  missingSince[service].delete(id);
+  if (entry === undefined) return;
+  for (const o of Object.keys(recs)) {
+    if (entryOf(recs[o]) === entry) { delete recs[o]; missingSince[service].delete(o); }
+  }
+}
+
+/** The next removals to send, at most `max`, out of `ids` (in place). Read live,
+ *  right after `releaseStarted`: a batch can leave minutes after the pass
+ *  picked them. A title queued again since keeps its record, and one whose
+ *  record lost `created` (started, marked, a merged pause) is forgotten. */
+function takeRemovals(service: Service, rec: SyncRecord, ids: string[], max: number): string[] {
+  const recs: Record<string, Partial<EntryRec>> = rec[service];
+  const out: string[] = [];
+  for (const id of ids.splice(0, max)) {
+    const r = recs[id];
+    if (!r) continue;
+    if (getManualWatchedState(id) === "planned") { missingSince[service].delete(id); continue; }
+    if (!r.created) { delete recs[id]; continue; }
+    // Back in the Queue and out again since the pass picked it: a new minute,
+    // from the next pass on.
+    if (!missingSince[service].has(id)) continue;
+    // Two Queue titles can be one entry (a tt and a kitsu id of the same show):
+    // the second add finds the entry the first one made and reads "exists".
+    // While another of them is still queued the entry stays, and that title
+    // takes over the ownership, so ITS removal deletes it.
+    const heir = Object.keys(recs).find(
+      (o) => o !== id && entryOf(recs[o]) === entryOf(r) && getManualWatchedState(o) === "planned",
+    );
+    if (!heir) { out.push(id); continue; }
+    recs[heir].created = true;
+    if (r.eid !== undefined) recs[heir].eid = r.eid;
+    // Its record stays as another id of that entry (splitRemovals).
+    delete r.created;
+    missingSince[service].delete(id);
+  }
+  return out;
+}
+
+/** The adds a pass picked, re-read right before their batch is sent. One no
+ *  longer queued (removed, marked watched), started (now, or remembered as
+ *  such: its library row may be gone), or deleted here since (a tombstone) is
+ *  dropped; it is picked again by a later pass if it is queued again. */
+function recheckAdds<T>(service: Service, rec: SyncRecord, items: readonly T[], keyOf: (item: T) => string): T[] {
   const now = Date.now();
   return items.filter((item) => {
     const id = keyOf(item);
-    return getManualWatchedState(id) === "planned" && !isGone(rec, id, now) && !libraryHasProgress(id);
+    return getManualWatchedState(id) === "planned" && !isGone(rec, id, now)
+      && !rec.twins[service][id] && !libraryHasProgress(id);
   });
+}
+
+/** Connected, with its Queue sync switched on. */
+function syncOn(service: Service): boolean {
+  const c = getScrobbleConnections();
+  return service === "anilist" ? c.anilist && c.anilistQueueSync : c.simkl && c.simklQueueSync;
 }
 
 /** Whether `service` may still be sent anything for `scope`: re-read before
  *  every batch, so disconnecting it, switching its Queue sync off or a scope
  *  change mid-pass stops the batches that are left. */
 function stillSyncing(service: Service, scope: string): boolean {
-  if (activeScope() !== scope) return false;
-  const c = getScrobbleConnections();
-  return service === "anilist" ? c.anilist && c.anilistQueueSync : c.simkl && c.simklQueueSync;
+  return activeScope() === scope && syncOn(service);
+}
+
+// ---------------------------------------------------------------------------
+// Details a pending removal waits for
+// ---------------------------------------------------------------------------
+
+/** A load of titles' details: its timeouts, the titles still to load in order,
+ *  the ones begun (DETAIL_CHUNK at most) and how many of those run now. `fill`
+ *  begins what it can, and ends the load when nothing runs. */
+interface Loader {
+  timers: Set<number>;
+  next: string[];
+  begun: Set<string>;
+  busy: number;
+  fill: () => void;
+}
+/** The load running now (one at a time); null for none. One that is dropped
+ *  loads no further title and reports nothing. */
+let loader: Loader | null = null;
+/** The titles whose details a service's pending removals wait for, and since when
+ *  (empty: none, or nothing can be loaded). One that turns up late gets the
+ *  same time as the first. A hold of the service starts them all anew: they can
+ *  only be asked after it. Emptied once no removal is pending. */
+const detailWait: Record<Service, Map<string, number>> = { anilist: new Map(), simkl: new Map() };
+/** How often the app went offline. A load that saw it change says nothing about
+ *  its title, however short that was. */
+let offlineCount = 0;
+function onOffline(): void {
+  offlineCount += 1;
+}
+/** id -> when its load ended, with details or without. A title tried within
+ *  DETAIL_RETRY_MS is not loaded again and holds no removal. In memory,
+ *  capped at CAP_PER_SERVICE. */
+const detailTried = new Map<string, number>();
+
+function isTried(id: string): boolean {
+  const t = detailTried.get(id);
+  return t !== undefined && Date.now() - t < DETAIL_RETRY_MS;
+}
+
+/** Whether a title with no answer for want of its details can still get one:
+ *  they were not tried, or they came since (the next pass asks with them). */
+function detailOpen(id: string): boolean {
+  return !isTried(id) || peekCachedDetailById(id) != null;
+}
+
+function isOffline(): boolean {
+  return typeof navigator !== "undefined" && navigator.onLine === false;
+}
+
+/** No addon list yet, or offline: nothing can be loaded now. */
+function loadBlocked(): boolean {
+  return isOffline() || (opts.getAddons?.() ?? []).length === 0;
+}
+
+/** `service`'s removals wait for the details of `ids` and no others: from now on,
+ *  or from when they began to. */
+function waitForDetails(service: Service, ids: readonly string[]): void {
+  const since = detailWait[service];
+  const now = Date.now();
+  detailWait[service] = new Map(loadBlocked() ? [] : ids.map((id) => [id, since.get(id) ?? now]));
+}
+
+/** Whether a title is still out of the Queue with its removal open. */
+function removalPending(): boolean {
+  return SERVICES.some((s) => [...missingSince[s].keys()].some((id) => getManualWatchedState(id) === null));
+}
+
+/** Drop the load that runs and everything it learned. */
+function stopLoader(): void {
+  for (const t of loader?.timers ?? []) window.clearTimeout(t);
+  loader = null;
+  for (const s of SERVICES) detailWait[s].clear();
+  detailTried.clear();
+}
+
+/** One title's details into the cache: the type its library row names, then
+ *  the Queue page's order for a title of unknown type. Ends after
+ *  DETAIL_TIMEOUT_MS whatever the addons do (a late answer is still cached).
+ *  A miss metaCache still holds is asked again: it may be an offline one. */
+function loadDetail(run: Loader, addons: AddonEntry[], id: string): Promise<void> {
+  return new Promise((resolve) => {
+    let over = false;
+    const end = () => {
+      over = true;
+      window.clearTimeout(timer);
+      run.timers.delete(timer);
+      resolve();
+    };
+    const timer = window.setTimeout(end, DETAIL_TIMEOUT_MS);
+    run.timers.add(timer);
+    const own = rowType((opts.getLibrary?.() ?? []).find((i) => i.id === id));
+    void (async () => {
+      for (const type of new Set([...(own ? [own] : []), "series", "anime", "movie"])) {
+        if (over || loader !== run) return;
+        if (isOffline()) break;
+        if (await getMetaDetailFallback(addons, type, id, { keepThin: true, maxAgeMs: 0 }).catch(() => null)) break;
+      }
+      if (!over) end();
+    })();
+  });
+}
+
+/** Load the details of `ids` (the titles a pending removal waits for) in the
+ *  background, a chunk at a time, then schedule the pass that asks those titles
+ *  and starts the next chunk. Their answers are recorded, so each is loaded
+ *  once, not on every removal. It stops when no removal is pending any more.
+ *  While a load runs they join it, and the `started` ones come first whatever
+ *  was waiting: only those must be asked, and the rest can take longer than
+ *  the removal waits. Returns false when nothing can be loaded now: no title
+ *  counts as tried then. */
+function loadDetails(ids: readonly string[], started: (id: string) => boolean): boolean {
+  if (loadBlocked()) return false;
+  const addons = opts.getAddons?.() ?? [];
+  // The state too: the event comes a moment after it.
+  const seen = offlineCount;
+  const offline = () => isOffline() || offlineCount !== seen;
+  const run: Loader = loader ?? {
+    timers: new Set(), next: [], begun: new Set(), busy: 0,
+    fill: () => {
+      while (
+        loader === run && run.busy < DETAIL_CONCURRENCY && run.begun.size < DETAIL_CHUNK
+        && run.next.length > 0 && removalPending() && !offline()
+      ) {
+        const id = run.next.shift() as string;
+        run.begun.add(id);
+        run.busy += 1;
+        // Cached since (a page that was opened): another type tried now would be
+        // another title for a tmdb id.
+        void (peekCachedDetailById(id) == null ? loadDetail(run, addons, id) : Promise.resolve()).then(() => {
+          // Offline at any point meanwhile: an empty answer says nothing about
+          // the title, so the next pass loads it again.
+          if (loader === run && !offline()) {
+            detailTried.delete(id);
+            detailTried.set(id, Date.now());
+          }
+          run.busy -= 1;
+          run.fill();
+        });
+      }
+      if (loader !== run || run.busy > 0) return;
+      loader = null;
+      while (detailTried.size > CAP_PER_SERVICE) {
+        const oldest = detailTried.keys().next().value;
+        if (oldest === undefined) break;
+        detailTried.delete(oldest);
+      }
+      if (removalPending()) schedule();
+    },
+  };
+  const next = [...new Set([...ids, ...run.next])].filter((id) => !run.begun.has(id) && detailOpen(id));
+  if (next.length === 0) return true;
+  run.next = [...next.filter(started), ...next.filter((id) => !started(id))];
+  loader = run;
+  run.fill();
+  return true;
+}
+
+/** The titles to load for `service`'s pending removals, whose wait for them
+ *  begins here: the started ones and `queued` (newest first). One cached by now
+ *  (while it was asked without) costs no load, only the pass that asks it again. */
+function detailsWanted(service: Service, rec: SyncRecord, queued: readonly string[]): string[] {
+  const ids = !deletesPending(service, rec[service]) ? []
+    : [...openTwins(service, rec).filter((id) => !inBackoff(service, id)), ...queued].filter(detailOpen);
+  waitForDetails(service, ids);
+  return ids;
 }
 
 function errCode(e: unknown): string {
@@ -1083,36 +1687,39 @@ function settleBatch(
 // AniList
 // ---------------------------------------------------------------------------
 
-/** Returns whether any entry was created or deleted, and how many adds and
- *  removals were left unsent (held back, refused or failed). */
+/** An AniList add, or with `ask` the question which entry the title is: Rust
+ *  resolves it the same way and creates nothing ("exists" / "absent"). */
+type AnilistAdd = AnilistTitleRef & { ask?: true };
+
+/** Returns whether any entry was created or deleted, how many adds and
+ *  removals were left unsent (held back, refused or failed), and the titles
+ *  to load details for (`detailsWanted`). */
 async function passAnilist(
   scope: string,
   rec: SyncRecord,
   planned: string[],
   gen: number,
-): Promise<{ changed: boolean; waiting: number; backoffUntil: number; deferred: number }> {
+): Promise<{ changed: boolean; waiting: number; backoffUntil: number; deferred: number; wanted: string[] }> {
   const recs = rec.anilist;
-  const plannedSet = new Set(planned);
   const now = Date.now();
   const tally: BackoffTally = { n: 0, until: 0 };
-  /** Queued titles whose miss is hint-less (`nh`) and not due again. Not
-   *  waiting (they were sent), but unanswered. */
-  let unhinted = 0;
-  const adds = planned.filter((id) => {
+  /** Queued titles whose miss is hint-less (`nh`), from before or this pass.
+   *  Not waiting (they were sent), but a removal waits for their details. */
+  const noDetail = new Set<string>();
+  /** No answer, or a miss to be asked again. A miss of a title whose detail was
+   *  cached is an answer even when that detail gives no hints (not an anime, no
+   *  year). */
+  const due = (id: string) => {
     const r = recs[id];
+    return !r || (r.miss === true && missDue(r, id, Date.now()));
+  };
+  const adds = planned.filter((id) => {
     if (isGone(rec, id, now)) return false;
-    if (r && !(r.miss === true && missDue(r, id, now))) {
-      if (r.nh) unhinted += 1;
-      return false;
-    }
-    return !tallyBackoff("anilist", id, now, tally);
+    if (due(id)) return !tallyBackoff("anilist", id, now, tally);
+    if (recs[id].nh) noDetail.add(id);
+    return false;
   });
-  /** Queued titles with no answer yet: in backoff or `unhinted`, then the adds
-   *  this pass leaves deferred, failed or with a hint-less miss. Removals wait
-   *  for them (`holdRemovals`). A miss of a title whose detail was cached is an
-   *  answer even when that detail gives no hints (not an anime, no year). */
-  let unanswered = tally.n + unhinted;
-  const removeIds = splitRemovals("anilist", recs, plannedSet, (r) => !!r.aid && !!r.eid, tally);
+  const removeIds = splitRemovals("anilist", rec, (r) => !!r.aid && !!r.eid, tally);
   // A title queued again under another id is the last one in the Queue: asked
   // first, it is answered in time even behind a long list of title lookups.
   if (removeIds.length > 0) adds.reverse();
@@ -1137,52 +1744,43 @@ async function passAnilist(
   /** An add batch had failed rows: the adds left are dropped and only the due
    *  removals still go out. */
   let removalsOnly = false;
+  /** `twins` asked for their entry in this pass, once each. */
+  const asked = new Set<string>();
+  const asks = () => twinsToAsk("anilist", rec, asked, (id) => {
+    const nh = rec.twins.anilist[id].nh;
+    return nh === undefined || missDue({ t: nh, nh: true }, id, Date.now());
+  });
 
-  while (adds.length > 0 || removeIds.length > 0 || probe) {
+  while (adds.length > 0 || removeIds.length > 0 || probe || asks().length > 0) {
     if (gen !== resetGen) break;
     // The hold a failed add batch set is for the adds, not for these.
     if (stopped.anilist || (!removalsOnly && holdUntil.anilist > Date.now())) break;
     if (!stillSyncing("anilist", scope)) break;
+    if (removeIds.length > 0) releaseStarted(scope, rec);
+    // The asks go first, in calls of their own: the removals need them, and a
+    // long list of adds must not spend the title lookups before them. Read
+    // again for every batch, so a title started during the pass is asked too.
+    const askBatch = asks().slice(0, ANILIST_BATCH);
+    for (const id of askBatch) asked.add(id);
     // The adds were picked when the pass began, and a later batch can leave
     // minutes after: one that left the Queue, was marked, started or deleted
-    // here since is dropped (no Planning entry for it), as recheckRemovals
-    // does for the removals.
-    const addBatch = recheckAdds(rec, adds.splice(0, ANILIST_BATCH), (id) => id);
-    const removeBatch: string[] = [];
+    // here since is dropped (no Planning entry for it).
+    const addBatch = askBatch.length > 0 ? [] : recheckAdds("anilist", rec, adds.splice(0, ANILIST_BATCH), (id) => id);
+    let removeBatch: string[] = [];
     // Removals go out only after every add, never in the same call: an add
     // can find ("exists") the very entry a removal names (a pick cleared back
     // to the match it replaced, a second title of the same media), and only
-    // its record lets the heir check below keep it. While a queued title is
-    // unanswered the ones with no heir yet wait, for REMOVE_HOLD_MAX_MS at
-    // most.
-    const addsDone = adds.length === 0 && addBatch.length === 0;
-    if (addsDone && unanswered > 0) held += holdRemovals("anilist", recs, removeIds, (r) => r.aid);
-    const dueRemovals = addsDone ? removeIds.splice(0, ANILIST_BATCH) : [];
-    for (const id of recheckRemovals("anilist", recs, dueRemovals)) {
-      const r = recs[id];
-      // Two Queue titles can be one AniList media (a tt and a kitsu id of the
-      // same show): the second add finds the entry the first one made and
-      // reads "exists". While another of them is still queued the entry
-      // stays, and that title takes over the ownership, so ITS removal
-      // deletes it. Queued is read live: a batch can leave minutes after the
-      // pass began.
-      const heir = Object.keys(recs).find(
-        (o) => o !== id && recs[o].aid === r.aid && getManualWatchedState(o) === "planned",
-      );
-      if (heir) {
-        const h = recs[heir];
-        h.eid = r.eid;
-        // A started heir has graduated: the entry is the user's to keep.
-        if (!libraryHasProgress(heir)) h.created = true;
-        delete recs[id];
-        missingSince.anilist.delete(id);
-        continue;
-      }
-      removeBatch.push(id);
+    // its record lets takeRemovals keep it. While a title is unanswered the
+    // ones with no heir yet wait (`holdRemovals`).
+    if (askBatch.length === 0 && adds.length === 0 && addBatch.length === 0) {
+      held += holdRemovals("anilist", rec, removeIds, due, noDetail);
+      removeBatch = takeRemovals("anilist", rec, removeIds, ANILIST_BATCH);
     }
-    if (addBatch.length === 0 && removeBatch.length === 0 && !probe) continue;
+    if (askBatch.length === 0 && addBatch.length === 0 && removeBatch.length === 0 && !probe) continue;
     probe = false;
-    const add: AnilistTitleRef[] = addBatch.map((id) => anilistAddRef(id));
+    const add: AnilistAdd[] = askBatch.length > 0
+      ? askBatch.map((id) => ({ ...anilistAddRef(id), ask: true }))
+      : addBatch.map((id) => anilistAddRef(id));
     // Adds that went out with no pick and no hints for want of a cached
     // detail: their miss is recorded `nh` (asked again soon), never the
     // week-long miss a judged title gets.
@@ -1223,6 +1821,12 @@ async function passAnilist(
       }
       rec.aa = parsed.account;
     }
+    if (askBatch.length > 0) {
+      const stop = settleAsks("anilist", rec, parsed, askBatch, hintless);
+      persist(scope, rec, gen);
+      if (stop) break;
+      continue;
+    }
     const t = Date.now();
     for (const row of parsed.rows) {
       switch (row.outcome) {
@@ -1239,11 +1843,10 @@ async function passAnilist(
           break;
         case "unmatched":
           recs[row.key] = hintless.has(row.key) ? { t, miss: true, nh: true } : { t, miss: true };
-          if (hintless.has(row.key)) unanswered += 1;
+          if (hintless.has(row.key)) noDetail.add(row.key);
           break;
         case "deleted":
-          delete recs[row.key];
-          missingSince.anilist.delete(row.key);
+          forgetDeleted("anilist", recs, row.key);
           rec.gone[row.key] = t;
           changed = true;
           break;
@@ -1256,7 +1859,6 @@ async function passAnilist(
           // recorded, no hold, no per-id backoff; a later pass asks again.
           deferred += 1;
           unsent += 1;
-          unanswered += 1;
           break;
         default:
           // "failed": nothing recorded, the retry asks again.
@@ -1271,17 +1873,19 @@ async function passAnilist(
       // Queue), and a removal past its hold must not wait for them. AniList's
       // own rate limit still stops everything.
       if (addBatch.length === 0 || removeIds.length === 0 || parsed.rateLimited) break;
-      const dropped = adds.splice(0).length;
-      unsent += dropped;
-      unanswered += settled.failed + dropped;
+      unsent += adds.splice(0).length;
       removalsOnly = true;
     }
+  }
+  if (stillSyncing("anilist", scope) && noDetail.size === 0 && !owesAnswer("anilist", rec, due, noDetail)) {
+    dropTwins("anilist", rec);
   }
   return {
     changed,
     waiting: adds.length + removeIds.length + held + unsent + tally.n,
     backoffUntil: tally.until,
     deferred,
+    wanted: detailsWanted("anilist", rec, planned.filter((id) => noDetail.has(id)).reverse()),
   };
 }
 
@@ -1353,53 +1957,61 @@ function anilistAddRef(id: string): AnilistTitleRef {
 // ---------------------------------------------------------------------------
 
 /** Returns how many adds and removals were left unsent (held back, refused
- *  or failed). */
+ *  or failed), and the titles to load details for (`detailsWanted`). */
 async function passSimkl(
   scope: string,
   rec: SyncRecord,
   planned: string[],
   gen: number,
-): Promise<{ waiting: number; backoffUntil: number }> {
+): Promise<{ waiting: number; backoffUntil: number; wanted: string[] }> {
   const recs = rec.simkl;
-  const plannedSet = new Set(planned);
   const now = Date.now();
-  type AddItem = { key: string; kind: SimklKind; title?: string; year?: number; ids: Record<string, string | number> };
-  const adds: AddItem[] = [];
-  const tally: BackoffTally = { n: 0, until: 0 };
-  /** Queued tt / tmdb ids held back for want of cached meta: still waiting. */
-  let noMeta = 0;
-  for (const id of planned) {
-    const r = recs[id];
-    if (r && !(r.miss === true && now - r.t > MISS_RETRY_MS)) continue;
-    if (isGone(rec, id, now) || tallyBackoff("simkl", id, now, tally)) continue;
+  type AddItem = { key: string; kind: SimklKind; title?: string; year?: number; ids: Record<string, string | number>; ask?: true };
+  const rows = () => new Map((opts.getLibrary?.() ?? []).map((i) => [i.id, i] as const));
+  /** Read again for every batch: a title started during the pass may have its
+   *  row, and with it its type, since then only. */
+  let library = rows();
+  /** What Simkl is sent for `id`, null while its kind is not known: the cached
+   *  detail's type, else the library row's. A tt id needs neither (Rust finds
+   *  the title by that id alone and writes under the kind Simkl names); a tmdb
+   *  id is a film's or a show's. */
+  const itemOf = (id: string): AddItem | null => {
     const detail = peekCachedDetailById(id);
-    const item = simklItemFor(id, detail?.media_type ?? null, detail);
-    if (!item) {
-      // A tt or tmdb id with no cached meta waits for a later pass (no meta
-      // fetch from here): neither says movie or show, so simklItemFor answers
-      // null until the meta is cached. It counts as waiting, so the status
-      // never says "nothing waiting" over it, and as unanswered. Only an id
-      // Simkl cannot take at all (no recognised id) is recorded as a miss.
-      if (/^(tt\d+|tmdb:\d+)/i.test(id.trim())) noMeta += 1;
-      else recs[id] = { t: now, miss: true };
-      continue;
-    }
+    const type = detail?.media_type ?? rowType(library.get(id)) ?? (/^tt\d/.test(id.trim()) ? "series" : null);
+    const item = simklItemFor(id, type, detail);
+    if (!item) return null;
     const year = detail?.release_info ? Number.parseInt(detail.release_info, 10) : NaN;
-    adds.push({
+    return {
       key: id,
       kind: item.kind,
       ...(detail?.name ? { title: detail.name } : {}),
       ...(Number.isFinite(year) && year > 1800 ? { year } : {}),
       ids: item.ids,
-    });
+    };
+  };
+  const adds: AddItem[] = [];
+  const tally: BackoffTally = { n: 0, until: 0 };
+  /** Queued tmdb ids held back for want of a type: still waiting, and a
+   *  removal waits for their details (one can be the entry it names). */
+  const noDetail = new Set<string>();
+  /** As in passAnilist. */
+  const due = (id: string) => {
+    const r = recs[id];
+    return !r || (r.miss === true && Date.now() - r.t > MISS_RETRY_MS);
+  };
+  for (const id of planned) {
+    if (!due(id) || isGone(rec, id, now) || tallyBackoff("simkl", id, now, tally)) continue;
+    const item = itemOf(id);
+    if (item) { adds.push(item); continue; }
+    // It counts as waiting, so the status never says "nothing waiting" over
+    // it. Only an id Simkl cannot take at all is recorded as a miss.
+    if (takesId("simkl", id)) noDetail.add(id);
+    else recs[id] = { t: now, miss: true };
   }
-  /** Queued titles with no answer yet, as in passAnilist. A title with no
-   *  cached meta is one: never asked, it can be the entry a removal names. */
-  let unanswered = tally.n + noMeta;
   // Only an entry whose Simkl id the add recorded is ever deleted: the
   // removal names that id, so a row missing the title's own external ids
   // (a default all-items anime row has no kitsu) can never strand it.
-  const removeIds = splitRemovals("simkl", recs, plannedSet, (r) => !!r.s, tally);
+  const removeIds = splitRemovals("simkl", rec, (r) => !!r.s, tally);
   // The last-queued title first, as in passAnilist: a large first sync has
   // only a few lookups per pass.
   if (removeIds.length > 0) adds.reverse();
@@ -1412,40 +2024,31 @@ async function passSimkl(
   /** An add batch could not be finished now (failed rows, the lookup budget):
    *  the adds left are dropped and only the due removals still go out. */
   let removalsOnly = false;
+  /** As in passAnilist. Simkl answers from the list it already read where the
+   *  title's own id is on it, else with a lookup from the same allowance. */
+  const asked = new Set<string>();
+  const asks = () => twinsToAsk("simkl", rec, asked, (id) => itemOf(id) !== null);
 
-  while (adds.length > 0 || removeIds.length > 0 || probe) {
+  while (adds.length > 0 || removeIds.length > 0 || probe || asks().length > 0) {
     if (gen !== resetGen) break;
     // The hold a half-answered add batch set is for the adds, not for these.
     if (stopped.simkl || (!removalsOnly && holdUntil.simkl > Date.now())) break;
     if (!stillSyncing("simkl", scope)) break;
-    // Adds re-read against the live Queue, as in passAnilist.
-    const addBatch = recheckAdds(rec, adds.splice(0, SIMKL_BATCH), (a) => a.key);
-    // Removals never share a call with adds, and the ones with no heir yet
-    // wait for the unanswered titles, REMOVE_HOLD_MAX_MS at most, as in
+    library = rows();
+    if (removeIds.length > 0) releaseStarted(scope, rec);
+    // The asks first, then the adds re-read against the live Queue, as in
     // passAnilist.
-    const addsDone = adds.length === 0 && addBatch.length === 0;
-    if (addsDone && unanswered > 0) held += holdRemovals("simkl", recs, removeIds, (r) => r.s);
-    const dueRemovals = addsDone ? removeIds.splice(0, SIMKL_BATCH) : [];
-    const removeBatch = recheckRemovals("simkl", recs, dueRemovals);
-    const remove: { key: string; simkl: string }[] = [];
-    for (const id of removeBatch) {
-      const r = recs[id];
-      if (!r?.s) { delete recs[id]; missingSince.simkl.delete(id); continue; }
-      // Two Queue titles can be one Simkl entry (a tt and a kitsu id of the
-      // same show). While another of them is still queued the entry stays,
-      // and that title takes over the ownership, so ITS removal deletes it.
-      // Queued is read live: a batch can leave minutes after the pass began.
-      const heir = Object.keys(recs).find(
-        (o) => o !== id && recs[o].s === r.s && getManualWatchedState(o) === "planned",
-      );
-      if (heir) {
-        // A started heir has graduated: the entry is the user's to keep.
-        if (!libraryHasProgress(heir)) recs[heir].created = true;
-        delete recs[id];
-        missingSince.simkl.delete(id);
-        continue;
-      }
-      remove.push({ key: id, simkl: r.s });
+    const askBatch = asks().slice(0, SIMKL_BATCH);
+    for (const id of askBatch) asked.add(id);
+    const addBatch = askBatch.length > 0
+      ? askBatch.map(itemOf).filter((a) => a !== null).map((a): AddItem => ({ ...a, ask: true }))
+      : recheckAdds("simkl", rec, adds.splice(0, SIMKL_BATCH), (a) => a.key);
+    // Removals never share a call with adds, and the ones with no heir yet
+    // wait for the unanswered titles, as in passAnilist.
+    let remove: { key: string; simkl: string }[] = [];
+    if (adds.length === 0 && addBatch.length === 0) {
+      held += holdRemovals("simkl", rec, removeIds, due, noDetail);
+      remove = takeRemovals("simkl", rec, removeIds, SIMKL_BATCH).map((id) => ({ key: id, simkl: recs[id].s as string }));
     }
     if (addBatch.length === 0 && remove.length === 0 && !probe) continue;
     probe = false;
@@ -1459,7 +2062,7 @@ async function passSimkl(
       const code = errCode(e);
       if (code === "quota") await refreshSimklBudget(scope);
       handleError("simkl", code, code === "quota" ? simklQuotaUntil(scope) : 0);
-      unsent += addBatch.length + remove.length;
+      unsent += (askBatch.length > 0 ? 0 : addBatch.length) + remove.length;
       break;
     }
     if (gen !== resetGen) break;
@@ -1478,6 +2081,12 @@ async function passSimkl(
       rec.sa = parsed.account;
       if (hadRecords) again = true;
     }
+    if (askBatch.length > 0) {
+      const stop = settleAsks("simkl", rec, parsed, askBatch, new Set());
+      persist(scope, rec, gen);
+      if (stop) break;
+      continue;
+    }
     const kinds = new Map(addBatch.map((a) => [a.key, a.kind] as const));
     const t = Date.now();
     for (const row of parsed.rows) {
@@ -1494,8 +2103,7 @@ async function passSimkl(
           recs[row.key] = { t, miss: true };
           break;
         case "deleted":
-          delete recs[row.key];
-          missingSince.simkl.delete(row.key);
+          forgetDeleted("simkl", recs, row.key);
           rec.gone[row.key] = t;
           break;
         case "kept":
@@ -1517,13 +2125,18 @@ async function passSimkl(
       // heir check sees it). Simkl's own limits still stop everything.
       if (addBatch.length === 0 || removeIds.length === 0) break;
       if (parsed.rateLimited || parsed.quotaUntil > Date.now()) break;
-      const dropped = adds.splice(0).length;
-      unsent += dropped;
-      unanswered += settled.failed + dropped;
+      unsent += adds.splice(0).length;
       removalsOnly = true;
     }
   }
-  return { waiting: adds.length + removeIds.length + held + unsent + tally.n + noMeta, backoffUntil: tally.until };
+  if (stillSyncing("simkl", scope) && noDetail.size === 0 && !owesAnswer("simkl", rec, due, noDetail)) {
+    dropTwins("simkl", rec);
+  }
+  return {
+    waiting: adds.length + removeIds.length + held + unsent + tally.n + noDetail.size,
+    backoffUntil: tally.until,
+    wanted: detailsWanted("simkl", rec, planned.filter((id) => noDetail.has(id)).reverse()),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1567,35 +2180,28 @@ async function runPass(): Promise<void> {
   let workAt = Infinity;
   /** When deferred AniList adds are asked again (Infinity: none). */
   let deferredRetryAt = Infinity;
+  /** Titles whose details a pending removal waits for. */
+  const wanted = new Set<string>();
   try {
     const rec = loadRecord(scope);
-    mergeSeeds(scope, rec);
+    // In the background, no pass waits for it: its end schedules the next.
+    const load = () => wanted.size === 0 || gen !== resetGen || activeScope() !== scope
+      || loadDetails([...wanted], (id) => SERVICES.some((s) => rec.twins[s][id]));
     const planned = getPlannedQueue();
     const plannedSet = new Set(planned);
-    // Forget "missing" marks for ids that came back.
-    for (const missing of Object.values(missingSince)) {
-      for (const id of [...missing.keys()]) {
-        if (plannedSet.has(id)) missing.delete(id);
-      }
-    }
-    // A queued title the library shows started has graduated: record it
-    // while the row is visible, since a later Library removal takes the row
-    // (and the evidence) with it.
-    const lib = opts.getLibrary?.() ?? [];
-    if (lib.length > 0 && planned.length > 0) {
-      const byId = new Map(lib.map((i) => [i.id, i] as const));
-      for (const id of planned) {
-        if ((rec.anilist[id]?.created || rec.simkl[id]?.created) && itemHasProgress(byId.get(id))) {
-          graduate(rec, id);
-        }
-      }
-    }
+    // `releaseStarted` also records what the library shows started while its
+    // row is visible: a later Library removal takes the row (and the evidence)
+    // with it.
     if (useAnilist) {
       // The hold (if any) has run out: its reason goes with it.
       clearHold("anilist");
+      releaseStarted(scope, rec);
       const res = await passAnilist(scope, rec, planned, gen);
       if (res.changed) invalidateAnilistSnapshot();
       noteRun("anilist", scope, res);
+      for (const id of res.wanted) wanted.add(id);
+      // Now, not after Simkl's half: its calls can outlast the wait.
+      load();
       // Deferred adds were not attempted: ask again later (sooner than any
       // hold, longer each pass that still defers).
       if (res.deferred > 0) {
@@ -1605,15 +2211,18 @@ async function runPass(): Promise<void> {
         deferredStreak = 0;
       }
     }
-    // The account may have switched, or Simkl been disconnected or its Queue
-    // sync switched off, while AniList answered.
-    if (useSimkl && stillSyncing("simkl", scope)) {
+    // The account may have switched, the records been reset, or Simkl been
+    // disconnected or its Queue sync switched off, while AniList answered.
+    if (useSimkl && gen === resetGen && stillSyncing("simkl", scope)) {
       clearHold("simkl");
-      noteRun("simkl", scope, await passSimkl(scope, rec, planned, gen));
+      releaseStarted(scope, rec);
+      const res = await passSimkl(scope, rec, planned, gen);
+      noteRun("simkl", scope, res);
+      for (const id of res.wanted) wanted.add(id);
     }
     if (gen === resetGen) {
       // Drop stale missing marks (ids the service no longer records) and
-      // backoffs for ids neither queued nor pending removal.
+      // backoffs for ids neither queued, pending removal nor still to ask.
       for (const s of ["anilist", "simkl"] as Service[]) {
         for (const id of [...missingSince[s].keys()]) {
           if (!rec[s][id]) missingSince[s].delete(id);
@@ -1621,11 +2230,19 @@ async function runPass(): Promise<void> {
       }
       for (const key of [...failBackoff.keys()]) {
         const i = key.indexOf(":");
+        const s = key.slice(0, i) as Service;
         const id = key.slice(i + 1);
-        if (!plannedSet.has(id) && !missingSince[key.slice(0, i) as Service].has(id)) failBackoff.delete(key);
+        if (!plannedSet.has(id) && !missingSince[s].has(id) && !rec.twins[s][id]) failBackoff.delete(key);
       }
       persist(scope, rec, gen);
-      workAt = Math.min(nextWorkAt(rec, plannedSet, passStart), deferredRetryAt);
+      // The Queue as it is now: one queued during the pass was not in `planned`.
+      trimQueuedBefore(rec);
+      const blocked = !load();
+      workAt = Math.min(
+        nextWorkAt(rec, plannedSet, passStart),
+        deferredRetryAt,
+        blocked ? Date.now() + DETAIL_BLOCKED_RETRY_MS : Infinity,
+      );
     }
   } catch (e) {
     console.debug("[list-sync] pass failed:", errCode(e));
@@ -1633,7 +2250,7 @@ async function runPass(): Promise<void> {
     running = false;
   }
   if (again) { again = false; schedule(); return; }
-  scheduleRetry(workAt);
+  scheduleRetry(workAt, passStart);
 }
 
 function onConnChange(): void {
@@ -1668,6 +2285,7 @@ function onConnChange(): void {
   if (simklChanged) { stopped.simkl = false; clearHold("simkl"); }
   if (scopeChanged) {
     clearMissing();
+    stopLoader();
     failBackoff.clear();
     touchScope(c.scope);
     resetStatus();
@@ -1680,7 +2298,9 @@ function onConnChange(): void {
   if (!c.anilistQueueSync) paused.push("anilist");
   if (!c.simklQueueSync) paused.push("simkl");
   if (paused.length > 0) pauseServices(c.scope, paused);
-  schedule();
+  // At launch and after an account change too: a pull can land before the
+  // first pass.
+  onQueueChange();
 }
 
 /** The user added a title to a list explicitly: it is theirs, so no record
@@ -1818,6 +2438,7 @@ function pauseServices(scope: string, services: Service[]): void {
 export function resetListSyncRecords(): void {
   resetGen += 1;
   clearMissing();
+  stopLoader();
   failBackoff.clear();
   pendingSeeds.clear();
   pendingMarks.clear();
@@ -1867,10 +2488,11 @@ export function startListSync(options: ListSyncOptions = {}): () => void {
   started = true;
   opts = options;
   notBefore = Date.now() + START_DELAY_MS;
-  const offManual = onManualWatchedChange(() => schedule());
+  const offManual = onManualWatchedChange(onQueueChange);
   const offDiff = onWatchedSync(onQueueDiff);
   const offConn = subscribeScrobbleConnections(onConnChange);
   window.addEventListener(LIST_ENTRY_ADDED_EVENT, onListEntryAdded);
+  window.addEventListener("offline", onOffline);
   lastPicks = null;
   onMatchesChange();
   const offMatches = subscribeAnilistMatches(onMatchesChange);
@@ -1882,10 +2504,12 @@ export function startListSync(options: ListSyncOptions = {}): () => void {
     offConn();
     offMatches();
     window.removeEventListener(LIST_ENTRY_ADDED_EVENT, onListEntryAdded);
+    window.removeEventListener("offline", onOffline);
     if (timer !== null) { window.clearTimeout(timer); timer = null; }
     opts = {};
     again = false;
     clearMissing();
+    stopLoader();
     failBackoff.clear();
     pendingSeeds.clear();
     pendingMarks.clear();

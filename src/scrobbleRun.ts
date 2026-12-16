@@ -12,7 +12,7 @@ import {
   type ScrobbleService,
 } from "./scrobbleConn";
 import { pushSimklHistory, simklItemFromEntry } from "./scrobbleSimkl";
-import { historyEntryForSend, type SplitMemo } from "./pickSend";
+import { historyEntryForSend, newSendMemo, PICK_LIST_FAILED } from "./pickSend";
 import type { HistoryEntry } from "./historyStore";
 
 // ---------------------------------------------------------------------------
@@ -39,6 +39,11 @@ import type { HistoryEntry } from "./historyStore";
 // and throttle do not apply to it. The call is one long await with no progress
 // of its own to report, so the run shows it as one labelled step (`step`) and
 // credits its rows only when the answer arrives, rather than inventing ticks.
+//
+// A REFUSED ROW (pickSend.ts: the episode list its Fix match pick needs could
+// not be loaded) is never sent. It counts as failed and stays unmarked, never
+// ineligible, so the next run tries it again. It made no request, so the loop
+// does not pace after it.
 // ---------------------------------------------------------------------------
 
 export interface ScrobbleRunState {
@@ -115,6 +120,8 @@ const IDLE: ScrobbleRunState = {
 let state: ScrobbleRunState = IDLE;
 const subscribers = new Set<() => void>();
 let cancelRequested = false;
+/** The live run's: a cancel ends its wait for an episode list at once. */
+let runAbort: AbortController | null = null;
 
 function setState(patch: Partial<ScrobbleRunState>): void {
   state = { ...state, ...patch };
@@ -139,7 +146,9 @@ export function isScrobbleRunning(): boolean {
 }
 
 export function cancelScrobbleRun(): void {
-  if (state.running) cancelRequested = true;
+  if (!state.running) return;
+  cancelRequested = true;
+  runAbort?.abort();
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -229,14 +238,29 @@ export async function startScrobbleRun(
   };
 
   let cancelled = false;
-  /** Each split season and episode list asked once for the whole run (pickSend.ts). */
-  const splitMemo: SplitMemo = new Map();
+  runAbort = new AbortController();
+  /** Each split season and episode list asked once for the whole run; a list
+   *  that failed is loaded again a bounded number of times (pickSend.ts). */
+  const memo = newSendMemo(runAbort.signal);
+  const refuse = (entry: HistoryEntry) => {
+    failed++;
+    if (!firstError) firstError = `${entry.name}: ${PICK_LIST_FAILED}`;
+  };
   try {
     for (let i = 0; i < rowWork.length; i++) {
       if (cancelRequested) break;
       const { entry: storedEntry, service } = rowWork[i];
       // The user's Fix match pick, read now (a row never stores its pair).
-      const entry = await historyEntryForSend(storedEntry, splitMemo);
+      const askedAt = Date.now();
+      const entry = await historyEntryForSend(storedEntry, memo);
+      if (cancelRequested) break;
+      if (!entry) {
+        refuse(storedEntry);
+        // Only after a real wait: a dead title's other rows are refused at
+        // once, and a render for each would stall the page.
+        if (Date.now() - askedAt > 100) setState({ done: i + 1, ok, failed });
+        continue;
+      }
 
       for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
         if (cancelRequested) break;
@@ -305,6 +329,21 @@ export async function startScrobbleRun(
       }
     }
 
+    // Simkl's picks first, while a cancel still counts: one can wait for an
+    // episode list. A refused row is left out of the batch, so the answers are
+    // read against `batch`, never `simklWork`.
+    const batch: HistoryEntry[] = [];
+    if (simklWork.length > 0 && !cancelRequested) {
+      setState({ done: rowWork.length, ok, failed });
+      const sends = await Promise.all(simklWork.map((w) => historyEntryForSend(w.entry, memo)));
+      if (!cancelRequested) {
+        sends.forEach((send, i) => {
+          if (send) batch.push(send);
+          else refuse(simklWork[i].entry);
+        });
+      }
+    }
+
     // The last point a cancel can still leave work unsent, so the summary's
     // `cancelled` is read HERE and not after the step below: a press during
     // that step changes nothing, and must not be reported as a cancel.
@@ -314,15 +353,14 @@ export async function startScrobbleRun(
     // after a cancel; once started it cannot be recalled (the bar hides its
     // Cancel meanwhile), so its answers are still recorded, since those
     // writes did happen.
-    if (simklWork.length > 0 && !cancelled) {
-      const n = simklWork.length;
-      setState({ step: `Simkl: sending ${n} item${n === 1 ? "" : "s"}` });
+    if (batch.length > 0 && !cancelled) {
+      const n = batch.length;
+      setState({ step: `Simkl: sending ${n} item${n === 1 ? "" : "s"}`, failed });
       try {
-        const sendEntries = await Promise.all(simklWork.map((w) => historyEntryForSend(w.entry, splitMemo)));
-        const results = await pushSimklHistory(scope, sendEntries.map(simklItemFromEntry));
+        const results = await pushSimklHistory(scope, batch.map(simklItemFromEntry));
         const refused: string[] = [];
         results.forEach((r, i) => {
-          const { entry } = simklWork[i];
+          const entry = batch[i];
           if (r.status === "added") {
             pending.push({ service: "simkl", id: entry.id, playedAt: entry.played_at });
             ok++;
@@ -343,7 +381,7 @@ export async function startScrobbleRun(
         failed += n;
         if (!firstError) firstError = String(err);
       }
-      setState({ step: "", done: rowWork.length + n, ok, failed });
+      setState({ step: "", done: work.length, ok, failed });
     }
   } finally {
     // Cancelled, threw, or ran to completion: keep the marks we earned and ALWAYS
@@ -351,6 +389,7 @@ export async function startScrobbleRun(
     // `return` in here -- that would swallow a genuine throw.
     flush();
     cancelRequested = false;
+    runAbort = null;
     setState({ ...IDLE });
     void invoke("set_scrobble_run_active", { active: false }).catch(() => {});
   }
