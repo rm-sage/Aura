@@ -11,18 +11,20 @@
 // something to show. Navigation reuses the existing `aura:open-meta` event.
 // ---------------------------------------------------------------------------
 
-import { memo, useEffect, useMemo, useReducer } from "react";
+import { memo, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { useLiveAnnouncer } from "./AppToast";
 import { useWindowHidden } from "./windowVisibility";
 import { useWatchTogether } from "./watchTogether/useWatchTogether";
 import { shrinkPoster } from "./posterSize";
 import { peekRichestCachedDetailById } from "./metaCache";
 import {
-  castVote, dismissWonVote, haveVoted, voteRemainingMs, VOTE_TOTAL_MS,
+  castVote, dismissWonVote, haveVoted, voteRemainingMs, voteTitle, voteToast, VOTE_TOTAL_MS,
 } from "./watchTogether/store";
 import type { VotePoll } from "./watchTogether/types";
 
-function PartyVotesOverlay({ suppressed = false }: { suppressed?: boolean }) {
+function PartyVotesOverlay({ suppressed = false, inPlayer = false }: { suppressed?: boolean; inPlayer?: boolean }) {
   const w = useWatchTogether();
+  const { announce, regions } = useLiveAnnouncer();
   const [, tick] = useReducer((n: number) => n + 1, 0);
 
   // The relay expires polls lazily (only on the next message), so a quiet room
@@ -39,20 +41,47 @@ function PartyVotesOverlay({ suppressed = false }: { suppressed?: boolean }) {
     return () => clearInterval(id);
   }, [hasActive, suppressed, hidden]);
 
-  if (w.status !== "connected") return null;
+  // Each poll and each winner is told once: a toast while the stack is hidden (a
+  // poll needs everyone's vote, so one nobody hears of can only run out), read
+  // out to a screen reader otherwise.
+  const told = useRef(new Set<string>());
+  const connected = w.status === "connected";
+  const news = connected ? [...activeLive.map((v) => v.id), ...w.wonVotes.map((v) => `won:${v.id}`)].join(" ") : "";
+  useEffect(() => {
+    if (!connected) return;
+    // Kept across a reconnect, which empties the list and fills it again.
+    const before = told.current;
+    told.current = new Set([...[...before].slice(-40), ...news.split(" ")]);
+    for (const v of activeLive) {
+      if (before.has(v.id) || haveVoted(v)) continue;
+      const ask = `${v.proposedByName} wants to watch ${voteTitle(v)}`;
+      if (!suppressed) announce(`${ask}: vote yes or no`);
+      else voteToast(`${ask}: ${inPlayer ? "open the party panel to vote" : "close this page to vote"}`, { duration: 8000 });
+    }
+    for (const v of w.wonVotes) {
+      if (before.has(`won:${v.id}`)) continue;
+      if (suppressed) voteToast(`The party agreed on ${voteTitle(v)}`, { tone: "success" });
+      else announce(`The party agreed on ${voteTitle(v)}`);
+    }
+  }, [connected, news, announce]);
+  // The winner's burst plays once, not on every return from a Detail page.
+  const burst = useRef(new Set<string>());
+
+  if (!connected) return <>{regions}</>;
   // Suppressed on detail pages / during playback so the stack never overlaps
   // the stream/episode selector or the player chrome.
-  if (suppressed) return null;
-  if (activeLive.length === 0 && w.wonVotes.length === 0 && !w.voteError) return null;
+  if (suppressed) return <>{regions}</>;
+  if (activeLive.length === 0 && w.wonVotes.length === 0 && !w.voteError) return <>{regions}</>;
 
   return (
+    <>
+    {regions}
     <div
       // right-5 keeps the stack clear of the content scrollbar.
       className="fixed right-5 top-20 z-[10000] flex flex-col items-end gap-3 w-[300px] max-w-[85vw]
                  pointer-events-none"
-      aria-live="polite"
     >
-      {w.wonVotes.map((v) => <WonCard key={v.id} vote={v} />)}
+      {w.wonVotes.map((v) => <WonCard key={v.id} vote={v} burst={burst.current} />)}
       {activeLive.map((v) => (
         <ActiveCard key={v.id} vote={v} memberCount={w.members.length} />
       ))}
@@ -63,6 +92,7 @@ function PartyVotesOverlay({ suppressed = false }: { suppressed?: boolean }) {
         </div>
       )}
     </div>
+    </>
   );
 }
 
@@ -160,17 +190,19 @@ function ActiveCard({ vote, memberCount }: { vote: VotePoll; memberCount: number
   );
 }
 
-function WonCard({ vote }: { vote: VotePoll }) {
+function WonCard({ vote, burst }: { vote: VotePoll; burst: Set<string> }) {
+  const [fresh] = useState(() => !burst.has(vote.id));
+  useEffect(() => { burst.add(vote.id); }, [burst, vote.id]);
   const open = () =>
     window.dispatchEvent(new CustomEvent("aura:open-meta", {
       detail: { metaId: vote.metaId, mediaType: vote.mediaType ?? undefined },
     }));
   return (
     <div
-      className="pointer-events-auto relative w-full overflow-hidden rounded-2xl cursor-pointer aura-vote-won-pop
+      className={`${fresh ? "aura-vote-won-pop" : ""} pointer-events-auto relative w-full overflow-hidden rounded-2xl cursor-pointer
                  bg-gradient-to-br from-ln-accent/25 to-ln-accent/5 border border-ln-accent/40
                  shadow-[0_8px_30px_rgb(var(--ln-accent-rgb)/0.25)] p-3 flex gap-3 items-start
-                 hover:from-ln-accent/30 transition-colors"
+                 hover:from-ln-accent/30 transition-colors`}
       onClick={open}
       role="button"
       tabIndex={0}
@@ -182,7 +214,7 @@ function WonCard({ vote }: { vote: VotePoll }) {
       }}
       title="Open details"
     >
-      <VoteBurst />
+      {fresh && <VoteBurst />}
       <Poster vote={vote} />
       <div className="flex-1 min-w-0">
         <p className="text-ln-accent text-[9.5px] uppercase tracking-[0.12em] font-bold flex items-center gap-1">

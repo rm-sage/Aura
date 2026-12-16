@@ -2216,6 +2216,7 @@ html[data-aura-scrolling] .aura-popup-breathe,
 html[data-aura-scrolling] .aura-bar-btn:hover,
 html[data-aura-scrolling] .aura-fresh-ring.is-busy svg,
 html[data-aura-scrolling] .aura-logo-breathe .aura-logo-bloom-glow,
+html[data-aura-scrolling] .aura-party-attention,
 html[data-aura-scrolling] .aura-splash-band {
   animation-play-state: paused !important;
 }
@@ -2239,6 +2240,7 @@ html[data-aura-idle="true"] .aura-popup-breathe,
 html[data-aura-idle="true"] .aura-scrub-fill::before,
 html[data-aura-idle="true"] .aura-buffering-text,
 html[data-aura-idle="true"] .aura-buffering-pulse,
+html[data-aura-idle="true"] .aura-party-attention,
 html[data-aura-idle="true"] .aura-logo-breathe .aura-logo-bloom-glow,
 html[data-aura-idle="true"] .aura-splash-band {
   animation-play-state: paused !important;

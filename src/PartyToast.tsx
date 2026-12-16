@@ -150,7 +150,8 @@ function PartyToastItem({ toast, side }: { toast: ToastEntry; side: "left" | "ri
       }}
     >
       <span aria-hidden className="text-ln-accent/80 text-[13px] leading-none">{glyph}</span>
-      <span className="truncate">{toast.message}</span>
+      {/* Wraps: the end of the line is often what to do about it. */}
+      <span className="min-w-0 line-clamp-3 [overflow-wrap:anywhere]">{toast.message}</span>
     </div>
   );
 }

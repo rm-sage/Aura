@@ -288,7 +288,7 @@ export class Room {
           if (!this.isLeader(me.id)) break;
           // A user play/pause/seek. Drop frames with a non-finite position
           // (a garbage position would yank every viewer to 0).
-          const pos = Number(msg.position);
+          const pos = Math.max(0, Number(msg.position)); // NaN stays NaN
           if (!Number.isFinite(pos)) break;
           // The stream IDENTITY (which title + which stream pick) belongs to
           // whoever established the party stream. The client already re-sends it
@@ -316,7 +316,7 @@ export class Room {
         }
         case "tick": {
           if (!this.isLeader(me.id)) break; // drift ticks come from the leader only
-          const pos = Number(msg.position);
+          const pos = Math.max(0, Number(msg.position)); // NaN stays NaN
           if (!Number.isFinite(pos)) break;
           // Leader drift correction — relay only (no persistence needed).
           this.broadcast({ t: "tick", position: pos, paused: !!msg.paused, speed: speedOf(msg.speed, 1), driverId: me.id }, ws);

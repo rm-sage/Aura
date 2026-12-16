@@ -141,7 +141,7 @@ function PlayerPartyHud({ onStart, isFullscreen, controlsVisible }: Props) {
                     : w.roomVideoKey ? "bg-amber-500/40 text-amber-50" : "bg-white/20 text-white/90",
                 ].join(" ")}
               >
-                {(m.name || "?").slice(0, 2)}
+                {Array.from(m.name || "?").slice(0, 2).join("")}
                 {isLeader && (
                   <span
                     aria-hidden

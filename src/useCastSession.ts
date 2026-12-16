@@ -40,6 +40,9 @@ interface UseCastSessionArgs {
   getCurrentTime: () => number;
   /** Local MPV pause state — drives the pause-on-cast handoff. */
   paused: boolean;
+  /** True while the watch party holds this player paused: ending a cast must
+   *  not start it. Read at that moment. */
+  isHeld: () => boolean;
 }
 
 export interface CastSession {
@@ -72,7 +75,7 @@ function clock(sec: number): string {
 }
 
 export function useCastSession({
-  streamUrl, itemId, title, getCurrentTime, paused,
+  streamUrl, itemId, title, getCurrentTime, paused, isHeld,
 }: UseCastSessionArgs): CastSession {
   const [menuOpen, setMenuOpen] = useState(false);
   const [devices, setDevices] = useState<CastDeviceInfo[]>([]);
@@ -89,6 +92,8 @@ export function useCastSession({
   getTimeRef.current = getCurrentTime;
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
+  const isHeldRef = useRef(isHeld);
+  isHeldRef.current = isHeld;
   const urlRef = useRef(streamUrl);
   urlRef.current = streamUrl;
   const titleRef = useRef(title);
@@ -202,8 +207,10 @@ export function useCastSession({
     if (device.kind === "chromecast" && needsTransmux(url)) {
       setConnectingId(device.id);
       setError(null);
+      const gen = genRef.current;
       castFfmpegPresent()
         .then((present) => {
+          if (genRef.current !== gen) return; // stopped, or another pick since
           if (present) {
             startCast(device, url);
           } else {
@@ -216,7 +223,7 @@ export function useCastSession({
         })
         // Probe itself failed: fall through and let the backend try (it may
         // still cope, or report its own error).
-        .catch(() => startCast(device, url));
+        .catch(() => { if (genRef.current === gen) startCast(device, url); });
       return;
     }
     startCast(device, url);
@@ -224,6 +231,8 @@ export function useCastSession({
 
   const stopCasting = useCallback(() => {
     genRef.current++;
+    // A pick still connecting is superseded, and its own cleanup then skips this.
+    setConnectingId(null);
     setActiveDevice(null);
     setStatus(null);
     const castItem = castItemRef.current;
@@ -237,7 +246,7 @@ export function useCastSession({
         if (Number.isFinite(lastPos) && lastPos > 1) {
           invoke("seek_absolute", { time: lastPos }).catch(() => {});
         }
-        if (pausedRef.current) {
+        if (pausedRef.current && !isHeldRef.current()) {
           invoke("toggle_pause").catch(() => {});
         }
       })
@@ -286,8 +295,11 @@ export function useCastSession({
       // Counting only polls we actually run also means a long minimize can't
       // trip the never-started timeout below.
       if (isWindowHidden()) return;
+      // Loading the next pick ends this session first, so its silence is expected.
+      if (connectingRef.current) return;
       castStatus()
         .then((s) => {
+          if (connectingRef.current) return;
           failures = 0;
           setStatus(s);
           const live =
@@ -321,6 +333,7 @@ export function useCastSession({
           }
         })
         .catch(() => {
+          if (connectingRef.current) return;
           // Device powered off / dropped wifi: cast_status stops answering.
           failures += 1;
           if (failures >= 4) {

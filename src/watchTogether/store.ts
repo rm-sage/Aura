@@ -205,6 +205,9 @@ let roomWatched = false;
 let hostAwayAnnounced = false; // one "host left" toast per absence, reconnects included
 let hostOffTitle = false; // the host has been on another title for HOST_OFF_TITLE_MS
 let hostOffTitleTimer: ReturnType<typeof setTimeout> | null = null;
+// We took over while nobody was led, and the old host may only have blipped: the
+// leader timer tells the room where we are, unless the crown has gone back.
+let owesPosition = false;
 function clearHostOffTitle() {
   if (hostOffTitleTimer) { clearTimeout(hostOffTitleTimer); hostOffTitleTimer = null; }
   hostOffTitle = false;
@@ -439,6 +442,7 @@ function resetSession() {
   watchersLeftAt = null;
   roomWatched = false;
   hostAwayAnnounced = false;
+  owesPosition = false;
   ui.canRejoin = false;
   ui.selfId = null;
   ui.members = [];
@@ -537,6 +541,7 @@ function handleDrop(refusal: string | null) {
   stopHeartbeat();
   clearPendingApply();
   clearHostOffTitle();
+  owesPosition = false;
   // Clear the SHARED staging/sync flags so the pause gate (wtStagedHold reads
   // ui.staging && ui.inSync) lifts in lock-step with the banner hiding during
   // the "connecting" window. Otherwise the host sees the banner vanish (it's
@@ -643,6 +648,7 @@ function teardown() {
   // A pending vote-error timeout would otherwise fire into a torn-down / re-
   // connected room, emitting a stale error. Clear it with the rest.
   if (voteErrorTimer) { clearTimeout(voteErrorTimer); voteErrorTimer = null; ui.voteError = null; }
+  if (voteExpiryTimer) { clearTimeout(voteExpiryTimer); voteExpiryTimer = null; }
   dropSocket();
 }
 
@@ -829,7 +835,9 @@ function handleMessage(data: string) {
         if (ui.leaderId === ui.selfId) showPartyToast("You're the host now", { tone: "leader" });
         else if (ldr) showPartyToast(`${ldr.name} is the host now`, { tone: "leader" });
       }
-      recomputeLeader();
+      // A crown handed over still lists the host it came from. One that fell here
+      // because they dropped does not, and they may be back in a moment.
+      recomputeLeader(prevLeader == null || newIds.has(prevLeader));
       recomputeSync();
       emitRoster();
       break;
@@ -879,10 +887,16 @@ function handleMessage(data: string) {
       }
       break;
     }
-    case "votes":
+    case "votes": {
+      // A winner left the list with its own frame, so whatever else is gone was
+      // voted down or ran out. The slack is the welcome's travel time.
+      const open = new Set(msg.votes.map((v) => v.id));
+      for (const v of ui.activeVotes) if (!open.has(v.id)) toastLostVote(v, voteRemainingMs(v) < 2000);
       ui.activeVotes = msg.votes;
+      armVoteExpiry();
       emit();
       break;
+    }
     case "vote-won": {
       // Pin EVERY distinct winner — two near-simultaneous wins must not clobber
       // each other (an earlier agreed title would silently vanish). Newest first,
@@ -995,9 +1009,11 @@ function expectedPosition(state: RoomState): number {
   return state.position + elapsed * spd;
 }
 
-function applyRemote(paused: boolean, position: number, speed = 1) {
+function applyRemote(paused: boolean, target: number, speed = 1) {
   if (!bridge) return;
-  if (!Number.isFinite(position)) return; // reject NaN/Inf — would yank to 0
+  if (!Number.isFinite(target)) return; // reject NaN/Inf: it would yank to 0
+  // mpv counts a negative absolute seek back from the END of the file.
+  const position = Math.max(0, target);
   // Throttle a flood of applied seeks (a buggy/malicious peer), but NEVER drop
   // a genuine pause-state change OR a speed change — both must always land (a
   // stale speed is exactly what makes a follower drift and re-seek forever).
@@ -1045,7 +1061,8 @@ function recomputeSync() {
   const host = ui.inSync && !ui.isLeader ? ui.members.find((m) => m.id === effectiveLeaderId()) : undefined;
   const offTitle = host?.videoKey != null && host.videoKey !== ui.roomVideoKey;
   if (!offTitle) clearHostOffTitle();
-  else if (ui.hostAway) hostOffTitle = true; // out of the player before: still away
+  // Out of the player before, or away since before our own reconnect: still away.
+  else if (ui.hostAway || hostAwayAnnounced) hostOffTitle = true;
   else if (!hostOffTitle) {
     hostOffTitleTimer ??= setTimeout(() => {
       hostOffTitleTimer = null;
@@ -1085,7 +1102,7 @@ function effectiveLeaderId(): string | null {
   return ui.leaderId ?? leaderId();
 }
 
-function recomputeLeader() {
+function recomputeLeader(handedOver = true) {
   if (!ui.selfId || ui.members.length === 0) {
     ui.isLeader = false;
     stopLeaderTimer();
@@ -1112,9 +1129,11 @@ function recomputeLeader() {
         localStaging = true;
         ui.amStaging = true;
       }
-      if (free && !local.loading) broadcastControl(paused, local.position);
+      if (free && !handedOver) owesPosition = true;
+      else if (free && !local.loading) broadcastControl(paused, local.position);
     }
   }
+  if (!isLeader) owesPosition = false;
   if (isLeader) startLeaderTimer();
   else stopLeaderTimer();
 }
@@ -1124,6 +1143,10 @@ function startLeaderTimer() {
   leaderTimer = setInterval(() => {
     if (!bridge || ui.status !== "connected") return;
     const local = bridge.getLocal();
+    if (owesPosition && !local.loading && local.videoKey != null && local.videoKey === ui.roomVideoKey) {
+      broadcastControl(local.intendedPaused ?? local.paused, local.position);
+      return;
+    }
     // Only drive drift while WE are watching the room title and playing.
     // `loading` is checked for the same reason as `paused`: our position is
     // not a real playhead, so we have nothing to drive the room with. The
@@ -1222,6 +1245,7 @@ function broadcastControl(paused: boolean, position: number, speed?: number) {
   };
   recomputeSync();
   lastControlAt = Date.now();
+  owesPosition = false;
   droveKey = videoKey;
   send({
     t: "control", paused, position, speed: spd,
@@ -1389,6 +1413,42 @@ export function notifyLocalBuffer(info: { pct: number | null; seconds: number | 
  *  for the countdown ring. */
 export const VOTE_TOTAL_MS = 60 * 1000;
 export const VOTE_MAX_ACTIVE = 3;
+
+/** Vote toasts in any 10 s: a peer opening and refusing polls in a loop must not
+ *  fill everyone's screen. */
+const VOTE_TOAST_MAX = 4;
+let voteToastTimes: number[] = [];
+export function voteToast(message: string, opts?: { tone?: "success"; quiet?: boolean; duration?: number }): void {
+  const now = Date.now();
+  voteToastTimes = voteToastTimes.filter((t) => now - t < 10_000);
+  if (voteToastTimes.length >= VOTE_TOAST_MAX) return;
+  voteToastTimes.push(now);
+  showPartyToast(message, opts);
+}
+export function voteTitle(vote: VotePoll): string {
+  const chars = Array.from(vote.title);
+  return chars.length > 60 ? `${chars.slice(0, 60).join("")}…` : vote.title;
+}
+function toastLostVote(vote: VotePoll, ranOut: boolean) {
+  voteToast(ranOut ? `The vote on ${voteTitle(vote)} ran out of time` : `The party voted no on ${voteTitle(vote)}`,
+    { quiet: true });
+}
+
+// The relay drops an expired poll only when its next vote message comes in, so a
+// quiet room never hears of it: the deadline is ours to keep.
+let voteExpiryTimer: ReturnType<typeof setTimeout> | null = null;
+function armVoteExpiry() {
+  if (voteExpiryTimer) { clearTimeout(voteExpiryTimer); voteExpiryTimer = null; }
+  if (ui.activeVotes.length === 0) return;
+  voteExpiryTimer = setTimeout(() => {
+    voteExpiryTimer = null;
+    const lost = ui.activeVotes.filter((v) => voteRemainingMs(v) <= 0);
+    ui.activeVotes = ui.activeVotes.filter((v) => !lost.includes(v));
+    for (const v of lost) toastLostVote(v, true);
+    armVoteExpiry();
+    emit();
+  }, Math.min(...ui.activeVotes.map(voteRemainingMs)) + 50);
+}
 
 let voteErrorTimer: ReturnType<typeof setTimeout> | null = null;
 function setVoteError(reason: string) {

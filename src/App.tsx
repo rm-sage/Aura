@@ -668,6 +668,8 @@ export default function App() {
         // change must not cut this player off from the room.
         if (prescanCastingRef.current && castTitleRef.current === wtTargetRef.current?.id) return;
         if (Math.abs(wtTimeRef.current - position) > 0.4) wtSeekRef.current(position);
+        // The host is replaying, or went back: the end screen would stay over it.
+        if (durationRef.current > 0 && position < durationRef.current - 10) setEosActive(false);
         if (wtIntendedPausedRef.current !== remotePaused) {
           wtTogglePauseRef.current();
           wtIntendedPausedRef.current = remotePaused;
@@ -803,9 +805,14 @@ export default function App() {
   }, [seekAbsolute, wtStagedHold, wtFollowerLocked]);
   const wtSeekRelative = useCallback((d: number) => {
     if (wtStagedHold() || wtFollowerLocked()) return;
-    seekRelative(d);
-    notifyLocalControl({ paused: wtIntendedPausedRef.current, position: wtPosition() + d });
-  }, [seekRelative, wtStagedHold, wtFollowerLocked, wtPosition]);
+    const w = getWatchState();
+    const target = Math.max(0, wtPosition() + d);
+    // Leading the party: an exact seek, like the one the others make. A relative
+    // one lands on a keyframe, up to several seconds from the target they are told.
+    if (w.status === "connected" && w.isLeader && w.inSync) seekAbsolute(target);
+    else seekRelative(d);
+    notifyLocalControl({ paused: wtIntendedPausedRef.current, position: target });
+  }, [seekRelative, seekAbsolute, wtStagedHold, wtFollowerLocked, wtPosition]);
   // mpv pauses itself to step a frame, so the room has to hear a pause. Once:
   // the key repeats, and the resume carries the final position anyway.
   const wtFrameStep = useCallback((forward: boolean) => {
@@ -5471,6 +5478,7 @@ export default function App() {
     title: castTitle,
     getCurrentTime: getPlaybackTime,
     paused,
+    isHeld: wtStagedHold,
   });
   // The next-episode pre-scan's cast gate (declared above, before `cast`
   // exists). Connecting counts: cast_load already pulls the source.
@@ -6170,6 +6178,7 @@ export default function App() {
   // Clearing eosActive tears the screen down; notifyNewLoad re-arms the
   // load-state UI so the buffering overlay shows through the re-buffer.
   const onEosReplay = useCallback(async () => {
+    if (wtFollowerLocked()) { showPartyToast("The host controls playback"); return; }
     if (!activeStreamUrl) { setEosActive(false); handleExitPlayback(); return; }
     setEosActive(false);
     // Drop the Next-Up card along with the end screen. activeTarget.id does not
@@ -6210,7 +6219,7 @@ export default function App() {
     } catch (e) {
       console.error("[eos] replay failed", e);
     }
-  }, [activeStreamUrl, handleExitPlayback, notifyNewLoad]);
+  }, [activeStreamUrl, handleExitPlayback, notifyNewLoad, wtFollowerLocked]);
 
   // "Play Next" reuses onNextUpPlay (carries this pass's History/
   // scrobble append + target build + handlePlayStream swap unchanged).
@@ -6861,7 +6870,7 @@ export default function App() {
           Renders nothing unless in a party with something to show. Suppressed
           on detail pages / during playback so it never overlaps the
           stream/episode selector or the player chrome. */}
-      <PartyVotesOverlay suppressed={!!selectedMeta || isPlayerActive} />
+      <PartyVotesOverlay suppressed={!!selectedMeta || isPlayerActive} inPlayer={isPlayerActive} />
 
       </div>
       )}

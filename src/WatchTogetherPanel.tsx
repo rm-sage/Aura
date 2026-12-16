@@ -16,13 +16,15 @@ import { readPartyAnchor, type PartyAnchor } from "./partyAnchor";
 import { usePopPresence } from "./popPresence";
 import {
   createRoom, createRoomWithCode, joinRoom, rejoinRoom, leaveRoom, transferLeader, setWatchConfig,
-  openRoomVideo, clearPartyStream, getRelayUrl, getDisplayName, getAppToken,
+  openRoomVideo, clearPartyStream, getRelayUrl, getDisplayName, getAppToken, castVote, haveVoted,
 } from "./watchTogether/store";
+import { copyTextToClipboard } from "./clipboard";
+import { keepPanelKeysFromPlayer } from "./downloadsPanel";
 import { peekRichestCachedDetailById } from "./metaCache";
 import { shrinkPoster } from "./posterSize";
 import { scheduleHoverOpen, scheduleHoverClose, closeHoverNow } from "./catalogHoverStore";
 import type { MetaPreview } from "./types";
-import type { MemberStat } from "./watchTogether/types";
+import type { MemberStat, VotePoll } from "./watchTogether/types";
 
 interface Props {
   open: boolean;
@@ -96,7 +98,7 @@ const WatchTogetherPanelBody = memo(function WatchTogetherPanelBody({ open, onCl
   const [name, setName] = useState(getDisplayName());
   const [token, setToken] = useState(getAppToken());
   const [joinCode, setJoinCode] = useState("");
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<boolean | null>(null); // null: not tried, false: failed
   const [editingConfig, setEditingConfig] = useState(false);
   // Mount + animation lifecycle (usePopPresence). `render` keeps the card alive
   // through the exit animation; `visible` drives the enter/exit transition;
@@ -136,7 +138,11 @@ const WatchTogetherPanelBody = memo(function WatchTogetherPanelBody({ open, onCl
       onClose();
     };
     window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
+    const releaseKeys = keepPanelKeysFromPlayer("[data-party-panel]");
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      releaseKeys();
+    };
   }, [open, onClose]);
 
   // Outside press closes, and the press still lands (2026-11-22, the user: the
@@ -181,7 +187,7 @@ const WatchTogetherPanelBody = memo(function WatchTogetherPanelBody({ open, onCl
       setRelayUrl(getRelayUrl());
       setName(getDisplayName());
       setToken(getAppToken());
-      setCopied(false);
+      setCopied(null);
       setEditingConfig(false);
     } else {
       // Closing the panel must dismiss any brief-meta hover card it spawned.
@@ -219,10 +225,10 @@ const WatchTogetherPanelBody = memo(function WatchTogetherPanelBody({ open, onCl
 
   const copyCode = () => {
     if (!w.roomCode) return;
-    void navigator.clipboard?.writeText(w.roomCode).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    }).catch(() => {});
+    void copyTextToClipboard(w.roomCode).then((ok) => {
+      setCopied(ok);
+      setTimeout(() => setCopied(null), ok ? 1500 : 4000);
+    });
   };
 
   return (
@@ -314,6 +320,9 @@ const WatchTogetherPanelBody = memo(function WatchTogetherPanelBody({ open, onCl
             inSync={w.inSync}
             isLeader={w.isLeader}
             copied={copied}
+            // On a page the vote cards are up beside this; over the player they
+            // are hidden, and this is the only place to answer.
+            votes={overPlayer && w.status === "connected" ? w.activeVotes : []}
             memberStats={w.memberStats}
             onCopy={copyCode}
             onJoin={() => { openRoomVideo(); onClose(); }}
@@ -446,14 +455,14 @@ function Lobby({
 
 function Room({
   code, status, members, selfId, leaderId, roomVideoKey, roomMetaId, roomMediaType,
-  roomTitle, roomStreamLabel, staging, inSync, isLeader, copied, memberStats,
+  roomTitle, roomStreamLabel, staging, inSync, isLeader, copied, votes, memberStats,
   onCopy, onJoin, onLeave, onClearStream, onTransfer,
 }: {
   code: string | null; status: string; members: { id: string; name: string; videoKey: string | null }[];
   selfId: string | null; leaderId: string | null; roomVideoKey: string | null;
   roomMetaId: string | null; roomMediaType: string | null; roomTitle: string | null;
   roomStreamLabel: string | null; staging: boolean;
-  inSync: boolean; isLeader: boolean; copied: boolean;
+  inSync: boolean; isLeader: boolean; copied: boolean | null; votes: VotePoll[];
   memberStats: Record<string, MemberStat>;
   onCopy: () => void; onJoin: () => void; onLeave: () => void; onClearStream: () => void;
   onTransfer: (id: string) => void;
@@ -465,14 +474,29 @@ function Room({
       <div className="flex items-center justify-between gap-3 rounded-xl bg-white/[0.04] border border-white/8 px-3.5 py-2.5">
         <div className="min-w-0">
           <p className="text-white/55 text-[11px] font-semibold uppercase tracking-wider">Room code</p>
-          <p className="text-white text-[20px] font-mono font-semibold tracking-[0.18em] leading-tight">
+          <p className="text-white text-[20px] font-mono font-semibold tracking-[0.18em] leading-tight selectable">
             {status === "connecting" ? "…" : code}
           </p>
         </div>
         <button type="button" onClick={onCopy} className={secondaryBtn}>
-          {copied ? "Copied" : "Copy"}
+          {copied == null ? "Copy" : copied ? "Copied" : "Copy failed"}
         </button>
       </div>
+
+      {votes.map((v) => (
+        <div key={v.id} className="rounded-xl bg-white/[0.04] border border-white/8 px-3.5 py-2.5">
+          <p className="text-white/60 text-[11.5px] truncate">{v.proposedByName} wants to watch</p>
+          <p className="text-white text-[13px] font-semibold leading-snug line-clamp-2">{v.title}</p>
+          {haveVoted(v) ? (
+            <p className="text-white/65 text-[12px] mt-1.5">You voted. Waiting for the others.</p>
+          ) : (
+            <div className="flex gap-2 mt-2">
+              <button type="button" onClick={() => castVote(v.id, "yes")} className={`${primaryBtn} flex-1`}>Yes</button>
+              <button type="button" onClick={() => castVote(v.id, "no")} className={`${secondaryBtn} flex-1`}>No</button>
+            </div>
+          )}
+        </div>
+      ))}
 
       {/* Sync status */}
       {status === "connecting" ? (
