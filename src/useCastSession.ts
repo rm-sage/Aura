@@ -153,10 +153,6 @@ export function useCastSession({
   // FFmpeg pre-flight below.)
   const startCast = useCallback((device: CastDeviceInfo, url: string) => {
     const gen = ++genRef.current;
-    // Capture the pause state at INVOCATION time — castLoad can take a
-    // second or two, and a user toggling local playback meanwhile must
-    // not make the post-load handoff re-toggle the wrong way.
-    const pausedAtPick = pausedRef.current;
     const itemAtPick = itemRef.current;
     const now = getTimeRef.current();
     const startSeconds = now > 1 ? now : 0;
@@ -174,8 +170,9 @@ export function useCastSession({
         castItemRef.current = itemAtPick;
         setActiveDevice(device);
         setMenuOpen(false);
-        // Hand off: quiet the local player while the TV plays.
-        if (!pausedAtPick) {
+        // Hand off: quiet the local player while the TV plays. The toggle is
+        // relative, so what counts is the state now, not when the TV was picked.
+        if (!pausedRef.current) {
           invoke("toggle_pause").catch(() => {});
         }
         if (res?.resume_failed) {

@@ -66,6 +66,9 @@ function getClientSecret(): string {
 const DRIFT_THRESHOLD_S = 1.5;
 const TICK_MS = 4000;
 const RECONNECT_MAX = 4;
+/** After a long silence (this PC slept) the network itself may need a minute. */
+const RECONNECT_MAX_WAKING = 12;
+const RECONNECT_WAIT_MAX_MS = 6000;
 /** Retries for a connect the relay has never answered with a `welcome`: a wrong
  *  address, token or full room fails the same way every time, so give up sooner. */
 const FIRST_CONNECT_RETRIES = 2;
@@ -77,6 +80,8 @@ const HEARTBEAT_MS = 20_000;
  *  got to without them, catches up to it instead of calling it back. */
 const HOST_GONE_MS = 60_000;
 const HOST_GONE_DRIFT_S = 60;
+/** How long such an absence counts after it ended: as long as the way back takes. */
+const LONG_GAP_KEPT_MS = 120_000;
 /** The room we are in and whether we host it: sessionStorage, so that it
  *  survives a reload of the page (F5) but not a restart of the app. */
 const ROOM_KEY = "aura.watch.room";
@@ -265,17 +270,17 @@ function clearPendingLeaves() {
 // re-toasts.
 let toastedMembers = new Set<string>();
 // Roster emits, coalesced (ROSTER_EMIT_MS).
-let lastRosterEmitAt = 0;
+let lastRosterEmitAt = 0; // performance.now(), like every interval here: the PC's clock can be set back
 let rosterEmitTimer: ReturnType<typeof setTimeout> | null = null;
 function emitRoster() {
   if (rosterEmitTimer) return;
-  const wait = ROSTER_EMIT_MS - (Date.now() - lastRosterEmitAt);
+  const wait = ROSTER_EMIT_MS - (performance.now() - lastRosterEmitAt);
   if (wait > 0) { rosterEmitTimer = setTimeout(flushRoster, wait); return; }
   flushRoster();
 }
 function flushRoster() {
   if (rosterEmitTimer) { clearTimeout(rosterEmitTimer); rosterEmitTimer = null; }
-  lastRosterEmitAt = Date.now();
+  lastRosterEmitAt = performance.now();
   // Diagnostic: the staging "X of Y ready" + the follower's sync gate both
   // hinge on each member's videoKey matching the room's. A mismatch (e.g.
   // the leader and a member resolve different episode-id schemes for the
@@ -567,7 +572,7 @@ function connect(code: string, intent: "join" | "create", isReconnect = false): 
     if (lastHeardAt > 0 && goneMs > HOST_GONE_MS) {
       longGapMs = goneMs;
       longGapEndedAt = now;
-    } else if (now - longGapEndedAt < HOST_GONE_MS) {
+    } else if (now - longGapEndedAt < LONG_GAP_KEPT_MS) {
       goneMs = Math.max(goneMs, longGapMs);
     }
     lastHeardAt = now;
@@ -614,7 +619,14 @@ function handleDrop(refusal: string | null) {
   ui.staging = false;
   ui.inSync = false;
   ui.hostAway = false;
-  const retries = everWelcomed ? RECONNECT_MAX : refusal ? 0 : FIRST_CONNECT_RETRIES;
+  const now = Date.now();
+  const silentMs = now - lastHeardAt;
+  if (lastHeardAt > 0 && silentMs > HOST_GONE_MS && now - longGapEndedAt >= LONG_GAP_KEPT_MS) {
+    longGapMs = silentMs;
+    longGapEndedAt = now;
+  }
+  const waking = !refusal && now - longGapEndedAt < LONG_GAP_KEPT_MS;
+  const retries = everWelcomed ? (waking ? RECONNECT_MAX_WAKING : RECONNECT_MAX) : refusal ? 0 : FIRST_CONNECT_RETRIES;
   if (reconnectAttempts < retries && ui.roomCode) {
     const room = ui.roomCode;
     reconnectAttempts += 1;
@@ -626,7 +638,7 @@ function handleDrop(refusal: string | null) {
     // with "create" and silently becoming its new (blank) leader. A create the
     // relay never answered is still a create: there is no role to read yet.
     const reIntent = ui.isLeader || (!everWelcomed && sessionIntent === "create") ? "create" : "join";
-    reconnectTimer = setTimeout(() => connect(room, reIntent, true), 1500 * reconnectAttempts);
+    reconnectTimer = setTimeout(() => connect(room, reIntent, true), Math.min(RECONNECT_WAIT_MAX_MS, 1500 * reconnectAttempts));
   } else {
     ui.status = "error";
     ui.canRejoin = everWelcomed || reloadedFrom != null;
@@ -846,7 +858,8 @@ function handleMessage(data: string, goneMs: number) {
         // What they asked for, not what mpv has reported: a pause or a hold made
         // as the socket came back would otherwise go out as "playing".
         const paused = local.intendedPaused ?? local.paused;
-        if (!paused) { localStaging = false; ui.amStaging = false; }
+        // Opening a file resets the pause state, so a hold outlasts a load.
+        if (!paused && !local.loading) { localStaging = false; ui.amStaging = false; }
         // Same rule as the leader tick: while a load is in flight our position
         // is a projection, not a playhead, and this is the OTHER unprompted
         // broadcast - nobody pressed anything, so a wrong position here is
@@ -862,9 +875,12 @@ function handleMessage(data: string, goneMs: number) {
         // it is local bookkeeping, not a broadcast.
         if (!local.loading) broadcastControl(paused, local.position);
         // Behind a cast there is no first frame to wait for, and ticks do not name
-        // the title: give the relay back the room as it last was.
+        // the title: give the relay back the room as it last was. The TV has played
+        // on since, whether or not anybody else was there to watch.
         else if (roomForgot && lastRoomState) {
-          broadcastControl(lastRoomState.paused, expectedPosition(lastRoomState), lastRoomState.speed);
+          const { paused: held, position, speed, updatedAt } = lastRoomState;
+          const onS = held ? 0 : Math.max(0, relayNow() - updatedAt) / 1000;
+          broadcastControl(held, position + onS * (speed || 1), speed);
         }
       }
       emit();
@@ -1114,7 +1130,7 @@ function applyRemote(paused: boolean, target: number, speed = 1) {
   const local = bridge.getLocal();
   const spd = Number.isFinite(speed) && speed > 0 ? speed : local.speed;
   const speedChanged = Math.abs(spd - local.speed) > 0.01;
-  const now = Date.now();
+  const now = performance.now();
   const wait = APPLY_MIN_INTERVAL_MS - (now - lastApplyAt);
   if (paused === local.paused && !speedChanged && wait > 0) {
     // Hold the newest target and apply it when the throttle opens. Dropping it
@@ -1133,7 +1149,7 @@ function flushPendingApply() {
   const p = pendingApply;
   clearPendingApply();
   if (!p || !bridge || !ui.inSync || p.videoKey !== ui.roomVideoKey) return;
-  lastApplyAt = Date.now();
+  lastApplyAt = performance.now();
   bridge.apply(p.paused, p.position, p.speed);
 }
 
@@ -1262,7 +1278,7 @@ function startLeaderTimer() {
     // OUTGOING episode for the whole load, so an in-place source swap (which
     // never changes it at all) would otherwise tick a 0 at the room.
     if (local.paused || local.intendedPaused || local.loading) return;
-    if (Date.now() - lastControlAt < TICK_QUIET_MS) return;
+    if (performance.now() - lastControlAt < TICK_QUIET_MS) return;
     if (local.videoKey == null || local.videoKey !== ui.roomVideoKey) return;
     // This PC slept, and the film with it. The socket may have outlived that or be
     // long dead, and who leads by now, and from where, only the relay can say:
@@ -1370,7 +1386,7 @@ function broadcastControl(paused: boolean, position: number, speed?: number) {
     staging, updatedAt: relayNow(), driverId: ui.selfId,
   };
   recomputeSync();
-  lastControlAt = Date.now();
+  lastControlAt = performance.now();
   owesPosition = false;
   droveKey = videoKey;
   send({
@@ -1521,14 +1537,14 @@ export function getPartyStartPosition(): number | null {
  *  the stall state flips. Also stamps our own entry for the local readout. */
 export function notifyLocalBuffer(info: { pct: number | null; seconds: number | null; stalled: boolean }): void {
   if (ui.status !== "connected" || ui.selfId == null) return;
-  const now = Date.now();
+  const now = performance.now();
   // Send every BUFFER_SEND_INTERVAL_MS, or sooner on a stall flip — but never
   // faster than BUFFER_FLIP_MIN_GAP_MS, so a flapping stall can't burst-spam.
   const minGap = info.stalled !== lastBufferStalled ? BUFFER_FLIP_MIN_GAP_MS : BUFFER_SEND_INTERVAL_MS;
   if (now - lastBufferSentAt < minGap) return;
   lastBufferSentAt = now;
   lastBufferStalled = info.stalled;
-  ui.memberStats[ui.selfId] = { pct: info.pct, seconds: info.seconds, stalled: info.stalled, ts: now };
+  ui.memberStats[ui.selfId] = { pct: info.pct, seconds: info.seconds, stalled: info.stalled, ts: Date.now() };
   send({ t: "stat", pct: info.pct, seconds: info.seconds, stalled: info.stalled });
   emit();
 }

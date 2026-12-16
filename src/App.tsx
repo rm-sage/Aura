@@ -74,7 +74,7 @@ import SourceSwitcher, { streamKey, sameStreamSource } from "./SourceSwitcher";
 import PlaybackEngineGate from "./PlaybackEngineGate";
 import CastMenu from "./CastMenu";
 import CastSessionBar from "./CastSessionBar";
-import { useCastSession } from "./useCastSession";
+import { useCastSession, type CastSession } from "./useCastSession";
 import WatchTogetherPanel from "./WatchTogetherPanel";
 import PlayerPartyHud from "./PlayerPartyHud";
 import PartyVotesOverlay from "./PartyVotesOverlay";
@@ -597,6 +597,7 @@ export default function App() {
   const wtOwnSpeedRef = useRef<number | null>(null);
   // What was playing here when the running cast started (null with no cast).
   const castTitleRef = useRef<string | null>(null);
+  const castSessionRef = useRef<CastSession | null>(null);
   const wtStalledRef = useRef(buffering); wtStalledRef.current = buffering;
   // handleExitPlayback, declared far below. The bridge is registered once.
   const wtExitPlaybackRef = useRef<() => void>(() => {});
@@ -817,20 +818,38 @@ export default function App() {
     showPartyToast(follower ? "The host picks what plays next" : "Start the party first");
     return true;
   }, [wtStagedHold, wtFollowerLocked]);
+  /** The party's title is on this member's TV, and this player is parked where
+   *  that began: its own controls would start it beside the TV and take the room
+   *  back there. While the TV is still connecting it is the live player. */
+  const wtBehindCast = useCallback(() => {
+    const c = castSessionRef.current;
+    return c?.activeDevice != null && c.connectingId == null && castTitleRef.current != null
+      && castTitleRef.current === wtTargetRef.current?.id && isPartyPlaybackLive();
+  }, []);
+  const castHintAtRef = useRef(0);
+  const showCastHint = useCallback(() => {
+    const now = performance.now();
+    if (castHintAtRef.current > 0 && now - castHintAtRef.current < 4000) return;
+    castHintAtRef.current = now;
+    showPartyToast("Use the cast controls while your TV is playing");
+  }, []);
   const wtTogglePause = useCallback(() => {
     if (wtStagedHold() || wtFollowerLocked()) return;
+    if (wtBehindCast()) { castSessionRef.current?.togglePlayPause(); return; }
     const next = !wtIntendedPausedRef.current;
     togglePause();
     wtIntendedPausedRef.current = next;
     notifyLocalControl({ paused: next, position: wtPosition() });
-  }, [togglePause, wtStagedHold, wtFollowerLocked, wtPosition]);
+  }, [togglePause, wtStagedHold, wtFollowerLocked, wtBehindCast, wtPosition]);
   const wtSeekAbsolute = useCallback((t: number) => {
     if (wtStagedHold() || wtFollowerLocked()) return;
+    if (wtBehindCast()) { showCastHint(); return; }
     seekAbsolute(t);
     notifyLocalControl({ paused: wtIntendedPausedRef.current, position: t });
-  }, [seekAbsolute, wtStagedHold, wtFollowerLocked]);
+  }, [seekAbsolute, wtStagedHold, wtFollowerLocked, wtBehindCast, showCastHint]);
   const wtSeekRelative = useCallback((d: number) => {
     if (wtStagedHold() || wtFollowerLocked()) return;
+    if (wtBehindCast()) { castSessionRef.current?.seekBy(d); return; }
     const w = getWatchState();
     const target = Math.max(0, wtPosition() + d);
     // Leading the party: an exact seek, like the one the others make. A relative
@@ -838,26 +857,28 @@ export default function App() {
     if (w.status === "connected" && w.isLeader && w.inSync) seekAbsolute(target);
     else seekRelative(d);
     notifyLocalControl({ paused: wtIntendedPausedRef.current, position: target });
-  }, [seekRelative, seekAbsolute, wtStagedHold, wtFollowerLocked, wtPosition]);
+  }, [seekRelative, seekAbsolute, wtStagedHold, wtFollowerLocked, wtBehindCast, wtPosition]);
   // mpv pauses itself to step a frame, so the room has to hear a pause. Once:
   // the key repeats, and the resume carries the final position anyway.
   const wtFrameStep = useCallback((forward: boolean) => {
     if (wtStagedHold() || wtFollowerLocked()) return;
+    if (wtBehindCast()) { showCastHint(); return; }
     invoke("frame_step", { forward }).catch(() => {});
     if (wtIntendedPausedRef.current) return;
     wtIntendedPausedRef.current = true;
     notifyLocalControl({ paused: true, position: wtPosition() });
-  }, [wtStagedHold, wtFollowerLocked, wtPosition]);
+  }, [wtStagedHold, wtFollowerLocked, wtBehindCast, showCastHint, wtPosition]);
   // Playback-speed change. A follower is locked out (the leader controls
   // playback); the leader broadcasts the new speed so everyone matches it —
   // otherwise followers stay at 1x and constantly re-seek to chase the host.
   const wtCommitSpeed = useCallback((s: number) => {
     if (wtFollowerLocked()) return;
+    if (wtBehindCast()) { showCastHint(); return; }
     commitSpeed(s);
     wtOwnSpeedRef.current = null;
     wtSpeedRef.current = s;
     notifyLocalControl({ paused: wtIntendedPausedRef.current, position: wtPosition(), speed: s });
-  }, [commitSpeed, wtFollowerLocked, wtPosition]);
+  }, [commitSpeed, wtFollowerLocked, wtBehindCast, showCastHint, wtPosition]);
   // Start the party (unpause + clear staging) — the leader's "Start now"
   // override, also called by the auto-start effect once everyone's ready.
   // Bypasses the staging gate above (we're the one releasing it): clears
@@ -865,12 +886,13 @@ export default function App() {
   // recomputes staging=false now that localStaging is off).
   const wtStartParty = useCallback(() => {
     setLocalStaging(false);
-    if (wtIntendedPausedRef.current) {
+    // Behind a cast this player stays parked: it resumes when the cast ends.
+    if (wtIntendedPausedRef.current && !wtBehindCast()) {
       togglePause();
       wtIntendedPausedRef.current = false;
     }
     notifyLocalControl({ paused: false, position: wtPosition() });
-  }, [togglePause, wtPosition]);
+  }, [togglePause, wtBehindCast, wtPosition]);
   // NB: NO auto-start. Even once every member is on the party's stream, playback
   // stays staged (paused) until the HOST presses "Start now" (wtStartParty, the
   // PlayerPartyHud onStart). This is deliberate — the leader controls the start.
@@ -5510,6 +5532,7 @@ export default function App() {
     paused,
     isHeld: wtStagedHold,
   });
+  castSessionRef.current = cast;
   // The next-episode pre-scan's cast gate (declared above, before `cast`
   // exists). Connecting counts: cast_load already pulls the source.
   const castBusy = cast.activeDevice != null || cast.connectingId != null;
