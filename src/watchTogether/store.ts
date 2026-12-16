@@ -188,6 +188,10 @@ let reconnecting = false; // the live connect() came from the reconnect path, no
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let bridge: PlaybackBridge | null = null;
 let lastHeardAt = 0; // when the relay last sent us anything, pongs included
+// The last silence longer than HOST_GONE_MS, and when it ended: a frame left in
+// the socket as the PC went to sleep ends it just before the reconnect does.
+let longGapMs = 0;
+let longGapEndedAt = 0;
 /** Set while the party on offer is the one a page reload cut us off from: how to
  *  connect to it again. */
 let reloadedFrom: "join" | "create" | null = null;
@@ -423,16 +427,18 @@ export function rejoinRoom(): boolean {
     // Nothing of the old session is left on this page, so this is a new one.
     const intent = reloadedFrom;
     const ok = connect(ui.roomCode, intent);
-    reloadedFrom = intent; // still on offer if this attempt fails
+    // Still on offer if this attempt fails, and after another reload.
+    reloadedFrom = intent;
+    rememberRoom(intent === "create");
     return ok;
   }
   reconnectAttempts = 0;
   return connect(ui.roomCode, ui.isLeader ? "create" : "join", true);
 }
 
-function rememberRoom() {
+function rememberRoom(host: boolean) {
   try {
-    if (ui.roomCode) sessionStorage.setItem(ROOM_KEY, JSON.stringify({ code: ui.roomCode, host: ui.isLeader }));
+    if (ui.roomCode) sessionStorage.setItem(ROOM_KEY, JSON.stringify({ code: ui.roomCode, host }));
   } catch { /* no way back after a reload, nothing worse */ }
 }
 
@@ -483,6 +489,8 @@ function resetSession() {
   droveKey = null;
   watchersLeftAt = null;
   roomWatched = false;
+  lastHeardAt = 0;
+  longGapEndedAt = 0;
   hostAwayAnnounced = false;
   owesPosition = false;
   ui.canRejoin = false;
@@ -550,8 +558,15 @@ function connect(code: string, intent: "join" | "create", isReconnect = false): 
   // relay accepted us (a refusal also arrives on an open socket), so that is
   // where we turn "connected" and re-arm the retry budget.
   ws.onmessage = (ev) => {
-    const goneMs = Date.now() - lastHeardAt;
-    lastHeardAt = Date.now();
+    const now = Date.now();
+    let goneMs = now - lastHeardAt;
+    if (lastHeardAt > 0 && goneMs > HOST_GONE_MS) {
+      longGapMs = goneMs;
+      longGapEndedAt = now;
+    } else if (now - longGapEndedAt < HOST_GONE_MS) {
+      goneMs = Math.max(goneMs, longGapMs);
+    }
+    lastHeardAt = now;
     if (ev.data === "pong") {
       relayAnswersPings = true;
       awaitingPong = false;
@@ -756,6 +771,7 @@ function handleMessage(data: string, goneMs: number) {
       // 101s then resets) never gets here, so it cannot retry forever.
       reconnectAttempts = 0;
       const returning = everWelcomed;
+      const reloaded = reloadedFrom != null;
       const heldKey = ui.roomVideoKey; // the room's title as we last knew it
       everWelcomed = true;
       reloadedFrom = null;
@@ -797,6 +813,9 @@ function handleMessage(data: string, goneMs: number) {
         send({ t: "video", videoKey: local.videoKey, title: local.title });
         selfEntry.videoKey = local.videoKey;
       }
+      // The room was watched by the host too, so the moment nobody ELSE was on the
+      // title says nothing about where a stand-in has taken it since.
+      if (ownerReconnect) watchersLeftAt = null;
       if (roomForgot && ownerReconnect) {
         // Keep the labels: a blank state is not news, and while a load is in
         // flight the re-assert below has to wait for its first frame.
@@ -808,7 +827,7 @@ function handleMessage(data: string, goneMs: number) {
       // Gone long enough for a stand-in to have taken the party elsewhere (this PC
       // slept, the network was out): the room is right, not where this player
       // stopped. Close by, our own state still wins, as after any short drop.
-      const roomWentOn = returning && ownerReconnect && !roomForgot && local != null
+      const roomWentOn = (returning || reloaded) && ownerReconnect && !roomForgot && local != null
         && goneMs > HOST_GONE_MS
         && msg.members.some((m) => m.id !== msg.selfId && m.videoKey === msg.state.videoKey)
         && Math.abs(expectedPosition(msg.state) - local.position) > HOST_GONE_DRIFT_S;
@@ -1176,7 +1195,7 @@ function recomputeLeader(handedOver = true) {
   const isLeader = ui.selfId === effectiveLeaderId();
   const wasLeader = ui.isLeader;
   ui.isLeader = isLeader;
-  rememberRoom();
+  rememberRoom(isLeader);
   // The staging hold belongs to whoever wears the crown. A host who hands it
   // over mid-hold gives up "Start now" with it, and the new host takes it over:
   // otherwise one has a button that does nothing and the other no button at all.
@@ -1195,7 +1214,9 @@ function recomputeLeader(handedOver = true) {
         localStaging = true;
         ui.amStaging = true;
       }
-      if (free && !handedOver) owesPosition = true;
+      // After a drop the relay still holds the old host's last play or seek, and a
+      // host who comes back later catches up to that: tell it where we are.
+      if (!handedOver && (free || !ui.staging)) owesPosition = true;
       else if (free && !local.loading) broadcastControl(paused, local.position);
     }
   }
@@ -1206,7 +1227,10 @@ function recomputeLeader(handedOver = true) {
 
 function startLeaderTimer() {
   if (leaderTimer) return;
+  let lastRunAt = Date.now();
   leaderTimer = setInterval(() => {
+    const sleptMs = Date.now() - lastRunAt;
+    lastRunAt = Date.now();
     if (!bridge || ui.status !== "connected") return;
     const local = bridge.getLocal();
     if (owesPosition && !local.loading && local.videoKey != null && local.videoKey === ui.roomVideoKey) {
@@ -1222,8 +1246,23 @@ function startLeaderTimer() {
     if (local.paused || local.intendedPaused || local.loading) return;
     if (Date.now() - lastControlAt < TICK_QUIET_MS) return;
     if (local.videoKey == null || local.videoKey !== ui.roomVideoKey) return;
+    // This PC slept and the socket outlived it, so there is no welcome to catch up
+    // on: the others played on meanwhile. A host who only stalls keeps ticking.
+    if (sleptMs > HOST_GONE_MS && lastRoomState
+      && expectedPosition(lastRoomState) - local.position > HOST_GONE_DRIFT_S) {
+      resyncToRoom(true);
+      showPartyToast("Caught up with the party");
+      return;
+    }
     send({ t: "tick", position: local.position, paused: false, speed: local.speed });
     droveKey = local.videoKey;
+    // Our own ticks never come back to us. See applyTick.
+    if (lastRoomState) {
+      lastRoomState = {
+        ...lastRoomState, paused: false, position: local.position, speed: local.speed,
+        updatedAt: Date.now() + serverClockOffset,
+      };
+    }
   }, TICK_MS);
 }
 

@@ -63,6 +63,10 @@ const CLOSE_ROOM_FULL = 4403;
 // gone, whatever the socket says. Generous: a sleeping laptop's timers stall.
 const STALE_MEMBER_MS = 150 * 1000;
 const STALE_SWEEP_MS = 30 * 1000;
+// How far the stored position may be from the leader's tick before it is put
+// right, and how long a stored pause stands against a playing one.
+const TICK_DRIFT_S = 2;
+const TICK_OVER_PAUSE_MS = 3000;
 
 /** Answer an upgrade with a socket that only carries a close code. It never
  *  joins a room's hibernation roster, so it has no other effect. */
@@ -318,7 +322,23 @@ export class Room {
           if (!this.isLeader(me.id)) break; // drift ticks come from the leader only
           const pos = Math.max(0, Number(msg.position)); // NaN stays NaN
           if (!Number.isFinite(pos)) break;
-          // Leader drift correction — relay only (no persistence needed).
+          // The stored state is what a member who joins or comes back starts from.
+          // The last control alone runs ahead of the room by every stall since, so
+          // correct it once it is off. A pause just stored wins over a tick that
+          // crossed it.
+          const st = await this.loadState();
+          if (!msg.paused && !st.staging && st.videoKey != null && me.videoKey === st.videoKey) {
+            const age = Date.now() - st.updatedAt;
+            const off = st.paused
+              ? age > TICK_OVER_PAUSE_MS
+              : Math.abs(st.position + (age / 1000) * (st.speed || 1) - pos) > TICK_DRIFT_S;
+            if (off) {
+              await this.saveState({
+                ...st, paused: false, position: pos, speed: speedOf(msg.speed, st.speed),
+                updatedAt: Date.now(), driverId: me.id ?? null,
+              });
+            }
+          }
           this.broadcast({ t: "tick", position: pos, paused: !!msg.paused, speed: speedOf(msg.speed, 1), driverId: me.id }, ws);
           break;
         }

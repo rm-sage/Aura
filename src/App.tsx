@@ -578,9 +578,10 @@ export default function App() {
   // apply that toggles against the lagging ref can desync when two control
   // frames land inside the event round-trip. Track the INTENDED pause state,
   // updated SYNCHRONOUSLY on every command, and reconcile it from the real
-  // state when that actually changes.
+  // state when that actually changes, and when a new file shows: a pause the last
+  // one never got round to reporting would otherwise read as this one's.
   const wtIntendedPausedRef = useRef(paused);
-  useEffect(() => { wtIntendedPausedRef.current = paused; }, [paused]);
+  useEffect(() => { wtIntendedPausedRef.current = paused; }, [paused, firstFrameSeen]);
   // The leader's chosen stream (label + match key), stashed in handlePlayStream
   // so the bridge can broadcast it to the party.
   const wtStreamRef = useRef<{ label: string | null; key: string | null }>({ label: null, key: null });
@@ -668,7 +669,10 @@ export default function App() {
           // for a control frame to carry but NOT something to tick at the room
           // unprompted. The leader timer skips on this.
           // Until its first frame: an open file that has none yet still sits at 0.
-          loading: !positionOwnedRef.current || !wtFirstFrameRef.current,
+          // And behind a cast of this title: the player is parked where the cast
+          // began, so a reconnect must not call the room back there.
+          loading: !positionOwnedRef.current || !wtFirstFrameRef.current
+            || (prescanCastingRef.current && castTitleRef.current != null && castTitleRef.current === t?.id),
           speed: wtSpeedRef.current,
           videoKey: isLive ? null : (t?.id ?? null),
           metaId: isLive ? null : (t?.series_id ?? t?.id ?? null),
