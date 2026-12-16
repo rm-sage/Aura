@@ -93,10 +93,17 @@ export default function PartyToastHost() {
   if (toasts.length === 0) return <>{regions}</>;
 
   const anchor = readPartyAnchor();
-  const positioning =
+  const positioning: { top: number; left?: number; right?: number } =
     anchor.side === "left"
       ? { top: anchor.top, left: anchor.left }
       : { top: anchor.top, right: anchor.right };
+  // The open party panel hangs from the same icon: stack beside it, or a "joined"
+  // toast covers the very roster it is about.
+  const panel = document.querySelector("[data-party-panel]")?.getBoundingClientRect();
+  if (panel && panel.width > 0) {
+    if (anchor.side === "left" && window.innerWidth - panel.right > 240) positioning.left = panel.right + 12;
+    else if (anchor.side === "right" && panel.left > 240) positioning.right = window.innerWidth - panel.left + 12;
+  }
 
   return (
     <>

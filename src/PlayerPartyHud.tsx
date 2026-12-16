@@ -52,12 +52,39 @@ function PlayerPartyHud({ onStart, isFullscreen, controlsVisible }: Props) {
     };
   }, []);
 
-  if (w.status !== "connected") return null;
+  if (w.status === "idle") return null;
+  const openPanel = () => window.dispatchEvent(new CustomEvent("aura:open-watch-together"));
+
+  // Off the party, but this pill is the player's only way to the panel: say so
+  // and keep it there.
+  if (w.status !== "connected") {
+    const connecting = w.status === "connecting";
+    const label = connecting ? "Connecting…" : "Party disconnected";
+    const shown = controlsVisible || wake;
+    return (
+      <button
+        type="button"
+        data-party-anchor
+        onClick={openPanel}
+        title="Watch Party: open"
+        className="aura-glass-player fixed right-4 z-[10000] flex items-center gap-2 px-3 h-9 rounded-full
+                   text-white/85 text-[12px] font-medium"
+        style={{
+          top: isFullscreen ? 60 : 96,
+          opacity: shown ? 1 : 0,
+          pointerEvents: shown ? "auto" : "none",
+          transition: "opacity 320ms ease",
+        }}
+      >
+        <span aria-hidden className={`w-[7px] h-[7px] rounded-full ${connecting ? "bg-amber-400" : "bg-rose-400"}`} />
+        {label}
+      </button>
+    );
+  }
 
   const onTitle = (vk: string | null) => w.roomVideoKey != null && vk === w.roomVideoKey;
   const readyHere = w.members.filter((m) => onTitle(m.videoKey)).length;
   const total = w.members.length;
-  const openPanel = () => window.dispatchEvent(new CustomEvent("aura:open-watch-together"));
 
   // A follower with a party stream they haven't joined yet → call attention to
   // the pill (animate) and KEEP it visible until they join, regardless of the
@@ -131,8 +158,9 @@ function PlayerPartyHud({ onStart, isFullscreen, controlsVisible }: Props) {
 
       {/* Staging banner — playback is held until the party joins. Solid dark
           player face (0.86, styles/glass-player.css) so it reads over any
-          video. */}
-      {w.staging && (
+          video. Only for those it holds: a member on another title keeps
+          playing, and the pulsing pill already calls them over. */}
+      {w.staging && (w.inSync || w.amStaging) && (
         <div
           className="aura-glass-player fixed left-1/2 -translate-x-1/2 z-[10000] pointer-events-auto rounded-[20px]
                      px-5 py-3 flex items-center gap-4"

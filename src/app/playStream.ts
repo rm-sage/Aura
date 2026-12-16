@@ -44,7 +44,7 @@ import {
   type AddonEntry, type LibraryItem, type MetaPreview, type StreamEntry, type StreamFetchResult,
 } from "../types";
 import { type ActiveScrobbleTarget } from "../useScrobble";
-import { getPartyStartPosition, getWatchState } from "../watchTogether/store";
+import { getPartyStartPosition, getWatchState, joinsParty } from "../watchTogether/store";
 import { streamLabel, streamMatchKey } from "../watchTogether/streamMatch";
 import { activeTargetIsAnime } from "./appHelpers";
 import {
@@ -190,18 +190,15 @@ export async function playStream(
     let resumeSeconds: number | null = null;
     let resumeDuration: number | null = null;
     const libRow = library.find((i) => i.id === targetSeriesId);
-    // A non-host party member opening the party's own stream skips the
+    // A party member (or a host who inherited a room they were not in) opening the party's own stream skips the
     // "Resume where you left off" prompt entirely and lands at the party's
     // synced position (resyncToRoom fine-tunes on the first decoded frame).
     // It's treated exactly like a forced start, so the resume computation
     // below is skipped. `getPartyStartPosition()` is the extrapolated room
     // position; 0 if not known yet (resyncToRoom corrects post-load).
-    const wtState = getWatchState();
-    const isPartyFollowerJoin =
-      wtState.status === "connected" && !wtState.isLeader &&
-      wtState.roomVideoKey != null && wtState.roomVideoKey === target.id;
+    const isPartyJoin = joinsParty(target.id);
     const forceStart: number | null =
-      opts?.forceStartSeconds ?? (isPartyFollowerJoin ? (getPartyStartPosition() ?? 0) : null);
+      opts?.forceStartSeconds ?? (isPartyJoin ? (getPartyStartPosition() ?? 0) : null);
     // A source swap / party-follower-join forces resume at a specific
     // position (below), so skip the resume-prompt computation entirely -
     // leaving resumeSeconds null means the prompt never shows.
@@ -331,7 +328,7 @@ export async function playStream(
         !isLive && (party.status === "connected" || party.status === "connecting") &&
         party.isLeader && target.id !== party.roomVideoKey;
       wtPendingStageRef.current = establishingParty;
-      wtJoinLoadRef.current = isPartyFollowerJoin;
+      wtJoinLoadRef.current = isPartyJoin;
     }
 
     const raw = stream.url ?? `magnet:?xt=urn:btih:${stream.info_hash}`;

@@ -1489,6 +1489,8 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
   // resolution for a watch-party "Join & sync" (where the episode comes only
   // from this hint). This snapshot does.
   const [openEpisodeSnapshot] = useState<string | null>(openOnEpisodeId ?? null);
+  // Same for the streams-mode hint, also consumed on mount.
+  const [openedInStreams] = useState(!!openInStreamsMode);
   useEffect(() => {
     if (openOnEpisodeId) onConsumeOpenHint?.();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1501,10 +1503,9 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
   // season is that of the episode the streams panel shows, read through the
   // ONE chain the stream fetch and the relink menu use (`activeVideo`, else
   // `resumeVideoId`, else `openEpisodeSnapshot`), so a Rate pick in the block
-  // lands on the season whose streams are listed. Never prefer the snapshot
-  // over the resume target here: on the EOS path the snapshot-driven
-  // activeVideo effect is gated on the live `openInStreamsMode` prop, which is
-  // consumed on mount, so activeVideo comes from the resume target. Falls back
+  // lands on the season whose streams are listed. An open that named its episode
+  // (the EOS panel, a Watch Party join) puts that one before the resume target,
+  // as the snapshot-driven activeVideo effect below does. Falls back
   // to the first main season, else 1 for a show with no season numbers (what
   // EpisodesPanel would land on, and where a Fix match pick is kept). Episodes mode
   // keeps waiting for EpisodesPanel's own pick, so nothing flashes another
@@ -1514,7 +1515,8 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
     if (!isEpisodic || panelMode !== "streams") return;
     const vids = detail?.videos;
     if (!vids || vids.length === 0) return;
-    const v = activeVideo ?? resolveResumeEpisode(resumeVideoId ?? openEpisodeSnapshot, vids);
+    const v = activeVideo
+      ?? resolveResumeEpisode((openedInStreams ? openEpisodeSnapshot : null) ?? resumeVideoId ?? openEpisodeSnapshot, vids);
     let s: number | null = typeof v?.season === "number" ? v.season : null;
     if (s == null) {
       let main: number | null = null;
@@ -1527,7 +1529,7 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
       s = main ?? any ?? 1;
     }
     setSelectedSeason(s);
-  }, [selectedSeason, isEpisodic, panelMode, detail?.videos, activeVideo, openEpisodeSnapshot, resumeVideoId]);
+  }, [selectedSeason, isEpisodic, panelMode, detail?.videos, activeVideo, openEpisodeSnapshot, openedInStreams, resumeVideoId]);
   // Notification deep-link selection ring — snapshot at mount + consume the
   // parent hint (mirrors scrollOnceTo) so a later unrelated open doesn't
   // inherit it. Persists for this mount; only the matching row in its season
@@ -2186,28 +2188,20 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
     if (v) setActiveVideo(v);
   }, [detail?.videos, resumeVideoId, isEpisodic, activeVideo]);
 
-  // EOS Spotlight EpisodePanel single-click path (2026-05-20): when
-  // `openInStreamsMode` AND `openOnEpisodeId` are both set, snap
-  // `activeVideo` to the CLICKED episode (not the last-played one
-  // from state.video_id). Without this the streams panel would render
-  // streams for whatever Stremio's state.video_id last stamped (the
-  // just-finished episode), not the episode the user explicitly
-  // picked in the in-player panel. Runs once when videos arrive; the
-  // existing resume effect above is skipped because activeVideo is
-  // already set after this fires. resolveResumeEpisode handles
-  // legacy id-shape mismatches (cour-aggregation, etc.) — same
-  // resilience the resume path gets.
+  // An open that named its episode and went straight to its streams (the EOS
+  // Spotlight's EpisodePanel, a Watch Party join): snap `activeVideo` to THAT
+  // episode once the videos arrive. Declared after the resume effect, so when
+  // both fire in one pass this one wins. Without it the play target carried no
+  // season, episode number or title (no Fix match pick, no player subtitle).
+  // Exact id only: a party's episode may be missing from this member's list,
+  // and the nearest guess would be a different episode. Unmatched, the streams
+  // and the play target keep using the snapshot id itself.
   useEffect(() => {
     if (activeVideo) return;
-    if (!isEpisodic) return;
-    if (!openInStreamsMode) return;
-    // Use the mount-stable snapshot — the live prop is nulled on mount, which
-    // would otherwise leave activeVideo unset (and the streams panel empty)
-    // once detail.videos finally resolve.
-    if (!openEpisodeSnapshot) return;
-    const v = resolveResumeEpisode(openEpisodeSnapshot, detail?.videos);
+    if (!isEpisodic || !openedInStreams || !openEpisodeSnapshot) return;
+    const v = detail?.videos?.find((x) => x.id === openEpisodeSnapshot);
     if (v) setActiveVideo(v);
-  }, [detail?.videos, openInStreamsMode, openEpisodeSnapshot, isEpisodic, activeVideo]);
+  }, [detail?.videos, openedInStreams, openEpisodeSnapshot, isEpisodic, activeVideo]);
 
   // Notification deep-link: populate the episode synopsis by selecting the
   // ringed episode — WITHOUT switching to streams mode (stay on the list so the

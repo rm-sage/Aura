@@ -228,7 +228,8 @@ export function useCastSession({
           invoke("toggle_pause").catch(() => {});
         }
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => window.dispatchEvent(new CustomEvent("aura:cast-resumed")));
   }, []);
 
   const togglePlayPause = useCallback(() => {

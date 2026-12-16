@@ -15,7 +15,7 @@ import { useGlassStyle } from "./glassStyle";
 import { readPartyAnchor, type PartyAnchor } from "./partyAnchor";
 import { usePopPresence } from "./popPresence";
 import {
-  createRoom, createRoomWithCode, joinRoom, leaveRoom, transferLeader, setWatchConfig,
+  createRoom, createRoomWithCode, joinRoom, rejoinRoom, leaveRoom, transferLeader, setWatchConfig,
   openRoomVideo, clearPartyStream, getRelayUrl, getDisplayName, getAppToken,
 } from "./watchTogether/store";
 import { peekRichestCachedDetailById } from "./metaCache";
@@ -231,6 +231,7 @@ const WatchTogetherPanelBody = memo(function WatchTogetherPanelBody({ open, onCl
         ref={pop.ref}
         className={`fixed z-[10041] w-[360px] max-w-[92vw] rounded-2xl p-5 overflow-y-auto ${
           overPlayer ? "aura-glass-player" : "aura-float-glass"}`}
+        data-party-panel=""
         data-liquid={overPlayer ? "off" : undefined}
         // Liquid: no lens build until the pop settles (holdLensDuringPop; a lens
         // already built for its size binds from the first frame).
@@ -285,6 +286,8 @@ const WatchTogetherPanelBody = memo(function WatchTogetherPanelBody({ open, onCl
             name={name}
             joinCode={joinCode}
             notFoundCode={w.status === "not-found" ? w.pendingCode : null}
+            rejoinCode={w.canRejoin ? w.roomCode : null}
+            onRejoin={() => { setWatchConfig({ displayName: name }); rejoinRoom(); }}
             onName={setName}
             onJoinCode={setJoinCode}
             // Persist only the name here — the relay URL defaults to the baked-in
@@ -369,9 +372,11 @@ function ConfigNotice({
 }
 
 function Lobby({
-  name, joinCode, notFoundCode, onName, onJoinCode, onCreate, onJoin, onCreateWithCode, onEditRelay,
+  name, joinCode, notFoundCode, rejoinCode, onRejoin,
+  onName, onJoinCode, onCreate, onJoin, onCreateWithCode, onEditRelay,
 }: {
   name: string; joinCode: string; notFoundCode: string | null;
+  rejoinCode: string | null; onRejoin: () => void;
   onName: (v: string) => void; onJoinCode: (v: string) => void;
   onCreate: () => void; onJoin: () => void; onCreateWithCode: (code: string) => void;
   onEditRelay: () => void;
@@ -382,6 +387,12 @@ function Lobby({
   const codeValid = cleaned.length >= 4 && cleaned.length <= 16;
   return (
     <div className="space-y-4">
+      {rejoinCode && (
+        <button type="button" onClick={onRejoin} className={primaryBtn}>
+          Rejoin room <span className="font-mono font-semibold tracking-[0.12em]">{rejoinCode}</span>
+        </button>
+      )}
+
       <Field label="Your name">
         <input value={name} onChange={(e) => onName(e.target.value)} maxLength={40} className={inputCls} />
       </Field>
@@ -501,7 +512,7 @@ function Room({
 
       {/* Leader stream control — clear the party's selected stream so the next
           stream the host plays re-establishes it. */}
-      {isLeader && roomVideoKey && (
+      {isLeader && roomVideoKey && status === "connected" && (
         <button
           type="button"
           onClick={onClearStream}
@@ -526,7 +537,7 @@ function Room({
             // member lets their first play/pause overwrite the party's stream
             // identity (broadcastControl owns=isLeader) and yank everyone to a
             // title nobody picked — a one-click accidental party hijack.
-            const canTransfer = isLeader && !isHost && m.id !== selfId && (roomVideoKey == null || onTitle);
+            const canTransfer = status === "connected" && isLeader && !isHost && m.id !== selfId && (roomVideoKey == null || onTitle);
             return (
               <li
                 key={m.id}

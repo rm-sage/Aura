@@ -589,6 +589,8 @@ export default function App() {
   // Set when a member opens the party's own stream: their start position was
   // read before the load, so the room has moved on by the first frame.
   const wtJoinLoadRef = useRef(false);
+  // What was playing here when the running cast started (null with no cast).
+  const castTitleRef = useRef<string | null>(null);
   const wtStalledRef = useRef(buffering); wtStalledRef.current = buffering;
   // handleExitPlayback, declared far below. The bridge is registered once.
   const wtExitPlaybackRef = useRef<() => void>(() => {});
@@ -662,7 +664,9 @@ export default function App() {
       apply: (remotePaused: boolean, position: number, speed: number) => {
         // The TV is playing and this player is parked behind it: resuming it
         // here would play the sound twice. It catches up when the cast ends.
-        if (prescanCastingRef.current) return;
+        // Only for the title on the TV: a cast left running across a title
+        // change must not cut this player off from the room.
+        if (prescanCastingRef.current && castTitleRef.current === wtTargetRef.current?.id) return;
         if (Math.abs(wtTimeRef.current - position) > 0.4) wtSeekRef.current(position);
         if (wtIntendedPausedRef.current !== remotePaused) {
           wtTogglePauseRef.current();
@@ -5474,16 +5478,23 @@ export default function App() {
     prescanCastingRef.current = castBusy;
     setPrescanCasting(castBusy);
   }, [castBusy]);
-  // A synced member's player ignored the room for the length of the cast. Once
-  // stopCasting has resumed it, put it back where the party is.
-  const wasCastingRef = useRef(false);
+  // A synced member's player ignored the room for the length of the cast, so it
+  // is put back where the party is: when a connect fails, and once stopCasting
+  // has resumed this player ("aura:cast-resumed"), which takes a TV that has
+  // gone away up to half a minute.
   useEffect(() => {
-    const was = wasCastingRef.current;
-    wasCastingRef.current = castBusy;
-    if (castBusy || !was) return;
-    const t = setTimeout(resyncToRoom, 1500);
+    if (castBusy) { castTitleRef.current ??= wtTargetRef.current?.id ?? null; return; }
+    if (castTitleRef.current == null) return;
+    castTitleRef.current = null;
+    const t = setTimeout(resyncToRoom, 500);
     return () => clearTimeout(t);
   }, [castBusy]);
+  useEffect(() => {
+    let t: ReturnType<typeof setTimeout> | undefined;
+    const onResumed = () => { clearTimeout(t); t = setTimeout(resyncToRoom, 500); };
+    window.addEventListener("aura:cast-resumed", onResumed);
+    return () => { clearTimeout(t); window.removeEventListener("aura:cast-resumed", onResumed); };
+  }, []);
 
   useEffect(() => {
     const p = listen<string>("smtc-event", ({ payload }) => {
