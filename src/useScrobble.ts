@@ -177,6 +177,12 @@ interface Options {
    *  AniList / Simkl and auto-advance past an episode nobody finished.
    *  Defaults to true (trusted) when omitted. */
   positionTrusted?: boolean;
+  /** The target id a watch party put this player some way into (a late join, a
+   *  host seek), else null. The session of such a play opens only after
+   *  `completeWarmupSecs` of real playback: every teardown, the Rust window-close
+   *  flush included, marks an open session past 80 % as watched, so joining a
+   *  film at 85 % and leaving two minutes later recorded it. */
+  roomPlacedRef?: { readonly current: string | null };
 }
 
 export function useScrobble({
@@ -187,6 +193,7 @@ export function useScrobble({
   startWarmupSecs,
   completeWarmupSecs,
   positionTrusted = true,
+  roomPlacedRef,
 }: Options) {
   const startedFor = useRef<string | null>(null);   // session id we already started
   const completed = useRef<boolean>(false);         // suppress duplicate ends
@@ -212,6 +219,9 @@ export function useScrobble({
   /** Tracks which session key we're currently accumulating against,
    *  so changing items resets the elapsed counter cleanly. */
   const elapsedSessionKey = useRef<string | null>(null);
+  /** `roomPlacedRef` named this session. Latched: the ref moves on to the next
+   *  title while this one is still ending. */
+  const placedThisSession = useRef<boolean>(false);
   /** Latest playback snapshot mirrored to a ref so the unmount handler
    *  and the beforeunload listener can read CURRENT values without
    *  closing over stale `playback` from the mount-time render. The
@@ -333,6 +343,7 @@ export function useScrobble({
     if (elapsedSessionKey.current !== sessionKey) {
       elapsedSessionKey.current = sessionKey;
       elapsedThisSession.current = 0;
+      placedThisSession.current = false;
       lastTickTime.current = playback.time;
     } else {
       // Accumulate per-tick deltas, ignoring seeks (delta > cap) and
@@ -345,6 +356,8 @@ export function useScrobble({
       lastTickTime.current = playback.time;
     }
 
+    if (roomPlacedRef?.current === active.id) placedThisSession.current = true;
+
     // Mark this session as "active" so the unmount / beforeunload
     // handlers know to flush /scrobble/end. We need this gate even
     // without firing /scrobble/start (which used to set it) because
@@ -356,7 +369,8 @@ export function useScrobble({
       startedFor.current !== sessionKey &&
       !completedFor.current.has(sessionKey) &&
       playback.duration > 0 &&
-      elapsedThisSession.current >= startWarmup
+      elapsedThisSession.current >=
+        (placedThisSession.current ? Math.max(startWarmup, completeWarmup) : startWarmup)
     ) {
       startedFor.current = sessionKey;
       completed.current = false;

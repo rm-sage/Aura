@@ -760,7 +760,10 @@ function handleMessage(data: string) {
         ingestRoomState(msg.state, !ownerReconnect);
       }
       if (ownerReconnect && local) {
-        if (!local.paused) { localStaging = false; ui.amStaging = false; }
+        // What they asked for, not what mpv has reported: a pause or a hold made
+        // as the socket came back would otherwise go out as "playing".
+        const paused = local.intendedPaused ?? local.paused;
+        if (!paused) { localStaging = false; ui.amStaging = false; }
         // Same rule as the leader tick: while a load is in flight our position
         // is a projection, not a playhead, and this is the OTHER unprompted
         // broadcast - nobody pressed anything, so a wrong position here is
@@ -774,7 +777,7 @@ function handleMessage(data: string) {
         // and the leader tick re-asserts the truth within TICK_MS of the seal
         // opening. The staging reconciliation above stays OUTSIDE this guard:
         // it is local bookkeeping, not a broadcast.
-        if (!local.loading) broadcastControl(local.paused, local.position);
+        if (!local.loading) broadcastControl(paused, local.position);
       }
       emit();
       break;
@@ -943,6 +946,9 @@ function ingestRoomState(state: RoomState, drive = true) {
   // With the host away nobody is driving: what is stored is where they left it,
   // and this member has had their own controls since.
   if (!drive || !ui.inSync || ui.hostAway || !bridge) return;
+  // A file still opening takes neither a seek nor a clean pause (paused at 0:00
+  // it never reports a first frame). App resyncs it on that frame.
+  if (bridge.getLocal().loading) return;
   const target = expectedPosition(state);
   applyRemote(state.paused, target, state.speed ?? 1);
 }
@@ -1191,7 +1197,7 @@ export function notifyLocalControl(next?: { paused: boolean; position: number; s
   // frames too, and the player UI disables their transport controls. (This
   // supersedes the old "in-sync follower may also drive" behaviour.)
   if (!ui.isLeader) return;
-  broadcastControl(next?.paused ?? local.paused, next?.position ?? local.position, next?.speed);
+  broadcastControl(next?.paused ?? local.intendedPaused ?? local.paused, next?.position ?? local.position, next?.speed);
 }
 
 /** LEADER ONLY — hand the host crown to another connected member. The relay

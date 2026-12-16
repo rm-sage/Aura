@@ -89,7 +89,7 @@ import {
   applySkipModes, handledIn, skipModeForKind, type PreparedWindow, type SkipMode,
 } from "./skipWindows";
 import {
-  emptyNextUpTiming, nextUpFollowsControls, nextUpShouldHide, nextUpShouldShow, nextUpTailNote,
+  emptyNextUpTiming, eosEnd, nextUpFollowsControls, nextUpShouldHide, nextUpShouldShow, nextUpTailNote,
   nextUpTriggerAt, setDetectedMediaEnd, nextUpFadeTime, clearEndingAutoSkipSeek, type NextUpTiming,
 } from "./nextUpGate";
 import {
@@ -531,6 +531,7 @@ export default function App() {
   // on-screen controls + keybindings call (NOT programmatic/internal pauses).
   const wtPausedRef = useRef(paused); wtPausedRef.current = paused;
   const wtSpeedRef = useRef(speed); wtSpeedRef.current = speed;
+  const wtFirstFrameRef = useRef(firstFrameSeen); wtFirstFrameRef.current = firstFrameSeen;
   const wtTargetRef = useRef(activeTarget); wtTargetRef.current = activeTarget;
   const wtSeekRef = useRef(seekAbsolute); wtSeekRef.current = seekAbsolute;
   const wtTogglePauseRef = useRef(togglePause); wtTogglePauseRef.current = togglePause;
@@ -589,6 +590,10 @@ export default function App() {
   // Set when a member opens the party's own stream: their start position was
   // read before the load, so the room has moved on by the first frame.
   const wtJoinLoadRef = useRef(false);
+  // The title the ROOM put this player some way into (useScrobble).
+  const wtPlacedRef = useRef<string | null>(null);
+  // This member's own speed while the host's is on their player, else null.
+  const wtOwnSpeedRef = useRef<number | null>(null);
   // What was playing here when the running cast started (null with no cast).
   const castTitleRef = useRef<string | null>(null);
   const wtStalledRef = useRef(buffering); wtStalledRef.current = buffering;
@@ -604,6 +609,17 @@ export default function App() {
   // a reconnect too: a host minimising during a relay blip would pause locally,
   // and their return would then pause the whole room.
   const partyKeepAlive = isPartyPlaybackLive();
+  // mpv keeps its speed across files, so off the party's title the host's would
+  // stay on everything this member plays next. A host keeps what the room has.
+  const partyLeader = reactiveParty.isLeader;
+  useEffect(() => {
+    const own = wtOwnSpeedRef.current;
+    if (own == null || (partyKeepAlive && !partyLeader)) return;
+    wtOwnSpeedRef.current = null;
+    if (partyKeepAlive) return;
+    wtSpeedRef.current = own;
+    wtCommitSpeedRef.current(own);
+  }, [partyKeepAlive, partyLeader]);
   // Wider than keep-alive: in (or joining, or reconnecting to) ANY room, in sync
   // or not. Rust keeps the page visible in the tray while this is true, because
   // the room's WebSocket keepalive, reconnect backoff and drift ticks are page
@@ -651,7 +667,8 @@ export default function App() {
           // it is where this load is about to land, which is the right thing
           // for a control frame to carry but NOT something to tick at the room
           // unprompted. The leader timer skips on this.
-          loading: !positionOwnedRef.current,
+          // Until its first frame: an open file that has none yet still sits at 0.
+          loading: !positionOwnedRef.current || !wtFirstFrameRef.current,
           speed: wtSpeedRef.current,
           videoKey: isLive ? null : (t?.id ?? null),
           metaId: isLive ? null : (t?.series_id ?? t?.id ?? null),
@@ -669,7 +686,11 @@ export default function App() {
         if (prescanCastingRef.current && castTitleRef.current === wtTargetRef.current?.id) return;
         if (Math.abs(wtTimeRef.current - position) > 0.4) wtSeekRef.current(position);
         // The host is replaying, or went back: the end screen would stay over it.
-        if (durationRef.current > 0 && position < durationRef.current - 10) setEosActive(false);
+        // Against the MEDIA end, where the end screen came up: a container can run
+        // half a minute past it, and the host's last tick then closed it for good.
+        if (durationRef.current > 0 && position < eosEnd(durationRef.current) - 10) setEosActive(false);
+        // Carried over a stretch nobody here watched (useScrobble `roomPlacedRef`).
+        if (position > wtTimeRef.current + 30) wtPlacedRef.current = wtTargetRef.current?.id ?? null;
         if (wtIntendedPausedRef.current !== remotePaused) {
           wtTogglePauseRef.current();
           wtIntendedPausedRef.current = remotePaused;
@@ -678,6 +699,7 @@ export default function App() {
         // forever. RAW setter (no re-broadcast). Guard + epsilon avoid a
         // redundant set_speed every drift tick.
         if (Number.isFinite(speed) && speed > 0 && Math.abs(wtSpeedRef.current - speed) > 0.01) {
+          wtOwnSpeedRef.current ??= wtSpeedRef.current;
           wtSpeedRef.current = speed;
           wtCommitSpeedRef.current(speed);
         }
@@ -828,6 +850,7 @@ export default function App() {
   const wtCommitSpeed = useCallback((s: number) => {
     if (wtFollowerLocked()) return;
     commitSpeed(s);
+    wtOwnSpeedRef.current = null;
     wtSpeedRef.current = s;
     notifyLocalControl({ paused: wtIntendedPausedRef.current, position: wtPosition(), speed: s });
   }, [commitSpeed, wtFollowerLocked, wtPosition]);
@@ -1003,7 +1026,7 @@ export default function App() {
         playRequestRef, positionOwnedRef, selectedMeta, setActiveScoringMeta, setActiveStreamUrl,
         setActiveTarget, setCurrentStream, setLinkRefresh, setPendingResume,
         setSkipDetectSettledTick, skipChainSeqRef, skipCourRef, skipDetectSettledSeqRef,
-        skipModesRef, watchedAtStartRef, wtJoinLoadRef, wtPendingStageRef, wtStreamRef,
+        skipModesRef, watchedAtStartRef, wtJoinLoadRef, wtPendingStageRef, wtPlacedRef, wtStreamRef,
       }, requested, target, opts),
     [closeDetail, selectedMeta, library]
   );
@@ -4936,6 +4959,7 @@ export default function App() {
     // branch itself, so a truncation can never satisfy the 80% ratio even if
     // a sane position was never recorded.
     positionTrusted: !streamTruncated,
+    roomPlacedRef: wtPlacedRef,
   });
 
   // ── DevConsole `scrobble` test command bridge ──
@@ -5428,7 +5452,9 @@ export default function App() {
     // (EOS Replay) null it deliberately. A position-shaped snapshot would
     // instead survive a start-over and resume the pre-restart playhead.
     const live = ownedTime() ?? lastStartSecondsRef.current ?? 0;
-    const startAt = live > 5 ? live : Math.max(live, savedOffset);
+    // Not on the party's title: a host holding the room at 0:00 would carry
+    // everyone to wherever they once stopped watching it alone.
+    const startAt = live > 5 || isPartyPlaybackLive() ? live : Math.max(live, savedOffset);
     void handlePlayStream(stream, {
       id:            activeTarget.id,
       series_id:     activeTarget.series_id,
@@ -6276,6 +6302,9 @@ export default function App() {
     if (activeTarget) nextUpDismissedFor.current = activeTarget.id;
     // Withdraws an advance still re-reading its stream, as the card's dismiss does.
     advancingRef.current = null;
+    // The end screen comes back if they rewind and reach the end again: without
+    // the countdown they just declined.
+    setAutoAdvanceCancelled(true);
     // Dismissing the end card is someone being present, which is the only thing
     // the still-watching streak measures. Leaving it counting meant a viewer who
     // kept clicking through end cards still got told "Auto-play paused after a
@@ -6870,7 +6899,8 @@ export default function App() {
           Renders nothing unless in a party with something to show. Suppressed
           on detail pages / during playback so it never overlaps the
           stream/episode selector or the player chrome. */}
-      <PartyVotesOverlay suppressed={!!selectedMeta || isPlayerActive} inPlayer={isPlayerActive} />
+      <PartyVotesOverlay suppressed={!!selectedMeta || isPlayerActive} inPlayer={isPlayerActive}
+        atEnd={isPlayerActive && eosActive} />
 
       </div>
       )}

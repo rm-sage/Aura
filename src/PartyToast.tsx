@@ -110,7 +110,8 @@ export default function PartyToastHost() {
     {regions}
     <div
       className={[
-        "fixed z-[10050] flex flex-col gap-2 pointer-events-none max-w-[78vw]",
+        // Over the end screen (10300), under the stream-lost modal (10500).
+        "fixed z-[10350] flex flex-col gap-2 pointer-events-none max-w-[78vw]",
         anchor.side === "left" ? "items-start" : "items-end",
       ].join(" ")}
       style={positioning}

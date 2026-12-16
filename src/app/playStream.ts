@@ -125,6 +125,7 @@ export interface PlayStreamCtx {
   watchedAtStartRef: RefObject<{ id: string; wasWatched: boolean; } | null>;
   wtJoinLoadRef: RefObject<boolean>;
   wtPendingStageRef: RefObject<boolean>;
+  wtPlacedRef: RefObject<string | null>;
   wtStreamRef: RefObject<{ label: string | null; key: string | null; }>;
 }
 
@@ -141,7 +142,7 @@ export async function playStream(
     positionOwnedRef, selectedMeta, setActiveScoringMeta, setActiveStreamUrl, setActiveTarget,
     setCurrentStream, setLinkRefresh, setPendingResume, setSkipDetectSettledTick, skipChainSeqRef,
     skipCourRef, skipDetectSettledSeqRef, skipModesRef, watchedAtStartRef, wtJoinLoadRef,
-    wtPendingStageRef, wtStreamRef,
+    wtPendingStageRef, wtPlacedRef, wtStreamRef,
   } = ctx;
   // The same play is already re-reading its old link (a second click on
   // the row while every addon is asked again): let that one finish. Any
@@ -332,6 +333,14 @@ export async function playStream(
       // whose first never opened is still catching up to the room.
       wtJoinLoadRef.current =
         isPartyJoin || (wtJoinLoadRef.current && activeTargetRef.current?.id === target.id);
+      // A join that lands well past where this member had got to themselves. A
+      // source swap keeps the answer: it is the same viewing.
+      if (opts?.forceStartSeconds == null) {
+        const st = libRow?.state ?? {};
+        const sameVideo = target.media_type === "movie" || st.video_id === target.id;
+        const own = sameVideo && typeof st.timeOffset === "number" ? st.timeOffset : 0;
+        wtPlacedRef.current = isPartyJoin && (forceStart ?? 0) > own + 120 ? target.id : null;
+      }
     }
 
     const raw = stream.url ?? `magnet:?xt=urn:btih:${stream.info_hash}`;

@@ -409,6 +409,10 @@ export function usePlayback(playerActive: boolean, isTrailer: boolean) {
   // `aura:eos-detected` exactly once per stream. Reset per load inside
   // notifyNewLoad (alongside the other fresh-load state resets).
   const nearEndEosFiredRef = useRef(false);
+  /** Where the playhead was when that fuse burned. Going back more than 10 s
+   *  before it re-arms the fuse, so reaching the end a second time (a seek back
+   *  out of the end screen, the host's replay) ends like the first. */
+  const eosFiredAtRef = useRef(0);
 
   /** Release the ENTIRE truncation state group, including the EOS fuse.
    *
@@ -471,6 +475,7 @@ export function usePlayback(playerActive: boolean, isTrailer: boolean) {
       return;
     }
     nearEndEosFiredRef.current = true;
+    eosFiredAtRef.current = lastPosRef.current.time;
     console.info(`[eos] fired by ${reason}`);
     window.dispatchEvent(new CustomEvent("aura:eos-detected"));
   }, []);
@@ -521,6 +526,12 @@ export function usePlayback(playerActive: boolean, isTrailer: boolean) {
         // is its only writer, so swallowing it would kill the scrubber for the
         // whole episode, whereas `time` self-corrects on the very next tick.
         lastTimeUpdateAtRef.current = Date.now();
+        if (
+          nearEndEosFiredRef.current && !streamTruncatedRef.current &&
+          payload.time > 0 && payload.time < eosFiredAtRef.current - 10
+        ) {
+          nearEndEosFiredRef.current = false;
+        }
         // Accumulate real forward-progress for the History gate. Only
         // positive sub-cap deltas count, so a seek-to-end never inflates
         // watchedElapsedRef (see HISTORY_TICK_DELTA_CAP_S).

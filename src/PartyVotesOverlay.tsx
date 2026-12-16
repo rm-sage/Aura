@@ -22,7 +22,9 @@ import {
 } from "./watchTogether/store";
 import type { VotePoll } from "./watchTogether/types";
 
-function PartyVotesOverlay({ suppressed = false, inPlayer = false }: { suppressed?: boolean; inPlayer?: boolean }) {
+function PartyVotesOverlay({ suppressed = false, inPlayer = false, atEnd = false }: {
+  suppressed?: boolean; inPlayer?: boolean; atEnd?: boolean;
+}) {
   const w = useWatchTogether();
   const { announce, regions } = useLiveAnnouncer();
   const [, tick] = useReducer((n: number) => n + 1, 0);
@@ -56,7 +58,12 @@ function PartyVotesOverlay({ suppressed = false, inPlayer = false }: { suppresse
       if (before.has(v.id) || haveVoted(v)) continue;
       const ask = `${v.proposedByName} wants to watch ${voteTitle(v)}`;
       if (!suppressed) announce(`${ask}: vote yes or no`);
-      else voteToast(`${ask}: ${inPlayer ? "open the party panel to vote" : "close this page to vote"}`, { duration: 8000 });
+      else {
+        // The end screen covers the party button and the panel.
+        const how = atEnd ? "close the end screen, then open the party panel to vote"
+          : inPlayer ? "open the party panel to vote" : "close this page to vote";
+        voteToast(`${ask}: ${how}`, { duration: 8000 });
+      }
     }
     for (const v of w.wonVotes) {
       if (before.has(`won:${v.id}`)) continue;

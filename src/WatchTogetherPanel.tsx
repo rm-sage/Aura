@@ -301,6 +301,7 @@ const WatchTogetherPanelBody = memo(function WatchTogetherPanelBody({ open, onCl
             // pinning localStorage to the current default.
             onCreate={() => { setWatchConfig({ displayName: name }); createRoom(); }}
             onJoin={() => { setWatchConfig({ displayName: name }); joinRoom(joinCode); }}
+            onTryAgain={(c) => { setWatchConfig({ displayName: name }); joinRoom(c); }}
             onCreateWithCode={(c) => { setWatchConfig({ displayName: name }); createRoomWithCode(c); }}
             onEditRelay={() => setEditingConfig(true)}
           />
@@ -382,12 +383,12 @@ function ConfigNotice({
 
 function Lobby({
   name, joinCode, notFoundCode, rejoinCode, onRejoin,
-  onName, onJoinCode, onCreate, onJoin, onCreateWithCode, onEditRelay,
+  onName, onJoinCode, onCreate, onJoin, onTryAgain, onCreateWithCode, onEditRelay,
 }: {
   name: string; joinCode: string; notFoundCode: string | null;
   rejoinCode: string | null; onRejoin: () => void;
   onName: (v: string) => void; onJoinCode: (v: string) => void;
-  onCreate: () => void; onJoin: () => void; onCreateWithCode: (code: string) => void;
+  onCreate: () => void; onJoin: () => void; onTryAgain: (code: string) => void; onCreateWithCode: (code: string) => void;
   onEditRelay: () => void;
 }) {
   // A code is joinable only at 4 to 16 chars (the relay's accepted shape):
@@ -436,9 +437,14 @@ function Lobby({
           <p className="text-amber-200/90 text-[12px] leading-snug">
             No one is hosting room <span className="font-mono font-semibold tracking-[0.15em]">{notFoundCode}</span> right now.
           </p>
-          <button type="button" onClick={() => onCreateWithCode(notFoundCode)} className={primaryBtn}>
-            Create room {notFoundCode}
-          </button>
+          <div className="grid grid-cols-2 gap-2">
+            <button type="button" onClick={() => onTryAgain(notFoundCode)} className={secondaryBtn}>
+              Try again
+            </button>
+            <button type="button" onClick={() => onCreateWithCode(notFoundCode)} className={primaryBtn}>
+              Create it
+            </button>
+          </div>
         </div>
       )}
 
@@ -490,9 +496,9 @@ function Room({
           {haveVoted(v) ? (
             <p className="text-white/65 text-[12px] mt-1.5">You voted. Waiting for the others.</p>
           ) : (
-            <div className="flex gap-2 mt-2">
-              <button type="button" onClick={() => castVote(v.id, "yes")} className={`${primaryBtn} flex-1`}>Yes</button>
-              <button type="button" onClick={() => castVote(v.id, "no")} className={`${secondaryBtn} flex-1`}>No</button>
+            <div className="grid grid-cols-2 gap-2 mt-2">
+              <button type="button" onClick={() => castVote(v.id, "yes")} className={primaryBtn}>Yes</button>
+              <button type="button" onClick={() => castVote(v.id, "no")} className={secondaryBtn}>No</button>
             </div>
           )}
         </div>
