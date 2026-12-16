@@ -9,10 +9,11 @@
 // rooms; the DO sleeps (hibernates) while a party is paused/idle.
 //
 // Deploy: see ../README.md (wrangler deploy). Aura connects to
-//   wss://<your-worker-host>/room/<CODE>?name=<n>&cid=<id>&cs=<secret>&intent=<join|create>&video=<key>&t=<token>
+//   wss://<your-worker-host>/room/<CODE>?name=<n>&cid=<id>&cs=<secret>&intent=<join|create>&video=<key>&t=<token>&rc=1
 // A bare text "ping" is answered "pong" without waking the room. Refusals and
 // removals come as close codes: 4401 token, 4403 full, 4404 nobody hosting,
-// 4000 replaced by a newer connection, or no heartbeat.
+// 4000 replaced by a newer connection, or no heartbeat. A client that does not
+// say it reads them (rc=1) gets 401 / 503 for the first two instead.
 //
 // Optional access control: set an APP_TOKEN secret (wrangler secret put
 // APP_TOKEN) and the same value in Aura's Relay settings (Watch Party panel); the Worker
@@ -82,6 +83,10 @@ function refuse(code, reason, frame) {
   return new Response(null, { status: 101, webSocket: client });
 }
 
+/** Clients up to 2.5.1 read an accepted socket as "connected" and then retry, so
+ *  a close code makes them flicker. They keep the rejected upgrade. */
+const readsCloseCodes = (url) => url.searchParams.get("rc") === "1";
+
 export default {
   /** @param {Request} request @param {{ ROOM: DurableObjectNamespace, APP_TOKEN?: string }} env */
   async fetch(request, env) {
@@ -104,7 +109,9 @@ export default {
 
     // Optional shared-token gate (only Aura clients that know APP_TOKEN connect).
     if (env.APP_TOKEN && url.searchParams.get("t") !== env.APP_TOKEN) {
-      return refuse(CLOSE_UNAUTHORIZED, "unauthorized");
+      return readsCloseCodes(url)
+        ? refuse(CLOSE_UNAUTHORIZED, "unauthorized")
+        : new Response("unauthorized", { status: 401 });
     }
 
     const code = m[1].toUpperCase();
@@ -195,7 +202,9 @@ export class Room {
     // Count OPEN sockets only: a just-departed member's socket can linger in
     // CLOSING (see roster()) and would otherwise lock a rejoin out of a full room.
     if (this.state.getWebSockets().filter((s) => s.readyState === 1).length >= MAX_MEMBERS) {
-      return refuse(CLOSE_ROOM_FULL, "room full");
+      return readsCloseCodes(url)
+        ? refuse(CLOSE_ROOM_FULL, "room full")
+        : new Response("room full", { status: 503 });
     }
     // Bind on first use (persisted by saveMeta below). Only once admitted: a
     // refused connect never joins `order`, so its secret would escape the GC.

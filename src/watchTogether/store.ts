@@ -179,7 +179,10 @@ const ui: WatchUiState = {
 
 // ── Connection / runtime (not part of the emitted UI state) ────────────────
 let ws: WebSocket | null = null;
-let serverClockOffset = 0; // serverNow − Date.now() at welcome
+let serverClockOffset = 0; // the relay's clock minus performance.now(), taken at welcome
+/** The relay's clock as we see it. Not from Date.now(): Windows may correct the
+ *  PC's clock mid-party, and every position would be off by that much. */
+const relayNow = () => performance.now() + serverClockOffset;
 let leaderTimer: ReturnType<typeof setInterval> | null = null;
 let userLeft = false; // distinguishes a deliberate leave from a dropped socket
 let roomNotFound = false; // set on a `room-not-found` frame so onclose doesn't reconnect
@@ -223,6 +226,7 @@ let hostOffTitleTimer: ReturnType<typeof setTimeout> | null = null;
 // We took over while nobody was led, and the old host may only have blipped: the
 // leader timer tells the room where we are, unless the crown has gone back.
 let owesPosition = false;
+let owesFree = false; // each member had their own controls when we took over
 function clearHostOffTitle() {
   if (hostOffTitleTimer) { clearTimeout(hostOffTitleTimer); hostOffTitleTimer = null; }
   hostOffTitle = false;
@@ -685,6 +689,7 @@ function buildUrl(base: string, code: string, intent: "join" | "create"): string
   // join → the relay refuses to auto-create if nobody's hosting (so we can
   // offer "create it"). create/reconnect → auto-create / re-establish.
   params.set("intent", intent);
+  params.set("rc", "1"); // we read refusals from the close code (an older relay ignores this)
   const v = bridge?.getLocal().videoKey ?? "";
   if (v) params.set("video", v);
   const token = getAppToken();
@@ -783,7 +788,7 @@ function handleMessage(data: string, goneMs: number) {
       ui.activeVotes = [];
       ui.selfId = msg.selfId;
       ui.leaderId = msg.leaderId ?? null;
-      serverClockOffset = msg.serverNow - Date.now();
+      serverClockOffset = msg.serverNow - performance.now();
       ui.members = msg.members;
       previousMemberIds = new Set(msg.members.map((m) => m.id)); // seed (no join toasts on welcome)
       toastedMembers = new Set(msg.members.map((m) => m.id)); // everyone present is already "announced"
@@ -817,8 +822,8 @@ function handleMessage(data: string, goneMs: number) {
       // title says nothing about where a stand-in has taken it since.
       if (ownerReconnect) watchersLeftAt = null;
       if (roomForgot && ownerReconnect) {
-        // Keep the labels: a blank state is not news, and while a load is in
-        // flight the re-assert below has to wait for its first frame.
+        // Keep the labels: a blank state is not news, and the re-assert below
+        // reads the room's last place from here when our own player has none.
         ui.staging = localStaging;
         recomputeSync();
       } else {
@@ -856,6 +861,11 @@ function handleMessage(data: string, goneMs: number) {
         // opening. The staging reconciliation above stays OUTSIDE this guard:
         // it is local bookkeeping, not a broadcast.
         if (!local.loading) broadcastControl(paused, local.position);
+        // Behind a cast there is no first frame to wait for, and ticks do not name
+        // the title: give the relay back the room as it last was.
+        else if (roomForgot && lastRoomState) {
+          broadcastControl(lastRoomState.paused, expectedPosition(lastRoomState), lastRoomState.speed);
+        }
       }
       emit();
       break;
@@ -1047,7 +1057,7 @@ function applyTick(position: number, paused: boolean, speed: number | undefined,
     lastRoomState = {
       ...lastRoomState, paused: false, position,
       speed: tickSpeed ?? lastRoomState.speed,
-      updatedAt: Date.now() + serverClockOffset,
+      updatedAt: relayNow(),
     };
   }
   if (!ui.inSync || !bridge) return;
@@ -1084,7 +1094,7 @@ function expectedPosition(state: RoomState): number {
   // Only while somebody is playing it. A room left at 10:00 is still at 10:00
   // forty minutes later, not past the end of the episode.
   const until = watchersLeftAt != null && state.updatedAt <= watchersLeftAt ? watchersLeftAt
-    : roomWatched ? Date.now() + serverClockOffset : state.updatedAt;
+    : roomWatched ? relayNow() : state.updatedAt;
   const elapsed = Math.max(0, (until - state.updatedAt) / 1000);
   // The room playhead advances at the leader's SPEED, so a non-1x leader moved
   // `elapsed * speed` seconds since updatedAt. Extrapolating raw wall-seconds
@@ -1139,7 +1149,7 @@ function recomputeSync() {
     && ui.members.some((m) => m.id !== ui.selfId && m.videoKey === ui.roomVideoKey);
   if (watchersLeftAt == null || (lastRoomState?.updatedAt ?? 0) > watchersLeftAt) {
     if (watched) watchersLeftAt = null;
-    else if (roomWatched) watchersLeftAt = Date.now() + serverClockOffset;
+    else if (roomWatched) watchersLeftAt = relayNow();
   }
   roomWatched = watched;
   const host = ui.inSync && !ui.isLeader ? ui.members.find((m) => m.id === effectiveLeaderId()) : undefined;
@@ -1216,7 +1226,7 @@ function recomputeLeader(handedOver = true) {
       }
       // After a drop the relay still holds the old host's last play or seek, and a
       // host who comes back later catches up to that: tell it where we are.
-      if (!handedOver && (free || !ui.staging)) owesPosition = true;
+      if (!handedOver && (free || !ui.staging)) { owesPosition = true; owesFree = free; }
       else if (free && !local.loading) broadcastControl(paused, local.position);
     }
   }
@@ -1228,13 +1238,21 @@ function recomputeLeader(handedOver = true) {
 function startLeaderTimer() {
   if (leaderTimer) return;
   let lastRunAt = Date.now();
+  let lastRunPosition = bridge?.getLocal().position ?? 0;
   leaderTimer = setInterval(() => {
     const sleptMs = Date.now() - lastRunAt;
     lastRunAt = Date.now();
     if (!bridge || ui.status !== "connected") return;
     const local = bridge.getLocal();
-    if (owesPosition && !local.loading && local.videoKey != null && local.videoKey === ui.roomVideoKey) {
-      broadcastControl(local.intendedPaused ?? local.paused, local.position);
+    const playedS = local.position - lastRunPosition;
+    lastRunPosition = local.position;
+    const pausedNow = local.intendedPaused ?? local.paused;
+    // Someone locked to the host until now has not paused on purpose: their stream
+    // ran out, or their cast just ended. That must not stop everyone else, so it
+    // waits until they are doing what the room does.
+    if (owesPosition && (owesFree || pausedNow === lastRoomState?.paused)
+      && !local.loading && local.videoKey != null && local.videoKey === ui.roomVideoKey) {
+      broadcastControl(pausedNow, local.position);
       return;
     }
     // Only drive drift while WE are watching the room title and playing.
@@ -1246,12 +1264,15 @@ function startLeaderTimer() {
     if (local.paused || local.intendedPaused || local.loading) return;
     if (Date.now() - lastControlAt < TICK_QUIET_MS) return;
     if (local.videoKey == null || local.videoKey !== ui.roomVideoKey) return;
-    // This PC slept and the socket outlived it, so there is no welcome to catch up
-    // on: the others played on meanwhile. A host who only stalls keeps ticking.
-    if (sleptMs > HOST_GONE_MS && lastRoomState
-      && expectedPosition(lastRoomState) - local.position > HOST_GONE_DRIFT_S) {
-      resyncToRoom(true);
-      showPartyToast("Caught up with the party");
+    // This PC slept, and the film with it. The socket may have outlived that or be
+    // long dead, and who leads by now, and from where, only the relay can say:
+    // connect again and let the welcome decide. (A window whose timers run late
+    // has played on meanwhile. A host who only stalls keeps ticking.)
+    if (sleptMs > HOST_GONE_MS && sleptMs / 1000 - playedS / (local.speed || 1) > HOST_GONE_DRIFT_S) {
+      longGapMs = sleptMs;
+      longGapEndedAt = Date.now();
+      dropSocket();
+      handleDrop(null);
       return;
     }
     send({ t: "tick", position: local.position, paused: false, speed: local.speed });
@@ -1260,7 +1281,7 @@ function startLeaderTimer() {
     if (lastRoomState) {
       lastRoomState = {
         ...lastRoomState, paused: false, position: local.position, speed: local.speed,
-        updatedAt: Date.now() + serverClockOffset,
+        updatedAt: relayNow(),
       };
     }
   }, TICK_MS);
@@ -1346,7 +1367,7 @@ function broadcastControl(paused: boolean, position: number, speed?: number) {
   // hear our own frames back.
   lastRoomState = {
     paused, position, speed: spd, videoKey, metaId, mediaType, title, streamLabel, streamKey,
-    staging, updatedAt: Date.now() + serverClockOffset, driverId: ui.selfId,
+    staging, updatedAt: relayNow(), driverId: ui.selfId,
   };
   recomputeSync();
   lastControlAt = Date.now();
@@ -1610,7 +1631,7 @@ export function haveVoted(vote: VotePoll): boolean {
 
 /** Remaining ms on a poll, on our calibrated view of the server clock. */
 export function voteRemainingMs(vote: VotePoll): number {
-  return Math.max(0, vote.expiresAt - (Date.now() + serverClockOffset));
+  return Math.max(0, vote.expiresAt - relayNow());
 }
 
 export function dismissWonVote(id: string): void {
