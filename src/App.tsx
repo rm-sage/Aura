@@ -609,17 +609,6 @@ export default function App() {
   // a reconnect too: a host minimising during a relay blip would pause locally,
   // and their return would then pause the whole room.
   const partyKeepAlive = isPartyPlaybackLive();
-  // mpv keeps its speed across files, so off the party's title the host's would
-  // stay on everything this member plays next. A host keeps what the room has.
-  const partyLeader = reactiveParty.isLeader;
-  useEffect(() => {
-    const own = wtOwnSpeedRef.current;
-    if (own == null || (partyKeepAlive && !partyLeader)) return;
-    wtOwnSpeedRef.current = null;
-    if (partyKeepAlive) return;
-    wtSpeedRef.current = own;
-    wtCommitSpeedRef.current(own);
-  }, [partyKeepAlive, partyLeader]);
   // Wider than keep-alive: in (or joining, or reconnecting to) ANY room, in sync
   // or not. Rust keeps the page visible in the tray while this is true, because
   // the room's WebSocket keepalive, reconnect backoff and drift ticks are page
@@ -627,6 +616,17 @@ export default function App() {
   // parking"). "error" and "not-found" are terminal: no socket, no timers.
   const partyInRoom =
     reactiveParty.status === "connecting" || reactiveParty.status === "connected";
+  // mpv keeps its speed across files, so off the party's title the host's would
+  // stay on everything this member plays next. A member who became the host keeps
+  // what the room has, from title to title, until they close the player or leave.
+  const partyHosting = partyInRoom && reactiveParty.isLeader && activeTarget != null;
+  useEffect(() => {
+    const own = wtOwnSpeedRef.current;
+    if (own == null || partyKeepAlive || partyHosting) return;
+    wtOwnSpeedRef.current = null;
+    wtSpeedRef.current = own;
+    wtCommitSpeedRef.current(own);
+  }, [partyKeepAlive, partyHosting]);
   useEffect(() => {
     invoke("set_party_keep_alive", { active: partyKeepAlive, inRoom: partyInRoom }).catch(() => {});
   }, [partyKeepAlive, partyInRoom]);

@@ -73,6 +73,13 @@ const FIRST_CONNECT_RETRIES = 2;
  *  connection that died without a close frame (sleep, a dropped NAT mapping)
  *  would look healthy until the next play went nowhere. */
 const HEARTBEAT_MS = 20_000;
+/** A host who was out of touch this long, and is this far from where the room
+ *  got to without them, catches up to it instead of calling it back. */
+const HOST_GONE_MS = 60_000;
+const HOST_GONE_DRIFT_S = 60;
+/** The room we are in and whether we host it: sessionStorage, so that it
+ *  survives a reload of the page (F5) but not a restart of the app. */
+const ROOM_KEY = "aura.watch.room";
 /** Close codes the relay refuses a connect with (a rejected upgrade reaches a
  *  browser only as 1006, with no reason). */
 const CLOSE_UNAUTHORIZED = 4401;
@@ -180,6 +187,10 @@ let reconnectAttempts = 0;
 let reconnecting = false; // the live connect() came from the reconnect path, not a user action
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let bridge: PlaybackBridge | null = null;
+let lastHeardAt = 0; // when the relay last sent us anything, pongs included
+/** Set while the party on offer is the one a page reload cut us off from: how to
+ *  connect to it again. */
+let reloadedFrom: "join" | "create" | null = null;
 let everWelcomed = false; // has the relay admitted us since the user's own connect?
 let sessionIntent: "join" | "create" = "join"; // what the user asked for
 let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
@@ -408,9 +419,39 @@ export function joinRoom(code: string): boolean {
  *  session instead of joining afresh, so a host gets their title and hold back. */
 export function rejoinRoom(): boolean {
   if (!ui.canRejoin || !ui.roomCode) return false;
+  if (reloadedFrom) {
+    // Nothing of the old session is left on this page, so this is a new one.
+    const intent = reloadedFrom;
+    const ok = connect(ui.roomCode, intent);
+    reloadedFrom = intent; // still on offer if this attempt fails
+    return ok;
+  }
   reconnectAttempts = 0;
   return connect(ui.roomCode, ui.isLeader ? "create" : "join", true);
 }
+
+function rememberRoom() {
+  try {
+    if (ui.roomCode) sessionStorage.setItem(ROOM_KEY, JSON.stringify({ code: ui.roomCode, host: ui.isLeader }));
+  } catch { /* no way back after a reload, nothing worse */ }
+}
+
+function forgetRoom() {
+  reloadedFrom = null;
+  try { sessionStorage.removeItem(ROOM_KEY); } catch { /* nothing stored either */ }
+}
+
+// The page was reloaded in a party. Say so, with the way back.
+try {
+  const was = JSON.parse(sessionStorage.getItem(ROOM_KEY) ?? "null") as { code?: string; host?: boolean } | null;
+  if (was?.code) {
+    reloadedFrom = was.host ? "create" : "join";
+    ui.status = "error";
+    ui.roomCode = was.code;
+    ui.canRejoin = true;
+    ui.error = "Reloading Aura took you out of the watch party.";
+  }
+} catch { /* a normal start */ }
 
 export function leaveRoom(): void {
   // Tell the relay we're leaving DELIBERATELY (before teardown closes the
@@ -436,6 +477,7 @@ export function leaveRoom(): void {
  *  fresh connect: a session that ended in "error" or "not-found" never went
  *  through leaveRoom, and its staging hold or votes must not reach the next. */
 function resetSession() {
+  forgetRoom();
   localStaging = false;
   lastRoomState = null;
   droveKey = null;
@@ -508,12 +550,14 @@ function connect(code: string, intent: "join" | "create", isReconnect = false): 
   // relay accepted us (a refusal also arrives on an open socket), so that is
   // where we turn "connected" and re-arm the retry budget.
   ws.onmessage = (ev) => {
+    const goneMs = Date.now() - lastHeardAt;
+    lastHeardAt = Date.now();
     if (ev.data === "pong") {
       relayAnswersPings = true;
       awaitingPong = false;
       return;
     }
-    try { handleMessage(ev.data as string); } catch { /* ignore bad frame */ }
+    try { handleMessage(ev.data as string, goneMs); } catch { /* ignore bad frame */ }
   };
   ws.onerror = () => {
     // onclose follows; surface a hint there.
@@ -566,7 +610,7 @@ function handleDrop(refusal: string | null) {
     reconnectTimer = setTimeout(() => connect(room, reIntent, true), 1500 * reconnectAttempts);
   } else {
     ui.status = "error";
-    ui.canRejoin = everWelcomed;
+    ui.canRejoin = everWelcomed || reloadedFrom != null;
     // The player shows no error text of its own.
     if (everWelcomed) showPartyToast("You lost the watch party");
     ui.error = refusal ?? (everWelcomed
@@ -682,6 +726,7 @@ function handleNotFound(code: string | null) {
  *  socket down, and stashes the code for the create affordance. Driven by BOTH a
  *  `room-not-found` frame and a 4404 close code (whichever arrives). */
 function enterNotFound(code: string | null) {
+  forgetRoom();
   roomNotFound = true;
   teardown();
   if (everWelcomed) showPartyToast("The watch party has ended");
@@ -703,7 +748,7 @@ function send(obj: unknown) {
 
 // ── Inbound protocol ────────────────────────────────────────────────────────
 
-function handleMessage(data: string) {
+function handleMessage(data: string, goneMs: number) {
   const msg = JSON.parse(data) as ServerMsg;
   switch (msg.t) {
     case "welcome": {
@@ -713,6 +758,7 @@ function handleMessage(data: string) {
       const returning = everWelcomed;
       const heldKey = ui.roomVideoKey; // the room's title as we last knew it
       everWelcomed = true;
+      reloadedFrom = null;
       ui.status = "connected";
       ui.error = null;
       startHeartbeat();
@@ -759,7 +805,20 @@ function handleMessage(data: string) {
       } else {
         ingestRoomState(msg.state, !ownerReconnect);
       }
-      if (ownerReconnect && local) {
+      // Gone long enough for a stand-in to have taken the party elsewhere (this PC
+      // slept, the network was out): the room is right, not where this player
+      // stopped. Close by, our own state still wins, as after any short drop.
+      const roomWentOn = returning && ownerReconnect && !roomForgot && local != null
+        && goneMs > HOST_GONE_MS
+        && msg.members.some((m) => m.id !== msg.selfId && m.videoKey === msg.state.videoKey)
+        && Math.abs(expectedPosition(msg.state) - local.position) > HOST_GONE_DRIFT_S;
+      if (roomWentOn && local) {
+        localStaging = ui.amStaging = !!msg.state.staging;
+        if (!local.loading) {
+          resyncToRoom(true);
+          showPartyToast("Caught up with the party");
+        }
+      } else if (ownerReconnect && local) {
         // What they asked for, not what mpv has reported: a pause or a hold made
         // as the socket came back would otherwise go out as "playing".
         const paused = local.intendedPaused ?? local.paused;
@@ -1117,6 +1176,7 @@ function recomputeLeader(handedOver = true) {
   const isLeader = ui.selfId === effectiveLeaderId();
   const wasLeader = ui.isLeader;
   ui.isLeader = isLeader;
+  rememberRoom();
   // The staging hold belongs to whoever wears the crown. A host who hands it
   // over mid-hold gives up "Start now" with it, and the new host takes it over:
   // otherwise one has a button that does nothing and the other no button at all.

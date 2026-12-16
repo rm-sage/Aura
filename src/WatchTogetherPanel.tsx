@@ -398,9 +398,12 @@ function Lobby({
   return (
     <div className="space-y-4">
       {rejoinCode && (
-        <button type="button" onClick={onRejoin} className={primaryBtn}>
-          Rejoin room <span className="font-mono font-semibold tracking-[0.12em]">{rejoinCode}</span>
-        </button>
+        <div className="flex gap-2">
+          <button type="button" onClick={onRejoin} className={`${primaryBtn} flex-1`}>
+            Rejoin room <span className="font-mono font-semibold tracking-[0.12em]">{rejoinCode}</span>
+          </button>
+          <button type="button" onClick={leaveRoom} className={secondaryBtn}>Leave</button>
+        </div>
       )}
 
       <Field label="Your name">
