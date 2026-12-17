@@ -71,7 +71,7 @@ A vivid, high-bitrate scene (anime or a film) reads best. The "More" menu open i
 optional but nice.
 -->
 <p align="center">
-  <img src="docs/screenshots/player.png" alt="Aura player with skip bands and transport controls" width="920">
+  <img src="docs/screenshots/player.png" alt="Aura player with subtitles, the Anime4K upscaler and transport controls" width="920">
 </p>
 
 ## Streaming and sources
