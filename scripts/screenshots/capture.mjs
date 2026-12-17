@@ -352,27 +352,32 @@ const setEmulation = async (on) => {
   emulating = key;
 };
 
+// Ctrl+C (or the terminal closing) never cleans up beside the running shot: it
+// tells the helpers to stop, the loop ends, and the one `finally` below leaves
+// playback, restores the volume, the page and the window. A second Ctrl+C, or a
+// shot that hangs, exits at once; the next run then puts the volume back.
 let interrupted = false;
-process.on("SIGINT", async () => {
-  if (interrupted) process.exit(130);
-  interrupted = true;
-  log("interrupted: leaving playback if it is up");
-  await Promise.race([h.endPlayback().catch(() => {}), new Promise((r) => setTimeout(r, 5000))]);
-  await Promise.race([h.unmask().catch(() => {}), new Promise((r) => setTimeout(r, 2000))]);
-  await Promise.race([unemulate(cdp), new Promise((r) => setTimeout(r, 2000))]);
-  await Promise.race([restoreWindow(), new Promise((r) => setTimeout(r, 5000))]);
-  process.exit(130);
-});
+for (const sig of ["SIGINT", "SIGHUP", "SIGBREAK"]) {
+  process.on(sig, () => {
+    if (interrupted) process.exit(130);
+    interrupted = true;
+    log("interrupted: finishing up (again to quit at once)");
+    h.interrupt();
+    setTimeout(() => process.exit(130), 60000).unref();
+  });
+}
 
 // Window grabs of the whole window need a 16:9 window. Sized once, before the
 // first of them, and put back at the end.
 let placement = null;
+let sized = false;
 const sizeWindow = async () => {
-  if (placement) return;
+  if (sized) return;
   const geo = await grab(args, ["-ClientSize", `${FULL_W}x${FULL_H}`]);
-  placement = geo.placement;
+  placement ??= geo.placement; // the first one: a retry must not record our own size
   log(`window sized to ${geo.clientW}x${geo.clientH} for the full-window shots`);
   if (geo.clientW !== FULL_W || geo.clientH !== FULL_H) throw new Error(`the window came out ${geo.clientW}x${geo.clientH}, not ${FULL_W}x${FULL_H}`);
+  sized = true;
   await h.sleep(800);
 };
 const restoreWindow = async () => {
@@ -384,6 +389,7 @@ const restoreWindow = async () => {
 
 const results = [];
 try {
+  await h.healVolume();
   for (const shot of selected) {
     if (interrupted) break;
     const s = {};
@@ -433,6 +439,7 @@ try {
   }
 } finally {
   await h.endPlayback().catch((e) => log(`endPlayback: ${e.message ?? e}`));
+  await h.unmutePlayer().catch((e) => log(`WARNING unmute: ${e.message ?? e}`));
   // Straight to unemulate, not setEmulation: a throw partway through emulate()
   // leaves `emulating` false while the viewport and background are already set.
   // unemulate undoes each step on its own and never rejects.
@@ -455,4 +462,4 @@ if (args.release) {
 }
 // Exit without browser.close(): over CDP that could close the app's own
 // browser. Dropping the socket just detaches.
-process.exit(results.every((r) => r.ok) ? 0 : 1);
+process.exit(interrupted ? 130 : results.every((r) => r.ok) ? 0 : 1);

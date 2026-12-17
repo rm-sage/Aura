@@ -209,7 +209,7 @@ export const shots = [
   {
     name: "history-scrobble",
     out: "history-scrobble.png",
-    desc: "History page with multi-select and the Scrobble All action",
+    desc: "History page grouped by day, with the Scrobble All action",
     kind: "readme",
     async steps(page, h) {
       await h.rail("History");

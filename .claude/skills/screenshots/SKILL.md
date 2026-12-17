@@ -16,7 +16,10 @@ full safety rules. What gets forgotten:
 - It is signed in to the user's real account. Navigation only: nothing that rates, favourites, adds,
   removes, marks watched or scrobbles.
 - Open titles by id (`--set detail=movie:tt...`), never by name: a name is saved to the synced searches.
-- Playback shots only on a title ALREADY WATCHED, muted first, and the volume put back before exiting.
+- Playback shots only on a title ALREADY WATCHED.
+- ALWAYS MUTE the player for any player shot, before it starts playing, and put the volume back afterwards.
+  `capture.mjs --playback` does both by itself and refuses to go on unmuted; check the log says "volume back
+  to N". For any playback outside the tool, do it by hand.
 - Any fullscreen / whole-window shot is saved in 1080p (1920 x 1080), playback included, so it is easy to
   read on GitHub and in the changelog. Never an ultrawide or 4K image. `capture.mjs` does this by itself;
   check the saved size of any shot taken another way.

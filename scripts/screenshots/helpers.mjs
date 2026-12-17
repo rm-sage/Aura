@@ -9,6 +9,13 @@
 //
 // Playback follows the safety rules in README.md ("Playback shots").
 
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+/** The user's volume while a playback session has Aura muted (mutePlayer). */
+const VOLUME_FILE = path.join(tmpdir(), "aura-screenshots-volume.json");
+
 export class SkipShot extends Error {
   constructor(reason) {
     super(reason);
@@ -470,6 +477,17 @@ export function makeHelpers(page, { log, opts, net, playBudgetS }) {
     }
   };
 
+  /** The bar's "8:21 / 23:50" in seconds, and whether the loading screen is up. */
+  const readTime = () => page.evaluate(() => {
+    const m = /(\d+(?::\d\d){1,2})\s*\/\s*(\d+(?::\d\d){1,2})/.exec(document.querySelector(".aura-player-bar")?.textContent ?? "");
+    if (!m) return null;
+    const s = (t) => t.split(":").reduce((a, x) => a * 60 + Number(x), 0);
+    const loading = [...document.querySelectorAll("div, span, p")].some((e) => !e.childElementCount
+      && /^loading(…|\.\.\.)$/i.test(e.textContent?.trim() ?? "") && e.getClientRects().length > 0
+      && (!e.checkVisibility || e.checkVisibility({ opacityProperty: true })));
+    return { pos: s(m[1]), dur: s(m[2]), loading };
+  }).catch(() => null);
+
   /** Pause if playing. Never presses Play. */
   h.pausePlayback = async () => {
     // A synthetic click straight on the Pause button (never a key: Space
@@ -488,6 +506,75 @@ export function makeHelpers(page, { log, opts, net, playBudgetS }) {
     log(`pause not confirmed: playing=${st.playing} paused=${st.paused}`);
     return false;
   };
+
+  // Playback shots are ALWAYS muted (the user's rule). Aura applies the saved
+  // volume on every load, so the saved one goes to 0 BEFORE the stream is
+  // clicked: no sound at all, not even in the first second. The user's own
+  // volume is kept in `savedVolume` AND in VOLUME_FILE, so a run that is killed
+  // is put right by the next one (healVolume) instead of reading 0 as theirs.
+  let savedVolume = null;
+  const invoke = (cmd, a) => page.evaluate(([c, x]) => window.__TAURI_INTERNALS__.invoke(c, x), [cmd, a]);
+  const readVolume = async () => (await invoke("get_settings")).last_volume;
+  const keptVolume = () => {
+    try {
+      const v = JSON.parse(readFileSync(VOLUME_FILE, "utf8")).volume;
+      return typeof v === "number" ? v : null;
+    } catch { return null; }
+  };
+  const restoreVolume = async (v) => {
+    await invoke("set_volume", { volume: v }).catch(() => {}); // no mpv yet: the next load applies the saved one
+    await invoke("update_settings", { patch: { last_volume: v } });
+    const now = await readVolume();
+    if (now !== v) throw new Error(`the volume reads ${now}, expected ${v}: set it back to ${v} by hand`);
+    rmSync(VOLUME_FILE, { force: true });
+    log(`volume back to ${v}`);
+  };
+  /** The player's own mute button: true muted, false audible, null not there. */
+  const playerMuted = () => page.evaluate(() => {
+    if (document.querySelector(".aura-player-bar button[aria-label='Unmute']")) return true;
+    return document.querySelector(".aura-player-bar button[aria-label='Mute']") ? false : null;
+  });
+  const mutePlayer = async () => {
+    if (savedVolume === null) {
+      const v = await readVolume();
+      if (typeof v !== "number") h.skip("could not read the volume, so playback could not be muted");
+      writeFileSync(VOLUME_FILE, JSON.stringify({ volume: v }));
+      savedVolume = v;
+    }
+    await invoke("update_settings", { patch: { last_volume: 0 } });
+    if ((await readVolume()) !== 0) h.skip("the volume did not go to 0, so nothing was played");
+    await invoke("set_volume", { volume: 0 }).catch(() => {}); // mpv may not be up yet: the load applies the saved 0
+    log(`muted for playback (volume was ${savedVolume})`);
+  };
+  /** Put the user's volume back. Never while something could still be heard:
+   *  the player must be gone, or show paused. Idempotent. */
+  h.unmutePlayer = async () => {
+    if (savedVolume === null) return;
+    const st = await readPlayer();
+    if (st.playing || (!st.paused && (await h.inPlayer()))) {
+      throw new Error(`the player is still up, so it stays muted. Close it and set the volume back to ${savedVolume} (or run the tool again)`);
+    }
+    await restoreVolume(savedVolume);
+    savedVolume = null;
+  };
+  /** At the start of a run: undo the mute of an earlier run that was killed. */
+  h.healVolume = async () => {
+    const v = keptVolume();
+    if (v === null) return;
+    if (await h.inPlayer()) h.skip(`an earlier run left the player open and muted: close it, then run again (volume was ${v})`);
+    if ((await readVolume()) === 0) await restoreVolume(v);
+    else rmSync(VOLUME_FILE, { force: true }); // the user already changed it
+  };
+
+  // Ctrl+C: nothing new may start playing, and the steps in flight give up at
+  // their next check; capture.mjs's own finally then does the one cleanup.
+  let stopped = false;
+  h.interrupt = () => {
+    stopped = true;
+    play.failed ??= "interrupted";
+    if (play.started) void h.pausePlayback().catch(() => {});
+  };
+  const notStopped = () => { if (stopped) h.skip("interrupted"); };
 
   /** Leave the player (and the EOS screen if it is up). */
   h.endPlayback = async () => {
@@ -548,7 +635,7 @@ export function makeHelpers(page, { log, opts, net, playBudgetS }) {
         return { ...c, season: m ? +m[1] : null, episode: m ? +m[2] : null, code: m ? m[0] : null, movie };
       })
       .filter((c) => c.code || c.movie)
-      .filter((c) => !want || c.name.toLowerCase().includes(want))
+      .filter((c) => !want || `${c.name} ${c.code ?? ""}`.toLowerCase().includes(want))
       .filter((c) => kind === "any" || (kind === "movie" ? c.movie : !!c.code));
     if (!parsed.length) {
       h.skip(`no watched ${kind === "any" ? "title" : kind} in the visible History${want ? ` matching "${opts.play}"` : ""}`);
@@ -598,6 +685,9 @@ export function makeHelpers(page, { log, opts, net, playBudgetS }) {
     if (!(await h.waitStreams(25000))) h.skip("no stream rows for the watched title");
     await sleep(800);
 
+    notStopped();
+    await mutePlayer();
+    notStopped();
     // Play the first stream. The budget clock starts at this click and the
     // watchdog runs until the player is gone.
     play.started = true;
@@ -626,6 +716,12 @@ export function makeHelpers(page, { log, opts, net, playBudgetS }) {
       await sleep(200);
     }
     if (!(await h.visible(PAUSE_BTN))) await abort("the player did not start within 45 s");
+    // Muted for real? The slider follows mpv with a short lag.
+    for (let i = 0; i < 10 && (await playerMuted()) !== true; i++) {
+      if (i === 5) await invoke("set_volume", { volume: 0 }).catch(() => {});
+      await sleep(200);
+    }
+    if ((await playerMuted()) !== true) await abort("the player is not muted");
 
     // Verify it is the title we picked before going any further.
     const shown = await page.evaluate(() => ({
@@ -639,16 +735,28 @@ export function makeHelpers(page, { log, opts, net, playBudgetS }) {
       await abort(`player shows "${shown.name}", expected "${pick.name}"`);
     }
 
-    // Let the first frames land, then SEEK (a seek adds no watch time) to
-    // ~35%, well away from the end, through the player's own scrubber.
-    await sleep(3000);
+    // Wait for real playback (the bar, and its Pause button, show while the
+    // file still loads: a seek then is lost), then SEEK (a seek adds no watch
+    // time) to ~35%, well away from the end, through the player's own scrubber.
+    const waitPos = async (ok, ms) => {
+      for (const end = Date.now() + ms; Date.now() < end; await sleep(200)) {
+        if (play.failed) await abort(play.failed);
+        const t = await readTime();
+        if (t && !t.loading && ok(t)) return true;
+      }
+      return false;
+    };
+    if (!(await waitPos((t) => t.pos >= 1 && t.dur > 60, 40000))) await abort("the video did not start moving");
     const track = page.locator(".aura-player-bar .aura-scrub-fill").first().locator("xpath=..");
     const box = await track.boundingBox().catch(() => null);
     if (!box) await abort("scrubber not found");
-    await page.mouse.move(box.x + box.width * 0.35, box.y + box.height / 2);
+    // --set at=0.5 picks another moment; never near the start or the end.
+    const at = Math.min(0.7, Math.max(0.15, Number(opts.at) || 0.35));
+    await page.mouse.move(box.x + box.width * at, box.y + box.height / 2);
     await page.mouse.down();
     await page.mouse.up();
-    await sleep(3500);
+    if (!(await waitPos((t) => Math.abs(t.pos / t.dur - at) < 0.05, 25000))) await abort(`the seek to ${Math.round(at * 100)}% did not land`);
+    await sleep(1500);
     if (!(await h.pausePlayback())) await abort("could not confirm the player paused");
     // The watchdog may have tripped during the seek waits (budget spent, or a
     // different episode); the first shot must not go ahead on that session.
