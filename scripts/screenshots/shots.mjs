@@ -571,15 +571,16 @@ export const shots = [
     async steps(page, h) {
       await h.open(h.opts.anime ?? "series:tt40370555"); // Release that Witch
       // The trigger: the "By title" / "Your pick" chip or the "Not matched"
-      // segment. Opening it only searches; a result is NEVER clicked (that
+      // segment (the chip's words are joined by a no-break space, hence \s).
+      // Opening it only searches; a result is NEVER clicked (that
       // writes a synced pick).
       const ok = await page.waitForFunction(() => [...document.querySelectorAll("button[aria-haspopup='dialog']")]
-        .some((b) => /^(By title|Your pick|Not matched)$/.test(b.textContent?.trim() ?? "")), null, { timeout: 20000 })
+        .some((b) => /^(By\stitle|Your\spick|Not\smatched)$/.test(b.textContent?.trim() ?? "")), null, { timeout: 20000 })
         .then(() => true, () => false);
       if (!ok) h.skip("no Fix match trigger on the AniList row");
       await page.evaluate(() => {
         const t = [...document.querySelectorAll("button[aria-haspopup='dialog']")]
-          .find((b) => /^(By title|Your pick|Not matched)$/.test(b.textContent?.trim() ?? ""));
+          .find((b) => /^(By\stitle|Your\spick|Not\smatched)$/.test(b.textContent?.trim() ?? ""));
         t.setAttribute("data-shot-trigger", "");
         let box = t;
         for (let i = 0; i < 6 && box.parentElement; i++) box = box.parentElement;
