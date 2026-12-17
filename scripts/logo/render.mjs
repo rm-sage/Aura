@@ -13,8 +13,8 @@
 //     src-tauri/icons/* (png sizes, Square*Logo, StoreLogo, icns, android, ios):
 //     the large brand, always with the tile
 //   - src-tauri/icons/icon.ico, assembled here and written over the one tauri
-//     made: the TILE-LESS small icon (small.mjs: SOLID at 16 and 20, INK BED
-//     from 24) at every frame from 16 to 48 px, and the tile (FULL) at 64 and
+//     made: the TILE-LESS small icon (small.mjs: the A filled with the
+//     neon) at every frame from 16 to 48 px, and the tile (FULL) at 64 and
 //     256. 32 comes FIRST: tauri-codegen takes the ico's first entry as the
 //     default window icon, as `tauri icon` itself orders it. The frames cover
 //     the sizes Windows asks for at 100 to 200 % (tray / small icon 16 20 24
@@ -49,7 +49,7 @@ import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 import { chromium } from "playwright-core";
 import { markSvg } from "../../src/brand/auraMark.ts";
-import { TILELESS_SIZES, rasterize, smallIconKind, smallIconSvg } from "./small.mjs";
+import { TILELESS_SIZES, rasterize, smallIconSvg } from "./small.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const iconsDir = path.join(root, "src-tauri", "icons");
@@ -230,7 +230,7 @@ try {
     const got = back.find((f) => f.size === size).png;
     assert.ok(Buffer.compare(got, await render(size, "full")) === 0, `ico ${size} px is not the tile render`);
   }
-  console.log(`render: icon.ico frames ${back.map((f) => `${f.size}${TILE_ICO_SIZES.includes(f.size) ? "t" : smallIconKind(f.size)[0]}`).join(" ")} (${ico.length} bytes)`);
+  console.log(`render: icon.ico frames ${back.map((f) => `${f.size}${TILE_ICO_SIZES.includes(f.size) ? "t" : "s"}`).join(" ")} (${ico.length} bytes)`);
 
   // ---- small pngs tauri downsampled from the master --------------------------
   // Every top-level PNG under TUNED_BELOW (32x32, 64x64, Square30/44/71/89,
@@ -258,7 +258,7 @@ try {
 
   // ---- contact sheet -------------------------------------------------------
   const sheet = [
-    ...back.map((f) => ({ label: `ico ${f.size} ${TILE_ICO_SIZES.includes(f.size) ? "tile" : smallIconKind(f.size)}`, png: f.png, size: f.size })),
+    ...back.map((f) => ({ label: `ico ${f.size} ${TILE_ICO_SIZES.includes(f.size) ? "tile" : "solid"}`, png: f.png, size: f.size })),
     ...["32x32.png", "64x64.png", "128x128.png", "128x128@2x.png", "Square30x30Logo.png", "Square44x44Logo.png", "StoreLogo.png", "icon.png"]
       .map((n) => ({ label: n, png: fs.readFileSync(path.join(iconsDir, n)) }))
       .map((f) => ({ ...f, size: pngSize(f.png) })),

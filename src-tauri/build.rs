@@ -69,6 +69,9 @@ fn main() {
     // (IsWindows10OrGreater() == false) — HDR output renders PQ-into-sRGB,
     // i.e. washed-out. See windows-app-manifest.xml for the full story.
     println!("cargo:rerun-if-changed=windows-app-manifest.xml");
+    // tauri-build compiles this into the exe (the taskbar button) but never watches
+    // it: without this line an incremental build keeps the previous icon.
+    println!("cargo:rerun-if-changed=icons/icon.ico");
     let windows = tauri_build::WindowsAttributes::new()
         .app_manifest(include_str!("windows-app-manifest.xml"));
     tauri_build::try_build(tauri_build::Attributes::new().windows_attributes(windows))

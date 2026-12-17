@@ -403,8 +403,8 @@ labels, caches, provider rules) is in `docs/agents/codebase-map.md`.
   (tide weights, the cursor handover `idleMix`), checked by `scripts/check-logoIdle.mjs`. Generated,
   never hand-edited:
   `scripts/logo/render.mjs` writes `src-tauri/icons/*` (through `pnpm tauri icon`, then its own
-  `icon.ico`: 32 first, then the TILE-LESS small icon of `scripts/logo/small.mjs` at 16 to 48 px (SOLID
-  at 16 / 20, INK BED from 24, drawn at 16x and box-filtered) and the tile at 64 / 256; every other
+  `icon.ico`: 32 first, then the TILE-LESS small icon of `scripts/logo/small.mjs` at 16 to 48 px (the A
+  filled with the neon, drawn at 16x and box-filtered) and the tile at 64 / 256; every other
   small PNG keeps the tile, re-rendered at size) and
   `src/assets/aura-icon.png` (FULL, 128) plus `aura-icon-small-26.png` / `-52.png` (SMALL, the Stats share
   card's watermark at canvas scale 1 / 2); `scripts/logo/splash.mjs` writes index.html's pre-React splash (the mark

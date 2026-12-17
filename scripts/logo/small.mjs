@@ -7,20 +7,14 @@
 //
 // Why tile-less: at 16 to 48 px the tile's 1 px neon border and the 1 px
 // outlines on the A's diagonals inside it turn into a staircase, and the tile
-// is a dark box on a light taskbar. Two designs, picked by size:
-//
-//   - SOLID (below SOLID_BELOW: 16 and 20 px, the tray at 100 / 125 % and the
-//     window small icon): the ribbon legs FILLED with the neon, drawn for the
-//     pixel grid. The top bar, counter floor, crossbar underside and baseline
-//     land on whole pixel rows and the outer feet on whole columns, so the
-//     straight edges cover whole pixels instead of shimmering between two
-//     half-lit ones. Two 1 px outlines cannot hold a 16 px A; mass can.
-//   - INK BED (SOLID_BELOW and up, to the largest tile-less frame): the tile
-//     shrunk to the letter. The A's silhouette, a little dilated, in the
-//     tile's dark ink; the neon outlines ride on it exactly as they ride on
-//     the tile (with the key light), and a soft neon halo glows outside it.
-//     On a dark taskbar the ink melts into the bar and it reads as a glowing
-//     transparent A; on a light one the ink gives the pale neon a body.
+// is a dark box on a light taskbar. One design at every size, SOLID: the
+// ribbon legs FILLED with the neon, drawn for the pixel grid. The top bar,
+// counter floor, crossbar underside and baseline land on whole pixel rows and
+// the outer feet on whole columns, so the straight edges cover whole pixels
+// instead of shimmering between two half-lit ones. Thin outlines cannot hold
+// a 16 px A; mass can. (From 24 px an "ink bed" A, neon outlines over dark
+// ink, shipped first: on the taskbar it read as a hollow, see-through A next
+// to the filled tray icon, so the user asked for the filled one everywhere.)
 //
 // Geometry comes from src/brand/auraMark.ts (MARK_PARTS, MARK_FOLD,
 // MARK_COUNTER_HOLE): the glyph bounds and the rows to snap are measured off
@@ -38,9 +32,6 @@ import {
 
 /** Supersampling factor of every small frame. */
 export const SS = 16;
-
-/** Below this the SOLID glyph draws, from it the INK BED. */
-export const SOLID_BELOW = 24;
 
 /** The tile-less icon.ico frames (render.mjs). 64 and 256 keep the tile. */
 export const TILELESS_SIZES = [16, 20, 24, 28, 30, 32, 36, 40, 48];
@@ -164,7 +155,7 @@ export function fit(size, margin, snap = false) {
   };
 }
 
-// ---- the two designs -------------------------------------------------------
+// ---- the design -------------------------------------------------------------
 
 const r3 = (v) => +v.toFixed(3);
 const head = (s) => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${s} ${s}" width="${s}" height="${s}">`;
@@ -215,38 +206,8 @@ export function solidSvg(s) {
   );
 }
 
-/**
- * INK BED: the tile shrunk to the letter. The silhouette dilated by `dil` px
- * in the tile's ink (a touch lighter at the top, as the tile's bevel reads),
- * the SMALL outlines (outer outline, counter with its fold, right leg) in the
- * neon with the key light over them, a neon halo outside the ink.
- */
-export function inkbedSvg(s) {
-  const m = Math.max(1.2, s * 0.085);
-  const f = fit(s, m);
-  const dil = 0.55 + 0.02 * s, sw = 0.85 + 0.01 * s, glow = 0.5 + 0.02 * s;
-  const sil = `<path d="${mapPath(MARK_PARTS.main, f.fn)} ${mapPath(MARK_COUNTER_HOLE, f.fn)}"/>` +
-    `<path d="${mapPath(MARK_PARTS.rightLeg, f.fn)}"/>`;
-  const lines = [MARK_PARTS.main, MARK_PARTS.counter, MARK_PARTS.rightLeg]
-    .map((d) => `<path d="${mapPath(d, f.fn)}"/>`).join("");
-  return (
-    head(s) +
-    `<defs>${defs("c", f, s, glow)}` +
-    `<linearGradient id="cink" gradientUnits="userSpaceOnUse" x1="0" y1="${r3(f.y0)}" x2="0" y2="${r3(f.y1)}">` +
-    `<stop offset="0" stop-color="#2c2742"/><stop offset="1" stop-color="${TILE_FILL}"/></linearGradient></defs>` +
-    `<g filter="url(#cg)" opacity="0.7" fill="none" stroke="url(#cn)" stroke-width="${r3(sw * 2.4)}" stroke-linejoin="round">${lines}</g>` +
-    `<g fill-rule="evenodd" fill="url(#cink)" stroke="url(#cink)" stroke-width="${r3(dil * 2)}" stroke-linejoin="round" opacity="0.96">${sil}</g>` +
-    `<g fill="none" stroke-linejoin="round" stroke-linecap="round">` +
-    `<g stroke="url(#cn)" stroke-width="${r3(sw)}">${lines}</g>` +
-    `<g stroke="url(#ck)" stroke-width="${r3(sw * 0.55)}">${lines}</g></g></svg>`
-  );
-}
-
-/** The tile-less small icon at `s` px: SOLID below SOLID_BELOW, else INK BED. */
-export function smallIconSvg(s) {
-  return s < SOLID_BELOW ? solidSvg(s) : inkbedSvg(s);
-}
-export const smallIconKind = (s) => (s < SOLID_BELOW ? "solid" : "inkbed");
+/** The tile-less small icon at `s` px. */
+export const smallIconSvg = solidSvg;
 
 // ---- rasterizing -----------------------------------------------------------
 
