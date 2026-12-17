@@ -124,6 +124,9 @@ export function useCastSession({
   // The TV as last heard, and as changed since by our own commands. The rendered
   // `status` is up to 2 s old, and stands still while the window is hidden.
   const tvRef = useRef<{ state: string; position: number; at: number } | null>(null);
+  // Where the TV last said it was, or was last sent: never worked out from the
+  // clock, which runs on through a sleep or a minimised stretch with no polls.
+  const heardRef = useRef(0);
   const commandAtRef = useRef(Number.NEGATIVE_INFINITY);
   const seekTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const tvPosition = useCallback(() => {
@@ -134,6 +137,8 @@ export function useCastSession({
   const noteTv = useCallback((state: string, position: number) => {
     tvRef.current = { state, position, at: performance.now() };
     commandAtRef.current = performance.now();
+    // The cast bar shows it at once: its button must do what it says.
+    setStatus((s) => s && { ...s, player_state: state, position_sec: position });
   }, []);
   const dropPendingSeek = useCallback(() => {
     if (seekTimerRef.current) { clearTimeout(seekTimerRef.current); seekTimerRef.current = null; }
@@ -215,7 +220,8 @@ export function useCastSession({
           invoke("toggle_pause").catch(() => {});
         }
         parkedItemRef.current = itemAtPick;
-        noteTv("playing", res?.resume_failed ? 0 : startSeconds);
+        heardRef.current = res?.resume_failed ? 0 : startSeconds;
+        noteTv("playing", heardRef.current);
         if (res?.resume_failed) {
           showAppToast(
             `${device.name} would not jump to ${clock(startSeconds)}, so it is playing from the start. Seek with the cast controls.`,
@@ -276,9 +282,12 @@ export function useCastSession({
     const castItem = castItemRef.current;
     castItemRef.current = null;
     dropPendingSeek();
-    const lastHeard = tvRef.current?.position ?? 0;
-    tvRef.current = null;
-    const gen = genRef.current;
+    // Settled now, not when the stop resolves: a TV that is gone takes many
+    // seconds over it, with the player within reach. Another TV picked in that
+    // time starts from here too.
+    const wasParked = isParked();
+    const lastHeard = heardRef.current;
+    tvRef.current = { state: "stopped", position: lastHeard, at: performance.now() };
     castStop()
       .catch(() => 0)
       .then((stoppedAt) => {
@@ -287,7 +296,7 @@ export function useCastSession({
         if (castItem == null || castItem !== itemRef.current) return;
         // Resume locally where the TV left off. One that is gone, or has closed
         // the film, answers 0: then where it last was.
-        const lastPos = stoppedAt > 1 || !isParked() ? stoppedAt : lastHeard;
+        const lastPos = stoppedAt > 1 || !wasParked ? stoppedAt : lastHeard;
         if (Number.isFinite(lastPos) && lastPos > 1) {
           invoke("seek_absolute", { time: lastPos }).catch(() => {});
         }
@@ -297,7 +306,10 @@ export function useCastSession({
       })
       .catch(() => {})
       .finally(() => {
-        if (genRef.current === gen) parkedItemRef.current = null; // else another cast began
+        if (castItemRef.current == null) { // else another cast took over
+          parkedItemRef.current = null;
+          tvRef.current = null;
+        }
         window.dispatchEvent(new CustomEvent("aura:cast-resumed"));
       });
   }, [dropPendingSeek, isParked]);
@@ -322,6 +334,7 @@ export function useCastSession({
       const to = tvPosition();
       if (to == null) return;
       commandAtRef.current = performance.now();
+      heardRef.current = to;
       castSeek(to).catch((e) => setError(String(e)));
     }, SEEK_GATHER_MS);
   }, [dropPendingSeek, noteTv, tvPosition]);
@@ -364,17 +377,17 @@ export function useCastSession({
         .then((s) => {
           if (ended || connectingRef.current) return;
           failures = 0;
-          setStatus(s);
+          // An answer asked for around a command may still be the old state.
+          const settled = seekTimerRef.current == null && askedAt - commandAtRef.current > COMMAND_SETTLE_MS;
+          setStatus((shown) => (settled || shown == null ? s : shown));
           const live =
             s.player_state === "playing" ||
             s.player_state === "paused" ||
             s.player_state === "buffering";
-          if (seekTimerRef.current == null && askedAt - commandAtRef.current > COMMAND_SETTLE_MS && tvRef.current) {
+          if (settled && tvRef.current) {
             // A film that has ended or failed reports 0: keep where it was.
-            tvRef.current = {
-              state: s.player_state, at: performance.now(),
-              position: live ? s.position_sec : tvPosition() ?? 0,
-            };
+            if (live) heardRef.current = s.position_sec;
+            tvRef.current = { state: s.player_state, at: performance.now(), position: heardRef.current };
           }
           if (live) {
             becameLive = true;
@@ -412,7 +425,7 @@ export function useCastSession({
         });
     }, 2000);
     return () => { ended = true; window.clearInterval(id); };
-  }, [activeDevice, stopCasting, tvPosition]);
+  }, [activeDevice, stopCasting]);
 
   return {
     menuOpen,

@@ -155,6 +155,9 @@ export async function playStream(
   clearLinkRefresh();
   // Reassigned once, below, when the url is too old to trust.
   let stream = requested;
+  // What the party was told is playing, and what this play tells it instead.
+  let wtStreamBefore: typeof wtStreamRef.current | null = null;
+  let wtStreamNow: typeof wtStreamRef.current | null = null;
   try {
     if (!stream.url && !stream.info_hash) return;
     // Live TV (and trailer) carve-out, computed from `target`
@@ -313,7 +316,9 @@ export async function playStream(
     // and re-staged the entire party at position 0 on the wrong stream.
     // Re-reading the room state here is also strictly more correct: the
     // room may have moved while the prompt was up.
-    wtStreamRef.current = { label: streamLabel(stream), key: streamMatchKey(stream) };
+    wtStreamBefore = wtStreamRef.current;
+    wtStreamNow = { label: streamLabel(stream), key: streamMatchKey(stream) };
+    wtStreamRef.current = wtStreamNow;
     {
       const party = getWatchState();
       // Live TV and trailers are excluded from the party entirely: never
@@ -1770,6 +1775,8 @@ export async function playStream(
     // Never leave party staging armed for a load that failed.
     wtPendingStageRef.current = false;
     wtJoinLoadRef.current = false;
+    // Nor name it to the party: the stream before it is still the one playing.
+    if (wtStreamBefore && wtStreamRef.current === wtStreamNow) wtStreamRef.current = wtStreamBefore;
     // Nor the position seal. notifyNewLoad closed it on the assumption a
     // loadfile would follow; if the throw happened before mpv got one, no
     // `playback-file-loaded` is coming and whatever is still on screen

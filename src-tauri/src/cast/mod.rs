@@ -452,14 +452,17 @@ pub async fn cast_seek(position_sec: f64) -> Result<(), String> {
 }
 
 /// Stop casting and tear the session down. Returns the device's last
-/// known position so the caller can resume local playback there.
+/// known position so the caller can resume local playback there, 0 when the
+/// device is gone or no longer has the film open.
 #[tauri::command]
 pub async fn cast_stop() -> Result<f64, String> {
     LOAD_GEN.fetch_add(1, Ordering::AcqRel);
     let _op = op_lock().lock().await;
     let last_pos = match current_status_inner().await {
-        Ok(s) => s.position_sec,
-        Err(_) => 0.0,
+        // An idle receiver reports no time of its own, and a transmuxed cast
+        // would turn that into the point where the cast began.
+        Ok(s) if matches!(s.player_state.as_str(), "playing" | "paused" | "buffering") => s.position_sec,
+        _ => 0.0,
     };
     stop_active_session().await;
     media_server::clear_sessions();
