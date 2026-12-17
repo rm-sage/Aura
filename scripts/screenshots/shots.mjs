@@ -27,6 +27,47 @@ import { openDemoStats, closeDemoStats } from "./demoStats.mjs";
 // only, restored right after the grab; nothing is written anywhere.
 // ---------------------------------------------------------------------------
 
+/** Placeholder art for a later episode: a plain night landscape, no text. */
+const EPISODE_ART = "data:image/svg+xml;base64," + Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="960" height="540" viewBox="0 0 960 540">
+<defs>
+<linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1b1f4b"/><stop offset="0.55" stop-color="#5a4a8f"/><stop offset="1" stop-color="#f0a58f"/></linearGradient>
+<radialGradient id="glow"><stop offset="0" stop-color="#fff6dc" stop-opacity="0.55"/><stop offset="1" stop-color="#fff6dc" stop-opacity="0"/></radialGradient>
+</defs>
+<rect width="960" height="540" fill="url(#sky)"/>
+<g fill="#fff">${[[90, 70], [210, 130], [300, 50], [400, 110], [520, 60], [610, 150], [840, 50], [900, 160], [150, 210], [460, 190]]
+  .map(([x, y], i) => `<circle cx="${x}" cy="${y}" r="${1.6 + (i % 3) * 0.7}" opacity="${0.5 + (i % 4) * 0.12}"/>`).join("")}</g>
+<circle cx="720" cy="170" r="150" fill="url(#glow)"/><circle cx="720" cy="170" r="52" fill="#fff3d6"/>
+<path d="M0 360 L140 270 L260 340 L400 235 L560 350 L690 280 L830 350 L960 290 V540 H0Z" fill="#4b3f7c"/>
+<path d="M0 420 C160 350 300 440 470 395 S800 350 960 420 V540 H0Z" fill="#2f2b5e"/>
+<path d="M0 480 C200 430 420 510 620 465 S880 450 960 480 V540 H0Z" fill="#1a1a3c"/>
+</svg>`).toString("base64");
+
+/** The Up Next card shows the NEXT episode: its still, title and synopsis are
+ *  spoilers however early the episode is, so all three are placeholders. Throws
+ *  (no picture) when the card is not laid out as expected. */
+function upNextFiller(lib, art) {
+  // Only the card for a next episode: the "Playback finished" one has no data to replace.
+  const card = document.querySelector("[role='dialog'][aria-modal='true'][aria-label='Next episode'] .aura-glass-player");
+  const title = card?.querySelector("h2");
+  if (!title) throw new Error("the Up Next card has no title to replace");
+  const code = /S\d+E(\d+)/.exec(card.textContent);
+  lib.setElText(title, code ? `Episode ${Number(code[1])}` : "Next episode");
+  for (const img of card.querySelectorAll("img")) {
+    lib.setAttr(img, "src", art);
+    lib.setStyle(img, "filter", "none"); // the Spoilers blur
+    lib.setStyle(img, "transform", "none");
+  }
+  const body = title.parentElement;
+  for (const p of body.querySelectorAll("p")) {
+    if (/line-clamp-4/.test(p.className)) {
+      lib.setElText(p, "A short summary of the next episode goes here, so you can decide whether to keep watching.");
+      lib.setStyle(p, "filter", "none");
+    } else if (/ complete$|^Next arc|^Final arc/.test(p.textContent)) {
+      lib.setStyle(p, "display", "none");
+    }
+  }
+}
+
 /** History: clock times, per-day watched time, the item count, the watched
  *  total and the type chip counts become seeded filler. */
 function historyFiller(lib) {
@@ -235,11 +276,11 @@ export const shots = [
   },
 
   // Playback shots: --playback only. One session serves all four (the first
-  // starts it, paused at ~35%); capture.mjs ends it after the last one.
+  // starts it, paused in the first minutes); capture.mjs ends it after the last one.
   {
     name: "player",
     out: "player.png",
-    desc: "Aura player with skip bands and transport controls",
+    desc: "Aura player with subtitles, the Anime4K upscaler and transport controls",
     kind: "readme",
     playback: true,
     async steps(page, h) { await h.ensurePaused(); },
@@ -341,6 +382,10 @@ export const shots = [
         await h.sleep(300);
       }
       await page.mouse.move(240, 230);
+    },
+    async mask(page, h) {
+      await h.mask(upNextFiller, EPISODE_ART);
+      await h.sleep(400); // the placeholder image decodes
     },
     async beforeGrab(page) {
       // One more cancel signal right before the grab (the latch is per mount;

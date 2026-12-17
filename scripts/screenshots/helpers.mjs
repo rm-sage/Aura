@@ -15,6 +15,8 @@ import path from "node:path";
 
 /** The user's volume while a playback session has Aura muted (mutePlayer). */
 const VOLUME_FILE = path.join(tmpdir(), "aura-screenshots-volume.json");
+/** The title whose upscaler the tool switched: { key, was, set }. */
+const UPSCALER_FILE = path.join(tmpdir(), "aura-screenshots-upscaler.json");
 
 export class SkipShot extends Error {
   constructor(reason) {
@@ -609,14 +611,29 @@ export function makeHelpers(page, { log, opts, net, playBudgetS }) {
     h.skip(why);
   };
 
-  /** Read the History page and pick an already-watched play. */
+  /** Read the History page and pick what to play: something already watched,
+   *  and EPISODE 1 of it unless --set play= names an episode (a public image
+   *  must not spoil anything). The card returned is only the way to the title's
+   *  page: `badge` says the episode itself has no History row, so its own
+   *  "Watched" tick has to be there before it is played. */
   const pickFromHistory = async () => {
     await h.rail("History");
     await sleep(600);
     const ok = await h.first(".aura-content-card", { timeout: 15000 });
     if (!ok) h.skip("History has no cards");
-    const want = (opts.play ?? "").toLowerCase();
+    const want = (opts.play ?? "").trim().toLowerCase();
     const kind = (opts.playKind ?? "series").toLowerCase(); // series | movie | any
+    const named = /\bs\d+e\d+$/.test(want);
+    // The list mounts only the cards near the screen, so use the page's own
+    // search (local to the page, nothing is saved).
+    const query = want || (kind === "series" ? "S01E01" : "");
+    if (query) {
+      const box = await h.first("input[aria-label='Search history by title or episode']", { timeout: 4000 });
+      if (!box) h.skip("the History search box was not found");
+      searched = true;
+      await box.fill(query);
+      await sleep(900);
+    }
     const cards = await page.evaluate(() =>
       [...document.querySelectorAll(".aura-content-card")].map((c, i) => {
         const r = c.getBoundingClientRect();
@@ -640,11 +657,95 @@ export function makeHelpers(page, { log, opts, net, playBudgetS }) {
     if (!parsed.length) {
       h.skip(`no watched ${kind === "any" ? "title" : kind} in the visible History${want ? ` matching "${opts.play}"` : ""}`);
     }
-    return parsed[0];
+    const card = parsed[0];
+    if (card.movie || named) return card;
+    const own = parsed.filter((c) => c.name === card.name && c.code);
+    const first = own.find((c) => c.season === 1 && c.episode === 1);
+    if (first) return first;
+    // The earliest play opens the page on the earliest season.
+    const earliest = own.sort((a, b) => a.season - b.season || a.episode - b.episode)[0];
+    return { ...earliest, season: 1, episode: 1, code: "S01E01", badge: true };
+  };
+
+  /** Leave the History page as it was: no search text. */
+  let searched = false;
+  h.clearHistorySearch = async () => {
+    if (!searched || (await h.inPlayer())) return;
+    await h.closeDetail();
+    await h.rail("History");
+    const box = await h.first("input[aria-label='Search history by title or episode']", { timeout: 4000 });
+    if (box) await box.fill("");
+    searched = false;
+  };
+
+  /** --set at=: seconds or m:ss into the file. Always within the first five
+   *  minutes (spoilers), and past the first moments (often black). */
+  const seekTarget = () => {
+    const m = /^(?:(\d+):)?(\d+)$/.exec(String(opts.at ?? "2:00").trim());
+    if (!m) h.skip(`--set at= wants seconds or m:ss, got "${opts.at}"`);
+    return Math.min(300, Math.max(20, Number(m[1] ?? 0) * 60 + Number(m[2])));
+  };
+
+  // Player shots show the upscaler Aura recommends for the video (the user's
+  // rule). It is picked in the player's own menu, which also saves it for the
+  // title, so the title's own choice is put back afterwards.
+  const upscalerChoices = async () => {
+    const all = await invoke("get_all_title_state");
+    return Object.fromEntries(Object.entries(all).map(([k, v]) => [k, v.shader ?? null]));
+  };
+  const pickRecommendedUpscaler = async () => {
+    const pill = "button.aura-player-pill[title^='Upscal']";
+    const clickPill = () => page.evaluate((s) => document.querySelector(s)?.click(), pill);
+    const pillName = () => page.evaluate((s) => document.querySelector(s)?.textContent?.trim() ?? "", pill);
+    // Click the row tagged "Recommended" (Anime4K modes are in a submenu).
+    const clickTagged = () => page.evaluate(() => {
+      const rows = [...document.querySelectorAll("[data-player-menu-panel] button.aura-glass-row")];
+      const row = rows.find((r) => [...r.querySelectorAll("*")].some((e) => !e.childElementCount && e.textContent?.trim() === "Recommended"));
+      if (row) { row.click(); return true; }
+      rows.find((r) => r.getAttribute("aria-haspopup") && /^Anime4K/.test(r.textContent ?? ""))?.click();
+      return false;
+    });
+    const before = await upscalerChoices();
+    await clickPill();
+    let done = false;
+    for (let i = 0; i < 20 && !done; i++) {
+      await sleep(300);
+      done = await clickTagged();
+    }
+    if (!done) {
+      if (await h.visible("[data-player-menu-panel]")) await clickPill();
+      log("WARNING no upscaler is tagged Recommended, so none was switched on");
+      return;
+    }
+    // Note the old choice as soon as the new one is saved, so a killed run heals.
+    for (let i = 0, noted = false; i < 20 && !noted; i++) {
+      for (const [key, set] of Object.entries(await upscalerChoices())) {
+        if (set === (before[key] ?? null)) continue;
+        writeFileSync(UPSCALER_FILE, JSON.stringify({ key, was: before[key] ?? null, set }));
+        noted = true;
+      }
+      if (!noted) await sleep(100);
+    }
+    await sleep(4000); // the new frame, and the "Upscaler" toast fading
+    log(`upscaler: ${await pillName()} (recommended)`);
+  };
+  /** Put the title's own upscaler choice back, also the one a killed run left.
+   *  "None" is what no saved choice means, and a record is only ever merged
+   *  into, never removed. A choice made since then is left alone. */
+  h.restoreUpscaler = async () => {
+    let left;
+    try { left = JSON.parse(readFileSync(UPSCALER_FILE, "utf8")); } catch { return; }
+    const { key, was, set } = left;
+    if ((await upscalerChoices())[key] === set) {
+      const cut = key.indexOf(":");
+      await invoke("set_title_state", { mediaType: key.slice(0, cut), id: key.slice(cut + 1), patch: { shader: was ?? "None" } });
+      log(`upscaler for this title back to ${was ?? "None"}`);
+    }
+    rmSync(UPSCALER_FILE, { force: true });
   };
 
   /** Start ONE playback session for the playback shots (idempotent).
-   *  Returns once the file plays at ~35% and is PAUSED. */
+   *  Returns once the file is PAUSED a few minutes in (seekTarget). */
   h.ensurePaused = async () => {
     if (play.failed) h.skip(`playback unavailable: ${play.failed}`);
     // One session per run: a second one would spend a second budget on the
@@ -654,8 +755,9 @@ export function makeHelpers(page, { log, opts, net, playBudgetS }) {
       if (!(await h.pausePlayback())) await abort("could not confirm the player is paused");
       return;
     }
+    const wanted = seekTarget(); // a bad --set at= stops here, before anything plays
     const pick = await pickFromHistory();
-    log(`playing an already-watched ${pick.movie ? "movie" : "episode"} from History: ${pick.name}${pick.code ? ` ${pick.code}` : ""}`);
+    log(`picked an already-watched ${pick.movie ? "movie" : "episode"} from History: ${pick.name}${pick.code ? ` ${pick.code}` : ""}`);
     play.expect = pick;
 
     // Open its Detail page from the History card (a single click navigates).
@@ -678,6 +780,9 @@ export function makeHelpers(page, { log, opts, net, playBudgetS }) {
         return hits.length === 1 ? hits[0].getAttribute("data-episode-id") : null;
       }, { s: pick.season, e: pick.episode });
       if (!id) h.skip(`episode row ${pick.code} is not on screen (Detail opened on another season?); pass --set play=<a title> to choose another`);
+      if (pick.badge && !(await h.first(`[data-episode-id="${id}"] [aria-label='Watched']`, { timeout: 4000 }))) {
+        h.skip(`${pick.name} ${pick.code} is not marked watched; pass --set play="<title> SxxEyy" to choose another`);
+      }
       await page.locator(`[data-episode-id="${id}"] >> nth=0`).click();
       await sleep(800);
     }
@@ -737,7 +842,7 @@ export function makeHelpers(page, { log, opts, net, playBudgetS }) {
 
     // Wait for real playback (the bar, and its Pause button, show while the
     // file still loads: a seek then is lost), then SEEK (a seek adds no watch
-    // time) to ~35%, well away from the end, through the player's own scrubber.
+    // time) to a moment in the first minutes, through the player's own scrubber.
     const waitPos = async (ok, ms) => {
       for (const end = Date.now() + ms; Date.now() < end; await sleep(200)) {
         if (play.failed) await abort(play.failed);
@@ -750,18 +855,32 @@ export function makeHelpers(page, { log, opts, net, playBudgetS }) {
     const track = page.locator(".aura-player-bar .aura-scrub-fill").first().locator("xpath=..");
     const box = await track.boundingBox().catch(() => null);
     if (!box) await abort("scrubber not found");
-    // --set at=0.5 picks another moment; never near the start or the end.
-    const at = Math.min(0.7, Math.max(0.15, Number(opts.at) || 0.35));
-    await page.mouse.move(box.x + box.width * at, box.y + box.height / 2);
+    const dur = (await readTime())?.dur;
+    if (!dur) await abort("the player shows no duration");
+    const at = Math.min(wanted, dur * 0.5);
+    await page.mouse.move(box.x + (box.width * at) / dur, box.y + box.height / 2);
     await page.mouse.down();
     await page.mouse.up();
-    if (!(await waitPos((t) => Math.abs(t.pos / t.dur - at) < 0.05, 25000))) await abort(`the seek to ${Math.round(at * 100)}% did not land`);
+    // Auto-skip may carry a landing inside the opening on to its end.
+    if (!(await waitPos((t) => t.pos >= at - 10 && t.pos <= at + 130, 25000))) await abort(`the seek to ${Math.round(at)} s did not land`);
     await sleep(1500);
     if (!(await h.pausePlayback())) await abort("could not confirm the player paused");
     // The watchdog may have tripped during the seek waits (budget spent, or a
     // different episode); the first shot must not go ahead on that session.
     if (play.failed) await abort(play.failed);
     log(`paused after ${h.playedSeconds().toFixed(1)} s unpaused (budget ${budgetS} s)`);
+    notStopped();
+    await pickRecommendedUpscaler();
+    // AuraSkip goes on scanning while paused, and its card covers the picture
+    // until the skip bands are there. Best effort: some files never get any.
+    const scanning = () => page.evaluate(() => [...document.querySelectorAll("div, span, p")].some((e) =>
+      !e.childElementCount && /^AuraSkip\b.*(Checking themes|check done)/i.test(e.textContent ?? "") && e.getClientRects().length > 0));
+    let clear = 0;
+    for (const end = Date.now() + 120000; Date.now() < end && clear < 8; await sleep(500)) {
+      if (play.failed) await abort(play.failed);
+      clear = (await scanning()) ? 0 : clear + 1;
+    }
+    if (clear < 8) log("AuraSkip is still scanning after 120 s, capturing anyway");
   };
 
   /** Wiggle the pointer over the video so the paused control bar shows. */

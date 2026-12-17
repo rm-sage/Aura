@@ -61,7 +61,7 @@ node scripts/screenshots/capture.mjs --only detail --set detail=movie:tt0245429
 | `--release vX.Y.Z` | Write to `docs/release-notes/img/vX.Y.Z/` and print the lines to paste |
 | `--playback` | Allow the playback shots (rules below) |
 | `--play-budget S` | Unpaused seconds allowed for the playback session (default 75, hard max 90; enforced as given, no floor) |
-| `--set key=value` | `detail`, `arcs`, `anime`: a title id (`series:tt0388629`, opened with no write) or a name (searched); `play`: History title filter, optionally with the episode (`play="Reborn as a Cat S01E05"`; for the End of Season shot pick one whose next episode is watched too, or Spoilers blurs the card); `playKind`: `series` / `movie` / `any`; `at`: where to seek to, 0.15 to 0.7 of the file (default 0.35); `hoverRow` / `hoverTitle`: the Home row title and card name the hover shot uses; `listsRow` / `listsTitle`: the same for `lists-hover` (a title on both of your lists) |
+| `--set key=value` | `detail`, `arcs`, `anime`: a title id (`series:tt0388629`, opened with no write) or a name (searched); `play`: which watched title to play (a History search); episode 1 is played unless an episode is named (`play="Reborn as a Cat S01E05"`), which only makes sense when the user asks for it; `playKind`: `series` / `movie` / `any`; `at`: the moment to show, in seconds or `m:ss`, within the first five minutes (default `2:00`); `hoverRow` / `hoverTitle`: the Home row title and card name the hover shot uses; `listsRow` / `listsTitle`: the same for `lists-hover` (a title on both of your lists) |
 | `--render R` | `auto` (CDP render, window grab for playback shots), `cdp`, or `window` |
 | `--viewport WxH` | CSS layout size for CDP renders (default 1600x900) |
 | `--scale N` | Device pixels per CSS px for CDP renders, 1..3 (default 2) |
@@ -110,6 +110,8 @@ DOM only (`helpers.mjs` `h.mask`, nothing is written anywhere):
 
 - Always (`h.scrub`): addon names that point at your own instances (a fork / nightly / personal
   tag in brackets) lose that tag, and the rail's account monogram becomes "A".
+- The End of Season Spotlight (`upNextFiller` in `shots.mjs`): the next episode's art, title and
+  synopsis are placeholders, so the card spoils nothing.
 - History (`historyFiller` in `shots.mjs`): clock times, per-day watched time, the item count, the
   watched total and the type chip counts are seeded filler.
 - Settings AniList / Simkl rows (`accountFiller`): the connected account name, the sign-in
@@ -138,8 +140,14 @@ toggles (Seasons / Arcs, the Live TV view), hovering, scrolling, Escape.
 
 Playback writes the most, so the playback shots are opt-in (`--playback`) and follow these rules:
 
+- No spoilers: a series is always shown at EPISODE 1 (season 1) and in its first few minutes; a frame
+  of the opening is fine. Without `--set play=` the tool takes the latest series whose S01E01 is in
+  History.
+  Whatever a picture shows of any LATER episode (its still, title, synopsis, arc) is placeholder
+  data, added as a mask (see "Filler data"), never the real thing: episode 2 is a spoiler too.
 - Only play something ALREADY WATCHED: the title is picked from History (an episode row with its
-  SxxEyy, or a movie; skipped rows are ignored). If the title has a resume point (Continue
+  SxxEyy, or a movie; skipped rows are ignored). An episode 1 that has no History row of its own must
+  carry Aura's "Watched" tick on the title's page. If the title has a resume point (Continue
   Watching shows it as in progress) the resume prompt is cancelled and the shots are skipped.
   Before anything else the player's title and SxxEyy are checked against the History row; a
   mismatch exits playback at once.
@@ -157,7 +165,9 @@ Playback writes the most, so the playback shots are opt-in (`--playback`) and fo
 - Always muted. The tool sets the volume to 0 before it clicks the stream, checks that the player
   shows muted (otherwise it leaves playback and skips the shots), and puts your volume back once the
   player is closed. If a run is killed in between, the next one puts it back. Anything that plays a stream outside the tool must do the same.
-- Pause before capturing. The session plays once (load, seek to about 35%, pause) and every
+- Always with the recommended upscaler. Once paused, the tool picks the profile the player's Upscaler
+  menu tags "Recommended" and, at the end, puts the title's own choice back.
+- Pause before capturing. The session plays once (load, seek to about 2 minutes in, pause) and every
   playback shot works on the paused frame; nothing ever presses Play.
 - Never let the stream reach its end. The End of Season Spotlight is raised with the same window
   event its detectors fire (`aura:eos-detected`) while paused mid-file, and its auto-advance

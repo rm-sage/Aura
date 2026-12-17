@@ -390,6 +390,7 @@ const restoreWindow = async () => {
 const results = [];
 try {
   await h.healVolume();
+  await h.restoreUpscaler();
   for (const shot of selected) {
     if (interrupted) break;
     const s = {};
@@ -440,6 +441,8 @@ try {
 } finally {
   await h.endPlayback().catch((e) => log(`endPlayback: ${e.message ?? e}`));
   await h.unmutePlayer().catch((e) => log(`WARNING unmute: ${e.message ?? e}`));
+  await h.restoreUpscaler().catch((e) => log(`WARNING upscaler: ${e.message ?? e}`));
+  await h.clearHistorySearch().catch((e) => log(`History search left as it is: ${e.message ?? e}`));
   // Straight to unemulate, not setEmulation: a throw partway through emulate()
   // leaves `emulating` false while the viewport and background are already set.
   // unemulate undoes each step on its own and never rejects.
