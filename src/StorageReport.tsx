@@ -65,7 +65,7 @@ const LOCAL_STORAGE_CATALOGUE: { prefix: string; label: string; description: str
     description: "Theme songs, staff, characters, relations and score charts, kept 7 days.",
   },
   {
-    prefix:      "aura:story-arcs:v8",
+    prefix:      "aura:story-arcs:v9",
     label:       "Story arcs",
     description: "Story arcs per series, kept a day.",
   },

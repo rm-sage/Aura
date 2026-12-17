@@ -52,6 +52,12 @@ tests, including a regression test for exactly the off-by-one above; keep them. 
 sub-0.5-confidence pair is DROPPED and logged rather than rendered. Fail visible, never fail
 off-by-one. Season 0 is excluded on both sides (the two databases' specials do not correspond).
 
+**Nor TMDB's arc COUNTS.** `group_count` / `episode_count` include the season-0 "Specials" bucket Aura
+never shows (One Piece "Sagas": 12 listed, 11 real) and arcs the addon files as another show (Bleach's
+Thousand-Year Blood War). The number on a grouping chip comes from `shown_counts` (`arcs.rs`): the same
+join and the same gate as the open grouping, run for every one, so it never changes when it is opened.
+Unknown (a slow or failed fetch) is `None` and shows no number; TMDB's own count is never a fallback.
+
 **Related: never trust TMDB's arc NAME for filler status either.** TMDB bakes a
 marker into the title string ("The Past (Filler)"), and it is wrong in both
 directions on Bleach: "The Past" is titled filler and is fully CANON, while

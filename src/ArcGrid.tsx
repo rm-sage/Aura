@@ -35,7 +35,8 @@ import {
   arcEpisodeRange, arcYearRange, orderGroupings, absoluteEpisodeMap,
   arcKindSummary, showHasKindData,
   type ArcGrouping, type ArcKindSummary, type ArcResult, type StoryArc,
-  groupingDisplayName,} from "./storyArcs";
+  groupingDisplayName, NEWER_EPISODES_ARC_ID,
+} from "./storyArcs";
 import type { VideoEntry } from "./types";
 
 
@@ -318,7 +319,7 @@ function ArcCard({
 /** The grouping switcher: a prominent segmented control carrying each
  *  grouping's arc count inline (it used to hide in a tooltip). Only rendered
  *  when a show genuinely has more than one grouping: One Piece can be browsed
- *  as 12 sagas, 55 fine-grained arcs, or a combo cut. */
+ *  as 11 sagas, 55 fine-grained arcs, or a combo cut. */
 function GroupingSelect({
   groupings,
   active,
@@ -350,7 +351,7 @@ function GroupingSelect({
       {ordered.map((g) => {
         const on = g.id === active;
         return (
-          <Tooltip key={g.id} text={`${g.arc_count} arcs, ${g.episode_count} episodes`}>
+          <Tooltip key={g.id} text={g.arc_count == null ? groupingDisplayName(g.name) : `${g.arc_count} arcs, ${g.episode_count} episodes`}>
             <button
               type="button"
               onClick={() => onChange(g.id)}
@@ -361,14 +362,16 @@ function GroupingSelect({
               ].join(" ")}
             >
               <span className="truncate max-w-[11rem]">{groupingDisplayName(g.name)}</span>
-              <span
-                className={[
-                  "px-1.5 py-px rounded-full text-[10px] font-mono tabular-nums",
-                  on ? "bg-white/10" : "bg-white/10 text-white/60",
-                ].join(" ")}
-              >
-                {g.arc_count}
-              </span>
+              {g.arc_count != null && (
+                <span
+                  className={[
+                    "px-1.5 py-px rounded-full text-[10px] font-mono tabular-nums",
+                    on ? "bg-white/10" : "bg-white/10 text-white/60",
+                  ].join(" ")}
+                >
+                  {g.arc_count}
+                </span>
+              )}
             </button>
           </Tooltip>
         );
@@ -433,6 +436,10 @@ export default function ArcGrid({
   }, [result.arcs, videos, cloudKinds]);
 
   const active = activeGroupingId ?? result.grouping_id;
+  // The same filter the switcher applies, or a show whose other grouping is
+  // hidden would get neither chips nor a count.
+  const hasSwitcher = useMemo(() => orderGroupings(result.groupings).length > 1, [result.groupings]);
+  const arcCount = arcs.filter((a) => a.id !== NEWER_EPISODES_ARC_ID).length;
 
   // Fandom art is CC-BY-SA and the licence requires attribution. Only credit it
   // when we actually used it.
@@ -485,15 +492,14 @@ export default function ArcGrid({
           active={active}
           onChange={onGroupingChange}
         />
-        {/* ml-auto, not justify-between alone: GroupingSelect renders null
-            when a show has only one grouping, and a lone child in a
-            `justify-between` row sits at flex-START, so the count jumped to the
-            left edge on exactly the commonest case. */}
-        <span className="ml-auto text-[12px] text-white/60 font-medium tabular-nums">
-          {loading
-            ? "Loading arcs…"
-            : `${arcs.length} ${arcs.length === 1 ? "arc" : "arcs"}`}
-        </span>
+        {/* Only without a switcher (a show with one grouping): its chips
+            already carry the count. The trailing "Newer episodes" tile is not
+            an arc, so it is not counted. */}
+        {!hasSwitcher && (
+          <span className="ml-auto text-[12px] text-white/60 font-medium tabular-nums">
+            {loading ? "Loading arcs…" : `${arcCount} ${arcCount === 1 ? "arc" : "arcs"}`}
+          </span>
+        )}
       </div>
 
       {loading ? (

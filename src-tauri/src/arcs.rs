@@ -63,7 +63,9 @@ const GROUP_TYPE_STORY_ARC: i64 = 5;
 /// episodes. One day is the right trade.
 const TTL: Duration = Duration::from_secs(24 * 3600);
 /// Bounded, per the standing "never ship an unbounded cache" rule.
-const CACHE_CAP: usize = 40;
+const CACHE_CAP: usize = 60;
+/// How long the open grouping waits, once it has its own data, for the others'.
+const COUNT_GRACE: Duration = Duration::from_secs(2);
 
 /// Below this, we do not believe the alignment and refuse to render the arc.
 /// Measured on real data, One Piece and Naruto Shippuden produce ZERO pairs
@@ -312,13 +314,13 @@ struct GroupSummary {
     episode_count: i64,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct GroupDetail {
     #[serde(default)]
     groups: Vec<GroupBucket>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct GroupBucket {
     #[serde(default)]
     id: String,
@@ -334,7 +336,7 @@ struct GroupBucket {
 /// full episode objects (name / air_date / still_path), but we do not depend
 /// on that: every field past the two numbers is optional, and when the payload
 /// turns out to be pointers-only we hydrate from the per-season endpoint.
-#[derive(Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 struct GroupEpisode {
     #[serde(default)]
     season_number: Option<i64>,
@@ -390,7 +392,7 @@ struct FindTv {
 // ---------------------------------------------------------------------------
 
 /// One selectable arc grouping. A show commonly has several: One Piece has
-/// "Story Arc" (55 fine-grained arcs), "Sagas" (12 broad ones), and
+/// "Story Arc" (55 fine-grained arcs), "Sagas" (11 broad ones), and
 /// "Arcs (Official)"; Naruto has "Story Arcs with Filler" (24) and
 /// "Manga Story Arcs" (5, canon-only).
 #[derive(Clone, Serialize)]
@@ -398,8 +400,10 @@ pub struct ArcGrouping {
     pub id: String,
     pub name: String,
     pub description: String,
-    pub arc_count: i64,
-    pub episode_count: i64,
+    /// What Aura shows when it is opened (see `shown_counts`), never TMDB's own
+    /// numbers. `None` = not worked out this time (a slow or failed fetch).
+    pub arc_count: Option<i64>,
+    pub episode_count: Option<i64>,
 }
 
 #[derive(Clone, Serialize)]
@@ -507,6 +511,153 @@ fn score_grouping(g: &GroupSummary, main_run_total: i64) -> Option<f64> {
     // switch.
     score += (g.group_count as f64).min(80.0) * 0.25;
     Some(score)
+}
+
+// ---------------------------------------------------------------------------
+// Counts
+// ---------------------------------------------------------------------------
+
+/// A grouping's buckets and episodes. Cached with only the fields Aura reads
+/// (re-serialized from `GroupDetail`): TMDB's own body for One Piece is ~700 KB,
+/// mostly overviews, and every grouping of a show is kept.
+async fn group_detail(group_id: &str, api_key: &str) -> Result<GroupDetail, String> {
+    let cache_key = format!("group:{group_id}");
+    let parse = |body: &str| {
+        serde_json::from_str::<GroupDetail>(body)
+            .map_err(|e| format!("TMDB episode_group parse failed: {e}"))
+    };
+    let cached = cache().lock().ok().and_then(|lock| {
+        lock.get(&cache_key)
+            .filter(|e| now_secs().saturating_sub(e.fetched_at) < TTL.as_secs())
+            .map(|e| e.body.clone())
+    });
+    if let Some(body) = cached {
+        return parse(&body);
+    }
+    let detail = parse(&tmdb_get(&format!("/tv/episode_group/{group_id}"), api_key).await?)?;
+    if let (Ok(mut lock), Ok(body)) = (cache().lock(), serde_json::to_string(&detail)) {
+        lock.insert(cache_key, CacheEntry { fetched_at: now_secs(), body });
+        CACHE_DIRTY.store(true, std::sync::atomic::Ordering::Release);
+    }
+    Ok(detail)
+}
+
+/// TMDB's side of the join: every main-run episode a group references, keyed by
+/// (season, episode), deduped.
+fn main_run_episodes(detail: &GroupDetail) -> HashMap<(i64, i64), GroupEpisode> {
+    let mut eps = HashMap::new();
+    for e in detail.groups.iter().flat_map(|b| &b.episodes) {
+        let (Some(s), Some(n)) = (e.season_number, e.episode_number) else { continue };
+        if s >= 1 {
+            eps.entry((s, n)).or_insert_with(|| e.clone());
+        }
+    }
+    eps
+}
+
+/// Align a grouping's episodes with Aura's. Both sides are sorted by their own
+/// (season, episode), which is what guarantees the two lists are in the same
+/// broadcast order; TMDB's episode_number within a Story-Arc group is already
+/// broadcast-sequential, so this is its natural order.
+fn align_group(
+    eps: &HashMap<(i64, i64), GroupEpisode>,
+    aura: &[&ArcVideoRef],
+) -> arc_align::Alignment {
+    let mut sorted: Vec<(&(i64, i64), &GroupEpisode)> = eps.iter().collect();
+    sorted.sort_by_key(|(k, _)| **k);
+    let left: Vec<AlignEpisode> = sorted
+        .iter()
+        .map(|((s, e), ep)| AlignEpisode {
+            key: format!("{s}:{e}"),
+            title: ep.name.clone().unwrap_or_default(),
+            day: ep.air_date.as_deref().and_then(arc_align::parse_day),
+        })
+        .collect();
+    let right: Vec<AlignEpisode> = aura
+        .iter()
+        .map(|v| AlignEpisode {
+            key: v.id.clone(),
+            title: v.title.clone().unwrap_or_default(),
+            day: v.released.as_deref().and_then(arc_align::parse_day),
+        })
+        .collect();
+    arc_align::align(&left, &right)
+}
+
+/// TMDB "s:e" -> (Aura id, confidence), so a lookup is O(1) instead of a scan of
+/// ~1168 pairs.
+fn aligned_index(alignment: &arc_align::Alignment) -> HashMap<&str, (&str, f64)> {
+    alignment
+        .pairs
+        .iter()
+        .map(|p| (p.left_key.as_str(), (p.right_key.as_str(), p.confidence)))
+        .collect()
+}
+
+/// One TMDB bucket joined to Aura's episodes.
+struct MappedBucket {
+    episode_ids: Vec<String>,
+    dropped: usize,
+    low_conf: usize,
+    worst: f64,
+}
+
+impl MappedBucket {
+    /// Confidence gate, but a MAJORITY-based one. A single episode whose title
+    /// is a divergent translation (or whose date is a few days off) scores low
+    /// but is still the right episode; dropping the whole arc for one such
+    /// outlier was killing legitimate tail arcs. A genuinely mis-aligned arc,
+    /// by contrast, has MOST of its pairs wrong. So drop only when at least
+    /// half the mapped episodes are low-confidence: off-by-one protection
+    /// intact, single outliers tolerated.
+    fn rejected(&self) -> bool {
+        self.low_conf * 2 >= self.episode_ids.len()
+    }
+}
+
+fn map_bucket(bucket: &GroupBucket, aligned: &HashMap<&str, (&str, f64)>) -> MappedBucket {
+    let mut out = MappedBucket { episode_ids: Vec::new(), dropped: 0, low_conf: 0, worst: 1.0 };
+    for e in &bucket.episodes {
+        // A season-0 member is never mapped: TMDB's and the addon's specials do
+        // not correspond, and dropping beats guessing.
+        let hit = match (e.season_number, e.episode_number) {
+            (Some(s), Some(n)) if s >= 1 => aligned.get(format!("{s}:{n}").as_str()),
+            _ => None,
+        };
+        let Some(&(aura_id, confidence)) = hit else {
+            out.dropped += 1;
+            continue;
+        };
+        out.worst = out.worst.min(confidence);
+        if confidence < MIN_PAIR_CONFIDENCE {
+            out.low_conf += 1;
+        }
+        out.episode_ids.push(aura_id.to_string());
+    }
+    out
+}
+
+/// (arcs, episodes) a grouping would show if it were opened: the same join and
+/// the same gate as the open one. TMDB's `group_count` / `episode_count` are not
+/// that: they include the "Specials" bucket (One Piece's 11 sagas read as 12)
+/// and arcs the addon files as another show (Bleach's Thousand-Year Blood War).
+fn shown_counts(detail: &GroupDetail, alignment: &arc_align::Alignment) -> (i64, i64) {
+    let aligned = aligned_index(alignment);
+    let shown: Vec<MappedBucket> = detail
+        .groups
+        .iter()
+        .map(|b| map_bucket(b, &aligned))
+        .filter(|m| !m.episode_ids.is_empty() && !m.rejected())
+        .collect();
+    let episodes: std::collections::HashSet<&str> =
+        shown.iter().flat_map(|m| &m.episode_ids).map(String::as_str).collect();
+    (shown.len() as i64, episodes.len() as i64)
+}
+
+/// Whether the episodes carry dates or titles, i.e. anything to align on.
+fn is_hydrated(eps: &HashMap<(i64, i64), GroupEpisode>) -> bool {
+    let with = eps.values().filter(|e| e.air_date.is_some() || e.name.is_some()).count();
+    with * 2 >= eps.len()
 }
 
 // ---------------------------------------------------------------------------
@@ -659,42 +810,50 @@ async fn fetch_story_arcs_inner<R: Runtime>(
         .0
         .clone();
 
-    let groupings: Vec<ArcGrouping> = candidates
+    let mut groupings: Vec<ArcGrouping> = candidates
         .iter()
         .map(|(g, _)| ArcGrouping {
             id: g.id.clone(),
             name: g.name.clone(),
             description: g.description.clone(),
-            arc_count: g.group_count,
-            episode_count: g.episode_count,
+            arc_count: None,
+            episode_count: None,
         })
         .collect();
 
-    // 2. Expand the chosen group.
-    let detail_body = cached_get(
-        &app,
-        &format!("group:{}", chosen.id),
-        &format!("/tv/episode_group/{}", chosen.id),
-        &key,
-    )
-    .await?;
-    let detail: GroupDetail = serde_json::from_str(&detail_body)
-        .map_err(|e| format!("TMDB episode_group parse failed: {e}"))?;
-
-    // 3. Build TMDB's side: every main-run episode the group references, keyed
-    //    by "s:e", deduped, in broadcast order. The aligner needs order + date
-    //    + title; it does NOT need absolute numbers, which is what lets us skip
-    //    the whole absolute-numbering minefield.
-    let mut tmdb_eps: HashMap<(i64, i64), GroupEpisode> = HashMap::new();
-    for bucket in &detail.groups {
-        for e in &bucket.episodes {
-            let (Some(s), Some(n)) = (e.season_number, e.episode_number) else { continue };
-            if s < 1 {
-                continue;
-            }
-            tmdb_eps.entry((s, n)).or_insert_with(|| e.clone());
-        }
+    // 2. Expand the chosen group, and meanwhile the others for their counts. Each
+    //    of those runs as its own task, so one that outlives the short wait below
+    //    still lands in the cache for the next open. Names the switcher hides
+    //    (orderGroupings in storyArcs.ts: non-English cuts) are mostly non-ASCII
+    //    and not worth a download.
+    let others: Vec<_> = groupings
+        .iter()
+        .map(|g| {
+            (g.id != chosen.id && g.name.is_ascii()).then(|| {
+                let (id, key) = (g.id.clone(), key.clone());
+                tauri::async_runtime::spawn(async move { group_detail(&id, &key).await })
+            })
+        })
+        .collect();
+    let detail = group_detail(&chosen.id, &key).await?;
+    // The open grouping never waits long for a number on another chip.
+    let deadline = tokio::time::Instant::now() + COUNT_GRACE;
+    let mut other_details: Vec<Option<GroupDetail>> = Vec::with_capacity(others.len());
+    for task in others {
+        other_details.push(match task {
+            Some(t) => tokio::time::timeout_at(deadline, t)
+                .await
+                .ok()
+                .and_then(|joined| joined.ok())
+                .and_then(|fetched| fetched.ok()),
+            None => None,
+        });
     }
+
+    // 3. TMDB's side of the join. The aligner needs order + date + title; it
+    //    does NOT need absolute numbers, which is what lets us skip the whole
+    //    absolute-numbering minefield.
+    let mut tmdb_eps = main_run_episodes(&detail);
     if tmdb_eps.is_empty() {
         return Ok(None);
     }
@@ -703,14 +862,10 @@ async fn fetch_story_arcs_inner<R: Runtime>(
     // do not bet the feature on it: if the payload came back as bare pointers
     // (no dates AND no titles) the aligner has nothing to score on, so hydrate
     // from the per-season endpoint instead.
-    let hydrated = tmdb_eps
-        .values()
-        .filter(|e| e.air_date.is_some() || e.name.is_some())
-        .count();
-    if hydrated * 2 < tmdb_eps.len() {
+    if !is_hydrated(&tmdb_eps) {
         crate::devlog!(
             info, "arcs",
-            "tmdb {tv_id}: group payload is pointer-only ({hydrated}/{} hydrated); fetching seasons",
+            "tmdb {tv_id}: group payload is pointer-only ({} episodes); fetching seasons",
             tmdb_eps.len()
         );
         let mut seasons: Vec<i64> = tmdb_eps.keys().map(|(s, _)| *s).collect();
@@ -749,33 +904,38 @@ async fn fetch_story_arcs_inner<R: Runtime>(
         }
     }
 
-    // Same (season, episode) sort as the aura side. Sorting BOTH sides by their
-    // own numbering is what guarantees the two lists are in the same broadcast
-    // order for the alignment; TMDB's episode_number within a Story-Arc group is
-    // already broadcast-sequential, so this is its natural order.
-    let mut tmdb_sorted: Vec<((i64, i64), GroupEpisode)> =
-        tmdb_eps.iter().map(|(k, v)| (*k, v.clone())).collect();
-    tmdb_sorted.sort_by_key(|((s, e), _)| (*s, *e));
-
     // 4. Align.
-    let left: Vec<AlignEpisode> = tmdb_sorted
-        .iter()
-        .map(|((s, e), ep)| AlignEpisode {
-            key: format!("{s}:{e}"),
-            title: ep.name.clone().unwrap_or_default(),
-            day: ep.air_date.as_deref().and_then(arc_align::parse_day),
-        })
-        .collect();
-    let right: Vec<AlignEpisode> = aura
-        .iter()
-        .map(|v| AlignEpisode {
-            key: v.id.clone(),
-            title: v.title.clone().unwrap_or_default(),
-            day: v.released.as_deref().and_then(arc_align::parse_day),
-        })
-        .collect();
+    let alignment = align_group(&tmdb_eps, &aura);
 
-    let alignment = arc_align::align(&left, &right);
+    // The other groupings' counts. A show's groupings mostly cut the same
+    // episodes differently (three of One Piece's four), so each distinct set of
+    // episodes is aligned once: it is the expensive step.
+    let mut other_sets: Vec<(HashMap<(i64, i64), GroupEpisode>, arc_align::Alignment)> = Vec::new();
+    for (g, other) in groupings.iter_mut().zip(&other_details) {
+        let Some(other) = other else { continue };
+        let eps = main_run_episodes(other);
+        let same = |set: &HashMap<(i64, i64), GroupEpisode>| {
+            set.len() == eps.len() && eps.keys().all(|k| set.contains_key(k))
+        };
+        let (arcs, episodes) = if same(&tmdb_eps) {
+            shown_counts(other, &alignment)
+        } else if !is_hydrated(&eps) {
+            continue; // nothing to match on: unknown, not zero
+        } else if let Some((_, a)) = other_sets.iter().find(|(set, _)| same(set)) {
+            shown_counts(other, a)
+        } else {
+            let a = align_group(&eps, &aura);
+            let counts = shown_counts(other, &a);
+            other_sets.push((eps, a));
+            counts
+        };
+        g.arc_count = Some(arcs);
+        g.episode_count = Some(episodes);
+    }
+    drop((other_details, other_sets));
+    // Opening a grouping none of whose arcs can be shown would show nothing.
+    groupings.retain(|g| g.arc_count != Some(0));
+
     // min_confidence is the number that matters (it is what the arc gate below
     // compares against); min_score is logged alongside it because a big gap
     // between the two means the data was thin, not that the join was bad.
@@ -783,8 +943,8 @@ async fn fetch_story_arcs_inner<R: Runtime>(
         info, "arcs",
         "tmdb {tv_id} grouping '{}': {} tmdb eps vs {} aura eps -> aligned {} pairs ({} tmdb-only, {} aura-only), min confidence {:.2} (raw score {:.2})",
         chosen.name,
-        left.len(),
-        right.len(),
+        tmdb_eps.len(),
+        aura.len(),
         alignment.pairs.len(),
         alignment.left_only.len(),
         alignment.right_only.len(),
@@ -801,7 +961,7 @@ async fn fetch_story_arcs_inner<R: Runtime>(
     // bad join against a user's addon is diagnosable without the addon's config.
     // This is the one thing that says WHY the tail did not align (missing dates,
     // a different calendar, or a genuinely different title).
-    let tmdb_by_key: HashMap<String, &GroupEpisode> = tmdb_sorted
+    let tmdb_by_key: HashMap<String, &GroupEpisode> = tmdb_eps
         .iter()
         .map(|((s, e), ep)| (format!("{s}:{e}"), ep))
         .collect();
@@ -832,55 +992,15 @@ async fn fetch_story_arcs_inner<R: Runtime>(
     let mut buckets: Vec<&GroupBucket> = detail.groups.iter().collect();
     buckets.sort_by_key(|b| b.order);
 
-    // Index the alignment once: `Alignment::map` / `confidence_of` are each a
-    // linear scan over ~1168 pairs, and the loop below calls both per episode,
-    // so using them directly is O(episodes * pairs) (~1.3M string compares on
-    // One Piece). One HashMap turns the inner lookups into O(1).
-    let aligned: HashMap<&str, (&str, f64)> = alignment
-        .pairs
-        .iter()
-        .map(|p| (p.left_key.as_str(), (p.right_key.as_str(), p.confidence)))
-        .collect();
+    let aligned = aligned_index(&alignment);
 
     let mut arcs: Vec<StoryArc> = Vec::new();
     let mut rejected = 0usize;
 
     for bucket in buckets {
-        let mut episode_ids: Vec<String> = Vec::new();
-        let mut dropped = 0usize;
-        let mut low_conf = 0usize;
-        let mut worst = 1.0f64;
-        let mut still: Option<String> = None;
-
-        for e in &bucket.episodes {
-            let (Some(s), Some(n)) = (e.season_number, e.episode_number) else {
-                dropped += 1;
-                continue;
-            };
-            if s < 1 {
-                // A season-0 member. TMDB's and the addon's specials do not
-                // correspond; dropping beats guessing.
-                dropped += 1;
-                continue;
-            }
-            let tkey = format!("{s}:{n}");
-            match aligned.get(tkey.as_str()) {
-                Some(&(aura_id, confidence)) => {
-                    worst = worst.min(confidence);
-                    if confidence < MIN_PAIR_CONFIDENCE {
-                        low_conf += 1;
-                    }
-                    if still.is_none() {
-                        still = tmdb_by_key
-                            .get(&tkey)
-                            .and_then(|ge| ge.still_path.clone())
-                            .map(|p| format!("{TMDB_STILL_BASE}{p}"));
-                    }
-                    episode_ids.push(aura_id.to_string());
-                }
-                None => dropped += 1,
-            }
-        }
+        let mapped = map_bucket(bucket, &aligned);
+        let rejected_arc = mapped.rejected();
+        let MappedBucket { episode_ids, dropped, low_conf, worst } = mapped;
 
         if episode_ids.is_empty() {
             crate::devlog!(
@@ -890,14 +1010,7 @@ async fn fetch_story_arcs_inner<R: Runtime>(
             );
             continue;
         }
-        // Confidence gate, but a MAJORITY-based one. A single episode whose title
-        // is a divergent translation (or whose date is a few days off) scores low
-        // but is still the right episode; dropping the whole arc for one such
-        // outlier was killing legitimate tail arcs. A genuinely mis-aligned arc,
-        // by contrast, has MOST of its pairs wrong. So drop only when at least
-        // half the mapped episodes are low-confidence: off-by-one protection
-        // intact, single outliers tolerated.
-        if low_conf * 2 >= episode_ids.len() {
+        if rejected_arc {
             crate::devlog!(
                 warn, "arcs",
                 "dropping arc '{}': {}/{} episodes low-confidence (worst {:.2})",
@@ -917,6 +1030,14 @@ async fn fetch_story_arcs_inner<R: Runtime>(
             .filter(|y| *y > 1900 && *y < 2200)
             .collect();
 
+        // The first mapped episode that has a still.
+        let still = bucket
+            .episodes
+            .iter()
+            .filter_map(|e| Some(format!("{}:{}", e.season_number?, e.episode_number?)))
+            .filter(|k| aligned.contains_key(k.as_str()))
+            .find_map(|k| tmdb_by_key.get(&k)?.still_path.clone())
+            .map(|p| format!("{TMDB_STILL_BASE}{p}"));
         let image_fandom = art.get(&arc_art::normalize_arc_name(&bucket.name)).cloned();
         let image_episode = episode_ids
             .first()
@@ -952,6 +1073,13 @@ async fn fetch_story_arcs_inner<R: Runtime>(
         return Ok(None);
     }
 
+    if let Some(g) = groupings.iter_mut().find(|g| g.id == chosen.id) {
+        let episodes: std::collections::HashSet<&str> =
+            arcs.iter().flat_map(|a| &a.episode_ids).map(String::as_str).collect();
+        g.arc_count = Some(arcs.len() as i64);
+        g.episode_count = Some(episodes.len() as i64);
+    }
+
     Ok(Some(ArcResult {
         grouping_id: chosen.id,
         grouping_name: chosen.name,
@@ -977,6 +1105,48 @@ mod tests {
             group_count: count,
             episode_count: eps,
         }
+    }
+
+    #[test]
+    fn counts_are_the_arcs_the_list_would_show() {
+        // In miniature: TMDB's "Specials" bucket (One Piece), an arc the addon
+        // files as another show (Bleach's Thousand-Year Blood War), an empty
+        // bucket, and a special listed inside a real arc.
+        let ep = |s: i64, n: i64| {
+            let (date, title) = (format!("{}-01-{:02}", 2000 + s * 10, n), format!("Title {s} number {n}"));
+            format!(r#"{{"season_number":{s},"episode_number":{n},"air_date":"{date}","name":"{title}"}}"#)
+        };
+        let bucket = |name: &str, eps: &[String]| {
+            format!(r#"{{"name":"{name}","episodes":[{}]}}"#, eps.join(","))
+        };
+        let json = format!(
+            r#"{{"groups":[{},{},{},{},{}]}}"#,
+            bucket("Specials", &[ep(0, 1)]),
+            bucket("One", &[ep(1, 1), ep(1, 2), ep(1, 3)]),
+            bucket("Two", &[ep(0, 2), ep(1, 4), ep(1, 5), ep(1, 6)]),
+            bucket("Blood War", &[ep(2, 1), ep(2, 2), ep(2, 3)]),
+            bucket("Next", &[]),
+        );
+        let detail: GroupDetail = serde_json::from_str(&json).unwrap();
+        let videos: Vec<ArcVideoRef> = (1..=6)
+            .map(|n| {
+                serde_json::from_value(serde_json::json!({
+                    "id": format!("tt1:1:{n}"), "season": 1, "episode": n,
+                    "released": format!("2010-01-{n:02}"), "title": format!("Title 1 number {n}"),
+                }))
+                .unwrap()
+            })
+            .collect();
+        let aura: Vec<&ArcVideoRef> = videos.iter().collect();
+        let alignment = align_group(&main_run_episodes(&detail), &aura);
+        assert_eq!(shown_counts(&detail, &alignment), (2, 6));
+        let nothing = align_group(&main_run_episodes(&detail), &[]);
+        assert_eq!(shown_counts(&detail, &nothing), (0, 0));
+        // What is cached reads back the same.
+        let again: GroupDetail =
+            serde_json::from_str(&serde_json::to_string(&detail).unwrap()).unwrap();
+        let alignment = align_group(&main_run_episodes(&again), &aura);
+        assert_eq!(shown_counts(&again, &alignment), (2, 6));
     }
 
     #[test]

@@ -395,10 +395,10 @@ Bound every cache (see "Performance and memory" in the root CLAUDE.md).
   listSync's records carry a miss revision (`MISS_REV`): a record from before the title match drops its
   AniList misses once on load, so those titles are asked again.
 - **EPG** (`src/iptv/epgStore.ts`): localStorage, ~4-week retention, parsed off-thread in a worker.
-- **Story arcs**: `aura:story-arcs:v8` (24 h TTL, cap 60) holds the joined arcs per series; the TTL is
+- **Story arcs**: `aura:story-arcs:v9` (24 h TTL, cap 60) holds the joined arcs per series; the TTL is
   short deliberately because an ongoing show gains an episode weekly and a stale arc would be missing
   it. `aura:arc-mode:v1` (cap 200) remembers the Seasons/Arcs choice per series. Rust side:
-  `arcs-cache-v1.json` (TMDB payloads, 24 h, cap 40) and `arc-art-v3.json` (Fandom art, cap 60, keyed
+  `arcs-cache-v1.json` (TMDB payloads, 24 h, cap 60) and `arc-art-v3.json` (Fandom art, cap 60, keyed
   per show AND arc-name set so each grouping gets its own map; a hit lives 30 d, an empty map is a
   cached MISS honoured for only 24 h, because it is ambiguous between "this wiki has no arc art" and
   "Fandom was down when we asked"; so is a hit whose arc-title probe went unanswered, since that

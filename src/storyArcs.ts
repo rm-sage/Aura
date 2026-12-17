@@ -27,8 +27,10 @@ export interface ArcGrouping {
   id: string;
   name: string;
   description: string;
-  arc_count: number;
-  episode_count: number;
+  /** What Aura shows when the grouping is opened. Null = not worked out (a
+   *  slow or failed fetch): show no number, never a guess. */
+  arc_count: number | null;
+  episode_count: number | null;
 }
 
 export interface StoryArc {
@@ -52,7 +54,7 @@ export interface StoryArc {
 export interface ArcResult {
   grouping_id: string;
   grouping_name: string;
-  /** Every viable grouping. One Piece has four: 55 fine-grained arcs, 12 broad
+  /** Every viable grouping. One Piece has four: 55 fine-grained arcs, 11 broad
    *  sagas, an "official" cut, and a combo. */
   groupings: ArcGrouping[];
   arcs: StoryArc[];
@@ -72,9 +74,10 @@ export interface ArcResult {
  *  History: v2 dropped the raw-score gate's over-rejected arcs; v3 the widened
  *  band; v4 the residual pass; v5 air-date sorting; v6 majority gate; v7 strong-title recovery;
  *  v8 reverted to (season, episode) sort + strong-exact-far + interior-bracket-fill (fixes the
- *  AIOMetadata date-shift that stranded 3 of Naruto's 23 arcs). */
+ *  AIOMetadata date-shift that stranded 3 of Naruto's 23 arcs). v9: the groupings' counts leave
+ *  out TMDB's Specials bucket. */
 const arcCache = new PersistentCache<ArcResult | null>({
-  storageKey: "aura:story-arcs:v8",
+  storageKey: "aura:story-arcs:v9",
   ttlMs: 24 * 60 * 60 * 1000,
   maxEntries: 60,
 });
@@ -82,7 +85,7 @@ const arcCache = new PersistentCache<ArcResult | null>({
 // One-shot cleanup of orphaned older blobs so a version bump does not leave dead
 // bytes in localStorage.
 try {
-  for (let v = 1; v <= 7; v++) localStorage.removeItem(`aura:story-arcs:v${v}`);
+  for (let v = 1; v <= 8; v++) localStorage.removeItem(`aura:story-arcs:v${v}`);
 } catch { /* localStorage unavailable; nothing to clean */ }
 
 /** The user's Seasons-vs-Arcs choice, and chosen grouping, per series. Bounded
