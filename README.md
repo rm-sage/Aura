@@ -12,13 +12,12 @@
 
 <!--
 SCREENSHOT 1 (hero): docs/screenshots/home.webp
-Capture the Home view on an ULTRAWIDE display (ideally 3440x1440) so the 21:9 hero carousel
-and the wide multi-column catalog rows are both visible. Pick a colorful featured title in the
-hero. This is the showcase image, so make it look its best: a populated library, a few catalog
-rows beneath the hero, the glass title bar at the top. Landscape orientation, high resolution.
+Capture the whole Home view in 1080p (1920x1080, like every full-window shot here) so it reads easily
+on GitHub. Pick a colorful featured title in the hero. This is the showcase image, so make it look
+its best: a populated library, Continue Watching beneath the hero, the glass title bar at the top.
 -->
 <p align="center">
-  <img src="docs/screenshots/home.webp" alt="Aura home screen on an ultrawide display" width="920">
+  <img src="docs/screenshots/home.webp" alt="Aura home screen" width="920">
 </p>
 
 Aura is a native Win32 application (no browser chrome, transparent webview, libmpv embedded as a
@@ -66,7 +65,7 @@ giving Aura full control over the video pipeline.
 
 <!--
 SCREENSHOT 2 (player): docs/screenshots/player.png
-Capture the player overlay during playback with the control bar visible. Ideally show the scrubber
+Always mute the player for player shots. Capture the player overlay during playback with the control bar visible. Ideally show the scrubber
 with amber AniSkip/skip bands on it, the bottom transport controls, and a visible subtitle line.
 A vivid, high-bitrate scene (anime or a film) reads best. The "More" menu open in a second shot is
 optional but nice.
@@ -280,7 +279,7 @@ ring if you can trigger auto-advance). The dark scrim over a paused frame looks 
   to your Queue, listing any title it cannot match, and a privacy toggle keeps the entries Aura
   creates on AniList private, with no activity posted.
 <p align="center">
-  <img src="docs/screenshots/history-scrobble.webp" alt="History page with multi-select and the Scrobble All action" width="920">
+  <img src="docs/screenshots/history-scrobble.webp" alt="History page grouped by day, with the Scrobble All action" width="920">
 </p>
 
 ## Casting
