@@ -8,13 +8,18 @@ Two ways to take a shot:
 - **CDP render (default for every shot except playback).** The page is re-laid out at a normal
   16:9 size (`--viewport`, default 1600x900 CSS px) and rasterised at `--scale` (default 2) device
   pixels per CSS px with `Page.captureScreenshot`, saved as WebP (`--format`, `--quality` 92). Text
-  stays sharp when GitHub or Aura's lightbox shows the image at full size, and a full window is
-  ~400-900 KB instead of a ~6 MB PNG. A shot can ask for a taller viewport (`viewportH`) when its
+  stays sharp when GitHub or Aura's lightbox shows the image at full size, and stays far
+  smaller than a PNG. A shot can ask for a taller viewport (`viewportH`) when its
   crop is taller than 900 px: a crop never reaches past the viewport.
 - **Window grab (playback shots).** The mpv video is a separate native window that a page render
   never contains, so playback shots grab the real window at 1 device px per CSS px (see below).
+  The tool sizes the window to 1920x1080 first and puts it back at the end.
   Do not use the window grab for anything else: a 1x grab of an ultrawide window, shrunk to fit a
   page, is what made the older images blurry and unzoomable.
+
+**A shot of the whole window is always a 1920x1080 image** (1080p), README and release notes alike,
+so it can be read on GitHub and in the changelog. Never an ultrawide or 4K one. Crops keep their 2x
+sharpness.
 
 - `capture.mjs` attaches to the app's WebView2 over the Chrome DevTools Protocol with
   `playwright-core` (no browser download: `connectOverCDP` needs no binary), drives the UI
@@ -64,8 +69,7 @@ node scripts/screenshots/capture.mjs --only detail --set detail=movie:tt0245429
 | `--method M` | Window grab: `auto` (PrintWindow, screen copy if blank), `print`, or `screen` |
 | `--pid N`, `--hwnd H` | Choose the window when the "Aura" title search is ambiguous |
 
-Size and pose the window yourself first (an ultrawide, maximized window for the hero shot), pick
-the theme and material you want pictured, and keep the window restored (never minimized: the
+Pick the theme and material you want pictured, and keep the window open, not fullscreen (never minimized: the
 grabber refuses a minimized window rather than restoring it behind Aura's back). `PrintWindow`
 does not see the Mica / Acrylic backdrop, so a transparent theme can come out black where the
 backdrop would show; use `--method screen` for those (it needs the window unobscured on screen: when Windows will not
@@ -177,8 +181,8 @@ More text.
 The run prints these lines for every image it saved. Aura's in-app renderer
 (`src/releaseNotesRender.tsx`) draws only images from the Aura repo or GitHub attachments, through
 the on-device resize proxy (it decodes PNG, JPEG and WebP); anything else is dropped. With
-`--release` a CDP render is capped at 2000 px wide (a 1000 CSS px crop at 2x) and a window grab at
-1600 px. Keep the tag body under GitHub's 8000-character cap (an image line costs about 150
+`--release` a cropped CDP render is capped at 2000 px wide (a 1000 CSS px crop at 2x) and a cropped
+window grab at 1600 px; a whole-window shot is 1920x1080. Keep the tag body under GitHub's 8000-character cap (an image line costs about 150
 characters).
 
 README screenshots (`docs/screenshots/`) are refreshed whenever a pictured surface changes.

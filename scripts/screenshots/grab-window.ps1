@@ -47,6 +47,14 @@
 
 .PARAMETER InfoOnly
   Print the geometry JSON and exit without capturing.
+
+.PARAMETER ClientSize
+  "WxH": size the window so its client area is WxH physical pixels, print the
+  geometry JSON (with "placement", the state before the change) and exit.
+  Never activates the window; refuses a minimized or fullscreen one.
+
+.PARAMETER Placement
+  The "placement" string of an earlier -ClientSize: put the window back.
 #>
 [CmdletBinding()]
 param(
@@ -58,7 +66,9 @@ param(
   [int]$MaxWidth = 0,
   [ValidateSet("auto", "print", "screen")]
   [string]$Method = "auto",
-  [switch]$InfoOnly
+  [switch]$InfoOnly,
+  [string]$ClientSize,
+  [string]$Placement
 )
 
 $ErrorActionPreference = "Stop"
@@ -70,6 +80,15 @@ if (-not ("AuraGrab.Native" -as [type])) {
 public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
 [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
 public struct POINT { public int X; public int Y; }
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+public struct PLACEMENT { public int Length; public int Flags; public int ShowCmd; public POINT Min; public POINT Max; public RECT Normal; }
+
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool GetWindowPlacement(System.IntPtr hwnd, ref PLACEMENT p);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool SetWindowPlacement(System.IntPtr hwnd, ref PLACEMENT p);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool SetWindowPos(System.IntPtr hwnd, System.IntPtr after, int x, int y, int cx, int cy, uint flags);
 
 [System.Runtime.InteropServices.DllImport("user32.dll")]
 public static extern bool SetProcessDpiAwarenessContext(System.IntPtr value);
@@ -224,6 +243,47 @@ if (-not [AuraGrab.Native]::IsWindow($h)) { throw "Handle $h is not a window." }
 $geo = Get-Geometry $h
 
 if ($InfoOnly) {
+  ($geo | ConvertTo-Json -Compress)
+  exit 0
+}
+
+if ($ClientSize -or $Placement) {
+  if ([AuraGrab.Native]::IsIconic($h)) { throw "The window is minimized. Restore it from Aura's own taskbar button or tray and retry." }
+  $pl = New-Object AuraGrab.Native+PLACEMENT
+  $pl.Length = [System.Runtime.InteropServices.Marshal]::SizeOf($pl)
+  [void][AuraGrab.Native]::GetWindowPlacement($h, [ref]$pl)
+  if ($Placement) {
+    $v = $Placement.Split(",") | ForEach-Object { [int]$_ }
+    if ($v.Count -ne 5) { throw "-Placement must be 'show,left,top,right,bottom'." }
+    $pl.Flags = 0; $pl.ShowCmd = $v[0]
+    $n = New-Object AuraGrab.Native+RECT
+    $n.Left = $v[1]; $n.Top = $v[2]; $n.Right = $v[3]; $n.Bottom = $v[4]
+    $pl.Normal = $n
+    [void][AuraGrab.Native]::SetWindowPlacement($h, [ref]$pl)
+  } else {
+    if ($ClientSize -notmatch '^(\d+)x(\d+)$') { throw "-ClientSize must be WxH, e.g. 1920x1080." }
+    $cw = [int]$Matches[1]; $ch = [int]$Matches[2]
+    # Aura's fullscreen is its own Win32 state (CLAUDE.md "Windowing"): resizing under it breaks it.
+    Add-Type -AssemblyName System.Windows.Forms
+    $mon = [System.Windows.Forms.Screen]::FromHandle($h).Bounds
+    if ($pl.ShowCmd -ne 3 -and $geo.width -ge $mon.Width -and $geo.height -ge $mon.Height) { throw "Aura is fullscreen. Leave fullscreen and retry." }
+    $n = $pl.Normal
+    $before = @($pl.ShowCmd, $n.Left, $n.Top, $n.Right, $n.Bottom) -join ","
+    if ($pl.ShowCmd -eq 3) {
+      $pl.Flags = 0; $pl.ShowCmd = 4 # SW_SHOWNOACTIVATE: the normal rect, without taking focus
+      [void][AuraGrab.Native]::SetWindowPlacement($h, [ref]$pl)
+    }
+    # Twice: the frame around the client area is only known once it is restored.
+    foreach ($pass in 1, 2) {
+      Start-Sleep -Milliseconds 250
+      $geo = Get-Geometry $h
+      # SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
+      [void][AuraGrab.Native]::SetWindowPos($h, [IntPtr]::Zero, 0, 0, $cw + $geo.width - $geo.clientW, $ch + $geo.height - $geo.clientH, 0x16)
+    }
+  }
+  Start-Sleep -Milliseconds 400
+  $geo = Get-Geometry $h
+  if ($before) { $geo["placement"] = $before }
   ($geo | ConvertTo-Json -Compress)
   exit 0
 }

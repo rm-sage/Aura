@@ -10,7 +10,8 @@
 //   beforeGrab optional async (page, h, s) => last-moment touch (reveal controls)
 //   crop       optional CSS selector, or a list whose union is cropped
 //   pad        crop padding in CSS px (default 16)
-//   maxWidth   downscale wider images to this many px
+//   maxWidth   downscale wider window-grab crops to this many px (a shot with no
+//              crop is the whole window, always saved at 1920x1080)
 //   cleanup    optional async (page, h, s) => undo view state the steps changed
 //
 // `s` is a per-shot scratch object shared by steps / beforeGrab / cleanup.
@@ -20,8 +21,6 @@
 // box, which saves it to the synced search recents.
 
 import { openDemoStats, closeDemoStats } from "./demoStats.mjs";
-
-const README_W = 1840; // window-grab README shots (playback): 2x the 920 px README column
 
 // ---------------------------------------------------------------------------
 // Filler masks (page side, `(lib) => void`, see helpers.mjs h.mask). Visual
@@ -169,9 +168,8 @@ export const shots = [
   {
     name: "home",
     out: "home.png",
-    desc: "Aura home screen on an ultrawide display",
+    desc: "Aura home screen",
     kind: "readme",
-    maxWidth: README_W,
     async steps(page, h) {
       await h.home();
       await h.first("button[data-meta-card]", { timeout: 20000 });
@@ -183,7 +181,6 @@ export const shots = [
     out: "detail.png",
     desc: "Title detail page with multi-source ratings and stream sources",
     kind: "readme",
-    maxWidth: README_W,
     async steps(page, h) {
       await h.open(h.opts.detail ?? "movie:tt15239678"); // Dune: Part Two
       if (!(await h.waitStreams(20000))) h.log("detail: streams did not list in 20 s, capturing anyway");
@@ -196,7 +193,6 @@ export const shots = [
     out: "story-arcs.png",
     desc: "Story Arcs view on the Detail page with arc tiles",
     kind: "readme",
-    maxWidth: README_W,
     async steps(page, h, s) {
       await h.open(h.opts.arcs ?? "series:tt0388629"); // One Piece
       // The Seasons | Arcs toggle renders only once arcs resolve (TMDB key needed).
@@ -215,7 +211,6 @@ export const shots = [
     out: "history-scrobble.png",
     desc: "History page with multi-select and the Scrobble All action",
     kind: "readme",
-    maxWidth: README_W,
     async steps(page, h) {
       await h.rail("History");
       if (!(await h.first(".aura-content-card", { timeout: 15000 }))) h.skip("History is empty");
@@ -228,7 +223,6 @@ export const shots = [
     out: "live-tv.png",
     desc: "Live TV program guide with now-line and channel grid",
     kind: "readme",
-    maxWidth: README_W,
     async steps(page, h, s) {
       await h.rail("Live TV");
       s.prev = await h.radio("Live TV view", "Guide", { timeout: 10000 });
@@ -248,7 +242,6 @@ export const shots = [
     desc: "Aura player with skip bands and transport controls",
     kind: "readme",
     playback: true,
-    maxWidth: README_W,
     async steps(page, h) { await h.ensurePaused(); },
     async beforeGrab(page, h) { await h.revealControls(); },
   },
@@ -325,7 +318,6 @@ export const shots = [
     desc: "End of Season Spotlight with next-up card",
     kind: "readme",
     playback: true,
-    maxWidth: README_W,
     async steps(page, h, s) {
       await h.ensurePaused();
       s.code = await page.evaluate(() => document.querySelector(".aura-player-title-code")?.textContent?.trim() ?? "");

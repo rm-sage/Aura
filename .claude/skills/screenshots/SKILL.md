@@ -17,7 +17,10 @@ full safety rules. What gets forgotten:
   removes, marks watched or scrobbles.
 - Open titles by id (`--set detail=movie:tt...`), never by name: a name is saved to the synced searches.
 - Playback shots only on a title ALREADY WATCHED, muted first, and the volume put back before exiting.
-- Everything except playback is a CDP render (1600 x 900 at 2x, WebP). Never a 1x window grab.
+- Any fullscreen / whole-window shot is saved in 1080p (1920 x 1080), playback included, so it is easy to
+  read on GitHub and in the changelog. Never an ultrawide or 4K image. `capture.mjs` does this by itself;
+  check the saved size of any shot taken another way.
+- Everything except playback is a CDP render (1600 x 900 layout, WebP; crops at 2x). Never a 1x window grab.
 - Filler data in anything public: no addon instance names, watch stats, account names or expiry. A new shot
   that shows any of these adds a mask in `shots.mjs`. Never put the user's name in a script.
 - Live TV and Watch Party come from `scripts/screenshots/demo/capture-demo.mjs`.

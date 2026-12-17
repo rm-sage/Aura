@@ -25,7 +25,8 @@
 //   --pid N / --hwnd H pick the window when the title search is ambiguous
 //   --render R         auto (default): non-playback shots render through CDP at
 //                      --scale x a --viewport CSS layout, playback shots grab the
-//                      window (only it holds the video); cdp | window force one
+//                      window (only it holds the video); cdp | window force one.
+//                      A whole-window shot (no crop) is always saved at 1920x1080
 //   --viewport WxH     CSS layout size for CDP renders (default 1600x900)
 //   --scale N          device pixels per CSS px for CDP renders (default 2)
 //   --format F         webp (default) or png for CDP renders; webp is saved at
@@ -51,6 +52,12 @@ const RELEASE_MAX_W = 1600;
 // column are under 1000 CSS px wide, so 2000 px keeps a full 2x on any crop
 // that fits them and bounds what the in-app lightbox has to decode.
 const RELEASE_CDP_MAX_W = 2000;
+// A shot of the whole window (no crop) is a 1920x1080 image, everywhere: on an
+// ultrawide or 4K layout the text is too small to read on GitHub and in the
+// changelog. CDP renders keep the 1600x900 CSS layout (16:9, so the same shape
+// with slightly larger text); window grabs size the window to it first.
+const FULL_W = 1920;
+const FULL_H = 1080;
 
 // ---------------------------------------------------------------------------
 // Arguments
@@ -353,8 +360,27 @@ process.on("SIGINT", async () => {
   await Promise.race([h.endPlayback().catch(() => {}), new Promise((r) => setTimeout(r, 5000))]);
   await Promise.race([h.unmask().catch(() => {}), new Promise((r) => setTimeout(r, 2000))]);
   await Promise.race([unemulate(cdp), new Promise((r) => setTimeout(r, 2000))]);
+  await Promise.race([restoreWindow(), new Promise((r) => setTimeout(r, 5000))]);
   process.exit(130);
 });
+
+// Window grabs of the whole window need a 16:9 window. Sized once, before the
+// first of them, and put back at the end.
+let placement = null;
+const sizeWindow = async () => {
+  if (placement) return;
+  const geo = await grab(args, ["-ClientSize", `${FULL_W}x${FULL_H}`]);
+  placement = geo.placement;
+  log(`window sized to ${geo.clientW}x${geo.clientH} for the full-window shots`);
+  if (geo.clientW !== FULL_W || geo.clientH !== FULL_H) throw new Error(`the window came out ${geo.clientW}x${geo.clientH}, not ${FULL_W}x${FULL_H}`);
+  await h.sleep(800);
+};
+const restoreWindow = async () => {
+  if (!placement) return;
+  const p = placement;
+  placement = null;
+  await grab(args, ["-Placement", p]).catch((e) => log(`window size not put back: ${e.message ?? e}`));
+};
 
 const results = [];
 try {
@@ -367,6 +393,7 @@ try {
     const file = path.join(outDir, viaCdp ? shot.out.replace(/\.png$/i, `.${args.format}`) : shot.out);
     try {
       await setEmulation(viaCdp && { vw: args.vw, vh: shot.viewportH ?? args.vh });
+      if (!viaCdp && !shot.crop) await sizeWindow(); // before steps: never resize mid-playback
       await shot.steps(page, h, s);
       await h.settle();
       if (shot.beforeGrab) await shot.beforeGrab(page, h, s);
@@ -376,16 +403,16 @@ try {
       if (shot.mask) await shot.mask(page, h, s);
       const sels = shot.crop ? (Array.isArray(shot.crop) ? shot.crop : [shot.crop]) : null;
       if (viaCdp) {
-        const maxW = shot.cdpMaxWidth ?? (args.release ? RELEASE_CDP_MAX_W : null);
+        const maxW = sels ? (shot.cdpMaxWidth ?? (args.release ? RELEASE_CDP_MAX_W : null)) : FULL_W;
         const res = await cdpShot(page, cdp, args, sels, shot.pad ?? 16, maxW, file);
         log(`saved ${path.relative(ROOT, file)} (${res.w}x${res.h}, cdp ${args.scale}x)`);
         results.push({ shot, ok: true, file });
       } else {
         const { crop } = await cropFor(page, args, sels, shot.pad ?? 16);
         const extra = ["-Out", file, "-Crop", crop.join(","), "-Method", args.method];
-        // Release-note images stay at most 1600 px wide (README.md); README
-        // shots keep their own (2x) width.
-        const maxW = args.release ? Math.min(shot.maxWidth || RELEASE_MAX_W, RELEASE_MAX_W) : shot.maxWidth;
+        // Crops for release notes stay at most 1600 px wide (README.md); README
+        // crops keep their own (2x) width; the whole window is 1080p.
+        const maxW = !sels ? FULL_W : args.release ? Math.min(shot.maxWidth || RELEASE_MAX_W, RELEASE_MAX_W) : shot.maxWidth;
         if (maxW) extra.push("-MaxWidth", String(maxW));
         const res = await grab(args, extra);
         log(`saved ${path.relative(ROOT, res.out)} (${res.outW}x${res.outH}, ${res.method})`);
@@ -410,6 +437,7 @@ try {
   // leaves `emulating` false while the viewport and background are already set.
   // unemulate undoes each step on its own and never rejects.
   await unemulate(cdp).catch((e) => log(`unemulate: ${e.message ?? e}`));
+  await restoreWindow();
 }
 
 console.log("");

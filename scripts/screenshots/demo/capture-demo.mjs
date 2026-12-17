@@ -92,7 +92,7 @@ try {
   const grab = async (name, clip) => {
     for (const format of ["webp", "png"]) {
       const { data } = await cdp.send("Page.captureScreenshot", { format, ...(format === "webp" ? { quality: 92 } : {}),
-        fromSurface: true, captureBeyondViewport: false, clip: { ...clip, scale: 1 } });
+        fromSurface: true, captureBeyondViewport: false, clip: { scale: 1, ...clip } });
       writeFileSync(path.join(OUT, `${name}.${format}`), Buffer.from(data, "base64"));
     }
     console.log(`saved ${name}`);
@@ -111,7 +111,7 @@ try {
   const facts = await page.evaluate(() => ({ glass: document.documentElement.dataset.glass, theme: document.documentElement.dataset.theme }));
   console.log("state", facts);
   if (facts.glass !== "liquid") throw new Error("not in the Clear material");
-  if (ONLY.includes("live-tv")) await grab("live-tv", { x: 0, y: 0, width: 1600, height: 900 });
+  if (ONLY.includes("live-tv")) await grab("live-tv", { x: 0, y: 0, width: 1600, height: 900, scale: 0.6 }); // whole window: 1920x1080
 
   // ── Watch Party: the real store and panel, in its over-the-player form ──
   if (ONLY.includes("watch-together")) {
