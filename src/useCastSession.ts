@@ -291,6 +291,7 @@ export function useCastSession({
     castStop()
       .catch(() => 0)
       .then((stoppedAt) => {
+        if (castItemRef.current != null) return; // another cast has taken over
         // Only the title that was on the TV: its position means nothing to
         // another one, and that one was never parked.
         if (castItem == null || castItem !== itemRef.current) return;
