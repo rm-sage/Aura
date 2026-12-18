@@ -32,7 +32,7 @@
         const held = !!sc && sc.held !== false;
         const lead = (sc && sc.leader) || cid;
         this.push({ t: "welcome", selfId: cid, serverNow: now, leaderId: lead,
-          caps: ["react", "tracks", "countdown", "join-page"],
+          caps: ["react", "tracks", "countdown", "join-page", "avatar"],
           members: sc ? sc.members(cid) : [{ id: "guest001", name: P.guest, videoKey: P.videoKey }, { id: cid, name: P.leader, videoKey: P.videoKey }],
           state: { paused: held, position: held ? 0 : 412, speed: 1, videoKey: P.videoKey, metaId: P.metaId, mediaType: "series",
             title: P.title, streamLabel: P.streamLabel, streamKey: "demo", staging: held, updatedAt: now, driverId: lead } });
@@ -67,6 +67,17 @@
     service_status: ({ action }) => ({ result: "report", aura: action.aura ? probe() : null, relay: action.relay ? probe() : null,
       addons: (action.addons || []).map(probe), providers: [], checked_at: Date.now() }),
     get_all_title_state: () => ({}), list_user_backups: () => [], list_shader_profiles: () => [],
+    // Filler characters with placeholder art (capture-demo serves the pictures).
+    anilist_characters: ({ action }) => {
+      const all = D.characters || [];
+      if (action.kind === "byIds") return { characters: all.filter((c) => action.ids.includes(c.id)) };
+      if (action.kind === "search") {
+        const q = String(action.query).toLowerCase();
+        return { characters: all.filter((c) => c.name.toLowerCase().includes(q) || c.anime.toLowerCase().includes(q)) };
+      }
+      const cast = all.filter((c) => c.titleId === action.id);
+      return { anilistId: 900000 + cast.length, title: action.title, characters: cast.map(({ id, name, image }) => ({ id, name, image })) };
+    },
     playback_engine_ready: () => true, runtime_dep_present: () => true, story_arcs_available: () => false,
     is_windows_10: () => false, get_stats: () => ({}), get_api_key: () => null,
     "plugin:event|listen": () => evId++, "plugin:event|unlisten": () => null, "plugin:event|emit": () => null,

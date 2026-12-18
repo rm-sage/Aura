@@ -9,6 +9,9 @@
 //   And --only party-member,party-pill: the panel as a member (follow the host, a member
 //   buffering) and the in-player party pill with the emoji tray open and the track-match offer.
 //   party-states (with party-pill): the same pill with the tray closed, seven members in every state.
+//   And --only party-avatars,party-avatar-picker: the pill with avatars and the notice list open, and the
+//   avatar picker over the member panel. Filler characters, placeholder art (never AniList's).
+//   --matte takes the shots in the Matte material (names end in -matte); Clear is the default.
 // WebP (and a PNG copy for viewing) land in <temp>/aura-demo-shots unless --out
 // names a folder; copy the WebP into docs/screenshots/ after looking at it.
 import { createRequire } from "node:module";
@@ -24,6 +27,7 @@ const REPO = path.resolve(HERE, "../../..");
 const OUT = path.resolve(arg("out", path.join(tmpdir(), "aura-demo-shots")));
 const ONLY = arg("only", "live-tv,watch-together").split(",");
 const PORT = Number(arg("port", 5317));
+const MATTE = process.argv.includes("--matte");
 mkdirSync(OUT, { recursive: true });
 process.chdir(REPO); // Tailwind content globs and PostCSS resolve from cwd
 
@@ -52,8 +56,32 @@ const PARTY = { guest: "Guest", leader: "Leader", title: "The Lantern Coast", me
 const detail = { id: PARTY.metaId, name: PARTY.title, media_type: "series", poster: POSTER, background: BACKDROP, logo: null,
   description: null, release_info: "2026-", released: null, runtime: null, imdb_rating: null, genres: [], cast: [], cast_detailed: [],
   director: [], writer: [], producer: [], producer_detailed: [], composer: [], creator: [], voice_actors: [], studios: [], videos: [] };
+// Filler anime and characters for the avatar shots. The pictures are drawn
+// here (PLACEHOLDER_ART): never a real character's art.
+const LIB_ANIME = [["kitsu:9001", "The Lantern Coast"], ["kitsu:9002", "Orbit Academy"], ["kitsu:9003", "Copper Fox Detective Agency"],
+  ["kitsu:9004", "Weathervane Girls"], ["kitsu:9005", "A Quiet Kingdom"], ["kitsu:9006", "Starling Express"]];
+const NAMES = ["Sora Amane", "Kaito Mirai", "Hina Tsukishiro", "Ren Kurogane", "Yui Hoshikawa", "Daichi Sena", "Mio Kanzaki",
+  "Haru Ichinose", "Aoi Shirakawa", "Toma Ishida", "Nanami Rokujo", "Shun Arata"];
+const CHARACTERS = [];
+LIB_ANIME.forEach(([titleId, anime], t) => NAMES.forEach((name, i) => {
+  if (t > 0 && i > 7) return;
+  const id = 7000 + t * 100 + i;
+  CHARACTERS.push({ id, name: t === 0 ? name : `${name.split(" ")[0]} ${["Vale", "Orr", "Pike", "Lune", "Wren"][t - 1]}`,
+    image: `https://s4.anilist.co/file/anilistcdn/character/medium/demo${id}.png`, anime, titleId });
+}));
+const HUES = [205, 330, 28, 150, 265, 0, 185, 45, 290, 120, 230, 350];
+const PLACEHOLDER_ART = (id) => {
+  const h = HUES[id % HUES.length], h2 = (h + 40) % 360;
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 230 345"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">`
+    + `<stop offset="0" stop-color="hsl(${h} 70% 62%)"/><stop offset="1" stop-color="hsl(${h2} 60% 30%)"/></linearGradient></defs>`
+    + `<rect width="230" height="345" fill="url(#g)"/><circle cx="115" cy="130" r="58" fill="hsl(${h} 40% 92% / 0.9)"/>`
+    + `<path d="M20 345c6-90 46-130 95-130s89 40 95 130z" fill="hsl(${h} 40% 92% / 0.9)"/></svg>`;
+};
+const LIBRARY = LIB_ANIME.map(([id, name], i) => ({ id, media_type: "series", name, poster: null, background: null, logo: null, year: "2026",
+  removed: false, temp: false, ctime: null, mtime: new Date(now - i * 86400000).toISOString(),
+  state: { timeOffset: 0, duration: 0, video_id: null, lastWatched: null, timesWatched: 1, flaggedWatched: 0, watched: null } }));
 const DEMO = {
-  now, party: PARTY, m3u: buildM3u("https://demo.invalid/guide.xml"), xmltv: buildXmltv(now),
+  now, party: PARTY, characters: CHARACTERS, m3u: buildM3u("https://demo.invalid/guide.xml"), xmltv: buildXmltv(now),
   version: pkg.version,
   settings: { theme: "glass", minimize_to_tray_on_close: false },
   session: { email: "a@example.invalid", auth_key: "demo-session-not-real", user_id: "demo" }, // "A" monogram
@@ -61,7 +89,7 @@ const DEMO = {
     "aura:theme": "glass",
     "aura:onboarding-completed-v1": "true",
     "aura:glass-defaults:v1": "1",
-    "aura:settings:v1": JSON.stringify({ glassStyle: "liquid", glassCursorGlow: true }),
+    "aura:settings:v1": JSON.stringify({ glassStyle: MATTE ? "frosted" : "liquid", glassCursorGlow: true }),
     "aura.iptv.sources.v1": JSON.stringify([{ id: SRC, name: SRC_NAME, url: "https://demo.invalid/list.m3u", epgUrl: null, kind: "m3u" }]),
     "aura.iptv.migratedToLocalV1": "1",
     "aura.iptv.favorites": JSON.stringify(favorites(SRC, SRC_NAME, ["Cinder Cinema", "Orbit Nine", "Copperline Music"])),
@@ -83,6 +111,8 @@ try {
   await ctx.route(/.*/, (r) => {
     const u = r.request().url();
     if (u.startsWith(ORIGIN) || /^(data|blob):/.test(u)) return r.continue();
+    const art = /^https:\/\/s4\.anilist\.co\/file\/anilistcdn\/character\/medium\/demo(\d+)\.png$/.exec(u);
+    if (art) return r.fulfill({ status: 200, contentType: "image/svg+xml", body: PLACEHOLDER_ART(Number(art[1])) });
     blocked.add(new URL(u).host); return r.abort();
   });
   await ctx.addInitScript(readFileSync(path.join(HERE, "init.js"), "utf8").replace("__DEMO__", () => JSON.stringify(DEMO)));
@@ -98,7 +128,7 @@ try {
     for (const format of ["webp", "png"]) {
       const { data } = await cdp.send("Page.captureScreenshot", { format, ...(format === "webp" ? { quality: 92 } : {}),
         fromSurface: true, captureBeyondViewport: false, clip: { scale: 1, ...clip } });
-      writeFileSync(path.join(OUT, `${name}.${format}`), Buffer.from(data, "base64"));
+      writeFileSync(path.join(OUT, `${name}${MATTE ? "-matte" : ""}.${format}`), Buffer.from(data, "base64"));
     }
     console.log(`saved ${name}`);
   };
@@ -115,7 +145,7 @@ try {
   await page.waitForTimeout(2500);
   const facts = await page.evaluate(() => ({ glass: document.documentElement.dataset.glass, theme: document.documentElement.dataset.theme }));
   console.log("state", facts);
-  if (facts.glass !== "liquid") throw new Error("not in the Clear material");
+  if (facts.glass !== (MATTE ? "frosted" : "liquid")) throw new Error(`not in the ${MATTE ? "Matte" : "Clear"} material`);
   if (ONLY.includes("live-tv")) await grab("live-tv", { x: 0, y: 0, width: 1600, height: 900, scale: 0.6 }); // whole window: 1920x1080
 
   // ── Watch Party: the real store and panel, in its over-the-player form ──
@@ -334,6 +364,107 @@ try {
       await page.waitForTimeout(1200);
       // The same corner with the emoji tray open.
       await grab("party-pill", { x: 1150, y: 40, width: 450, height: 180 });
+    }
+  }
+  // ── Watch Party avatars: the pill with avatars and its notice list, then the picker ──
+  const AVATAR_SHOTS = ["party-avatars", "party-avatar-picker"];
+  if (AVATAR_SHOTS.some((n) => ONLY.includes(n))) {
+    await page.goto(ORIGIN, { waitUntil: "load", timeout: 120000 });
+    await page.locator(".aura-rail").waitFor({ timeout: 60000 });
+    await page.waitForTimeout(9500);
+    await page.evaluate(async ({ P, code, art, library }) => {
+      const urls = performance.getEntriesByType("resource").map((e) => e.name);
+      const dep = (re) => urls.find((u) => re.test(new URL(u).pathname));
+      const at = (p) => dep(new RegExp(`^${p.replace(/\./g, "\\.")}$`)) ?? p;
+      const react = await import(dep(/deps\/react\.js$/)); const React = react.default ?? react;
+      const client = await import(dep(/deps\/react-dom_client\.js$/));
+      const createRoot = client.createRoot ?? client.default.createRoot;
+      const store = await import(at("/src/watchTogether/store.ts"));
+      const { LibraryProvider } = await import(at("/src/LibraryContext.tsx"));
+      window.__demoParts = {
+        React, createRoot, store, LibraryProvider, library,
+        Panel: (await import(at("/src/WatchTogetherPanel.tsx"))).default,
+        Hud: (await import(at("/src/PlayerPartyHud.tsx"))).default,
+      };
+      // This member (Rin) picked a character; so did most of the room.
+      localStorage.setItem("aura.watch.avatar", JSON.stringify({ source: "anilist", characterId: 7002 }));
+      window.__demoScenario = {
+        held: false, leader: "m-maya",
+        members: (cid) => [
+          { id: "m-maya", name: "Maya", videoKey: P.videoKey, avatar: "al:7000" },
+          { id: cid, name: "Rin", videoKey: P.videoKey, avatar: "al:7002" },
+          { id: "m-jun", name: "Jun", videoKey: P.videoKey, avatar: "al:7104" },
+          { id: "m-ana", name: "Ana", videoKey: null, avatar: null },
+          { id: "m-leo", name: "Leo", videoKey: "demo:other-title", avatar: "al:7203" },
+          { id: "m-mia", name: "Mia", videoKey: P.videoKey, avatar: "al:7305" },
+          { id: "m-sam", name: "Sam", videoKey: P.videoKey, avatar: null },
+        ],
+        stats: [
+          { from: "m-maya", pct: null, seconds: 150, stalled: false },
+          { from: "m-jun", pct: 40, seconds: 2, stalled: true },
+        ],
+      };
+      store.setPlaybackBridge({ apply() {}, openVideo() {}, getLocal: () => ({ paused: false, position: 412, loading: false, speed: 1,
+        videoKey: P.videoKey, metaId: P.metaId, mediaType: "series", title: P.title, streamLabel: P.streamLabel, streamKey: "demo" }) });
+      store.joinRoom(code);
+      await new Promise((r) => setTimeout(r, 400));
+      store.notifyLocalBuffer({ pct: null, seconds: 96, stalled: false });
+      const bg = document.createElement("img");
+      bg.src = art;
+      bg.style.cssText = "position:fixed;inset:0;width:100%;height:100%;object-fit:cover;z-index:9990;transform:scale(1.8);transform-origin:0 100%";
+      document.body.append(bg);
+      document.documentElement.classList.add("playing-video");
+    }, { P: PARTY, code: PARTY.code, art: BACKDROP, library: LIBRARY });
+    await page.waitForFunction(() => window.__demoParts.store.getWatchState().members.length === 7);
+
+    if (ONLY.includes("party-avatars")) {
+      await page.evaluate(() => {
+        const { React, createRoot, Hud } = window.__demoParts;
+        const host = document.createElement("div");
+        host.id = "demo-hud";
+        document.body.append(host);
+        window.__demoHudRoot = createRoot(host);
+        window.__demoHudRoot.render(React.createElement(Hud, {
+          onStart() {}, isFullscreen: true, controlsVisible: true, volume: 0, loading: false, dialogOpen: false,
+          target: { id: "demo:lantern-coast:1:3", series_id: "demo:lantern-coast", name: "The Lantern Coast" },
+        }));
+      });
+      const pill = page.locator("[data-party-pill]");
+      await pill.waitFor();
+      // A fresh buffering readout from Jun (a mark lasts 12 s), then hover the notice icon.
+      await page.evaluate(() => window.__demoSockets.at(-1).push({ t: "stat", from: "m-jun", pct: 40, seconds: 2, stalled: true }));
+      await page.waitForTimeout(1500); // pictures in
+      await page.getByRole("button", { name: /party notices/ }).hover();
+      await page.waitForTimeout(500);
+      await grab("party-avatars", { x: 1000, y: 40, width: 600, height: 230 });
+      await page.mouse.move(1000, 600);
+      await page.evaluate(() => { window.__demoHudRoot.unmount(); document.getElementById("demo-hud").remove(); });
+    }
+
+    if (ONLY.includes("party-avatar-picker")) {
+      await page.evaluate(() => {
+        const { React, createRoot, Panel, LibraryProvider, library } = window.__demoParts;
+        const plain = document.createElement("div");
+        plain.style.cssText = "position:fixed;inset:0;z-index:9991;background:linear-gradient(160deg,#1a1f2e,#0c0e15 70%)";
+        const host = document.createElement("div");
+        document.body.append(plain, host);
+        createRoot(host).render(React.createElement(LibraryProvider, { library },
+          React.createElement(Panel, { open: true, onClose() {}, overPlayer: true })));
+      });
+      await page.locator("[role='dialog'][aria-label='Watch Party']").waitFor();
+      await page.waitForTimeout(900);
+      await page.getByRole("button", { name: "Change your avatar" }).click();
+      const picker = page.locator("[role='dialog'][aria-label='Choose an avatar']");
+      await picker.waitFor();
+      await page.mouse.move(1590, 890);
+      await page.waitForTimeout(1800);
+      await grab("party-avatar-picker", { x: 0, y: 0, width: 1600, height: 900, scale: 0.6 });
+      // The search tab with a query, for checking (not a release image).
+      await picker.getByRole("radio", { name: "Search AniList" }).click();
+      await picker.getByRole("textbox").fill("vale");
+      await page.waitForTimeout(1500);
+      const pb = await picker.boundingBox();
+      await grab("party-avatar-search", { x: pb.x - 16, y: pb.y - 16, width: pb.width + 32, height: pb.height + 32 });
     }
   }
   await report();
