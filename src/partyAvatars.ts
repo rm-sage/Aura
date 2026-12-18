@@ -139,11 +139,14 @@ async function flush() {
 /** A character's name and picture, looked up when not cached. */
 export function useCharacter(id: number | null): { name: string; image: string } | null {
   useSyncExternalStore(subscribe, () => version);
+  const hit = id == null ? undefined : characters.get(String(id));
+  const missing = id != null && !hit;
+  // Keyed on `missing` too: an entry the bounded cache evicted while this
+  // stayed mounted (the User Panel row, after a few searches) is asked for
+  // again rather than showing the letters until a restart.
   useEffect(() => {
-    if (id != null) request(id);
-  }, [id]);
-  if (id == null) return null;
-  const hit = characters.get(String(id));
+    if (id != null && missing) request(id);
+  }, [id, missing]);
   return hit && isCharacterImage(hit.i) ? { name: hit.n, image: hit.i } : null;
 }
 

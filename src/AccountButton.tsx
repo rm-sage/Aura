@@ -48,6 +48,8 @@ export default function AccountButton({
   const [picking, setPicking] = useState(false);
   const pickingRef = useRef(false);
   useLayoutEffect(() => { pickingRef.current = picking; }, [picking]);
+  // The popover owns the picker's Escape and outside presses: it closes with it.
+  useEffect(() => { if (!open) setPicking(false); }, [open]);
   const avatar = useOwnAvatarSrc();
   // Measured by ProfilePopover to seat itself beside this row.
   const triggerRef = useRef<HTMLButtonElement>(null);

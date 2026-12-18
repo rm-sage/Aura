@@ -167,9 +167,26 @@ fn shape_search(data: &Value, q: &str) -> Value {
         })
         .unwrap_or_default();
     let want = squash(q);
+    let is_exact = |m: &Value| {
+        !want.is_empty()
+            && ["userPreferred", "romaji", "english"].iter().any(|k| {
+                m.pointer(&format!("/title/{k}")).and_then(Value::as_str).map(squash).as_deref() == Some(want.as_str())
+            })
+    };
+    // The show whose title IS the query keeps its whole cast: it takes the
+    // shared characters first, whatever AniList's order (a sequel ranked
+    // above it would otherwise empty it).
+    let mut shows: Vec<(&Value, bool)> = data
+        .pointer("/data/shows/media")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|m| (m, is_exact(m)))
+        .collect();
+    shows.sort_by_key(|(_, exact)| !*exact);
     let mut seen = std::collections::HashSet::new();
     let mut titles = Vec::new();
-    for m in data.pointer("/data/shows/media").and_then(Value::as_array).into_iter().flatten() {
+    for (m, exact) in shows {
         let Some(title) = m.pointer("/title/userPreferred").and_then(Value::as_str) else { continue };
         let cast: Vec<Character> = m
             .pointer("/characters/nodes")
@@ -182,10 +199,6 @@ fn shape_search(data: &Value, q: &str) -> Value {
         if cast.is_empty() {
             continue;
         }
-        let exact = !want.is_empty()
-            && ["userPreferred", "romaji", "english"].iter().any(|k| {
-                m.pointer(&format!("/title/{k}")).and_then(Value::as_str).map(squash).as_deref() == Some(want.as_str())
-            });
         titles.push(json!({
             "anilistId": m.get("id").and_then(Value::as_u64),
             "title": cap(title, TITLE_MAX),
@@ -325,6 +338,12 @@ mod tests {
             ] },
         } });
         let v = shape_search(&data, "bleach!");
+        // A sequel ranked first still leaves the exact show its whole cast.
+        let mut flipped = data.clone();
+        flipped["data"]["shows"]["media"].as_array_mut().unwrap().swap(0, 1);
+        let f = shape_search(&flipped, "bleach");
+        assert_eq!(f["titles"][0]["anilistId"], json!(269));
+        assert_eq!(f["titles"][0]["characters"].as_array().unwrap().len(), 2);
         let ids = |p: &str| v.pointer(p).and_then(Value::as_array).unwrap().iter().map(|c| c["id"].as_u64().unwrap()).collect::<Vec<_>>();
         assert_eq!(ids("/characters"), vec![9]);
         let titles = v["titles"].as_array().unwrap();
