@@ -261,11 +261,23 @@ html[data-reduced-motion="true"] .aura-party-attention {
    aside instead: faded (the inline 320 ms opacity transition), click
    through, and its pulse stopped, until the drawer closes. !important
    because the pill's visibility is an inline style. */
-html[data-aura-episode-drawer] .aura-party-pill,
-html[data-aura-episode-drawer] .aura-wr-stage {
+html[data-aura-episode-drawer] .aura-party-pill {
   opacity: 0 !important;
   pointer-events: none !important;
   animation: none !important;
+}
+/* The waiting room's card steps aside the same way for the drawer and for a
+   player dialog (stream lost, Switch source). Hidden, not faded: its panel
+   takes the pointer itself, and an invisible Start button must not sit over
+   the dialog. Its countdown animations keep their timeline underneath. */
+html[data-aura-episode-drawer] .aura-wr-stage,
+.aura-wr-stage.is-aside {
+  visibility: hidden !important;
+}
+html[data-aura-episode-drawer] .aura-wr-stage *,
+.aura-wr-stage.is-aside * {
+  visibility: hidden !important;
+  pointer-events: none !important;
 }
 
 /* Watch Party pill: a member who is buffering wears a still amber ring round

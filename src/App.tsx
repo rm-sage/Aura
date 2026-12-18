@@ -7383,6 +7383,7 @@ export default function App() {
         <PlayerPartyHud
           onStart={wtBeginStart} isFullscreen={isFullscreen} controlsVisible={playerControlsVisible}
           volume={volume} target={activeTarget} loading={!firstFrameSeen || buffering}
+          dialogOpen={streamBroken || switcherOpen}
         />
       )}
 

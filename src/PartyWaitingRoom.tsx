@@ -55,6 +55,9 @@ export function waitingRoomShown(w: {
 
 interface Props {
   onStart: () => void;
+  /** A player dialog (stream lost, Switch source) is up: the card steps aside
+   *  so it never covers one. The backdrop stays (it sits under them). */
+  aside: boolean;
   /** This player has no frame yet (or is buffering). */
   loading: boolean;
   /** Player volume, 0 to 150 (0 is muted): the countdown's sound follows it. */
@@ -65,9 +68,11 @@ interface Props {
 /** The last stretch in which the host can still call the countdown off. */
 const CANCEL_UNTIL_MS = 1200;
 
-function PartyWaitingRoom({ onStart, loading, volume, target }: Props) {
+function PartyWaitingRoom({ onStart, aside, loading, volume, target }: Props) {
   const w = useWatchTogether();
   const holding = waitingRoomShown(w);
+  // HOST: the new stream is still loading; the room has not been told yet.
+  const preparing = w.isLeader && !w.staging;
   const at = holding && w.staging ? w.countdownAt : null;
 
   // Past the countdown's end the room is gone even before the start frame
@@ -134,7 +139,7 @@ function PartyWaitingRoom({ onStart, loading, volume, target }: Props) {
         <div className="aura-wr-bar is-bottom" />
       </div>
 
-      <div className="aura-wr-stage" style={timeline} role="status" aria-live="polite">
+      <div className={`aura-wr-stage${aside ? " is-aside" : ""}`} style={timeline} role="status" aria-live="polite">
         {counting ? (
           <div className="aura-wr-leader" aria-label="Starting">
             <span className="aura-wr-leader-ring" />
@@ -162,9 +167,12 @@ function PartyWaitingRoom({ onStart, loading, volume, target }: Props) {
             {sub && <p className="aura-wr-sub">{sub}</p>}
 
             <div className="aura-glass-player aura-wr-panel">
-              <p className="aura-wr-count">
-                <span className="tabular-nums">{here} of {total}</span> here
-              </p>
+              {/* Until the new stream is held, "here" would count the last one. */}
+              {!preparing && (
+                <p className="aura-wr-count">
+                  <span className="tabular-nums">{here} of {total}</span> here
+                </p>
+              )}
               <ul className="aura-wr-members">
                 {shown.map((m) => {
                   const isHost = m.id === w.leaderId;
@@ -189,12 +197,12 @@ function PartyWaitingRoom({ onStart, loading, volume, target }: Props) {
 
               {hasRelayCap("react") && <ReactionTray className="aura-wr-tray" />}
 
-              {loading && <p className="aura-wr-wait">Your stream is loading…</p>}
+              {loading && !preparing && <p className="aura-wr-wait">Your stream is loading…</p>}
               {w.amStaging ? (
                 <button type="button" onClick={onStart} className="aura-wr-start">
                   {canCount ? "Start the countdown" : "Start now"}
                 </button>
-              ) : w.isLeader && !w.staging ? (
+              ) : preparing ? (
                 <p className="aura-wr-wait">Getting the stream ready for the party.</p>
               ) : (
                 <p className="aura-wr-wait">

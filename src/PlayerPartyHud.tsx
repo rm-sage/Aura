@@ -32,6 +32,8 @@ interface Props {
   volume: number;
   /** This player has no frame yet, or is buffering (the waiting room says so). */
   loading: boolean;
+  /** A player dialog is up: the waiting room's card steps aside for it. */
+  dialogOpen: boolean;
   /** What is playing, for the waiting room's title and art. */
   target: WaitingRoomTarget | null;
 }
@@ -41,7 +43,7 @@ interface Props {
 // carries legibility, and a 4 px halo smudged the small line.
 const TEXT_SHADOW = "[text-shadow:_0_1px_1px_rgba(0,0,0,0.35)]";
 
-function PlayerPartyHud({ onStart, isFullscreen, controlsVisible, volume, loading, target }: Props) {
+function PlayerPartyHud({ onStart, isFullscreen, controlsVisible, volume, loading, dialogOpen, target }: Props) {
   const w = useWatchTogether();
   const trackOffer = useTrackMatchOffer();
   // Transient "wake": a party toast briefly reveals the pill even when the
@@ -280,7 +282,7 @@ function PlayerPartyHud({ onStart, isFullscreen, controlsVisible, volume, loadin
 
       {/* The waiting room: what a held party stream shows (host and synced
           members), with the host's Start and the countdown. */}
-      <PartyWaitingRoom onStart={onStart} loading={loading} volume={volume} target={target} />
+      <PartyWaitingRoom onStart={onStart} aside={dialogOpen} loading={loading} volume={volume} target={target} />
 
     </>
   );
