@@ -85,6 +85,10 @@ export function rememberCharacters(list: AnimeCharacter[]): void {
 }
 
 const BATCH = 25;
+/** Ids waiting for a lookup, at most. A room shows a handful of members, and
+ *  each member's avatar changes are rate-limited by the relay; past this an id
+ *  is simply asked for on a later render. */
+const PENDING_MAX = 50;
 const pending = new Set<number>();
 const inFlight = new Set<number>();
 /** id -> do not ask before this (ms). Oldest dropped past RETRY_CAP. */
@@ -106,6 +110,7 @@ function request(id: number) {
   if (characters.has(String(id)) || pending.has(id) || inFlight.has(id)) return;
   const wait = retryAt.get(id);
   if (wait != null && wait > Date.now()) return;
+  if (pending.size >= PENDING_MAX) return;
   pending.add(id);
   flushTimer ??= setTimeout(flush, 250);
 }

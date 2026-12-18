@@ -179,7 +179,9 @@ function PlayerPartyHud({ onStart, isFullscreen, controlsVisible, volume, loadin
           icon steps aside with the pill (aura-party-pill) for the Episodes
           drawer and the Stats OSD. */}
       <div
-        className="aura-party-pill fixed right-4 z-[10000] flex items-center gap-2"
+        // One above the emoji tray and the track offer, so the notice list
+        // opens over them.
+        className="aura-party-pill fixed right-4 z-[10001] flex items-center gap-2"
         style={{
           top: isFullscreen ? 60 : 96,
           opacity: pillVisible ? 1 : 0,

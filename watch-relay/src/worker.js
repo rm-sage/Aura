@@ -398,7 +398,12 @@ export class Room {
           const was = `${me.name}\n${me.videoKey}\n${me.avatar}`;
           if (typeof msg.name === "string") me.name = str(msg.name, MAX_NAME) || me.name;
           if ("videoKey" in msg) me.videoKey = str(msg.videoKey, MAX_VIDEOKEY);
-          if ("avatar" in msg) me.avatar = avatarOf(msg.avatar);
+          // An avatar change shares the picture frame's slow bucket: every
+          // change makes each member look the new character up on AniList.
+          if ("avatar" in msg) {
+            const next = avatarOf(msg.avatar);
+            if (next !== me.avatar && this.allowAvatar(ws)) me.avatar = next;
+          }
           if (`${me.name}\n${me.videoKey}\n${me.avatar}` === was) break; // nothing to tell anyone
           ws.serializeAttachment(me);
           this.broadcastMembers();

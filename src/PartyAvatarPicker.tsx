@@ -20,7 +20,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useLibraryMap } from "./LibraryContext";
-import { isAnimeLibraryItem } from "./aiometadata";
+import { isAnimeLibraryItem, isAnimeMeta } from "./aiometadata";
+import { peekRichestCachedDetailById } from "./metaCache";
 import { SegmentedControl } from "./settingsControls";
 import { keepPanelKeysFromPlayer } from "./downloadsPanel";
 import { getPartyAvatar, getPartyAvatarImage, setPartyAvatar } from "./watchTogether/store";
@@ -154,7 +155,13 @@ function LibraryTab({ onPick, onSearch }: { onPick: (c: AnimeCharacter) => void;
   const titles = useMemo(() => {
     const out: LibraryItem[] = [];
     for (const it of byId.values()) {
-      if (it.removed || it.temp || !isAnimeLibraryItem(it)) continue;
+      if (it.removed || it.temp) continue;
+      // A library record carries no genres: an IMDb-id'd anime is known by
+      // its cached detail when the id alone does not say.
+      if (!isAnimeLibraryItem(it)) {
+        const d = peekRichestCachedDetailById(it.id);
+        if (!d || !isAnimeMeta(d)) continue;
+      }
       out.push(it);
     }
     out.sort((x, y) => String(y.mtime ?? "").localeCompare(String(x.mtime ?? "")));
