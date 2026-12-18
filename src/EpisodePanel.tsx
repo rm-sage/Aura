@@ -55,6 +55,19 @@ import {
   useArcChapterRanges, useEpisodeChapters, useMangaState,
 } from "./mangaChapters";
 
+// Open drawers, counted (the end-of-stream one and the player's own can
+// overlap for a frame). While any is open `<html data-aura-episode-drawer>`
+// is set and the party pill (PlayerPartyHud, App level at z 10000, above
+// PlayerOverlay's z 9999 stacking context this drawer renders in) steps
+// aside instead of sitting on the drawer's header (glass-player.css).
+let openDrawers = 0;
+function markDrawerOpen(delta: 1 | -1) {
+  openDrawers = Math.max(0, openDrawers + delta);
+  const root = document.documentElement;
+  if (openDrawers > 0) root.dataset.auraEpisodeDrawer = "";
+  else delete root.dataset.auraEpisodeDrawer;
+}
+
 interface Props {
   open: boolean;
   onClose: () => void;
@@ -96,6 +109,13 @@ function EpisodePanel({
     () => peekCachedDetailById(seriesId),
   );
   const [loading, setLoading] = useState(false);
+
+  // While open, the in-player party pill steps aside (glass-player.css).
+  useEffect(() => {
+    if (!open) return;
+    markDrawerOpen(1);
+    return () => markDrawerOpen(-1);
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;

@@ -253,3 +253,16 @@ html[data-reduced-motion="true"] .aura-party-attention {
   box-shadow: 0 0 22px 3px rgb(var(--ln-accent-rgb) / 0.6), 0 0 0 1px rgb(var(--ln-accent-rgb) / 0.85),
               var(--lg-ring), var(--lg-rimlight), var(--lg-edge), var(--lg-drop);
 }
+
+/* The Episodes drawer is open (EpisodePanel stamps the attribute). The
+   pill is App level at z 10000, above PlayerOverlay's whole stacking
+   context (z 9999), so the drawer opened from the player's right edge
+   could never cover it and it sat on the drawer's header. It steps
+   aside instead: faded (the inline 320 ms opacity transition), click
+   through, and its pulse stopped, until the drawer closes. !important
+   because the pill's visibility is an inline style. */
+html[data-aura-episode-drawer] .aura-party-pill {
+  opacity: 0 !important;
+  pointer-events: none !important;
+  animation: none !important;
+}

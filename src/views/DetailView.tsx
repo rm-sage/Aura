@@ -326,6 +326,7 @@ import {
 import { recheckSeriesWatchedFlag } from "../autoAdvance";
 import { getSortedEpisodes } from "../episodeSort";
 import { showFlyUpToast } from "../FlyUpToast";
+import { showAppToast } from "../AppToast";
 import ImageLoader from "../ImageLoader";
 import { closeDownloadsPanel } from "../downloadsPanel";
 import HeroBackdropPicker from "../HeroBackdropPicker";
@@ -341,7 +342,8 @@ import { shrinkPoster, screenWidthHint } from "../posterSize";
 import ErrorBoundary from "../ErrorBoundary";
 import { parseStream, chipStyleFor, indexerNames, looksLikeTamTaro, type ChipKind } from "../streamMeta";
 import NoProvidersWarning from "../NoProvidersWarning";
-import { streamMatchKey } from "../watchTogether/streamMatch";
+import { partyAutoPlayMatch, streamMatchesParty } from "../watchTogether/streamMatch";
+import { getWatchState } from "../watchTogether/store";
 import Tooltip from "../Tooltip";
 import { BrandLogo, ratingDomain, groupRatingsByBrand } from "../logodev";
 import { hasUsableRating } from "../ratingValue";
@@ -503,6 +505,11 @@ interface Props {
    *  the initial mount effect runs). Lets the parent clear the hint
    *  so a later open from an unrelated card doesn't inherit it. */
   onConsumeOpenInStreamsMode?: () => void;
+  /** A Watch Party "Join & sync" opened this page: play the host's stream by
+   *  itself once this member's list has it (`partyAutoPlayMatch`). Consumed
+   *  once on mount through `onConsumePartyAutoPlay`, like the hints above. */
+  partyAutoPlay?: boolean;
+  onConsumePartyAutoPlay?: () => void;
   /** True while the page is leaving: App keeps this same instance mounted for
    *  DETAIL_EXIT_MS so it can fade out over the page it returns to. Inert and
    *  click-through for that time. */
@@ -1094,12 +1101,19 @@ function HudSectionLabel({ children }: { children: React.ReactNode }) {
   );
 }
 
-function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPlayStream, linkRefresh, onSearchByName, inLibrary, onLibraryToggle, onQueueToggle, onPlayTrailer, trailerLaunchingId, trailerDepProgress, addonsSettled = true, libraryLoaded = true, openOnEpisodeId, onConsumeOpenHint, highlightEpisodeId, onConsumeHighlight, ignoreResumeHint, openInStreamsMode, onConsumeOpenInStreamsMode, closing = false }: Props) {
+/** How long a Watch Party join waits for the page's meta before it plays the
+ *  host's stream anyway (DetailViewBody `partyMetaReady`). */
+const PARTY_META_WAIT_MS = 8000;
+
+function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPlayStream, linkRefresh, onSearchByName, inLibrary, onLibraryToggle, onQueueToggle, onPlayTrailer, trailerLaunchingId, trailerDepProgress, addonsSettled = true, libraryLoaded = true, openOnEpisodeId, onConsumeOpenHint, highlightEpisodeId, onConsumeHighlight, ignoreResumeHint, openInStreamsMode, onConsumeOpenInStreamsMode, partyAutoPlay, onConsumePartyAutoPlay, closing = false }: Props) {
   const [detail, setDetail]                 = useState<MetaDetail | null>(null);
   // True once the meta probe has ENDED with no addon answering (or no addon
   // will ever run). Tells "still loading" apart from "gave up" for surfaces
   // that show a skeleton while `detail` is null (the AniList hero dock).
   const [metaProbeGaveUp, setMetaProbeGaveUp] = useState(false);
+  // The probe has settled, with or without a detail (a Watch Party join waits
+  // on it: `partyMetaReady`).
+  const [metaProbeDone, setMetaProbeDone] = useState(false);
   // Resume pointer, read BEFORE the latch below because the latch's seed
   // needs it synchronously on the first render to pick the right arc's art.
   // This is a pure context read, and useResumeVideoId is called again further
@@ -1646,6 +1660,7 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
       // which case the hold's release latches from this.
       heroSettledRef.current = { id: meta.id, detail: null };
       setMetaProbeGaveUp(true);
+      setMetaProbeDone(true);
       if (heroHoldRef.current) return;
       setHeroArtLatch((prev) => prev ?? resolveHeroArt(null, meta, heroResumeRef.current));
       return;
@@ -1743,6 +1758,7 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
         if (cancelled) return;
         heroSettledRef.current = { id: meta.id, detail: finalDetail ?? null };
         setMetaProbeGaveUp(finalDetail == null);
+        setMetaProbeDone(true);
         if (heroHoldRef.current) return;
         setHeroArtLatch((prev) => prev ?? resolveHeroArt(
           finalDetail ?? null, meta, heroResumeRef.current,
@@ -2516,9 +2532,74 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
 
   // When user picks an episode → flip the panel to streams.
   const handlePickEpisode = (v: VideoEntry) => {
+    // Another episode is the member's own choice, not the party's.
+    partyAutoRef.current = false;
     setActiveVideo(v);
     setPanelMode("streams");
   };
+
+  // Watch Party "Join & sync": play the host's stream as soon as this
+  // member's own list carries it by content (info hash or file name,
+  // `partyAutoPlayMatch`), so joining is the one click. The same path as a
+  // click on that row, so the join sync (playStream.ts `isPartyJoin`) is
+  // unchanged, and the row stays highlighted for anyone who goes back to
+  // pick by hand. Armed only by that open and fires once. It waits while
+  // the room is on another title or episode (a season pack shares one info
+  // hash across episodes) and stands down when the member leaves the list
+  // (the episodes view, another episode) or the page closes. A settled,
+  // non-empty list with no such row says so once and stays armed, so the
+  // host switching to a source this member has still joins them.
+  const [partyJoinArmed] = useState(!!partyAutoPlay);
+  const partyAutoRef = useRef(partyJoinArmed);
+  const partyMissToldRef = useRef(false);
+  useEffect(() => {
+    if (partyAutoPlay) onConsumePartyAutoPlay?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  // The play target is only whole once the page has its meta: before it, a
+  // play carries no season, episode number or title, logo or audio scoring
+  // (the scrobble, skip cour, player subtitle and original-language audio all
+  // read them), and the streams can easily land first (stream cache, a fast
+  // addon). So it waits for the room's episode to resolve, or for the probe to
+  // settle (a series whose meta has no episode list included). A probe that
+  // never settles stops holding the join after PARTY_META_WAIT_MS.
+  const [partyMetaWaitOver, setPartyMetaWaitOver] = useState(false);
+  useEffect(() => {
+    if (!partyJoinArmed) return;
+    const t = setTimeout(() => setPartyMetaWaitOver(true), PARTY_META_WAIT_MS);
+    return () => clearTimeout(t);
+  }, [partyJoinArmed]);
+  // A series whose list HAS the episode waits for the snap effect to make it
+  // `activeVideo`, even once the probe is done: that lands a render later.
+  const partyEpisodeListed = !!detail?.videos?.some((v) => v.id === openEpisodeSnapshot);
+  const partyMetaReady = partyMetaWaitOver || (isEpisodic
+    ? activeVideo?.id === openEpisodeSnapshot
+      || (!partyEpisodeListed && (metaProbeDone || !!detail?.videos?.length))
+    : detail != null || metaProbeDone);
+  useEffect(() => {
+    if (!partyAutoRef.current) return;
+    if (closing || panelMode !== "streams") { partyAutoRef.current = false; return; }
+    if (streamsLoading || !partyStreamKey || streams.length === 0 || !partyMetaReady) return;
+    const target = targetForPlay(activeVideo);
+    if (isEpisodic && target.id !== openEpisodeSnapshot) return;
+    const w = getWatchState();
+    if (w.status !== "connected" || w.roomVideoKey !== target.id) return;
+    const match = partyAutoPlayMatch(streams, partyStreamKey);
+    if (match) {
+      partyAutoRef.current = false;
+      onPlayStream(match, target);
+      return;
+    }
+    if (addonsPending || !addonsSettled || partyMissToldRef.current) return;
+    partyMissToldRef.current = true;
+    // A row matched only by its title line is highlighted, not played.
+    showAppToast(streams.some((s) => streamMatchesParty(s, partyStreamKey))
+      ? "Pick the highlighted stream to join the party."
+      : "The host's stream isn't in your sources. Pick one to join the party.");
+    // targetForPlay is rebuilt every render; everything it reads that can
+    // change the target is a dep here.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [closing, panelMode, streamsLoading, partyStreamKey, streams, activeVideo, isEpisodic, openEpisodeSnapshot, addonsPending, addonsSettled, partyMetaReady]);
 
   // The action row's Watch Trailer button and its label, worked out once here
   // so the row hold below keys on exactly what the button shows.
@@ -6617,7 +6698,7 @@ function StreamsPanel({
                 <div className="flex flex-col gap-1">
                   {list.map((s, idx) => {
                     const key = `${s.url ?? s.info_hash ?? "x"}:${idx}`;
-                    const partyMatch = !!partyStreamKey && streamMatchKey(s) === partyStreamKey;
+                    const partyMatch = streamMatchesParty(s, partyStreamKey);
                     const refreshing = refreshingKey != null && linkRefreshKey(s) === refreshingKey;
                     const rowProps = {
                       stream: s,

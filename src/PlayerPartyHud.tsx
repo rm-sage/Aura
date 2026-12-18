@@ -69,7 +69,7 @@ function PlayerPartyHud({ onStart, isFullscreen, controlsVisible }: Props) {
         data-party-anchor
         onClick={openPanel}
         title="Watch Party: open"
-        className="aura-glass-player fixed right-4 z-[10000] flex items-center gap-2 px-3 h-9 rounded-full
+        className="aura-glass-player aura-party-pill fixed right-4 z-[10000] flex items-center gap-2 px-3 h-9 rounded-full
                    text-white/85 text-[12px] font-medium"
         style={{
           top: isFullscreen ? 60 : 96,
@@ -110,7 +110,7 @@ function PlayerPartyHud({ onStart, isFullscreen, controlsVisible }: Props) {
         title={needsAttention ? "Stream selected: open to watch" : "Watch Party: open"}
         className={[
           // Over the mpv video: the player material (no backdrop pass).
-          "aura-glass-player fixed right-4 z-[10000] flex items-center gap-1.5 px-2.5 h-9",
+          "aura-glass-player aura-party-pill fixed right-4 z-[10000] flex items-center gap-1.5 px-2.5 h-9",
           "rounded-full",
           needsAttention ? "aura-party-attention" : "",
         ].join(" ")}

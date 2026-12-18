@@ -743,6 +743,7 @@ export default function App() {
         setIgnoreResumeOnNextOpen(true);
         if (videoKey) setLastPlayedEpisodeId(videoKey);
         setOpenInStreamsMode(true);
+        setPartyAutoPlay(true);
         setWatchPanelOpen(false);
       },
     });
@@ -992,6 +993,11 @@ export default function App() {
    *  doesn't bleed into a later unrelated open. */
   const [openInStreamsMode, setOpenInStreamsMode] = useState(false);
   const consumeOpenInStreamsMode = useCallback(() => setOpenInStreamsMode(false), []);
+  /** A Watch Party "Join & sync" open (the party bridge's openVideo): the
+   *  page plays the host's stream by itself once the member's list has it.
+   *  One-shot like the hint above. */
+  const [partyAutoPlay, setPartyAutoPlay] = useState(false);
+  const consumePartyAutoPlay = useCallback(() => setPartyAutoPlay(false), []);
 
   /** Default open: ignores the resume hint. Used by every surface that
    *  isn't a CW tile (search / catalog / library / hero / history /
@@ -7581,6 +7587,8 @@ export default function App() {
           onConsumeHighlight={consumeDeepLinkEpisode}
           openInStreamsMode={openInStreamsMode}
           onConsumeOpenInStreamsMode={consumeOpenInStreamsMode}
+          partyAutoPlay={partyAutoPlay}
+          onConsumePartyAutoPlay={consumePartyAutoPlay}
         />
       )}
 
