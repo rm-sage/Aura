@@ -1305,6 +1305,9 @@ function recomputeLeader(handedOver = true) {
   const isLeader = ui.selfId === effectiveLeaderId();
   const wasLeader = ui.isLeader;
   ui.isLeader = isLeader;
+  // The relay holds the tracks of whoever led last: a host who gets the crown
+  // back sends theirs again, even unchanged.
+  if (isLeader !== wasLeader) lastSentTracks = null;
   rememberRoom(isLeader);
   // The staging hold belongs to whoever wears the crown. A host who hands it
   // over mid-hold gives up "Start now" with it, and the new host takes it over:
@@ -1843,8 +1846,12 @@ export function sendReaction(emoji: string): boolean {
 export const PARTY_COUNTDOWN_MS = 3600;
 /** HOST, holding a stream: start the countdown on every client. False when it
  *  cannot run (an older relay), so the caller starts at once as before. */
+let countdownAskedAt = -Infinity;
 export function startPartyCountdown(): boolean {
   if (!localStaging || !ui.isLeader || !hasRelayCap("countdown")) return false;
+  // A second press before the relay's answer is back would move the start.
+  if (performance.now() - countdownAskedAt < 2000) return true;
+  countdownAskedAt = performance.now();
   send({ t: "countdown", ms: PARTY_COUNTDOWN_MS });
   return true;
 }
@@ -1852,6 +1859,7 @@ export function startPartyCountdown(): boolean {
 export function cancelPartyCountdown(): void {
   if (!ui.isLeader || ui.countdownAt == null) return;
   ui.countdownAt = null;
+  countdownAskedAt = -Infinity;
   if (hasRelayCap("countdown")) send({ t: "countdown", cancel: true });
   emit();
 }

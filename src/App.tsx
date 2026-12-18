@@ -536,6 +536,11 @@ export default function App() {
   const wtFirstFrameRef = useRef(firstFrameSeen); wtFirstFrameRef.current = firstFrameSeen;
   const wtTargetRef = useRef(activeTarget); wtTargetRef.current = activeTarget;
   const wtSeekRef = useRef(seekAbsolute); wtSeekRef.current = seekAbsolute;
+  /** A member's check, 1.5 s after the countdown, that the room really started. */
+  const wtCountdownReconcileRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => {
+    if (wtCountdownReconcileRef.current) clearTimeout(wtCountdownReconcileRef.current);
+  }, []);
   /** The held position this player was last sent to exactly (see apply). */
   const wtStagedSeekRef = useRef<number | null>(null);
   /** Follow the host to another episode (set below, where Next-Up lives). */
@@ -971,7 +976,6 @@ export default function App() {
     const at = reactiveParty.countdownAt;
     if (at == null || !reactiveParty.staging) return;
     if (!reactiveParty.amStaging && (!reactiveParty.inSync || reactiveParty.hostAway)) return;
-    let reconcile: ReturnType<typeof setTimeout> | null = null;
     const timer = setTimeout(() => {
       const w = getWatchState();
       if (w.countdownAt == null || !w.staging) return;
@@ -982,17 +986,17 @@ export default function App() {
         wtIntendedPausedRef.current = false;
       }
       // The host's start should follow within a relay hop. If the room is
-      // still held well after (the host dropped, or the start was lost), go
-      // back to the room's state rather than play on alone.
-      reconcile = setTimeout(() => {
+      // still held well after (the host dropped, the start was lost, or a late
+      // cancel arrived), go back to the room's state rather than play on alone.
+      // Not cleared when the countdown changes: a cancel is what it is for.
+      if (wtCountdownReconcileRef.current) clearTimeout(wtCountdownReconcileRef.current);
+      wtCountdownReconcileRef.current = setTimeout(() => {
+        wtCountdownReconcileRef.current = null;
         const r = getWatchState();
         if (r.staging && r.inSync && !r.amStaging) resyncToRoom();
       }, 1500);
     }, Math.max(0, at - performance.now()));
-    return () => {
-      clearTimeout(timer);
-      if (reconcile) clearTimeout(reconcile);
-    };
+    return () => clearTimeout(timer);
   }, [reactiveParty.countdownAt, reactiveParty.staging, reactiveParty.amStaging, reactiveParty.inSync,
     reactiveParty.hostAway, wtStartParty]);
   // NB: NO auto-start. Even once every member is on the party's stream, playback
@@ -2565,12 +2569,21 @@ export default function App() {
       openRoomVideo();
       return;
     }
+    // Casting the party title: the TV stays on its episode, so nothing local
+    // moves either (as for a member not following the host).
+    if (castHoldsPlayer()) return;
     const key = t.streamKey;
     void (async () => {
-      const stream = await pickPartyStreamForEpisode(addons, at.media_type, ep.id, ep, key);
+      // A fresh read of the episode's embedded streams (an old url may be
+      // stale), then the host's own release from it or from the addons. Passed
+      // on as a copy: advanceToEpisode re-reads an embedded pick and would
+      // play the first stream instead of the host's.
+      const detail = await getMetaDetailFallback(addons, at.media_type, at.series_id ?? at.id).catch(() => null);
+      const fresh = detail?.videos?.find((v) => v.id === ep.id) ?? ep;
+      const stream = await pickPartyStreamForEpisode(addons, at.media_type, ep.id, fresh, key);
       const w = getWatchState();
       if (w.status !== "connected" || w.roomVideoKey !== ep.id || activeTargetRef.current?.id !== at.id) return;
-      if (stream) await advanceToEpisode(ep, stream);
+      if (stream) await advanceToEpisode(ep, { ...stream });
       else openRoomVideo();
     })();
   };

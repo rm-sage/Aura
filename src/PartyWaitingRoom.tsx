@@ -45,9 +45,12 @@ export interface WaitingRoomTarget {
  *  keep its own loading art from drawing under it. */
 export function waitingRoomShown(w: {
   status: string; staging: boolean; inSync: boolean; amStaging: boolean; preparingStage: boolean; isLeader: boolean;
+  hostAway: boolean;
 }): boolean {
+  // A member whose host stepped away has their own controls back (the toast
+  // says so): the room steps aside rather than cover a stream they may play.
   return w.status === "connected"
-    && ((w.staging && (w.inSync || w.amStaging)) || (w.preparingStage && w.isLeader));
+    && ((w.staging && (w.amStaging || (w.inSync && !w.hostAway))) || (w.preparingStage && w.isLeader));
 }
 
 interface Props {
@@ -96,7 +99,10 @@ function PartyWaitingRoom({ onStart, loading, volume, target }: Props) {
   const volRef = useLatest(volume);
   useEffect(() => {
     if (at == null) return;
-    return playPartyCountdown(at, volRef.current);
+    const stop = playPartyCountdown(at, volRef.current);
+    // Called off before the start: silence it. At the start itself `at` goes
+    // null too, and the chord rings out (the sound closes itself after it).
+    return () => { if (performance.now() < at - 50) stop(); };
   }, [at]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const art = useMemo(() => {

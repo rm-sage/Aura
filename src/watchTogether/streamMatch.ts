@@ -61,7 +61,12 @@ function releaseGroup(name: string): string | null {
   const lead = /^\s*\[([^\]]{2,40})\]/.exec(name);
   if (lead) return lead[1].trim().toLowerCase();
   const tail = /-([A-Za-z0-9][A-Za-z0-9_.]{1,30}?)(?:\.(?:mkv|mp4|avi|m2ts|ts|webm))?\s*$/.exec(name.trim());
-  return tail ? tail[1].toLowerCase() : null;
+  if (!tail) return null;
+  const g = tail[1].toLowerCase();
+  // The last dash of a groupless name is often inside a tag ("WEB-DL.x264",
+  // "Blu-ray"): that is no group.
+  if (/^(dl|ray|rip)(\.|$)/.test(g) || /\./.test(g)) return null;
+  return g;
 }
 interface ReleaseFacts { group: string | null; res: string | null; source: string | null }
 function releaseFacts(name: string): ReleaseFacts {

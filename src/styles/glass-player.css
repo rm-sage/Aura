@@ -261,7 +261,8 @@ html[data-reduced-motion="true"] .aura-party-attention {
    aside instead: faded (the inline 320 ms opacity transition), click
    through, and its pulse stopped, until the drawer closes. !important
    because the pill's visibility is an inline style. */
-html[data-aura-episode-drawer] .aura-party-pill {
+html[data-aura-episode-drawer] .aura-party-pill,
+html[data-aura-episode-drawer] .aura-wr-stage {
   opacity: 0 !important;
   pointer-events: none !important;
   animation: none !important;

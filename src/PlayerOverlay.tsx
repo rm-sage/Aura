@@ -2551,8 +2551,11 @@ export default function PlayerOverlay({
   const partyVideoKey = activeTarget?.id ?? null;
   const curAudio = audioTracks.find((t) => t.selected) ?? null;
   const curSub = subsMuted ? null
-    : selectedSubId != null ? (subDropdownItems.find((t) => t.id === selectedSubId) ?? null)
-    : (tracks.find((t) => t.type === "sub" && t.selected) ?? null);
+    // A picked addon subtitle keeps its negative menu id after the live track
+    // replaces its row: then the row mpv marks selected is the pick.
+    : selectedSubId != null
+      ? (subDropdownItems.find((t) => t.id === selectedSubId) ?? subDropdownItems.find((t) => t.selected) ?? null)
+      : (tracks.find((t) => t.type === "sub" && t.selected) ?? null);
   const partyOnTitle = party.status === "connected" && party.inSync && partyVideoKey != null
     && partyVideoKey === party.roomVideoKey && tracksReady && tracks.length > 0;
   const audioRefKey = JSON.stringify(trackRef(curAudio));

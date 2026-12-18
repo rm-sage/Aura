@@ -45,8 +45,10 @@ export function playPartyCountdown(atMs: number, playerVolume: number): () => vo
   const t0 = ctx.currentTime;
   const at = (ms: number) => t0 + (ms - nowMs) / 1000;
 
-  const tone = (when: number, freq: number, peak: number, decay: number, type: OscillatorType = "sine") => {
-    if (when < t0 - 0.01) return;
+  const tone = (at0: number, freq: number, peak: number, decay: number, type: OscillatorType = "sine") => {
+    if (at0 < t0 - 0.01) return;
+    // A beat a few ms gone plays now: Web Audio throws on a negative time.
+    const when = Math.max(at0, t0);
     const o = ctx.createOscillator();
     const g = ctx.createGain();
     o.type = type;
@@ -59,41 +61,48 @@ export function playPartyCountdown(atMs: number, playerVolume: number): () => vo
     o.stop(when + decay + 0.05);
   };
 
-  // Ticks: a soft sine with a quiet octave, rising a step each beat.
-  const ticks: [number, number][] = [[3000, 523.25], [2000, 587.33], [1000, 659.25]];
-  for (const [before, f] of ticks) {
-    const w = at(atMs - before);
-    tone(w, f, 0.9, 0.22);
-    tone(w, f * 2, 0.18, 0.12, "triangle");
-  }
+  try {
+    // Ticks: a soft sine with a quiet octave, rising a step each beat.
+    const ticks: [number, number][] = [[3000, 523.25], [2000, 587.33], [1000, 659.25]];
+    for (const [before, f] of ticks) {
+      const w = at(atMs - before);
+      tone(w, f, 0.9, 0.22);
+      tone(w, f * 2, 0.18, 0.12, "triangle");
+    }
 
-  // The swell: filtered noise rising through the last second.
-  const swellStart = at(atMs - 1000);
-  if (swellStart >= t0 - 0.01) {
-    const len = Math.ceil(ctx.sampleRate * 1.05);
-    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
-    const data = buf.getChannelData(0);
-    for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
-    const src = ctx.createBufferSource();
-    src.buffer = buf;
-    const bp = ctx.createBiquadFilter();
-    bp.type = "bandpass";
-    bp.Q.value = 0.9;
-    bp.frequency.setValueAtTime(300, swellStart);
-    bp.frequency.exponentialRampToValueAtTime(2400, swellStart + 1);
-    const g = ctx.createGain();
-    g.gain.setValueAtTime(0.0001, swellStart);
-    g.gain.exponentialRampToValueAtTime(0.32, swellStart + 0.95);
-    g.gain.linearRampToValueAtTime(0, swellStart + 1.04);
-    src.connect(bp).connect(g).connect(master);
-    src.start(swellStart);
-    src.stop(swellStart + 1.05);
-  }
+    // The swell: filtered noise rising through the last second.
+    const swellAt = at(atMs - 1000);
+    const swellStart = Math.max(swellAt, t0);
+    if (swellAt >= t0 - 0.01) {
+      const len = Math.ceil(ctx.sampleRate * 1.05);
+      const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      const bp = ctx.createBiquadFilter();
+      bp.type = "bandpass";
+      bp.Q.value = 0.9;
+      bp.frequency.setValueAtTime(300, swellStart);
+      bp.frequency.exponentialRampToValueAtTime(2400, swellStart + 1);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, swellStart);
+      g.gain.exponentialRampToValueAtTime(0.32, swellStart + 0.95);
+      g.gain.linearRampToValueAtTime(0, swellStart + 1.04);
+      src.connect(bp).connect(g).connect(master);
+      src.start(swellStart);
+      src.stop(swellStart + 1.05);
+    }
 
-  // The start: a short major chord that gets out of the film's way.
-  const go = at(atMs);
-  for (const [f, p] of [[523.25, 0.55], [659.25, 0.42], [783.99, 0.38], [1046.5, 0.16]] as const) {
-    tone(go, f, p, 1.1);
+    // The start: a short major chord that gets out of the film's way.
+    const go = at(atMs);
+    for (const [f, p] of [[523.25, 0.55], [659.25, 0.42], [783.99, 0.38], [1046.5, 0.16]] as const) {
+      tone(go, f, p, 1.1);
+    }
+  } catch {
+    // Decoration only: a scheduling failure must never reach React.
+    void ctx.close().catch(() => {});
+    return () => {};
   }
 
   const closer = setTimeout(close, Math.max(0, atMs - nowMs) + 1600);

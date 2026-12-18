@@ -548,6 +548,9 @@ export class Room {
           if (!this.isLeader(me.id)) break;
           const st = await this.loadState();
           if (!st.staging || st.videoKey == null) break;
+          // A countdown already running stands: a second start (a double press)
+          // would move the moment every client is counting to.
+          if (!msg.cancel && typeof st.countdownAt === "number" && st.countdownAt > Date.now()) break;
           let at = null;
           if (!msg.cancel) {
             const asked = Number(msg.ms);

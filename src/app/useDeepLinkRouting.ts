@@ -165,10 +165,13 @@ export function useDeepLinkRouting(ctx: DeepLinkRoutingCtx) {
     let done = false;
     try { done = sessionStorage.getItem(STARTUP_LINK_DONE) === "1"; } catch { /* private */ }
     if (!done) {
-      try { sessionStorage.setItem(STARTUP_LINK_DONE, "1"); } catch { /* private */ }
+      // Marked done only by the run that reads it: a mount torn down first (the
+      // dev StrictMode double mount) leaves the read to the next one.
       invoke<string[] | null>("plugin:deep-link|get_current")
         .then((urls) => {
-          if (cancelled || !urls) return;
+          if (cancelled) return;
+          try { sessionStorage.setItem(STARTUP_LINK_DONE, "1"); } catch { /* private */ }
+          if (!urls) return;
           for (const raw of urls) {
             try { if (routePartyInvite(new URL(raw))) break; } catch { /* not a url */ }
           }
