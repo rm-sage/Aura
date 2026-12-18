@@ -168,7 +168,9 @@ function PlayerPartyHud({ onStart, isFullscreen, controlsVisible, volume, loadin
           <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" />
           <path d="M23 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75" />
         </svg>
-        <div className="flex -space-x-1.5">
+        {/* Five avatars side by side, each whole (an overlap hid all but a
+            sliver of the middle ones), then a "+N" chip for the rest. */}
+        <div className="flex items-center gap-2">
           {w.members.slice(0, 5).map((m) => {
             const isLeader = m.id === w.leaderId;
             const buffering = memberIsBuffering(w.memberStats[m.id]);
@@ -178,8 +180,6 @@ function PlayerPartyHud({ onStart, isFullscreen, controlsVisible, volume, loadin
                 title={`${m.name}${m.id === w.selfId ? " (you)" : ""}${isLeader ? " · host" : ""}${!w.roomVideoKey || onTitle(m.videoKey) ? "" : " · different title"}${buffering ? " · buffering" : ""}`}
                 className={[
                   "relative w-6 h-6 rounded-full flex items-center justify-center text-[10px] font-semibold uppercase",
-                  "ring-2 ring-black/60",
-                  isLeader ? "z-10" : "",
                   onTitle(m.videoKey) ? "bg-emerald-500/40 text-emerald-50"
                     : w.roomVideoKey ? "bg-amber-500/40 text-amber-50" : "bg-white/20 text-white/90",
                 ].join(" ")}
@@ -201,8 +201,16 @@ function PlayerPartyHud({ onStart, isFullscreen, controlsVisible, volume, loadin
               </span>
             );
           })}
+          {total > 5 && (
+            <span
+              title={w.members.slice(5).map((m) => m.name).join(", ")}
+              className="h-6 min-w-[24px] px-1.5 rounded-full flex items-center justify-center bg-white/10
+                         text-white/80 text-[10.5px] font-semibold tabular-nums"
+            >
+              +{total - 5}
+            </span>
+          )}
         </div>
-        {total > 5 && <span className="text-white/75 text-[11px] tabular-nums">+{total - 5}</span>}
       </button>
 
       {/* Match the host's tracks: under the pill, only while this member's
@@ -251,7 +259,9 @@ function PlayerPartyHud({ onStart, isFullscreen, controlsVisible, volume, loadin
         <div
           className="aura-glass-player aura-party-pill fixed right-4 z-[10000] flex items-center gap-2 pl-3 pr-1.5 h-9 rounded-full"
           style={{
-            top: (isFullscreen ? 60 : 96) + (canReact ? 88 : 44),
+            // Under the emoji row with a gap even while its tray is open (the
+            // tray is 44 px tall, the button 36).
+            top: (isFullscreen ? 60 : 96) + (canReact ? 96 : 44),
             opacity: pillVisible ? 1 : 0,
             pointerEvents: pillVisible ? "auto" : "none",
             transition: "opacity 320ms ease",
