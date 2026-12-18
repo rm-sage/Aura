@@ -8,6 +8,7 @@
 //   reactions over it, and the countdown at "3", each the whole window at 1920x1080).
 //   And --only party-member,party-pill: the panel as a member (follow the host, a member
 //   buffering) and the in-player party pill with the emoji tray open and the track-match offer.
+//   party-states (with party-pill): the same pill with the tray closed, seven members in every state.
 // WebP (and a PNG copy for viewing) land in <temp>/aura-demo-shots unless --out
 // names a folder; copy the WebP into docs/screenshots/ after looking at it.
 import { createRequire } from "node:module";
@@ -295,6 +296,23 @@ try {
     }
 
     if (ONLY.includes("party-pill")) {
+      // Seven in the party: every state on the pill (host, you, buffering, not on
+      // the stream yet, on another title) and two more behind the "+2" chip.
+      // Sent before the pill mounts, so its first frame already has them.
+      await page.evaluate(({ P }) => {
+        const { store } = window.__demoParts;
+        const self = store.getWatchState().selfId;
+        window.__demoSockets.at(-1).push({ t: "members", leaderId: "m-maya", members: [
+          { id: "m-maya", name: "Maya", videoKey: P.videoKey },
+          { id: self, name: "Rin", videoKey: P.videoKey },
+          { id: "m-jun", name: "Jun", videoKey: P.videoKey },
+          { id: "m-ana", name: "Ana", videoKey: null },
+          { id: "m-leo", name: "Leo", videoKey: "demo:other-title" },
+          { id: "m-mia", name: "Mia", videoKey: P.videoKey },
+          { id: "m-sam", name: "Sam", videoKey: P.videoKey },
+        ] });
+      }, { P: PARTY });
+      await page.waitForFunction(() => window.__demoParts.store.getWatchState().members.length === 7);
       await page.evaluate(() => {
         const { React, createRoot, Hud, track } = window.__demoParts;
         // The member's audio differs from the host's: the offer under the pill.
@@ -306,11 +324,16 @@ try {
           target: { id: "demo:lantern-coast:1:3", series_id: "demo:lantern-coast", name: "The Lantern Coast" },
         }));
       });
+      await page.locator("button.aura-party-pill", { hasText: "+2" }).waitFor();
+      await page.mouse.move(1000, 600);
+      await page.waitForTimeout(1500); // the join toasts' wake has passed; the chrome is up anyway
+      // The top-right corner of a 1600 x 900 window: the pill, the emoji button, the match offer.
+      if (ONLY.includes("party-states")) await grab("party-states", { x: 1150, y: 40, width: 450, height: 180 });
       await page.getByRole("button", { name: "React" }).click();
       await page.mouse.move(1000, 600);
       await page.waitForTimeout(1200);
-      // The top-right corner of a 1600 x 900 window: pill, emoji tray, match offer.
-      await grab("party-pill", { x: 1200, y: 40, width: 400, height: 170 });
+      // The same corner with the emoji tray open.
+      await grab("party-pill", { x: 1150, y: 40, width: 450, height: 180 });
     }
   }
   await report();
