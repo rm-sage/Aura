@@ -297,31 +297,40 @@ html[data-aura-osd] .aura-party-pill {
 /* Watch Party reactions (PartyReactions.tsx): an emoji and the sender's name
    rise over the right of the frame and fade. Transform and opacity only
    (compositor), transient: nothing here loops. Reduced motion: a fade in
-   place. */
+   place.
+   Three animations on three properties, each ONE segment: a timing function
+   applies to every keyframe interval on its own, so a rise split at 12% and 22%
+   slowed almost to a stop at each split and then leapt (measured: 0.6 px a
+   frame, then 10). The rise is one ease-out, the pop one overshoot curve, the
+   fade linear. */
 @keyframes aura-party-react-rise {
-  0% { transform: translate3d(0, 0, 0) scale(0.6); opacity: 0; }
-  12% { transform: translate3d(calc(var(--react-drift) * 0.2), -40px, 0) scale(1.08); opacity: 1; }
-  22% { transform: translate3d(calc(var(--react-drift) * 0.35), -70px, 0) scale(1); opacity: 1; }
-  75% { opacity: 1; }
-  100% { transform: translate3d(var(--react-drift), -320px, 0) scale(1); opacity: 0; }
+  from { translate: 0 0; }
+  to { translate: var(--react-drift) -320px; }
+}
+@keyframes aura-party-react-pop {
+  from { scale: 0.6; }
+  to { scale: 1; }
 }
 @keyframes aura-party-react-fade {
   0% { opacity: 0; }
-  15%, 75% { opacity: 1; }
+  10%, 75% { opacity: 1; }
   100% { opacity: 0; }
 }
 .aura-party-react {
-  animation: aura-party-react-rise 2800ms cubic-bezier(0.22, 0.61, 0.36, 1) both;
-  will-change: transform, opacity;
+  animation:
+    aura-party-react-rise 2800ms cubic-bezier(0.25, 0.7, 0.4, 1) both,
+    aura-party-react-pop 420ms cubic-bezier(0.34, 1.56, 0.64, 1) both,
+    aura-party-react-fade 2800ms linear both;
+  will-change: translate, scale, opacity;
 }
 html[data-reduced-motion="true"] .aura-party-react {
-  animation-name: aura-party-react-fade;
-  transform: translateY(-120px);
+  animation: aura-party-react-fade 2800ms linear both;
+  translate: 0 -120px;
 }
 @media (prefers-reduced-motion: reduce) {
   html:not([data-reduced-motion="false"]) .aura-party-react {
-    animation-name: aura-party-react-fade;
-    transform: translateY(-120px);
+    animation: aura-party-react-fade 2800ms linear both;
+    translate: 0 -120px;
   }
 }
 /* Tray buttons: no face of their own (they sit on a player surface); a faint
