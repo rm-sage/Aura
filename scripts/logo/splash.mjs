@@ -70,6 +70,17 @@ const MASK_HALO = svgUrl(
   `<feGaussianBlur stdDeviation="16"/></filter>` +
   `${strokeG(34, ' stroke="#fff" filter="url(#b)"')}${pathEls}${tileRect("")}</g></svg>`,
 );
+/** The aura: a wide, blurred copy of the tile's border reaching PAD px past
+ *  the logo box on every side (its own viewBox, grown by PAD), so the outer
+ *  glow can orbit round the tile without a hard edge. */
+const PAD = 32; // px past the 96 px box, each side
+const padU = (PAD * 1024) / 96;
+const MASK_AURA = svgUrl(
+  `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${-padU} ${-padU} ${1024 + 2 * padU} ${1024 + 2 * padU}">` +
+  `<filter id="a" filterUnits="userSpaceOnUse" x="${-padU}" y="${-padU}" width="${1024 + 2 * padU}" height="${1024 + 2 * padU}">` +
+  `<feGaussianBlur stdDeviation="40"/></filter>` +
+  `<rect x="${tx}" y="${ty}" width="${tw}" height="${th}" rx="${tr}" fill="none" stroke="#fff" stroke-width="90" filter="url(#a)"/></svg>`,
+);
 /** The tubes: the strokes and the border a little wider than drawn (so their
  *  antialiased edges catch the light too), DIMMED around the fixed key light
  *  (KEY_LIGHT, top-left), where the strokes are already near white: the core
@@ -94,6 +105,8 @@ const rgb = (r, g, b, a) => `rgb(${r} ${g} ${b}/${a})`;
 const T = "transparent";
 const PURPLE = [183, 124, 255], MINT = [127, 240, 208];
 const SQ = 144;
+/** The aura's square: it covers the grown box (96 + 2 PAD) at every angle. */
+const SQ_A = Math.ceil((96 + 2 * PAD) * Math.SQRT2) + 4;
 
 /** A conic lobe centred at 180 deg: stops are [offset deg from the centre,
  *  colour], negative trailing (the turn is clockwise), positive leading. */
@@ -102,21 +115,28 @@ function lobe(stops) {
   return `conic-gradient(from 0deg at 50% 50%,${T} 0deg,${stops.map(([o, c]) => `${c} ${180 + o}deg`).join(",")},${T} 360deg)`;
 }
 
-// The tubes: purple trailing, a capped lilac-white core (0.68, never #fff at
+// The tubes: purple trailing, a capped lilac-white core (0.9, never #fff at
 // 1: full white bleached the pale top-left strokes, and the tube mask also
-// dims it near the key light), mint leading. Soft and wide: it rakes, it does
-// not flash.
+// dims it near the key light), mint leading. Wide and bright (2026-12-18
+// round 2, the user: the first orbit was "too subtle"): it lights a third of
+// the outline at a time.
 const TUBE = lobe([
-  [-62, T], [-38, rgb(...PURPLE, 0.4)], [-14, rgb(226, 206, 255, 0.6)], [0, rgb(246, 242, 255, 0.68)],
-  [14, rgb(214, 255, 240, 0.6)], [38, rgb(...MINT, 0.4)], [62, T],
+  [-84, T], [-54, rgb(...PURPLE, 0.78)], [-20, rgb(226, 206, 255, 0.88)], [0, rgb(248, 244, 255, 0.9)],
+  [20, rgb(214, 255, 240, 0.88)], [54, rgb(...MINT, 0.78)], [84, T],
 ]);
 // The bloom lift: the halo mask round the strokes, lit in the same direction.
 const HALO = lobe([
-  [-70, T], [-34, rgb(199, 160, 255, 0.2)], [0, rgb(255, 255, 255, 0.26)], [34, rgb(150, 245, 215, 0.2)], [70, T],
+  [-90, T], [-44, rgb(199, 160, 255, 0.46)], [0, rgb(255, 255, 255, 0.52)], [44, rgb(150, 245, 215, 0.46)], [90, T],
 ]);
-// The glass: a faint reflection gliding just inside the rim (the tile's top
-// edge is 24 px down the square).
-const SHEEN = `radial-gradient(30px 22px at 50% 38px,${rgb(255, 255, 255, 0.075)},${rgb(255, 255, 255, 0.03)} 55%,${T})`;
+// The aura: the neon glow outside the tile, following the same light round
+// it (purple trailing, mint leading), so the light reads from across the room.
+const AURA = lobe([
+  [-112, T], [-72, rgb(...PURPLE, 0.34)], [-30, rgb(205, 165, 255, 0.62)], [0, rgb(236, 228, 255, 0.7)],
+  [30, rgb(160, 245, 220, 0.62)], [72, rgb(...MINT, 0.34)], [112, T],
+]);
+// The glass: a reflection gliding just inside the rim (the tile's top edge is
+// 24 px down the square).
+const SHEEN = `radial-gradient(34px 24px at 50% 38px,${rgb(255, 255, 255, 0.16)},${rgb(255, 255, 255, 0.06)} 55%,${T})`;
 
 // ---------------------------------------------------------------------------
 // Motion: one linear turn per period, from an upper-right start so the first
@@ -130,9 +150,15 @@ const CSS = [
   // The logo box: the mark, then the overlay over it.
   `.aura-splash-logo{position:relative;display:block;flex:none;width:96px;height:96px;line-height:0}`,
   `.aura-splash-logo>.aura-logo{display:block}`,
-  `.aura-splash-fx{position:absolute;inset:0;display:block;pointer-events:none;contain:strict}`,
-  `.aura-splash-m{position:absolute;inset:0;display:block}`,
+  // The overlay reaches PAD px past the box for the aura; the other layers
+  // sit on the box itself.
+  `.aura-splash-fx{position:absolute;inset:-${PAD}px;display:block;pointer-events:none;contain:strict}`,
+  `.aura-splash-m{position:absolute;inset:${PAD}px;display:block}`,
   `.aura-splash-band{position:absolute;display:block;left:${48 - SQ / 2}px;top:${48 - SQ / 2}px;width:${SQ}px;height:${SQ}px;will-change:transform;animation:aura-splash-orbit ${P}s linear infinite}`,
+  `.aura-splash-m.aura-splash-m-aura{inset:0}`,
+  `.aura-splash-band.aura-splash-aura{left:${48 + PAD - SQ_A / 2}px;top:${48 + PAD - SQ_A / 2}px;width:${SQ_A}px;height:${SQ_A}px}`,
+  `.aura-splash-m-aura{mask:${MASK_AURA} 0 0/100% 100% no-repeat}`,
+  `.aura-splash-aura{background:${AURA}}`,
   `.aura-splash-m-glass{mask:${MASK_GLASS} 0 0/100% 100% no-repeat}`,
   `.aura-splash-m-halo{mask:${MASK_HALO} 0 0/100% 100% no-repeat}`,
   `.aura-splash-m-tube{mask:${MASK_TUBE} 0 0/100% 100% no-repeat}`,

@@ -65,6 +65,15 @@ first frames light the open top corner. Phase lock, reduced motion, pause lists 
 unchanged (the notes below still apply; read "sweep" as the orbit). Not checked in the installed
 app; checked in a static render of index.html (stills at several phases: a visible but quiet
 highlight, at most about 30 levels over the still mark at 3x).
+ROUND 2 (2026-12-18, the user: "too subtle at the moment", after "not too flashy" for round 1): one
+turn every 5 s; the tube lobe about 168 deg wide with flanks at 0.78 and the core capped at 0.9 (still
+never #fff at 1, still dimmed by the tube mask near the key light); the halo lift at 0.52; the glass
+reflection at 0.16; and a fourth layer, the AURA, a neon glow OUTSIDE the tile that follows the same
+light round it (a wide blurred copy of the tile border, its own grown viewBox). For it
+`.aura-splash-fx` reaches 32 px past the 96 px box on every side (`inset: -32px`, still
+`contain: strict`) and the other masks sit back on the box (`inset: 32px`); the aura square is 232 px.
+Same rules: rotate only, no rest, phase lock unchanged, paused through the same `.aura-splash-band`
+lists. Checked only in a static render of index.html.
 
 History, THE SPLASH PRISM SWEEP (2026-12-11, replaced 2026-12-18; the user: the splash logo was "a bit too static", asked for "a
 clean animation loop involving light refraction"; the maintainer picked concept 1 of three). A 4 s
