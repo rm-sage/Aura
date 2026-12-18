@@ -78,11 +78,11 @@
         return {
           characters: all.filter((c) => c.name.toLowerCase().includes(q)),
           titles: shows.map((a, i) => ({ anilistId: 900 + i, title: a, exact: squash(a) === squash(q),
-            characters: all.filter((c) => c.anime === a).map(({ id, name, image }) => ({ id, name, image })) })),
+            characters: all.filter((c) => c.anime === a).map(({ id, name, image, large }) => ({ id, name, image, large })) })),
         };
       }
       const cast = all.filter((c) => c.titleId === action.id);
-      return { anilistId: 900000 + cast.length, title: action.title, characters: cast.map(({ id, name, image }) => ({ id, name, image })) };
+      return { anilistId: 900000 + cast.length, title: action.title, characters: cast.map(({ id, name, image, large }) => ({ id, name, image, large })) };
     },
     playback_engine_ready: () => true, runtime_dep_present: () => true, story_arcs_available: () => false,
     is_windows_10: () => false, get_stats: () => ({}), get_api_key: () => null,

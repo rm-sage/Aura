@@ -69,7 +69,8 @@ LIB_ANIME.forEach(([titleId, anime], t) => NAMES.forEach((name, i) => {
   if (t > 0 && i > 7) return;
   const id = 7000 + t * 100 + i;
   CHARACTERS.push({ id, name: t === 0 ? name : `${name.split(" ")[0]} ${["Vale", "Orr", "Pike", "Lune", "Wren"][t - 1]}`,
-    image: `https://s4.anilist.co/file/anilistcdn/character/medium/demo${id}.png`, anime, titleId });
+    image: `https://s4.anilist.co/file/anilistcdn/character/medium/demo${id}.png`,
+    large: `https://s4.anilist.co/file/anilistcdn/character/large/demo${id}.png`, anime, titleId });
 }));
 const HUES = [205, 330, 28, 150, 265, 0, 185, 45, 290, 120, 230, 350];
 const PLACEHOLDER_ART = (id) => {
@@ -113,7 +114,7 @@ try {
   await ctx.route(/.*/, (r) => {
     const u = r.request().url();
     if (u.startsWith(ORIGIN) || /^(data|blob):/.test(u)) return r.continue();
-    const art = /^https:\/\/s4\.anilist\.co\/file\/anilistcdn\/character\/medium\/demo(\d+)\.png$/.exec(u);
+    const art = /^https:\/\/s4\.anilist\.co\/file\/anilistcdn\/character\/(?:medium|large)\/demo(\d+)\.png$/.exec(u);
     if (art) return r.fulfill({ status: 200, contentType: "image/svg+xml", body: PLACEHOLDER_ART(Number(art[1])) });
     blocked.add(new URL(u).host); return r.abort();
   });
@@ -477,6 +478,12 @@ try {
       await page.getByRole("button", { name: /party notices/ }).hover();
       await page.waitForTimeout(500);
       await grab("party-avatars", { x: 1000, y: 40, width: 600, height: 230 });
+      // Another member's avatar, hovered: the bigger picture under it.
+      await page.mouse.move(1000, 600);
+      await page.waitForTimeout(300);
+      await page.locator("[data-party-pill] img").first().hover();
+      await page.waitForTimeout(900);
+      await grab("party-avatar-hover", { x: 1100, y: 40, width: 500, height: 360 });
       await page.mouse.move(1000, 600);
       await page.evaluate(() => { window.__demoHudRoot.unmount(); document.getElementById("demo-hud").remove(); });
     }
