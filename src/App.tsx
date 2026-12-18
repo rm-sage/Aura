@@ -7312,6 +7312,9 @@ export default function App() {
           partyHeld={reactiveParty.staging && reactiveParty.inSync && !reactiveParty.hostAway}
           partyCover={waitingRoomShown(reactiveParty)}
           partyCountdown={waitingRoomShown(reactiveParty) && reactiveParty.countdownAt != null}
+          // The room started (not left, closed, or a host-away step aside):
+          // the player starts quiet, with no flash of the controls.
+          partyLive={reactiveParty.status === "connected" && !reactiveParty.staging}
           onControlsVisibleChange={setPlayerControlsVisible}
           castActive={castBusy}
           togglePause={wtTogglePause}

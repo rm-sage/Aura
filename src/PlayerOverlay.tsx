@@ -306,6 +306,11 @@ function useAutoHide(
   delayMs = 3000,
   forceVisible = false,
   silentWakeCodes: readonly string[] = [],
+  /** While true, a (re)start of the timer does not show the chrome: only real
+   *  input does, and that input clears it (`onQuietEnd`). The Watch Party
+   *  start uses it, so the stream begins with no controls over it. */
+  quietRef?: { current: boolean },
+  onQuietEnd?: () => void,
 ): boolean {
   const [visible, setVisible] = useState(true);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -313,6 +318,12 @@ function useAutoHide(
   // and re-add the window listeners every render.
   const silentRef = useRef(silentWakeCodes);
   silentRef.current = silentWakeCodes;
+  const onQuietEndRef = useRef(onQuietEnd);
+  onQuietEndRef.current = onQuietEnd;
+  // The pointer's last screen position: Chromium sends a mousemove with an
+  // unmoved pointer when the page changes under it (the waiting room going
+  // away), and that must not end a quiet start.
+  const pointerRef = useRef<{ x: number; y: number } | null>(null);
 
   useEffect(() => {
     // Toggling `cursor: ''` on the root only loses to descendants that
@@ -369,21 +380,54 @@ function useAutoHide(
       // keys don't fade the controls back in (the user gets a transient
       // toast instead, matching mousewheel behaviour).
       if (silentRef.current.includes(e.code)) return;
+      onInput();
+    };
+    const onMove = (e: MouseEvent) => {
+      if (quietRef?.current) {
+        // While quiet the first move only sets the anchor (the listeners were
+        // not attached while the room held the pause, so the unmoved move
+        // Chromium sends when the cover goes has nothing to compare with),
+        // and later moves are measured from it, so a slow drift adds up.
+        const at = pointerRef.current;
+        if (!at) {
+          pointerRef.current = { x: e.screenX, y: e.screenY };
+          return;
+        }
+        if (Math.abs(e.screenX - at.x) + Math.abs(e.screenY - at.y) < 3) return;
+      }
+      onInput();
+    };
+    // Real input: it ends a quiet start, then shows the chrome as ever.
+    const onInput = () => {
+      if (quietRef?.current) {
+        quietRef.current = false;
+        onQuietEndRef.current?.();
+      }
       wake();
     };
-    wake();
-    window.addEventListener("mousemove", wake);
-    window.addEventListener("mousedown", wake);
+    if (quietRef?.current) {
+      // A quiet start: hidden, cursor too, until the user does something.
+      pointerRef.current = null;
+      if (timer.current) clearTimeout(timer.current);
+      timer.current = null;
+      setVisible(false);
+      setCursorHidden(true);
+    } else {
+      wake();
+    }
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mousedown", onInput);
     window.addEventListener("keydown", wakeFromKey);
     return () => {
-      window.removeEventListener("mousemove", wake);
-      window.removeEventListener("mousedown", wake);
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mousedown", onInput);
       window.removeEventListener("keydown", wakeFromKey);
       if (timer.current) clearTimeout(timer.current);
       timer.current = null;
       setCursorHidden(false);
     };
-  }, [delayMs, forceVisible]);
+    // quietRef is a ref: reading it at (re)start is the point.
+  }, [delayMs, forceVisible, quietRef]);
 
   return visible;
 }
@@ -1253,6 +1297,10 @@ interface Props {
   /** The party's start countdown is running: the held pause no longer keeps
    *  the chrome up, so it can hide for the show like during playback. */
   partyCountdown?: boolean;
+  /** Connected to a party that is past its start (no longer staged). When the
+   *  room lifts with this true the party has started (not left, closed, or
+   *  the host stepping away): playback begins with the chrome hidden. */
+  partyLive?: boolean;
 
   /** Mirrors the overlay's auto-hide `controlsVisible` to the parent, so the
    *  sibling PlayerPartyHud pill can fade in lockstep with the player chrome. */
@@ -1507,6 +1555,7 @@ export default function PlayerOverlay({
   partyHeld = false,
   partyCover = false,
   partyCountdown = false,
+  partyLive = false,
   onControlsVisibleChange,
   castActive = false,
   togglePause, seekRelative, seekAbsolute, commitVolume, commitSpeed,
@@ -1556,7 +1605,38 @@ export default function PlayerOverlay({
   // menu is open, playback is paused, OR the scrubber is hovered. Fading
   // should only happen during active playback — a paused frame doesn't need
   // its UI to disappear; the user is likely about to re-engage.
-  const controlsVisible = useAutoHide(3000, anyMenuOpen || (paused && !partyCountdown) || scrubberHovered, silentWakeCodes);
+  // The Watch Party start: when the waiting room lifts because the party
+  // began, the stream starts with the chrome hidden (the held pause, then
+  // the resume, each restarted the auto-hide and showed the controls for
+  // 3 s). It stays hidden until the user moves the mouse or presses a key,
+  // and ends by itself 4 s into playback (or 20 s after the lift, if the
+  // stream never plays), so a later pause shows the controls as ever.
+  const [partyQuiet, setPartyQuiet] = useState(false);
+  const partyQuietRef = useRef(false);
+  const coverWasRef = useRef(partyCover);
+  useLayoutEffect(() => {
+    if (coverWasRef.current && !partyCover && partyLive) {
+      partyQuietRef.current = true;
+      setPartyQuiet(true);
+    }
+    coverWasRef.current = partyCover;
+  }, [partyCover, partyLive]);
+  const endPartyQuiet = useCallback(() => {
+    partyQuietRef.current = false;
+    setPartyQuiet(false);
+  }, []);
+  useEffect(() => {
+    if (!partyQuiet) return;
+    const t = setTimeout(endPartyQuiet, paused ? 20_000 : 4_000);
+    return () => clearTimeout(t);
+  }, [partyQuiet, paused, endPartyQuiet]);
+  const controlsVisible = useAutoHide(
+    3000,
+    anyMenuOpen || (paused && !partyCountdown && !partyQuiet) || scrubberHovered,
+    silentWakeCodes,
+    partyQuietRef,
+    endPartyQuiet,
+  );
   // Publish controls-visibility to the parent so the sibling PlayerPartyHud pill
   // can fade with the chrome (it lives outside this overlay).
   useEffect(() => { onControlsVisibleChange?.(controlsVisible); }, [controlsVisible, onControlsVisibleChange]);
