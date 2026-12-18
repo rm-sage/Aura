@@ -73,7 +73,13 @@
       if (action.kind === "byIds") return { characters: all.filter((c) => action.ids.includes(c.id)) };
       if (action.kind === "search") {
         const q = String(action.query).toLowerCase();
-        return { characters: all.filter((c) => c.name.toLowerCase().includes(q) || c.anime.toLowerCase().includes(q)) };
+        const squash = (s) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
+        const shows = [...new Set(all.map((c) => c.anime))].filter((a) => a.toLowerCase().includes(q)).slice(0, 3);
+        return {
+          characters: all.filter((c) => c.name.toLowerCase().includes(q)),
+          titles: shows.map((a, i) => ({ anilistId: 900 + i, title: a, exact: squash(a) === squash(q),
+            characters: all.filter((c) => c.anime === a).map(({ id, name, image }) => ({ id, name, image })) })),
+        };
       }
       const cast = all.filter((c) => c.titleId === action.id);
       return { anilistId: 900000 + cast.length, title: action.title, characters: cast.map(({ id, name, image }) => ({ id, name, image })) };

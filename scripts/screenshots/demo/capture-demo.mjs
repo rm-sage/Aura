@@ -11,6 +11,8 @@
 //   party-states (with party-pill): the same pill with the tray closed, seven members in every state.
 //   And --only party-avatars,party-avatar-picker: the pill with avatars and the notice list open, and the
 //   avatar picker over the member panel. Filler characters, placeholder art (never AniList's).
+//   And --only user-panel: the User Panel popover with the avatar in place of the letters, and the
+//   picker opened from it (off the player).
 //   --matte takes the shots in the Matte material (names end in -matte); Clear is the default.
 // WebP (and a PNG copy for viewing) land in <temp>/aura-demo-shots unless --out
 // names a folder; copy the WebP into docs/screenshots/ after looking at it.
@@ -366,6 +368,37 @@ try {
       await grab("party-pill", { x: 1150, y: 40, width: 450, height: 180 });
     }
   }
+  // ── The User Panel with an avatar, and the picker opened from it ──
+  if (ONLY.includes("user-panel")) {
+    await page.goto(ORIGIN, { waitUntil: "load", timeout: 120000 });
+    await page.locator(".aura-rail").waitFor({ timeout: 60000 });
+    await page.waitForTimeout(9500);
+    await page.evaluate(async () => {
+      const urls = performance.getEntriesByType("resource").map((e) => e.name);
+      const p = urls.find((u) => /^\/src\/watchTogether\/store\.ts$/.test(new URL(u).pathname)) ?? "/src/watchTogether/store.ts";
+      (await import(p)).setPartyAvatar({ source: "anilist", characterId: 7002 });
+    });
+    await page.waitForTimeout(1200);
+    await page.locator("[data-profile-trigger]").click();
+    const pop = page.locator("[data-profile-popover]");
+    await pop.waitFor();
+    await page.mouse.move(1000, 600);
+    await page.waitForTimeout(1500);
+    const ob = await pop.boundingBox();
+    await grab("user-panel", { x: 0, y: 0, width: ob.x + ob.width + 24, height: Math.min(900, ob.y + ob.height + 24) });
+    await pop.getByRole("button", { name: "Change avatar" }).click();
+    const picker = page.locator("[role='dialog'][aria-label='Choose an avatar']");
+    await picker.waitFor();
+    await page.mouse.move(1590, 890);
+    await page.waitForTimeout(1800);
+    await grab("user-panel-picker", { x: 0, y: 0, width: 1600, height: 900, scale: 0.6 });
+    // Escape closes the picker only; the popover stays.
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(400);
+    console.log("after Escape: picker", await picker.count(), "popover", await pop.count());
+    await page.evaluate(() => localStorage.removeItem("aura.watch.avatar"));
+  }
+
   // ── Watch Party avatars: the pill with avatars and its notice list, then the picker ──
   const AVATAR_SHOTS = ["party-avatars", "party-avatar-picker"];
   if (AVATAR_SHOTS.some((n) => ONLY.includes(n))) {
@@ -387,7 +420,7 @@ try {
         Hud: (await import(at("/src/PlayerPartyHud.tsx"))).default,
       };
       // This member (Rin) picked a character; so did most of the room.
-      localStorage.setItem("aura.watch.avatar", JSON.stringify({ source: "anilist", characterId: 7002 }));
+      store.setPartyAvatar({ source: "anilist", characterId: 7002 });
       window.__demoScenario = {
         held: false, leader: "m-maya",
         members: (cid) => [
@@ -472,6 +505,10 @@ try {
       await page.waitForTimeout(1500);
       const pb = await picker.boundingBox();
       await grab("party-avatar-search", { x: pb.x - 16, y: pb.y - 16, width: pb.width + 32, height: pb.height + 32 });
+      // A title search: the show's cast first, then the name matches.
+      await picker.getByRole("textbox").fill("Orbit Academy");
+      await page.waitForTimeout(1500);
+      await grab("party-avatar-title-search", { x: pb.x - 16, y: pb.y - 16, width: pb.width + 32, height: pb.height + 32 });
     }
   }
   await report();
