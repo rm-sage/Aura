@@ -198,9 +198,9 @@ try {
       const { ReactionLayer } = await import(at("/src/PartyReactions.tsx"));
       window.__demoScenario = {
         members: (cid) => [
-          { id: cid, name: "Rin", videoKey: P.videoKey },
-          { id: "m-maya", name: "Maya", videoKey: P.videoKey },
-          { id: "m-jun", name: "Jun", videoKey: P.videoKey },
+          { id: cid, name: "Rin", videoKey: P.videoKey, avatar: "al:7002" },
+          { id: "m-maya", name: "Maya", videoKey: P.videoKey, avatar: "al:7000" },
+          { id: "m-jun", name: "Jun", videoKey: P.videoKey, avatar: "al:7104" },
           { id: "m-ana", name: "Ana", videoKey: null },
         ],
         stats: [
@@ -354,7 +354,7 @@ try {
           target: { id: "demo:lantern-coast:1:3", series_id: "demo:lantern-coast", name: "The Lantern Coast" },
         }));
       });
-      await page.locator("button.aura-party-pill", { hasText: "+2" }).waitFor();
+      await page.locator("[data-party-pill]", { hasText: "+2" }).waitFor();
       await page.mouse.move(1000, 600);
       await page.waitForTimeout(1500); // the join toasts' wake has passed; the chrome is up anyway
       // The top-right corner of a 1600 x 900 window: the pill, the emoji button, the match offer.
@@ -397,7 +397,7 @@ try {
           { id: "m-ana", name: "Ana", videoKey: null, avatar: null },
           { id: "m-leo", name: "Leo", videoKey: "demo:other-title", avatar: "al:7203" },
           { id: "m-mia", name: "Mia", videoKey: P.videoKey, avatar: "al:7305" },
-          { id: "m-sam", name: "Sam", videoKey: P.videoKey, avatar: null },
+          { id: "m-sam", name: "Sam", videoKey: P.videoKey, avatar: "c:0badc0de" },
         ],
         stats: [
           { from: "m-maya", pct: null, seconds: 150, stalled: false },
@@ -409,6 +409,13 @@ try {
       store.joinRoom(code);
       await new Promise((r) => setTimeout(r, 400));
       store.notifyLocalBuffer({ pct: null, seconds: 96, stalled: false });
+      // Sam uploaded a picture: a drawn placeholder, sent as the relay sends one.
+      const c = document.createElement("canvas"); c.width = c.height = 96;
+      const g = c.getContext("2d");
+      const grad = g.createLinearGradient(0, 0, 96, 96); grad.addColorStop(0, "#f6c453"); grad.addColorStop(1, "#d9480f");
+      g.fillStyle = grad; g.fillRect(0, 0, 96, 96);
+      g.fillStyle = "rgba(255,255,255,0.85)"; g.beginPath(); g.arc(48, 48, 22, 0, Math.PI * 2); g.fill();
+      window.__demoSockets.at(-1).push({ t: "avatar-img", id: "m-sam", img: c.toDataURL("image/webp", 0.8) });
       const bg = document.createElement("img");
       bg.src = art;
       bg.style.cssText = "position:fixed;inset:0;width:100%;height:100%;object-fit:cover;z-index:9990;transform:scale(1.8);transform-origin:0 100%";
