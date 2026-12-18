@@ -17,6 +17,10 @@
 
 import { memo, useEffect, useRef, useState } from "react";
 import { useWatchTogether } from "./watchTogether/useWatchTogether";
+import { memberIsBuffering, hasRelayCap } from "./watchTogether/store";
+import { ReactionLayer, ReactionTray } from "./PartyReactions";
+import PartyWaitingRoom, { type WaitingRoomTarget } from "./PartyWaitingRoom";
+import { useTrackMatchOffer, dismissTrackMatch } from "./watchTogether/trackMatch";
 
 interface Props {
   /** Host override: start the party now (stop waiting). */
@@ -24,6 +28,10 @@ interface Props {
   isFullscreen: boolean;
   /** Player chrome visibility — the pill fades in lockstep with it. */
   controlsVisible: boolean;
+  /** Player volume (0 to 150): the waiting room's countdown sound follows it. */
+  volume: number;
+  /** What is playing, for the waiting room's title and art. */
+  target: WaitingRoomTarget | null;
 }
 
 // Drop-shadow on text so labels stay legible over bright video (clouds, snow).
@@ -31,13 +39,44 @@ interface Props {
 // carries legibility, and a 4 px halo smudged the small line.
 const TEXT_SHADOW = "[text-shadow:_0_1px_1px_rgba(0,0,0,0.35)]";
 
-function PlayerPartyHud({ onStart, isFullscreen, controlsVisible }: Props) {
+function PlayerPartyHud({ onStart, isFullscreen, controlsVisible, volume, target }: Props) {
   const w = useWatchTogether();
+  const trackOffer = useTrackMatchOffer();
   // Transient "wake": a party toast briefly reveals the pill even when the
   // chrome is hidden, so a join/leave/host-change notification is seen, then it
   // fades back with the chrome.
   const [wake, setWake] = useState(false);
   const wakeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // The reaction tray (beside the button under the pill).
+  const [trayOpen, setTrayOpen] = useState(false);
+  const canReact = w.status === "connected" && hasRelayCap("react");
+  const chromeShown = controlsVisible || wake;
+  useEffect(() => {
+    if (!trayOpen) return;
+    // A layer above the player: Escape closes it here and goes no further
+    // (it would leave fullscreen or exit playback), and a press elsewhere closes it.
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      setTrayOpen(false);
+    };
+    const onDown = (e: PointerEvent) => {
+      const t = e.target as Element | null;
+      if (t?.closest?.("[data-party-react]") || t?.closest?.("[data-aura-context-menu]")) return;
+      setTrayOpen(false);
+    };
+    window.addEventListener("keydown", onKey, true);
+    window.addEventListener("pointerdown", onDown, true);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("pointerdown", onDown, true);
+    };
+  }, [trayOpen]);
+  // The chrome hid (or reactions went away): the tray goes with it.
+  useEffect(() => {
+    if (!chromeShown || !canReact) setTrayOpen(false);
+  }, [chromeShown, canReact]);
   useEffect(() => {
     const onToast = (e: Event) => {
       if ((e as CustomEvent<{ quiet?: boolean }>).detail?.quiet) return;
@@ -85,7 +124,6 @@ function PlayerPartyHud({ onStart, isFullscreen, controlsVisible }: Props) {
   }
 
   const onTitle = (vk: string | null) => w.roomVideoKey != null && vk === w.roomVideoKey;
-  const readyHere = w.members.filter((m) => onTitle(m.videoKey)).length;
   const total = w.members.length;
 
   // A follower with a party stream they haven't joined yet → call attention to
@@ -129,10 +167,11 @@ function PlayerPartyHud({ onStart, isFullscreen, controlsVisible }: Props) {
         <div className="flex -space-x-1.5">
           {w.members.slice(0, 5).map((m) => {
             const isLeader = m.id === w.leaderId;
+            const buffering = memberIsBuffering(w.memberStats[m.id]);
             return (
               <span
                 key={m.id}
-                title={`${m.name}${m.id === w.selfId ? " (you)" : ""}${isLeader ? " · host" : ""}${!w.roomVideoKey || onTitle(m.videoKey) ? "" : " · different title"}`}
+                title={`${m.name}${m.id === w.selfId ? " (you)" : ""}${isLeader ? " · host" : ""}${!w.roomVideoKey || onTitle(m.videoKey) ? "" : " · different title"}${buffering ? " · buffering" : ""}`}
                 className={[
                   "relative w-6 h-6 rounded-full flex items-center justify-center text-[10px] font-semibold uppercase",
                   "ring-2 ring-black/60",
@@ -142,6 +181,10 @@ function PlayerPartyHud({ onStart, isFullscreen, controlsVisible }: Props) {
                 ].join(" ")}
               >
                 {Array.from(m.name || "?").slice(0, 2).join("")}
+                {buffering && (
+                  // A still amber ring: buffering, so the host can pause if they like.
+                  <span aria-hidden className="aura-party-buffering absolute inset-[-3px] rounded-full pointer-events-none" />
+                )}
                 {isLeader && (
                   <span
                     aria-hidden
@@ -158,42 +201,84 @@ function PlayerPartyHud({ onStart, isFullscreen, controlsVisible }: Props) {
         {total > 5 && <span className="text-white/75 text-[11px] tabular-nums">+{total - 5}</span>}
       </button>
 
-      {/* Staging banner — playback is held until the party joins. Solid dark
-          player face (0.86, styles/glass-player.css) so it reads over any
-          video. Only for those it holds: a member on another title keeps
-          playing, and the pulsing pill already calls them over. */}
-      {w.staging && (w.inSync || w.amStaging) && (
-        <div
-          className="aura-glass-player fixed left-1/2 -translate-x-1/2 z-[10000] pointer-events-auto rounded-[20px]
-                     px-5 py-3 flex items-center gap-4"
-          // Raised to clear the player control bar (scrubber + buttons sit ~36px
-          // up from the bottom; fullscreen's bar sits a touch lower).
-          style={{ bottom: isFullscreen ? 124 : 156 }}
-          role="status"
-        >
-          <div>
-            <p className={`text-white text-[13px] font-semibold leading-tight ${TEXT_SHADOW}`}>
-              {w.amStaging ? "Waiting for the party to join…"
-                : w.hostAway ? "The host is away" : "Waiting for the host to start…"}
-            </p>
-            <p className={`text-white/70 text-[11.5px] leading-tight tabular-nums ${TEXT_SHADOW}`}>
-              {readyHere} of {total} here{w.roomTitle ? ` · ${w.roomTitle}` : ""}
-            </p>
-          </div>
-          {w.amStaging && (
+      {/* Match the host's tracks: under the pill, only while this member's
+          audio or subtitles differ from the host's (and they have the host's
+          language). One click picks them; the X hides this offer until the
+          host changes tracks. Steps aside with the pill (aura-party-pill). */}
+      {/* Reactions: a button under the pill opens the emoji tray to its left;
+          what anyone sends floats up over the right of the frame. */}
+      {canReact && (
+        <>
+          <ReactionLayer bottom={isFullscreen ? 120 : 150} />
+          <div
+            data-party-react
+            className="aura-party-pill fixed right-4 z-[10000] flex flex-row-reverse items-center gap-2"
+            style={{
+              top: (isFullscreen ? 60 : 96) + 44,
+              opacity: pillVisible ? 1 : 0,
+              pointerEvents: pillVisible ? "auto" : "none",
+              transition: "opacity 320ms ease",
+            }}
+          >
             <button
               type="button"
-              onClick={onStart}
-              className="pointer-events-auto px-3.5 h-9 rounded-xl text-[13px] font-semibold
-                         bg-ln-accent text-ln-accent-ink border border-ln-accent
-                         hover:brightness-110 active:brightness-95 transition-[filter] whitespace-nowrap
-                         shadow-[0_2px_10px_rgba(0,0,0,0.4)]"
+              onClick={() => setTrayOpen((v) => !v)}
+              aria-expanded={trayOpen}
+              aria-label="React"
+              title="React"
+              className="aura-glass-player w-9 h-9 rounded-full flex items-center justify-center text-white/85 hover:text-white"
             >
-              Start now
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"
+                   strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                <circle cx="12" cy="12" r="9" /><path d="M8.5 14.5a4.5 4.5 0 0 0 7 0" />
+                <path d="M9 9.5h.01M15 9.5h.01" strokeWidth="2.6" />
+              </svg>
             </button>
-          )}
+            {trayOpen && (
+              <div className="aura-glass-player rounded-full px-1 h-11 flex items-center">
+                <ReactionTray />
+              </div>
+            )}
+          </div>
+        </>
+      )}
+
+      {trackOffer && !needsAttention && (
+        <div
+          className="aura-glass-player aura-party-pill fixed right-4 z-[10000] flex items-center gap-2 pl-3 pr-1.5 h-9 rounded-full"
+          style={{
+            top: (isFullscreen ? 60 : 96) + (canReact ? 88 : 44),
+            opacity: pillVisible ? 1 : 0,
+            pointerEvents: pillVisible ? "auto" : "none",
+            transition: "opacity 320ms ease",
+          }}
+        >
+          <span className={`text-white/85 text-[12px] whitespace-nowrap max-w-[18rem] truncate ${TEXT_SHADOW}`}>
+            {trackOffer.label}
+          </span>
+          <button
+            type="button"
+            onClick={() => trackOffer.apply()}
+            className="aura-glass-flat is-primary h-7 px-2.5 rounded-full text-[12px] font-semibold whitespace-nowrap"
+          >
+            Match
+          </button>
+          <button
+            type="button"
+            onClick={dismissTrackMatch}
+            aria-label="Keep my tracks"
+            title="Keep my tracks"
+            className="w-7 h-7 rounded-full flex items-center justify-center text-white/65 hover:text-white"
+          >
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4"
+                 strokeLinecap="round" aria-hidden><path d="M18 6 6 18M6 6l12 12" /></svg>
+          </button>
         </div>
       )}
+
+      {/* The waiting room: what a held party stream shows (host and synced
+          members), with the host's Start and the countdown. */}
+      <PartyWaitingRoom onStart={onStart} volume={volume} target={target} />
 
     </>
   );

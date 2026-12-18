@@ -17,7 +17,9 @@ import { usePopPresence } from "./popPresence";
 import {
   createRoom, createRoomWithCode, joinRoom, rejoinRoom, leaveRoom, transferLeader, setWatchConfig,
   openRoomVideo, clearPartyStream, getRelayUrl, getDisplayName, getAppToken, castVote, haveVoted,
+  memberIsBuffering, setFollowHost, partyInviteLink, clearPendingInvite, acceptInviteFromRoom,
 } from "./watchTogether/store";
+import { ToggleSwitch } from "./settingsControls";
 import { copyTextToClipboard } from "./clipboard";
 import { keepPanelKeysFromPlayer } from "./downloadsPanel";
 import { peekRichestCachedDetailById } from "./metaCache";
@@ -99,6 +101,7 @@ const WatchTogetherPanelBody = memo(function WatchTogetherPanelBody({ open, onCl
   const [token, setToken] = useState(getAppToken());
   const [joinCode, setJoinCode] = useState("");
   const [copied, setCopied] = useState<boolean | null>(null); // null: not tried, false: failed
+  const [linkCopied, setLinkCopied] = useState<boolean | null>(null);
   const [editingConfig, setEditingConfig] = useState(false);
   // Mount + animation lifecycle (usePopPresence). `render` keeps the card alive
   // through the exit animation; `visible` drives the enter/exit transition;
@@ -113,6 +116,27 @@ const WatchTogetherPanelBody = memo(function WatchTogetherPanelBody({ open, onCl
   }, [open]);
   const pop = usePopPresence<HTMLDivElement>(open, EXIT_MS);
   const { render, visible } = pop;
+
+  // An invite link: out of a room, the code is put in the Join field (the
+  // member still presses Join); in that same room there is nothing to do; in
+  // another room the panel asks (below) and never leaves by itself.
+  const [invitedTo, setInvitedTo] = useState<string | null>(null);
+  const inAnyRoom = w.status === "connected" || w.status === "connecting";
+  useEffect(() => {
+    const c = w.inviteCode;
+    if (!c) return;
+    if (!inAnyRoom) {
+      setJoinCode(c);
+      setInvitedTo(c);
+      clearPendingInvite();
+    } else if (w.roomCode === c) {
+      clearPendingInvite();
+    }
+  }, [w.inviteCode, inAnyRoom, w.roomCode]);
+  // The note goes once the member is in a room (or typed another code).
+  useEffect(() => {
+    if (inAnyRoom || (invitedTo && joinCode.trim().toUpperCase() !== invitedTo)) setInvitedTo(null);
+  }, [inAnyRoom, joinCode, invitedTo]);
 
   // Re-pin to the button if the window resizes while the panel is open.
   useEffect(() => {
@@ -188,6 +212,7 @@ const WatchTogetherPanelBody = memo(function WatchTogetherPanelBody({ open, onCl
       setName(getDisplayName());
       setToken(getAppToken());
       setCopied(null);
+      setLinkCopied(null);
       setEditingConfig(false);
     } else {
       // Closing the panel must dismiss any brief-meta hover card it spawned.
@@ -228,6 +253,15 @@ const WatchTogetherPanelBody = memo(function WatchTogetherPanelBody({ open, onCl
     void copyTextToClipboard(w.roomCode).then((ok) => {
       setCopied(ok);
       setTimeout(() => setCopied(null), ok ? 1500 : 4000);
+    });
+  };
+  // The invite link: our relay's join page, which opens Aura into the room.
+  const inviteLink = w.status === "connected" ? partyInviteLink() : null;
+  const copyLink = () => {
+    if (!inviteLink) return;
+    void copyTextToClipboard(inviteLink).then((ok) => {
+      setLinkCopied(ok);
+      setTimeout(() => setLinkCopied(null), ok ? 1500 : 4000);
     });
   };
 
@@ -271,6 +305,27 @@ const WatchTogetherPanelBody = memo(function WatchTogetherPanelBody({ open, onCl
 
         {w.error && (
           <p className="text-rose-300/90 text-[12.5px] mb-3 leading-snug">{w.error}</p>
+        )}
+
+        {/* An invite link: out of a room the code is already in the Join
+            field below; in another room, ask before leaving it. */}
+        {invitedTo && !inRoom && !editingConfig && (
+          <p className="text-white/75 text-[12.5px] mb-3 leading-snug">
+            You're invited to room <span className="font-mono font-semibold tracking-[0.12em] text-white">{invitedTo}</span>.
+            Press Join to enter the party.
+          </p>
+        )}
+        {w.inviteCode && inRoom && w.roomCode !== w.inviteCode && !editingConfig && (
+          <div className="rounded-xl bg-white/[0.04] border border-white/8 px-3.5 py-2.5 mb-4 space-y-2">
+            <p className="text-white/80 text-[12.5px] leading-snug">
+              You're invited to room <span className="font-mono font-semibold tracking-[0.12em] text-white">{w.inviteCode}</span>.
+              Leave this room and join it?
+            </p>
+            <div className="grid grid-cols-2 gap-2">
+              <button type="button" onClick={acceptInviteFromRoom} className={primaryBtn}>Leave and join</button>
+              <button type="button" onClick={clearPendingInvite} className={secondaryBtn}>Stay here</button>
+            </div>
+          </div>
         )}
 
         {editingConfig ? (
@@ -321,6 +376,11 @@ const WatchTogetherPanelBody = memo(function WatchTogetherPanelBody({ open, onCl
             inSync={w.inSync}
             isLeader={w.isLeader}
             copied={copied}
+            linkCopied={linkCopied}
+            hasLink={inviteLink != null}
+            followHost={w.followHost}
+            onFollowHost={setFollowHost}
+            onCopyLink={copyLink}
             // On a page the vote cards are up beside this; over the player they
             // are hidden, and this is the only place to answer.
             votes={overPlayer && w.status === "connected" ? w.activeVotes : []}
@@ -466,7 +526,10 @@ function Room({
   code, status, members, selfId, leaderId, roomVideoKey, roomMetaId, roomMediaType,
   roomTitle, roomStreamLabel, staging, inSync, isLeader, copied, votes, memberStats,
   onCopy, onJoin, onLeave, onClearStream, onTransfer,
+  linkCopied, hasLink, followHost, onFollowHost, onCopyLink,
 }: {
+  linkCopied: boolean | null; hasLink: boolean; followHost: boolean;
+  onFollowHost: (on: boolean) => void; onCopyLink: () => void;
   code: string | null; status: string; members: { id: string; name: string; videoKey: string | null }[];
   selfId: string | null; leaderId: string | null; roomVideoKey: string | null;
   roomMetaId: string | null; roomMediaType: string | null; roomTitle: string | null;
@@ -487,9 +550,19 @@ function Room({
             {status === "connecting" ? "…" : code}
           </p>
         </div>
-        <button type="button" onClick={onCopy} className={secondaryBtn}>
-          {copied == null ? "Copy" : copied ? "Copied" : "Copy failed"}
-        </button>
+        <div className="flex flex-col gap-1.5 flex-shrink-0">
+          <button type="button" onClick={onCopy} className={secondaryBtn}>
+            {copied == null ? "Copy code" : copied ? "Copied" : "Copy failed"}
+          </button>
+          {hasLink && (
+            <button
+              type="button" onClick={onCopyLink} className={secondaryBtn}
+              title="A link that opens Aura straight into this room"
+            >
+              {linkCopied == null ? "Copy invite link" : linkCopied ? "Link copied" : "Copy failed"}
+            </button>
+          )}
+        </div>
       </div>
 
       {votes.map((v) => (
@@ -614,6 +687,21 @@ function Room({
         </ul>
       </div>
 
+      {!isLeader && (
+        <button
+          type="button" role="switch" aria-checked={followHost}
+          onClick={() => onFollowHost(!followHost)}
+          className="aura-glass-row w-full flex items-center justify-between gap-3 rounded-xl px-2 py-1.5 -mx-2 text-left"
+          style={{ width: "calc(100% + 1rem)" }}
+        >
+          <span className="min-w-0 flex flex-col">
+            <span className="text-[13px] font-medium text-white/85">Follow the host</span>
+            <span className="text-[12px] text-white/60 leading-snug">Move on to the next episode with them</span>
+          </span>
+          <ToggleSwitch decorative size="sm" value={followHost} />
+        </button>
+      )}
+
       <button type="button" onClick={onLeave} className={dangerBtn}>
         Leave room
       </button>
@@ -690,16 +778,19 @@ function episodeLabel(videoKey: string | null, mediaType: string | null): string
  *  throttled per-member `stat` frames relayed through the party. */
 function MemberBuffer({ stat }: { stat: MemberStat | undefined }) {
   if (!stat) return null;
-  if (stat.stalled) {
+  if (memberIsBuffering(stat)) {
+    // Shown so the host can pause for them if they like; nothing pauses by itself.
     return (
       <span
-        title="Buffering"
-        className="text-[10.5px] tabular-nums text-amber-300 flex-shrink-0 whitespace-nowrap"
+        title="Buffering: the host can pause for them"
+        className="flex items-center gap-1 text-[10.5px] tabular-nums text-amber-300 flex-shrink-0 whitespace-nowrap"
       >
+        <BufferingGlyph />
         buffering{stat.pct != null ? ` ${Math.round(stat.pct)}%` : "…"}
       </span>
     );
   }
+  if (stat.stalled) return null;
   if (stat.seconds == null) return null;
   // Health bar relative to a 30s readahead target — full ≈ a comfortable buffer.
   const frac = Math.max(0.04, Math.min(1, stat.seconds / 30));
@@ -713,6 +804,17 @@ function MemberBuffer({ stat }: { stat: MemberStat | undefined }) {
       </span>
       <span className="text-[10.5px] tabular-nums text-white/60">{stat.seconds.toFixed(0)}s</span>
     </span>
+  );
+}
+
+/** A still buffering mark (an open ring and a dot): no spin, it sits over the
+ *  video and states a fact, it does not need to move. */
+export function BufferingGlyph({ size = 11 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 16 16" fill="none" aria-hidden className="flex-shrink-0">
+      <path d="M8 2.2a5.8 5.8 0 1 1-5.6 4.3" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+      <circle cx="8" cy="8" r="1.6" fill="currentColor" />
+    </svg>
   );
 }
 

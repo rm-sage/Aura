@@ -342,8 +342,9 @@ import { shrinkPoster, screenWidthHint } from "../posterSize";
 import ErrorBoundary from "../ErrorBoundary";
 import { parseStream, chipStyleFor, indexerNames, looksLikeTamTaro, type ChipKind } from "../streamMeta";
 import NoProvidersWarning from "../NoProvidersWarning";
-import { partyAutoPlayMatch, streamMatchesParty } from "../watchTogether/streamMatch";
+import { partyAutoPlayMatch, streamMatchesParty, likelyPartyMatch } from "../watchTogether/streamMatch";
 import { getWatchState } from "../watchTogether/store";
+import { useWatchTogether } from "../watchTogether/useWatchTogether";
 import Tooltip from "../Tooltip";
 import { BrandLogo, ratingDomain, groupRatingsByBrand } from "../logodev";
 import { hasUsableRating } from "../ratingValue";
@@ -2595,7 +2596,9 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
     // A row matched only by its title line is highlighted, not played.
     showAppToast(streams.some((s) => streamMatchesParty(s, partyStreamKey))
       ? "Pick the highlighted stream to join the party."
-      : "The host's stream isn't in your sources. Pick one to join the party.");
+      : likelyPartyMatch(streams, w.roomStreamLabel)
+        ? "The host's stream isn't in your sources. The closest release is marked \"Likely in sync\"."
+        : "The host's stream isn't in your sources. Pick one to join the party.");
     // targetForPlay is rebuilt every render; everything it reads that can
     // change the target is a dep here.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -6535,6 +6538,13 @@ function StreamsPanel({
    *  saga-relative number is easy to follow. */
   absoluteTag?: string;
 }) {
+  // No row carries the host's stream: mark the closest release instead
+  // ("Likely in sync"). Highlight only, never reordered or played by itself.
+  const party = useWatchTogether();
+  const likelyPick = useMemo(() => {
+    if (!partyStreamKey || party.status !== "connected" || streams.some((s) => streamMatchesParty(s, partyStreamKey))) return null;
+    return likelyPartyMatch(streams, party.roomStreamLabel);
+  }, [partyStreamKey, party.status, party.roomStreamLabel, streams]);
   const subtitle = isEpisodic && activeVideo
     ? (activeVideo.season != null && activeVideo.episode != null
         ? `S${String(activeVideo.season).padStart(2, "0")} · E${String(activeVideo.episode).padStart(2, "0")}${absoluteTag ? ` ${absoluteTag}` : ""} · ${activeVideo.title}`
@@ -6703,6 +6713,7 @@ function StreamsPanel({
                     const rowProps = {
                       stream: s,
                       partyMatch,
+                      partyLikely: !partyMatch && s === likelyPick,
                       refreshing,
                       onPlay: playStream,
                       getMenuCtx,
@@ -6895,8 +6906,9 @@ function LinkRefreshingPill() {
  *  no detail is lost when the parser can't read the format. Play + right-click
  *  actions mirror StreamRow. */
 const RawStreamRow = memo(function RawStreamRow({
-  stream, partyMatch, refreshing, onPlay, getMenuCtx,
+  stream, partyMatch, partyLikely, refreshing, onPlay, getMenuCtx,
 }: {
+  partyLikely?: boolean;
   stream: StreamEntry;
   partyMatch?: boolean;
   /** Its old link is being re-read before it plays (LinkRefreshingPill). */
@@ -6930,6 +6942,15 @@ const RawStreamRow = memo(function RawStreamRow({
         <span className="aura-party-pick absolute -top-2 left-3 px-1.5 h-[15px] rounded-full
                          text-[9px] font-bold uppercase tracking-wider flex items-center leading-none">
           Party pick
+        </span>
+      )}
+      {partyLikely && (
+        <span
+          className="aura-party-pick is-likely absolute -top-2 left-3 px-1.5 h-[15px] rounded-full
+                     text-[9px] font-bold uppercase tracking-wider flex items-center leading-none"
+          title="The host's exact stream isn't in your sources. This looks like the same release, so it should play in step."
+        >
+          Likely in sync
         </span>
       )}
       {refreshing && <LinkRefreshingPill />}
@@ -6974,8 +6995,9 @@ const RawStreamRow = memo(function RawStreamRow({
 // subtree on the page (a parse, chip lines, a tooltip per chip) and it only
 // changes with its own props.
 const StreamRow = memo(function StreamRow({
-  stream, partyMatch, refreshing, onPlay, getMenuCtx, earlyEstimate,
+  stream, partyMatch, partyLikely, refreshing, onPlay, getMenuCtx, earlyEstimate,
 }: {
+  partyLikely?: boolean;
   stream: StreamEntry;
   partyMatch?: boolean;
   /** Its old link is being re-read before it plays (LinkRefreshingPill). */
@@ -7074,6 +7096,15 @@ const StreamRow = memo(function StreamRow({
         <span className="aura-party-pick absolute -top-2 left-3 px-1.5 h-[15px] rounded-full
                          text-[9px] font-bold uppercase tracking-wider flex items-center leading-none">
           Party pick
+        </span>
+      )}
+      {partyLikely && (
+        <span
+          className="aura-party-pick is-likely absolute -top-2 left-3 px-1.5 h-[15px] rounded-full
+                     text-[9px] font-bold uppercase tracking-wider flex items-center leading-none"
+          title="The host's exact stream isn't in your sources. This looks like the same release, so it should play in step."
+        >
+          Likely in sync
         </span>
       )}
       {refreshing && <LinkRefreshingPill />}

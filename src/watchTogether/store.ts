@@ -18,8 +18,9 @@
 // ---------------------------------------------------------------------------
 
 import type {
-  WatchMember, RoomState, ServerMsg, PlaybackBridge, VotePoll, MemberStat,
+  WatchMember, RoomState, ServerMsg, PlaybackBridge, VotePoll, MemberStat, HostTracks, TrackRef,
 } from "./types";
+import { PARTY_REACTIONS } from "./types";
 import { showPartyToast } from "../PartyToast";
 
 const LS_URL = "aura.watch.relayUrl";
@@ -27,6 +28,9 @@ const LS_NAME = "aura.watch.displayName";
 const LS_TOKEN = "aura.watch.appToken";
 const LS_CLIENT_ID = "aura.watch.clientId";
 const LS_CLIENT_SECRET = "aura.watch.clientSecret";
+/** "0" when the member turned off following the host to the next episode
+ *  (on by default). Machine-local like the rest of the party config. */
+const LS_FOLLOW_HOST = "aura.watch.followHost";
 
 /** Stable per-install id sent as `cid`. The relay keys the member on it so a
  *  reconnect reclaims the same roster slot + leader-election ordering (instead
@@ -155,6 +159,19 @@ export interface WatchUiState {
    *  id, broadcast over the relay (throttled). Drives the per-member buffer
    *  readout in the party panel. Includes self. Pruned to the live roster. */
   memberStats: Record<string, MemberStat>;
+  /** What our relay supports beyond the original protocol (`welcome.caps`);
+   *  empty on an older relay, which turns the newer features off. */
+  caps: string[];
+  /** The host's audio / subtitle choice for the room's title, if sent. */
+  hostTracks: HostTracks | null;
+  /** While the host holds the stream: when their start countdown ends, as a
+   *  LOCAL `performance.now()` time (null when none runs). */
+  countdownAt: number | null;
+  /** Follow the host to the next episode of the same title. */
+  followHost: boolean;
+  /** A room code from an invite link, waiting for the member to act on it in
+   *  the panel. Never joined by itself. */
+  inviteCode: string | null;
 }
 
 const BLANK_ROOM = {
@@ -180,7 +197,16 @@ const ui: WatchUiState = {
   wonVotes: [],
   voteError: null,
   memberStats: {},
+  caps: [],
+  hostTracks: null,
+  countdownAt: null,
+  followHost: readFollowHost(),
+  inviteCode: null,
 };
+
+function readFollowHost(): boolean {
+  try { return localStorage.getItem(LS_FOLLOW_HOST) !== "0"; } catch { return true; }
+}
 
 // ── Connection / runtime (not part of the emitted UI state) ────────────────
 let ws: WebSocket | null = null;
@@ -403,7 +429,7 @@ function genCode(): string {
 function normalizeCode(code: string): string | null {
   const c = code.trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
   if (c.length < 4 || c.length > 16) {
-    setError("Room codes are 4–16 letters or numbers.");
+    setError("Room codes are 4 to 16 letters or numbers.");
     return null;
   }
   return c;
@@ -517,6 +543,10 @@ function resetSession() {
   ui.wonVotes = [];
   ui.voteError = null;
   ui.memberStats = {};
+  ui.caps = [];
+  ui.hostTracks = null;
+  ui.countdownAt = null;
+  lastSentTracks = null;
   previousMemberIds = new Set();
   toastedMembers = new Set();
   lastBufferSentAt = 0;
@@ -806,6 +836,10 @@ function handleMessage(data: string, goneMs: number) {
       ui.selfId = msg.selfId;
       ui.leaderId = msg.leaderId ?? null;
       serverClockOffset = msg.serverNow - performance.now();
+      ui.caps = Array.isArray(msg.caps) ? msg.caps.filter((c): c is string => typeof c === "string") : [];
+      ui.hostTracks = cleanTracks(msg.tracks);
+      // The host's tracks are re-sent to a relay that may have forgotten them.
+      lastSentTracks = null;
       ui.members = msg.members;
       previousMemberIds = new Set(msg.members.map((m) => m.id)); // seed (no join toasts on welcome)
       toastedMembers = new Set(msg.members.map((m) => m.id)); // everyone present is already "announced"
@@ -974,8 +1008,41 @@ function handleMessage(data: string, goneMs: number) {
       // it for followers who aren't on it yet (a once-per-change toast; the pill
       // also animates while roomVideoKey is set but we're not in sync).
       if (!ui.isLeader && ui.roomVideoKey != null && ui.roomVideoKey !== prevKey && !ui.inSync) {
-        showPartyToast("Stream selected", { tone: "leader" });
+        if (followsHostTo(was, msg)) {
+          showPartyToast("Following the host", { tone: "leader" });
+          const target = {
+            metaId: ui.roomMetaId as string, mediaType: ui.roomMediaType, videoKey: ui.roomVideoKey,
+            title: ui.roomTitle, streamKey: ui.roomStreamKey,
+          };
+          // After this frame's emit: the bridge sets React state.
+          queueMicrotask(() => {
+            if (bridge && ui.status === "connected" && ui.roomVideoKey === target.videoKey) {
+              (bridge.followVideo ?? bridge.openVideo)(target);
+            }
+          });
+        } else {
+          showPartyToast("Stream selected", { tone: "leader" });
+        }
       }
+      emit();
+      break;
+    }
+    case "tracks": {
+      ui.hostTracks = cleanTracks(msg);
+      emit();
+      break;
+    }
+    case "react": {
+      if (msg.from === ui.selfId || !isPartyReaction(msg.emoji)) break;
+      const who = ui.members.find((m) => m.id === msg.from);
+      if (!who) break;
+      fireReaction({ from: msg.from, name: who.name, emoji: msg.emoji });
+      break;
+    }
+    case "countdown": {
+      // Only for the hold it was started on (a late frame after the start, or
+      // after the host left, is old news).
+      ui.countdownAt = msg.at == null || !ui.staging ? null : msg.at - serverClockOffset;
       emit();
       break;
     }
@@ -1051,6 +1118,9 @@ function ingestRoomState(state: RoomState, drive = true) {
   ui.roomStreamKey = state.streamKey ?? null;
   ui.roomPaused = state.paused;
   ui.staging = !!state.staging;
+  ui.countdownAt = ui.staging && typeof state.countdownAt === "number"
+    ? state.countdownAt - serverClockOffset : null;
+  if (ui.hostTracks && ui.hostTracks.videoKey !== state.videoKey) ui.hostTracks = null;
   recomputeSync();
   // With the host away nobody is driving: what is stored is where they left it,
   // and this member has had their own controls since.
@@ -1384,6 +1454,7 @@ function broadcastControl(paused: boolean, position: number, speed?: number) {
   ui.roomPaused = paused;
   ui.staging = staging;
   ui.amStaging = localStaging;
+  if (!staging) ui.countdownAt = null;
   // Mirrored too: it is what a later hand-over or reload reads, and we never
   // hear our own frames back.
   lastRoomState = {
@@ -1405,13 +1476,16 @@ function broadcastControl(paused: boolean, position: number, speed?: number) {
  *  join. Bypasses the in-sync gate — this IS the new party content. LEADER ONLY
  *  (only the leader delegates a stream); called by the host right after their
  *  stream loads (paused). */
-export function startPartyStream(): void {
+export function startPartyStream(at?: number): void {
   if (ui.status !== "connected" || !bridge || !ui.isLeader) return;
   if (bridge.getLocal().videoKey == null) return;
   localStaging = true;
   // Where the host really is: a resumed episode is held at its resume point, so
-  // members who join during the hold buffer there and not at the start.
-  broadcastControl(true, bridge.getLocal().position);
+  // members who join during the hold buffer there and not at the start. `at`
+  // is the exact point the host's player was just sent back to (its reported
+  // position still lags that seek).
+  const position = at != null && Number.isFinite(at) ? Math.max(0, at) : bridge.getLocal().position;
+  broadcastControl(true, position);
 }
 
 /** LEADER ONLY — clear the party's selected stream so the NEXT stream the
@@ -1426,6 +1500,9 @@ export function clearPartyStream(): void {
   Object.assign(ui, BLANK_ROOM);
   lastRoomState = null;
   ui.amStaging = false;
+  ui.hostTracks = null;
+  ui.countdownAt = null;
+  lastSentTracks = null;
   recomputeSync();
   emit();
 }
@@ -1447,6 +1524,7 @@ export function amStagingHost(): boolean {
 export function setLocalStaging(v: boolean): void {
   localStaging = v;
   ui.amStaging = v;
+  if (!v) ui.countdownAt = null;
   emit();
 }
 
@@ -1658,4 +1736,162 @@ export function voteRemainingMs(vote: VotePoll): number {
 export function dismissWonVote(id: string): void {
   ui.wonVotes = ui.wonVotes.filter((v) => v.id !== id);
   emit();
+}
+
+// ── Relay features (caps), follow the host, tracks, reactions, countdown ──────
+
+/** Does our relay support `cap` (`welcome.caps`)? False on an older relay. */
+export function hasRelayCap(cap: string): boolean {
+  return ui.status === "connected" && ui.caps.includes(cap);
+}
+
+export function setFollowHost(on: boolean): void {
+  ui.followHost = on;
+  try { localStorage.setItem(LS_FOLLOW_HOST, on ? "1" : "0"); } catch { /* private mode */ }
+  emit();
+}
+
+/** Should a member follow the host from the room state `was` to `next`? Only
+ *  to another episode of the SAME title, only if they were watching the one
+ *  the host left (a member browsing, or on something else, is not moved), and
+ *  only when they asked for it. A different title stays a "Stream selected"
+ *  toast: nobody is pulled into a film they did not pick. */
+function followsHostTo(was: RoomState | null, next: RoomState): boolean {
+  if (!ui.followHost || ui.isLeader || !bridge || !was) return false;
+  if (was.videoKey == null || next.videoKey == null || was.videoKey === next.videoKey) return false;
+  if (was.metaId == null || was.metaId !== next.metaId) return false;
+  return bridge.getLocal().videoKey === was.videoKey;
+}
+
+function cleanTrack(v: unknown): TrackRef | null {
+  if (!v || typeof v !== "object") return null;
+  const o = v as { lang?: unknown; title?: unknown };
+  const lang = typeof o.lang === "string" && o.lang ? o.lang.slice(0, 16) : null;
+  const title = typeof o.title === "string" && o.title ? o.title.slice(0, 120) : null;
+  return lang || title ? { lang, title } : null;
+}
+function cleanTracks(v: unknown): HostTracks | null {
+  if (!v || typeof v !== "object") return null;
+  const o = v as { videoKey?: unknown; audio?: unknown; sub?: unknown; subOff?: unknown };
+  if (typeof o.videoKey !== "string" || !o.videoKey) return null;
+  return { videoKey: o.videoKey, audio: cleanTrack(o.audio), sub: cleanTrack(o.sub), subOff: !!o.subOff };
+}
+
+let lastSentTracks: string | null = null;
+/** LEADER: tell the room which audio and subtitles we picked for the title the
+ *  room is on, so a member can match them. Language and title only, never a
+ *  url (an addon subtitle keeps its url in the player's track list). Sent only
+ *  when it changed, and only to a relay that forwards it. */
+export function publishLocalTracks(t: { videoKey: string; audio: TrackRef | null; sub: TrackRef | null; subOff: boolean }): void {
+  if (!ui.isLeader || !hasRelayCap("tracks") || t.videoKey !== ui.roomVideoKey) return;
+  const frame = {
+    videoKey: t.videoKey, audio: cleanTrack(t.audio), sub: t.subOff ? null : cleanTrack(t.sub), subOff: t.subOff,
+  };
+  const key = JSON.stringify(frame);
+  if (key === lastSentTracks) return;
+  lastSentTracks = key;
+  send({ t: "tracks", ...frame });
+}
+
+// Reactions: not UI state (they come and go in a second), a listener list.
+export interface PartyReactionEvent { from: string; name: string; emoji: string; self?: boolean }
+const reactionListeners = new Set<(e: PartyReactionEvent) => void>();
+export function subscribeReactions(cb: (e: PartyReactionEvent) => void): () => void {
+  reactionListeners.add(cb);
+  return () => { reactionListeners.delete(cb); };
+}
+function fireReaction(e: PartyReactionEvent) {
+  for (const cb of reactionListeners) {
+    try { cb(e); } catch { /* a listener must not break the socket handler */ }
+  }
+}
+function isPartyReaction(v: unknown): v is string {
+  return typeof v === "string" && (PARTY_REACTIONS as readonly string[]).includes(v);
+}
+// The relay allows 2 a second with a burst of 5; stay inside it here so a held
+// key shows nothing that the room will not see.
+const REACT_BURST = 5;
+const REACT_REFILL_MS = 500;
+let reactTokens = REACT_BURST;
+let reactRefilledAt = 0;
+/** Send a reaction and show it locally. False when it was not sent (not in a
+ *  party, an older relay, or faster than the room allows). */
+export function sendReaction(emoji: string): boolean {
+  if (!isPartyReaction(emoji) || !hasRelayCap("react") || ui.selfId == null) return false;
+  const now = performance.now();
+  reactTokens = Math.min(REACT_BURST, reactTokens + (now - reactRefilledAt) / REACT_REFILL_MS);
+  reactRefilledAt = now;
+  if (reactTokens < 1) return false;
+  reactTokens -= 1;
+  send({ t: "react", emoji });
+  const me = ui.members.find((m) => m.id === ui.selfId);
+  fireReaction({ from: ui.selfId, name: me?.name ?? getDisplayName(), emoji, self: true });
+  return true;
+}
+
+/** How long the start countdown runs. The relay clamps it to 2 to 6 s. */
+export const PARTY_COUNTDOWN_MS = 3600;
+/** HOST, holding a stream: start the countdown on every client. False when it
+ *  cannot run (an older relay), so the caller starts at once as before. */
+export function startPartyCountdown(): boolean {
+  if (!localStaging || !ui.isLeader || !hasRelayCap("countdown")) return false;
+  send({ t: "countdown", ms: PARTY_COUNTDOWN_MS });
+  return true;
+}
+/** HOST: call the countdown off (the stream stays held). */
+export function cancelPartyCountdown(): void {
+  if (!ui.isLeader || ui.countdownAt == null) return;
+  ui.countdownAt = null;
+  if (hasRelayCap("countdown")) send({ t: "countdown", cancel: true });
+  emit();
+}
+
+/** The invite link for the room we are in: our relay's join page, which opens
+ *  aura://party/CODE. Null on a relay without that page. Never carries the
+ *  relay's access token: a member who needs one sets it in their own app. */
+export function partyInviteLink(): string | null {
+  if (!ui.roomCode || !hasRelayCap("join-page")) return null;
+  try {
+    const u = new URL(getRelayUrl());
+    const scheme = u.protocol === "ws:" ? "http:" : "https:";
+    return `${scheme}//${u.host}/join/${encodeURIComponent(ui.roomCode)}`;
+  } catch {
+    return null;
+  }
+}
+
+/** Normalised room code from a deep link (`aura://party/CODE`), or null. */
+export function partyCodeFromLink(raw: string): string | null {
+  let v = raw;
+  try { v = decodeURIComponent(raw); } catch { /* keep it as is */ }
+  const c = v.trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
+  return c.length >= 4 && c.length <= 16 ? c : null;
+}
+
+/** A member's readout says they are buffering right now. A stalled player
+ *  keeps reporting about every 2 s, so a report older than STALL_FRESH_MS is
+ *  a member who went quiet, not one still buffering. Display only: the party
+ *  is never paused for it (the host decides). */
+const STALL_FRESH_MS = 12_000;
+export function memberIsBuffering(stat: MemberStat | undefined): boolean {
+  return !!stat?.stalled && Date.now() - stat.ts < STALL_FRESH_MS;
+}
+
+/** An invite link arrived: hold its code for the panel (App opens it). */
+export function setPendingInvite(code: string): void {
+  ui.inviteCode = code;
+  emit();
+}
+export function clearPendingInvite(): void {
+  if (ui.inviteCode == null) return;
+  ui.inviteCode = null;
+  emit();
+}
+/** The invite was for another room than ours: leave this one, join that. */
+export function acceptInviteFromRoom(): void {
+  const code = ui.inviteCode;
+  if (!code) return;
+  ui.inviteCode = null;
+  leaveRoom();
+  joinRoom(code);
 }

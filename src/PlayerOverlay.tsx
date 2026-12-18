@@ -48,6 +48,9 @@ import { isSubtitlesOff } from "./languages";
 import { useRealGlass } from "./realGlass";
 import { subtitleLiftTarget, SUB_LIFT_FALLBACK } from "./subtitleLift";
 import { usePlaybackTime } from "./playbackClock";
+import { useWatchTogether } from "./watchTogether/useWatchTogether";
+import { publishLocalTracks } from "./watchTogether/store";
+import { trackRef, findTrackMatch, describeTrack, setTrackMatchOffer } from "./watchTogether/trackMatch";
 
 // Max volume the slider / wheel / keys can reach. mpv's `volume-max` init option
 // (engine.rs) must match. >100 is a soft boost (~+3.5 dB at 150) for quiet
@@ -58,6 +61,16 @@ export const VOLUME_MAX = 150;
 // state falls back to while the current file's list has not been read yet, and
 // a fresh [] each render would re-fire every useMemo / effect keyed on it.
 const EMPTY_TRACKS: TrackEntry[] = [];
+
+/** "Host: Japanese audio · English subtitles" for the match offer. */
+function getHostTracksLabel(h: { audio: { lang: string | null; title: string | null } | null;
+  sub: { lang: string | null; title: string | null } | null; subOff: boolean } | null): string {
+  if (!h) return "";
+  const parts: string[] = [];
+  if (h.audio) parts.push(`${describeTrack(h.audio)} audio`);
+  parts.push(h.subOff || !h.sub ? "no subtitles" : `${describeTrack(h.sub)} subtitles`);
+  return `Host: ${parts.join(" · ")}`;
+}
 
 /** Does a subtitle track's language tag satisfy the preferred language?
  *
@@ -2525,6 +2538,54 @@ export default function PlayerOverlay({
   // carousel and detail page use. Title text falls back when no logo.
   const logoForBuffer  = activeTarget?.logo ?? null;
   const titleForBuffer = activeTarget?.name ?? "";
+
+  // ── Watch Party: match the host's tracks ──
+  // The host's player tells the room its audio and subtitle languages; a
+  // member whose pick differs is offered one click to match (the party pill
+  // shows it). Language and title only: an addon subtitle's url never leaves.
+  const party = useWatchTogether();
+  const partyVideoKey = activeTarget?.id ?? null;
+  const curAudio = audioTracks.find((t) => t.selected) ?? null;
+  const curSub = subsMuted ? null
+    : selectedSubId != null ? (subDropdownItems.find((t) => t.id === selectedSubId) ?? null)
+    : (tracks.find((t) => t.type === "sub" && t.selected) ?? null);
+  const partyOnTitle = party.status === "connected" && party.inSync && partyVideoKey != null
+    && partyVideoKey === party.roomVideoKey && tracksReady && tracks.length > 0;
+  const audioRefKey = JSON.stringify(trackRef(curAudio));
+  const subRefKey = JSON.stringify(trackRef(curSub));
+  useEffect(() => {
+    if (!partyOnTitle || !party.isLeader || !partyVideoKey) return;
+    publishLocalTracks({
+      videoKey: partyVideoKey,
+      audio: trackRef(curAudio),
+      sub: trackRef(curSub),
+      subOff: curSub == null,
+    });
+  }, [partyOnTitle, party.isLeader, partyVideoKey, audioRefKey, subRefKey]);
+  const host = party.hostTracks;
+  const matchAudio = partyOnTitle && !party.isLeader && host?.videoKey === partyVideoKey && host.audio
+    ? findTrackMatch(audioTracks, host.audio) : null;
+  const wantAudioId = matchAudio && !matchAudio.selected ? matchAudio.id : null;
+  const matchSub = partyOnTitle && !party.isLeader && host?.videoKey === partyVideoKey && !host.subOff && host.sub
+    ? findTrackMatch(subDropdownItems, host.sub) : null;
+  const wantSub: number | "off" | null =
+    !partyOnTitle || party.isLeader || host?.videoKey !== partyVideoKey ? null
+    : host.subOff ? (curSub ? "off" : null)
+    : matchSub && matchSub.id !== curSub?.id ? matchSub.id : null;
+  useEffect(() => {
+    if (wantAudioId == null && wantSub == null) { setTrackMatchOffer(null); return; }
+    const h = getHostTracksLabel(host);
+    setTrackMatchOffer({
+      key: `${partyVideoKey}|${JSON.stringify(host)}`,
+      label: h,
+      apply: () => {
+        if (wantAudioId != null) void onAudioPick(wantAudioId);
+        if (wantSub === "off") void onSubOff();
+        else if (wantSub != null) void onSubPick(wantSub);
+      },
+    });
+  }, [wantAudioId, wantSub, partyVideoKey, host]);
+  useEffect(() => () => setTrackMatchOffer(null), []);
 
   // The two track menus are memoized (see useLatestCallback), so their
   // handlers keep one identity across the per-tick renders.

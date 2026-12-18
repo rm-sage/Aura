@@ -325,6 +325,13 @@ html:not([data-glass="liquid"]) .aura-stream-row.is-early-maybe:hover { backgrou
   background: var(--ln-accent-mark);
   color: rgb(var(--ln-accent-mark-ink-rgb));
 }
+/* "Likely in sync": a guess, not the host's pick, so it is drawn quieter: the
+   accent mark as an outline on the row's own glass, the mark text inside. */
+.aura-party-pick.is-likely {
+  background: rgb(14 16 22 / 0.86);
+  color: var(--ln-accent-mark-text);
+  box-shadow: inset 0 0 0 1px var(--ln-accent-mark);
+}
 /* Provider group headers: mono caps, like the sheet's day groups. */
 .aura-stream-group {
   font-size: 10px;

@@ -30,6 +30,7 @@ import { streamQueryAddons } from "./auraSettings";
 import { getSortedEpisodes as sortedEpisodes } from "./episodeSort";
 import { availableEarlyAt, countEpisodeEvidence, noteStreamsFound, releasedMs } from "./availableEarly";
 import { CHECK_WINDOW_MS } from "./airingCheck";
+import { partyAutoPlayMatch } from "./watchTogether/streamMatch";
 
 /** True when the episode's release date is in the past (or unknown).
  *  Mirrors autoAdvance.ts:isEpisodeAired. */
@@ -246,6 +247,37 @@ export async function pickFirstStreamForEpisode(
     return streams[0] ?? null;
   } catch (err) {
     console.warn("[next-up] fetch_streams failed:", err);
+    return null;
+  }
+}
+
+/** The party host's stream for an episode, when this member has it: the row
+ *  whose info_hash or filename is the host's (`partyAutoPlayMatch`, never a
+ *  title-line guess). Null when no source of ours carries it. */
+export async function pickPartyStreamForEpisode(
+  addons: AddonEntry[],
+  mediaType: string,
+  episodeId: string,
+  video: VideoEntry | null,
+  key: string,
+): Promise<StreamEntry | null> {
+  const embedded = video && video.id === episodeId ? video.streams : undefined;
+  if (embedded && embedded.length > 0) {
+    const hit = partyAutoPlayMatch(embedded, key);
+    if (hit) return hit;
+  }
+  if (!addons || addons.length === 0 || !mediaType || !episodeId) return null;
+  const queryAddons = streamQueryAddons(addons);
+  if (queryAddons.length === 0) return null;
+  try {
+    const result = await invoke<{ streams: StreamEntry[] }>("fetch_streams", {
+      addons: queryAddons,
+      mediaType,
+      id: episodeId,
+    });
+    return partyAutoPlayMatch(Array.isArray(result?.streams) ? result.streams : [], key);
+  } catch (err) {
+    console.warn("[next-up] party fetch_streams failed:", err);
     return null;
   }
 }

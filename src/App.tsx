@@ -80,9 +80,10 @@ import PlayerPartyHud from "./PlayerPartyHud";
 import PartyVotesOverlay from "./PartyVotesOverlay";
 import {
   setPlaybackBridge, notifyLocalControl, notifyLocalVideo, resyncToRoom, startPartyStream, setLocalStaging, getWatchState, isPartyPlaybackLive, leaveRoom, getPartyStartPosition,
+  openRoomVideo, startPartyCountdown, setPendingInvite,
 } from "./watchTogether/store";
 import { useWatchTogether } from "./watchTogether/useWatchTogether";
-import { resolveNextEpisode, probeNextEpisode, pickFirstStreamForEpisode, findNextEpisode, findPreviousEpisode, resolveCanonSkipTarget, autoSkipApplies, formatEpisodeTag } from "./nextUp";
+import { resolveNextEpisode, probeNextEpisode, pickFirstStreamForEpisode, pickPartyStreamForEpisode, findNextEpisode, findPreviousEpisode, resolveCanonSkipTarget, autoSkipApplies, formatEpisodeTag } from "./nextUp";
 import { arcPositionOf, fetchStoryArcs, loadArcMode } from "./storyArcs";
 import { getMetaDetailFallback, getRichestMetaDetail, peekCachedDetailById, peekRichestCachedDetailById, peekFreshestPostersByIds } from "./metaCache";
 import {
@@ -534,6 +535,11 @@ export default function App() {
   const wtFirstFrameRef = useRef(firstFrameSeen); wtFirstFrameRef.current = firstFrameSeen;
   const wtTargetRef = useRef(activeTarget); wtTargetRef.current = activeTarget;
   const wtSeekRef = useRef(seekAbsolute); wtSeekRef.current = seekAbsolute;
+  /** Follow the host to another episode (set below, where Next-Up lives). */
+  const wtFollowRef = useRef<(t: {
+    metaId: string; mediaType: string | null; videoKey: string | null;
+    title: string | null; streamKey: string | null;
+  }) => void>(() => openRoomVideo());
   const wtTogglePauseRef = useRef(togglePause); wtTogglePauseRef.current = togglePause;
   // RAW speed setter for the bridge's remote-apply path (sets the engine speed
   // WITHOUT broadcasting — apply() is applying, not originating).
@@ -697,7 +703,10 @@ export default function App() {
         // Only for the title on the TV: a cast left running across a title
         // change must not cut this player off from the room.
         if (castHoldsPlayer()) return;
-        if (Math.abs(wtTimeRef.current - position) > 0.4) wtSeekRef.current(position);
+        // A held stream lands on the host's exact frame (the film may open on
+        // its first shot); a running one is close enough within 0.4 s.
+        const tolerance = remotePaused && getWatchState().staging ? 0.05 : 0.4;
+        if (Math.abs(wtTimeRef.current - position) > tolerance) wtSeekRef.current(position);
         // The host is replaying, or went back: the end screen would stay over it.
         // Against the MEDIA end, where the end screen came up: a container can run
         // half a minute past it, and the host's last tick then closed it for good.
@@ -746,6 +755,7 @@ export default function App() {
         setPartyAutoPlay(true);
         setWatchPanelOpen(false);
       },
+      followVideo: (target) => wtFollowRef.current(target),
     });
     return () => setPlaybackBridge(null);
   }, []);
@@ -756,7 +766,13 @@ export default function App() {
       togglePause();
       wtIntendedPausedRef.current = true;
     }
-    startPartyStream();
+    // Every load starts playing and the hold lands on its first frame, a beat
+    // past where it began: go back to that exact point (the start, or the
+    // resume point), so the party starts on the film's first frame and nobody
+    // loses an opening shot. An absolute seek is exact in mpv.
+    const start = lastStartSecondsRef.current ?? 0;
+    if (Math.abs(wtTimeRef.current - start) > 0.02) wtSeekRef.current(start);
+    startPartyStream(start);
   };
   // Stage the leader's stream once it's actually showing (pause + tell the
   // party). Pausing on the first frame rather than at load avoids racing the
@@ -919,6 +935,33 @@ export default function App() {
     }
     notifyLocalControl({ paused: false, position: wtPosition() });
   }, [togglePause, wtBehindCast, wtPosition]);
+  // The host's start button: a synced countdown on a relay that has one, else
+  // the start at once (as before).
+  const wtBeginStart = useCallback(() => {
+    if (getWatchState().countdownAt != null) return;
+    if (!startPartyCountdown()) wtStartParty();
+  }, [wtStartParty]);
+  // The countdown's last beat, on every client at the same moment (the relay
+  // set it on its own clock). The host starts the party; a held member starts
+  // its own player then too, so nobody waits a relay hop behind the host. The
+  // host's start frame that follows finds them already playing in place.
+  useEffect(() => {
+    const at = reactiveParty.countdownAt;
+    if (at == null || !reactiveParty.staging) return;
+    if (!reactiveParty.amStaging && (!reactiveParty.inSync || reactiveParty.hostAway)) return;
+    const timer = setTimeout(() => {
+      const w = getWatchState();
+      if (w.countdownAt == null || !w.staging) return;
+      if (w.amStaging) { wtStartParty(); return; }
+      if (!w.inSync || w.hostAway || castHoldsPlayer() || !wtFirstFrameRef.current) return;
+      if (wtIntendedPausedRef.current) {
+        wtTogglePauseRef.current();
+        wtIntendedPausedRef.current = false;
+      }
+    }, Math.max(0, at - performance.now()));
+    return () => clearTimeout(timer);
+  }, [reactiveParty.countdownAt, reactiveParty.staging, reactiveParty.amStaging, reactiveParty.inSync,
+    reactiveParty.hostAway, wtStartParty]);
   // NB: NO auto-start. Even once every member is on the party's stream, playback
   // stays staged (paused) until the HOST presses "Start now" (wtStartParty, the
   // PlayerPartyHud onStart). This is deliberate — the leader controls the start.
@@ -931,8 +974,20 @@ export default function App() {
   const [watchPanelOpen, setWatchPanelOpen] = useState(false);
   useEffect(() => {
     const open = () => setWatchPanelOpen(true);
+    // An invite link (aura://party/CODE): the panel shows the code, the
+    // member decides (useDeepLinkRouting).
+    const invite = (e: Event) => {
+      const code = (e as CustomEvent<{ code?: string }>).detail?.code;
+      if (!code) return;
+      setPendingInvite(code);
+      setWatchPanelOpen(true);
+    };
     window.addEventListener("aura:open-watch-together", open);
-    return () => window.removeEventListener("aura:open-watch-together", open);
+    window.addEventListener("aura:party-invite", invite);
+    return () => {
+      window.removeEventListener("aura:open-watch-together", open);
+      window.removeEventListener("aura:party-invite", invite);
+    };
   }, []);
 
   // ── Detail-view state (selected meta + click-rect for shared-element open) ──
@@ -2466,6 +2521,26 @@ export default function App() {
     nextUpResolvedFor.current = null;
   }, [activeTarget, activeScoringMeta, addons, library, selectedMeta]);
 
+  // Follow the host to another episode of this title (the store calls it).
+  // In place when this player already knows that episode as its Next-Up and
+  // the host's own stream is among its sources: the same swap Play next does,
+  // so fullscreen stays. Anything else lands on the episode's stream picker.
+  wtFollowRef.current = (t) => {
+    const at = activeTarget;
+    const ep = nextUpInfo?.episode;
+    if (!at || !ep || ep.id !== t.videoKey || !t.streamKey || (at.series_id ?? at.id) !== t.metaId) {
+      openRoomVideo();
+      return;
+    }
+    const key = t.streamKey;
+    void (async () => {
+      const stream = await pickPartyStreamForEpisode(addons, at.media_type, ep.id, ep, key);
+      const w = getWatchState();
+      if (w.status !== "connected" || w.roomVideoKey !== ep.id || activeTargetRef.current?.id !== at.id) return;
+      if (stream) await advanceToEpisode(ep, stream);
+      else openRoomVideo();
+    })();
+  };
   const onNextUpPlay = useCallback(async () => {
     if (!nextUpInfo || !nextUpInfo.stream) return;
     // Deliberately marks NOTHING. This button plays the episode it names, so
@@ -7258,7 +7333,10 @@ export default function App() {
       {/* Watch-party HUD — presence cluster + the "waiting for the party"
           staging banner (host gets a Start-now override). */}
       {isPlayerActive && (
-        <PlayerPartyHud onStart={wtStartParty} isFullscreen={isFullscreen} controlsVisible={playerControlsVisible} />
+        <PlayerPartyHud
+          onStart={wtBeginStart} isFullscreen={isFullscreen} controlsVisible={playerControlsVisible}
+          volume={volume} target={activeTarget}
+        />
       )}
 
       {/* First-run playback-engine (libmpv) download gate. Self-hides unless a

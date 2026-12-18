@@ -42,7 +42,31 @@ export interface RoomState {
   /** Relay (server-clock) ms timestamp of this state. */
   updatedAt: number;
   driverId: string | null;
+  /** While staging: the relay-clock moment the host's start countdown ends
+   *  (null or absent when none runs). Relays before the countdown never set it. */
+  countdownAt?: number | null;
 }
+
+/** One track as the host's player names it: language and title only. */
+export interface TrackRef {
+  lang: string | null;
+  title: string | null;
+}
+
+/** The host's audio and subtitle choice for `videoKey`, so a member can match
+ *  it. `subOff` means the host turned subtitles off. */
+export interface HostTracks {
+  videoKey: string;
+  audio: TrackRef | null;
+  sub: TrackRef | null;
+  subOff: boolean;
+}
+
+/** The reactions the relay forwards, in the order the picker shows them. */
+export const PARTY_REACTIONS = [
+  "\u{1F44F}", "\u{1F602}", "\u{1F62E}", "\u{1F60D}", "\u{1F525}", "\u{1F631}", "\u{1F622}", "\u{1F389}",
+] as const;
+export type PartyReaction = (typeof PARTY_REACTIONS)[number];
 
 /** A "Vote to Watch" poll — any member proposes a title; the party votes
  *  yes/no; unanimous yes wins, any no fails, 60 s with no decision expires.
@@ -79,7 +103,13 @@ export interface MemberStat {
 
 /** Server → client frames. */
 export type ServerMsg =
-  | { t: "welcome"; selfId: string; serverNow: number; state: RoomState; members: WatchMember[]; leaderId: string | null }
+  | {
+    t: "welcome"; selfId: string; serverNow: number; state: RoomState; members: WatchMember[]; leaderId: string | null;
+    /** What the relay supports beyond the original protocol (absent on older relays). */
+    caps?: string[];
+    /** The host's tracks for the room's title, when it has sent them. */
+    tracks?: HostTracks | null;
+  }
   | { t: "members"; members: WatchMember[]; leaderId: string | null }
   | ({ t: "control" } & RoomState)
   | { t: "tick"; position: number; paused: boolean; speed?: number; driverId: string | null }
@@ -94,7 +124,14 @@ export type ServerMsg =
    *  refuses to auto-create, so the client can offer "create it instead". */
   | { t: "room-not-found"; code: string }
   /** A peer's buffer telemetry, relayed (throttled) for the per-member readout. */
-  | { t: "stat"; from: string; pct: number | null; seconds: number | null; stalled: boolean };
+  | { t: "stat"; from: string; pct: number | null; seconds: number | null; stalled: boolean }
+  /** The host's audio / subtitle choice changed. */
+  | ({ t: "tracks" } & HostTracks)
+  /** A member's emoji reaction (never our own: the relay skips the sender). */
+  | { t: "react"; from: string; emoji: string }
+  /** The host started (`at`, relay clock) or cancelled (`at` null) the start
+   *  countdown. Sent to everyone, the host included. */
+  | { t: "countdown"; at: number | null; serverNow?: number; driverId: string | null };
 
 /** A snapshot of LOCAL playback the store reads to broadcast / tick. */
 export interface LocalPlayback {
@@ -133,6 +170,12 @@ export interface PlaybackBridge {
   /** Open the party's title locally, landing on the stream picker (and
    *  highlighting the leader's stream when `streamKey` matches). */
   openVideo: (target: {
+    metaId: string; mediaType: string | null; videoKey: string | null;
+    title: string | null; streamKey: string | null;
+  }) => void;
+  /** Follow the host to another episode of the title being watched. Optional:
+   *  without it the store opens the episode's stream picker (openVideo). */
+  followVideo?: (target: {
     metaId: string; mediaType: string | null; videoKey: string | null;
     title: string | null; streamKey: string | null;
   }) => void;

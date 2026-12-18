@@ -47,6 +47,25 @@ const MAX_TITLE = 300;
 const MAX_NAME = 40;
 const MAX_POSTER = 1024;
 
+// What this relay understands beyond the original protocol, sent in `welcome`.
+// A client sends a frame of these kinds only when its relay lists it, so an
+// older relay (which drops unknown frames) never leaves a feature half on.
+//   react      emoji reactions (fixed set, rate-capped per member)
+//   tracks     the host's audio / subtitle languages, for "match the host"
+//   countdown  a synced start countdown while the host holds the stream
+//   join-page  GET /join/<code>: an invite page with an "Open in Aura" button
+const RELAY_CAPS = ["react", "tracks", "countdown", "join-page"];
+// The only reactions the relay forwards (anything else is dropped).
+const REACTIONS = new Set(["\u{1F44F}", "\u{1F602}", "\u{1F62E}", "\u{1F60D}", "\u{1F525}", "\u{1F631}", "\u{1F622}", "\u{1F389}"]);
+// Reactions get their own budget, far below the frame limit: a held key must
+// not crowd out the host's control and tick frames, which share that bucket.
+const REACT_RATE = 2;  // per second, sustained
+const REACT_BURST = 5;
+// How long a start countdown runs (the host's client asks; clamped here).
+const COUNTDOWN_MIN_MS = 2000;
+const COUNTDOWN_MAX_MS = 6000;
+const COUNTDOWN_DEFAULT_MS = 3600;
+
 // "Vote to Watch": at most MAX_VOTES concurrent polls, each living VOTE_TTL_MS.
 // A poll WINS on unanimous yes (every current member has cast yes), FAILS on
 // any no, and EXPIRES after the TTL with no decision. The relay is the
@@ -99,6 +118,12 @@ export default {
       });
     }
 
+    // /join/<code>: the invite page. Plain HTML with a button that opens
+    // aura://party/<code>. Never an automatic redirect: browsers drop an
+    // unprompted jump to a custom scheme, and a click is what they allow.
+    const j = url.pathname.match(/^\/join\/([A-Za-z0-9]{4,16})\/?$/);
+    if (j && request.method === "GET") return joinPage(j[1].toUpperCase());
+
     // /room/<code> — tight match on the generated code shape (4-16 alnum).
     const m = url.pathname.match(/^\/room\/([A-Za-z0-9]{4,16})$/);
     if (!m) return new Response("not found", { status: 404 });
@@ -121,6 +146,54 @@ export default {
   },
 };
 
+/** The invite page for `code` (already checked to be 4-16 letters and digits,
+ *  so it needs no escaping). No script, no outside resources. */
+function joinPage(code) {
+  const html = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Join the Watch Party ${code}</title>
+<style>
+:root{color-scheme:dark}
+body{margin:0;min-height:100vh;display:grid;place-items:center;background:radial-gradient(1200px 600px at 50% -10%,#2a2140,#0b0c12 60%);color:#eceaf6;font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{width:min(92vw,420px);padding:36px 32px;border-radius:24px;background:rgb(20 20 30/.72);box-shadow:inset 0 1px 0 rgb(255 255 255/.08),0 24px 64px rgb(0 0 0/.5);text-align:center}
+h1{margin:0 0 6px;font-size:22px;font-weight:650}
+p{margin:0;color:rgb(236 234 246/.72)}
+.code{margin:22px 0 26px;font:600 30px/1 ui-monospace,"Cascadia Mono",Consolas,monospace;letter-spacing:.18em;color:#fff}
+a.open{display:inline-block;padding:12px 26px;border-radius:999px;background:linear-gradient(90deg,#b77cff,#7ff0d0);color:#0b0c12;font-weight:650;text-decoration:none}
+a.open:focus-visible{outline:2px solid #fff;outline-offset:3px}
+.small{margin-top:22px;font-size:13px}
+.small a{color:#c9b6ff}
+</style></head>
+<body><main>
+<h1>You're invited to a Watch Party</h1>
+<p>Open it in Aura to join the room.</p>
+<div class="code" aria-label="Room code">${code}</div>
+<a class="open" href="aura://party/${code}">Open in Aura</a>
+<p class="small">Aura not opening? Start it, open Watch Party and enter the code above.<br>
+Don't have it yet? <a href="https://github.com/rm-sage/Aura/releases/latest" rel="noopener">Get Aura</a></p>
+</main></body></html>`;
+  return new Response(html, {
+    status: 200,
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-store",
+      "x-robots-tag": "noindex",
+      "referrer-policy": "no-referrer",
+      "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    },
+  });
+}
+
+/** A peer-supplied track description: language and title only, capped. */
+function trackOf(v) {
+  if (!v || typeof v !== "object") return null;
+  const lang = str(v.lang, 16);
+  const title = str(v.title, 120);
+  return lang || title ? { lang, title } : null;
+}
+
 export class Room {
   /** @param {DurableObjectState} state */
   constructor(state, env) {
@@ -137,6 +210,8 @@ export class Room {
     // ~0.5/s, controls on user action) never approaches the budget.
     /** @type {Map<WebSocket, { tokens: number, last: number }>} */
     this.rates = new Map();
+    /** Reactions' own bucket per socket (REACT_RATE / REACT_BURST). */
+    this.reactRates = new Map();
     this.lastSweep = 0;
     // Answer a client's heartbeat without waking the room. The runtime also
     // stamps each socket with its last ping, which sweepStale() reads.
@@ -195,6 +270,7 @@ export class Room {
       for (const s of this.state.getWebSockets()) {
         if (s.readyState !== 1 || (s.deserializeAttachment() || {}).id !== memberId) continue;
         this.rates.delete(s);
+        this.reactRates.delete(s);
         try { s.close(4000, "replaced by a newer connection"); } catch { /* already closing */ }
       }
     }
@@ -243,6 +319,7 @@ export class Room {
 
     // Hand the joiner the current playback state + roster, then tell the room.
     const stateNow = await this.loadState();
+    const tracksNow = await this.state.storage.get("tracks");
     server.send(JSON.stringify({
       t: "welcome",
       selfId: member.id,
@@ -250,6 +327,9 @@ export class Room {
       state: stateNow,
       members: this.roster(),
       leaderId: this.effectiveLeader(),
+      caps: RELAY_CAPS,
+      // The host's tracks for the title the room is on (older ones are stale).
+      tracks: tracksNow && tracksNow.videoKey != null && tracksNow.videoKey === stateNow.videoKey ? tracksNow : null,
     }));
     // Seed the joiner with any open votes — without this they can't see or cast,
     // and (since unanimity counts the whole roster) their silent presence would
@@ -363,6 +443,7 @@ export class Room {
             updatedAt: Date.now(), driverId: me.id ?? null,
           };
           await this.saveState(blank);
+          try { await this.state.storage.delete("tracks"); } catch { /* ignore */ }
           this.broadcast({ t: "control", ...blank }, ws);
           break;
         }
@@ -434,6 +515,44 @@ export class Room {
           this.broadcast({ t: "stat", from: me.id, pct, seconds, stalled: !!msg.stalled }, ws);
           break;
         }
+        case "tracks": {
+          // The host's audio and subtitle choice, so a member can match it.
+          // Language and title only. Only for the title the room is on.
+          if (!this.isLeader(me.id)) break;
+          const st = await this.loadState();
+          const videoKey = str(msg.videoKey, MAX_VIDEOKEY);
+          if (videoKey == null || videoKey !== st.videoKey) break;
+          const tracks = { videoKey, audio: trackOf(msg.audio), sub: trackOf(msg.sub), subOff: !!msg.subOff };
+          await this.state.storage.put("tracks", tracks);
+          this.broadcast({ t: "tracks", ...tracks }, ws);
+          break;
+        }
+        case "react": {
+          // An emoji from the fixed set, to everyone else. Its own budget.
+          if (!me.id || typeof msg.emoji !== "string" || !REACTIONS.has(msg.emoji)) break;
+          if (!this.allowReact(ws)) break;
+          this.broadcast({ t: "react", from: me.id, emoji: msg.emoji }, ws);
+          break;
+        }
+        case "countdown": {
+          // The host starts (or cancels) a countdown on a held stream. The relay
+          // sets the moment on its own clock and tells EVERYONE, the host too,
+          // so every client counts to the same instant. Decoration only: the
+          // stream starts with the host's control frame, as without it.
+          if (!this.isLeader(me.id)) break;
+          const st = await this.loadState();
+          if (!st.staging || st.videoKey == null) break;
+          let at = null;
+          if (!msg.cancel) {
+            const asked = Number(msg.ms);
+            const lead = Number.isFinite(asked)
+              ? Math.max(COUNTDOWN_MIN_MS, Math.min(COUNTDOWN_MAX_MS, asked)) : COUNTDOWN_DEFAULT_MS;
+            at = Date.now() + lead;
+          }
+          await this.saveState({ ...st, countdownAt: at });
+          this.broadcast({ t: "countdown", at, serverNow: Date.now(), driverId: me.id });
+          break;
+        }
         case "vote-start": {
           // Any member proposes a title; the proposer auto-casts yes.
           if (!me.id) break; // no stable id ⇒ can't dedup a voter; reject
@@ -491,6 +610,7 @@ export class Room {
   async webSocketClose(ws) {
     await this.ensureMeta();
     this.rates.delete(ws); // drop the leaver's rate-limit bucket
+    this.reactRates.delete(ws);
     try { ws.close(); } catch { /* already closing */ }
     // effectiveLeader() recomputes here: a departed leader (graceful bye already
     // moved leaderId; an ungraceful drop falls through to the longest-present
@@ -519,9 +639,10 @@ export class Room {
     // Last member out — drop the room's persisted blobs so an abandoned code
     // doesn't leave storage resident forever.
     if (this.roster().length === 0) {
-      try { await this.state.storage.delete(["state", "votes", "meta"]); } catch { /* ignore */ }
+      try { await this.state.storage.delete(["state", "votes", "meta", "tracks"]); } catch { /* ignore */ }
       this.meta = { order: [], leaderId: null, secrets: {} };
       this.rates.clear();
+      this.reactRates.clear();
     }
   }
 
@@ -551,6 +672,18 @@ export class Room {
     return true;
   }
 
+  /** The reactions bucket (REACT_RATE sustained, REACT_BURST at once). */
+  allowReact(ws) {
+    const now = Date.now();
+    let r = this.reactRates.get(ws);
+    if (!r) { r = { tokens: REACT_BURST, last: now }; this.reactRates.set(ws, r); }
+    r.tokens = Math.min(REACT_BURST, r.tokens + ((now - r.last) / 1000) * REACT_RATE);
+    r.last = now;
+    if (r.tokens < 1) return false;
+    r.tokens -= 1;
+    return true;
+  }
+
   /** Drop members whose client used to ping and has stopped. Their socket can
    *  stay OPEN here long after the machine is gone, and a ghost host keeps the
    *  crown while everyone else is locked out. Clients that never ping (older
@@ -572,7 +705,7 @@ export class Room {
   /** Clear the staging hold, hand the state to the current leader and tell
    *  everyone. @param {RoomState} st */
   async releaseStaging(st) {
-    const fixed = { ...st, staging: false, driverId: this.effectiveLeader(), updatedAt: Date.now() };
+    const fixed = { ...st, staging: false, countdownAt: null, driverId: this.effectiveLeader(), updatedAt: Date.now() };
     await this.saveState(fixed);
     this.broadcast({ t: "control", ...fixed });
   }

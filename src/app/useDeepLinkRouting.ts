@@ -20,6 +20,20 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { type Dispatch, type SetStateAction, useEffect } from "react";
 import type { CatalogTarget } from "./appHelpers";
+import { partyCodeFromLink } from "../watchTogether/store";
+
+/** A Watch Party invite (`aura://party/CODE`, from the relay's join page):
+ *  opens the party panel with the code ready. Never joins by itself (the
+ *  member presses Join), and never from `stremio://`. */
+function routePartyInvite(url: URL): boolean {
+  if (url.protocol !== "aura:" || url.hostname !== "party") return false;
+  const code = partyCodeFromLink(url.pathname.split("/").filter(Boolean)[0] ?? "");
+  if (code) window.dispatchEvent(new CustomEvent("aura:party-invite", { detail: { code } }));
+  return true;
+}
+/** Set once this webview session has handled the link Aura was STARTED with
+ *  (a reload keeps sessionStorage, so it is not offered again). */
+const STARTUP_LINK_DONE = "aura:deeplink:startup-done";
 
 export interface DeepLinkRoutingCtx {
   openDetail: (meta: MetaPreview) => void;
@@ -42,6 +56,7 @@ export function useDeepLinkRouting(ctx: DeepLinkRoutingCtx) {
     const p = listen<string>("deep-link", ({ payload }) => {
       try {
         const url = new URL(payload);
+        if (routePartyInvite(url)) return;
         // OAuth callback from the VPS proxy at aura.animasec.dev. The
         // proxy exchanges the provider's authorization code for an
         // access_token (using the client_secret it holds), then
@@ -142,6 +157,27 @@ export function useDeepLinkRouting(ctx: DeepLinkRoutingCtx) {
         }
       } catch {}
     });
-    return () => { p.then((fn) => fn()).catch(() => {}); };
+    // A link that STARTED Aura (it was closed when the invite was opened)
+    // never comes through the event above: the deep-link plugin keeps it as
+    // the "current" link. Only a party invite is taken from there; the other
+    // routes are always sent to a running app.
+    let cancelled = false;
+    let done = false;
+    try { done = sessionStorage.getItem(STARTUP_LINK_DONE) === "1"; } catch { /* private */ }
+    if (!done) {
+      try { sessionStorage.setItem(STARTUP_LINK_DONE, "1"); } catch { /* private */ }
+      invoke<string[] | null>("plugin:deep-link|get_current")
+        .then((urls) => {
+          if (cancelled || !urls) return;
+          for (const raw of urls) {
+            try { if (routePartyInvite(new URL(raw))) break; } catch { /* not a url */ }
+          }
+        })
+        .catch(() => {});
+    }
+    return () => {
+      cancelled = true;
+      p.then((fn) => fn()).catch(() => {});
+    };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 }
