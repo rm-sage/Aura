@@ -30,9 +30,8 @@
 // band crossed the tile once every 4 s and then rested: an installed build
 // boots faster than one pass, so the band was usually cut off mid-tile). A
 // soft light circles the mark at a steady pace and never stops: a lilac to
-// mint lobe raking the neon tubes and the border, a faint bloom lift in the
-// same direction, and a small soft reflection gliding just inside the glass
-// rim. Every frame of the loop looks alike, so it has no start or end to
+// mint lobe raking the neon tubes and the border, a bloom lift in the same
+// direction, and a neon glow outside the tile following it round. Every frame of the loop looks alike, so it has no start or end to
 // miss. Compositor only: each layer is a pre-rendered gradient square that
 // only rotates (one linear turn) under a STATIC mask built here from the real
 // paths, so a busy main thread never holds it up.
@@ -62,8 +61,6 @@ const svgOpen = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${MARK_VIEWBOX
 const strokeG = (sw, extra = "") =>
   `<g fill="none" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="miter" stroke-miterlimit="8"${extra}>`;
 
-/** The glass: the tile's face. */
-const MASK_GLASS = svgUrl(`${svgOpen}${tileRect(' fill="#fff"')}</svg>`);
 /** The halo: the strokes and the border, wide and blurred. */
 const MASK_HALO = svgUrl(
   `${svgOpen}<filter id="b" filterUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">` +
@@ -96,7 +93,7 @@ const MASK_TUBE = svgUrl(
 // Lights: one square per layer, centred on the tile and big enough to cover
 // it at every angle (96 x sqrt 2 < 144), turned about the tile's centre. The
 // lobes are conic (an angle from the centre), so a lobe is a wedge that is
-// widest at the rim; the glass reflection is a radial spot near the top edge.
+// widest at the rim.
 // Each lobe sits at 180 deg in its square, well clear of the conic's 0 / 360
 // seam (transparent on both sides of it).
 // ---------------------------------------------------------------------------
@@ -134,9 +131,9 @@ const AURA = lobe([
   [-112, T], [-72, rgb(...PURPLE, 0.34)], [-30, rgb(205, 165, 255, 0.62)], [0, rgb(236, 228, 255, 0.7)],
   [30, rgb(160, 245, 220, 0.62)], [72, rgb(...MINT, 0.34)], [112, T],
 ]);
-// The glass: a reflection gliding just inside the rim (the tile's top edge is
-// 24 px down the square).
-const SHEEN = `radial-gradient(34px 24px at 50% 38px,${rgb(255, 255, 255, 0.16)},${rgb(255, 255, 255, 0.06)} 55%,${T})`;
+// No glass reflection (removed 2026-12-18, the user): it sat at the top of
+// its square while the lobes sit at 180 deg, so a white spot always travelled
+// on the side opposite the light.
 
 // ---------------------------------------------------------------------------
 // Motion: one linear turn per period, from an upper-right start so the first
@@ -159,10 +156,8 @@ const CSS = [
   `.aura-splash-band.aura-splash-aura{left:${48 + PAD - SQ_A / 2}px;top:${48 + PAD - SQ_A / 2}px;width:${SQ_A}px;height:${SQ_A}px}`,
   `.aura-splash-m-aura{mask:${MASK_AURA} 0 0/100% 100% no-repeat}`,
   `.aura-splash-aura{background:${AURA}}`,
-  `.aura-splash-m-glass{mask:${MASK_GLASS} 0 0/100% 100% no-repeat}`,
   `.aura-splash-m-halo{mask:${MASK_HALO} 0 0/100% 100% no-repeat}`,
   `.aura-splash-m-tube{mask:${MASK_TUBE} 0 0/100% 100% no-repeat}`,
-  `.aura-splash-sheen{background:${SHEEN}}`,
   `.aura-splash-halo{background:${HALO}}`,
   `.aura-splash-tube{background:${TUBE}}`,
   `@keyframes aura-splash-orbit{0%{transform:rotate(${START}deg)}100%{transform:rotate(${START + 360}deg)}}`,

@@ -280,13 +280,11 @@ export const MARK_COUNTER_HOLE = `M ${MARK_FOLD.trim().split(/\s+/).slice(-2).jo
 /** The orbit's turn, in seconds (splash.mjs's keyframes). */
 export const SPLASH_FX_PERIOD_S = 5;
 
-/** The inner markup of `<span class="aura-splash-fx">`: four static masks
- *  (a glow outside the tile, the glass, a soft halo round the strokes, the
- *  strokes themselves), each holding the turning light it shows. */
+/** The inner markup of `<span class="aura-splash-fx">`: three static masks
+ *  (a glow outside the tile, a soft halo round the strokes, the strokes
+ *  themselves), each holding the turning light it shows. */
 export const SPLASH_FX_MARKUP =
   `<i class="aura-splash-m aura-splash-m-aura"><b class="aura-splash-band aura-splash-aura"></b></i>` +
-  `<i class="aura-splash-m aura-splash-m-glass">` +
-  `<b class="aura-splash-band aura-splash-sheen"></b></i>` +
   `<i class="aura-splash-m aura-splash-m-halo"><b class="aura-splash-band aura-splash-halo"></b></i>` +
   `<i class="aura-splash-m aura-splash-m-tube">` +
   `<b class="aura-splash-band aura-splash-tube"></b></i>`;

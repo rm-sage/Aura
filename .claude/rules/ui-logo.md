@@ -68,7 +68,8 @@ highlight, at most about 30 levels over the still mark at 3x).
 ROUND 2 (2026-12-18, the user: "too subtle at the moment", after "not too flashy" for round 1): one
 turn every 5 s; the tube lobe about 168 deg wide with flanks at 0.78 and the core capped at 0.9 (still
 never #fff at 1, still dimmed by the tube mask near the key light); the halo lift at 0.52; the glass
-reflection at 0.16; and a fourth layer, the AURA, a neon glow OUTSIDE the tile that follows the same
+reflection REMOVED (the user: a "bright white circle that opposes the glow": it sat at the top of its
+square, opposite the lobes at 180 deg; never bring it back); and a new layer, the AURA, a neon glow OUTSIDE the tile that follows the same
 light round it (a wide blurred copy of the tile border, its own grown viewBox). For it
 `.aura-splash-fx` reaches 32 px past the 96 px box on every side (`inset: -32px`, still
 `contain: strict`) and the other masks sit back on the box (`inset: 32px`); the aura square is 232 px.
