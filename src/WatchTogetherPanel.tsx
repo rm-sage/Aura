@@ -29,8 +29,7 @@ import type { MetaPreview } from "./types";
 import type { MemberStat, VotePoll, WatchMember } from "./watchTogether/types";
 import { AvatarPicture, PartyAvatar } from "./PartyAvatar";
 import PartyAvatarPicker from "./PartyAvatarPicker";
-import { getPartyAvatar, getPartyAvatarImage } from "./watchTogether/store";
-import { useCharacter } from "./partyAvatars";
+import { useOwnAvatarSrc } from "./partyAvatars";
 
 interface Props {
   open: boolean;
@@ -459,9 +458,7 @@ function ConfigNotice({
 /** Our own avatar beside the name field: opens the picker. Initials until one
  *  is picked. */
 function SelfAvatarButton({ name, onClick }: { name: string; onClick: () => void }) {
-  const a = getPartyAvatar();
-  const ch = useCharacter(a?.source === "anilist" ? a.characterId : null);
-  const src = a?.source === "custom" ? getPartyAvatarImage() : ch?.image ?? null;
+  const src = useOwnAvatarSrc();
   return (
     <button
       type="button"

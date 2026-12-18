@@ -11,6 +11,9 @@ import { anchorFromElement, type PartyAnchor } from "./partyAnchor";
 import { usePopPresence } from "./popPresence";
 import { useGlassStyle } from "./glassStyle";
 import { useListDroplet } from "./glassListDroplet";
+import { useOwnAvatarSrc } from "./partyAvatars";
+import { AvatarPicture } from "./PartyAvatar";
+import PartyAvatarPicker from "./PartyAvatarPicker";
 
 // ---------------------------------------------------------------------------
 // AccountButton: the rail's "User Panel" row (first row of the rail's top
@@ -40,6 +43,12 @@ export default function AccountButton({
   loggedIn, email, nickname, onLoginRequest, onLogout,
 }: Props) {
   const [open, setOpen] = useState(false);
+  // The avatar picker (the Watch Party avatar, shown here too), a layer
+  // above the popover: Escape and outside presses go to it first.
+  const [picking, setPicking] = useState(false);
+  const pickingRef = useRef(false);
+  useLayoutEffect(() => { pickingRef.current = picking; }, [picking]);
+  const avatar = useOwnAvatarSrc();
   // Measured by ProfilePopover to seat itself beside this row.
   const triggerRef = useRef<HTMLButtonElement>(null);
 
@@ -61,7 +70,8 @@ export default function AccountButton({
       const insidePopover = target?.closest?.("[data-profile-popover]");
       const onTriggerBtn  = target?.closest?.("[data-profile-trigger]");
       const inContextMenu = target?.closest?.("[data-aura-context-menu]");
-      if (!insidePopover && !onTriggerBtn && !inContextMenu) setOpen(false);
+      const inPicker = target?.closest?.("[data-party-avatar-picker]");
+      if (!insidePopover && !onTriggerBtn && !inContextMenu && !inPicker) setOpen(false);
     };
     // Capture phase, and stopped there: the window-level Escape handlers (App's,
     // the catalog page's) would otherwise close the page under the popover too.
@@ -69,6 +79,7 @@ export default function AccountButton({
       if (e.key !== "Escape") return;
       e.preventDefault();
       e.stopPropagation();
+      if (pickingRef.current) { setPicking(false); return; }
       returnFocus();
       setOpen(false);
     };
@@ -105,7 +116,10 @@ export default function AccountButton({
         // this node by selector, so dropping it makes the popover close on
         // its own trigger.
         extraProps={{ "data-profile-trigger": true }}
-        icon={initials ? (
+        // The avatar, when one is picked, in place of the monogram.
+        icon={avatar ? (
+          <AvatarPicture src={avatar} className="w-6 h-6 rounded-full" />
+        ) : initials ? (
           <span className="aura-rail-monogram">{initials}</span>
         ) : (
           <AuraLogo size={22} />
@@ -120,8 +134,11 @@ export default function AccountButton({
           nickname={nickname}
           onLogin={() => { returnFocus(); setOpen(false); onLoginRequest?.(); }}
           onLogout={() => { returnFocus(); setOpen(false); onLogout?.(); }}
+          avatar={avatar}
+          onAvatar={() => setPicking(true)}
         />
       </RailPopup>
+      {picking && <PartyAvatarPicker overPlayer={false} onClose={() => setPicking(false)} />}
     </>
   );
 }
@@ -165,8 +182,10 @@ const SignInIcon = () => (
 const PROFILE_EXIT_MS = 200;
 
 function ProfilePopover({
-  open, triggerRef, loggedIn, email, nickname, onLogin, onLogout,
+  open, triggerRef, loggedIn, email, nickname, onLogin, onLogout, avatar, onAvatar,
 }: {
+  avatar: string | null;
+  onAvatar: () => void;
   open: boolean;
   triggerRef: React.RefObject<HTMLButtonElement | null>;
   loggedIn: boolean;
@@ -296,7 +315,9 @@ function ProfilePopover({
         <span className="relative flex items-center justify-center w-12 h-12 rounded-full
                          bg-white/5 border border-white/10"
               style={{ boxShadow: "0 0 28px rgb(var(--ln-accent-rgb) / 0.22)" }}>
-          {popInitials ? (
+          {avatar ? (
+            <AvatarPicture src={avatar} className="absolute inset-0 w-full h-full rounded-full" />
+          ) : popInitials ? (
             <span className="aura-rail-monogram aura-profile-monogram">{popInitials}</span>
           ) : (
             <AuraLogo size={36} />
@@ -367,6 +388,16 @@ function ProfilePopover({
           ref={droplet.ref}
           aria-hidden
           className="aura-glass-hl aura-glass-hl-inset"
+        />
+        <PopoverButton
+          icon={
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"
+                 strokeLinecap="round" aria-hidden>
+              <circle cx="12" cy="12" r="10" /><circle cx="12" cy="10" r="3" /><path d="M6.2 18.6a7 7 0 0 1 11.6 0" />
+            </svg>
+          }
+          label={avatar ? "Change avatar" : "Choose an avatar"}
+          onClick={onAvatar}
         />
         {loggedIn && (
           <PopoverButton

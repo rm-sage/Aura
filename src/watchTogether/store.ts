@@ -470,6 +470,18 @@ function wireAvatar(): string | null {
 /** Set (or clear, with null) this install's avatar. A custom one needs its
  *  picture (`img`, a small data: image). Tells the room at once when the relay
  *  supports avatars; otherwise it applies from the next party. */
+// The own avatar is read outside the party too (the User Panel row): a change
+// tells those readers without waking every party subscriber.
+const ownAvatarListeners = new Set<() => void>();
+let ownAvatarVersion = 0;
+export function subscribeOwnAvatar(fn: () => void): () => void {
+  ownAvatarListeners.add(fn);
+  return () => { ownAvatarListeners.delete(fn); };
+}
+export function getOwnAvatarVersion(): number {
+  return ownAvatarVersion;
+}
+
 export function setPartyAvatar(choice: PartyAvatarChoice | null, img?: string): boolean {
   if (choice?.source === "custom" && !isAvatarImage(img)) return false;
   const hadCustom = getPartyAvatar()?.source === "custom";
@@ -494,6 +506,8 @@ export function setPartyAvatar(choice: PartyAvatarChoice | null, img?: string): 
     else if (hadCustom) send({ t: "avatar-img", img: null });
     send({ t: "hello", avatar: wireAvatar() });
   }
+  ownAvatarVersion += 1;
+  for (const l of ownAvatarListeners) l();
   emit();
   return true;
 }

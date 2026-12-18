@@ -24,10 +24,10 @@ import { isAnimeLibraryItem, isAnimeMeta } from "./aiometadata";
 import { peekRichestCachedDetailById } from "./metaCache";
 import { SegmentedControl } from "./settingsControls";
 import { keepPanelKeysFromPlayer } from "./downloadsPanel";
-import { getPartyAvatar, getPartyAvatarImage, setPartyAvatar } from "./watchTogether/store";
+import { getPartyAvatar, setPartyAvatar } from "./watchTogether/store";
 import {
-  type AnimeCharacter, type TitleCast, cachedTitleCast, characterErrorText, loadTitleCast, makeAvatarImage,
-  rememberCharacters, searchCharacters, useCharacter,
+  type AnimeCharacter, type CharacterSearch, type TitleCast, cachedTitleCast, characterErrorText, loadTitleCast,
+  makeAvatarImage, rememberCharacters, searchCharacters, useOwnAvatarSrc,
 } from "./partyAvatars";
 import { AvatarPicture } from "./PartyAvatar";
 import type { LibraryItem } from "./types";
@@ -61,7 +61,7 @@ export default function PartyAvatarPicker({ onClose, overPlayer }: { onClose: ()
           <CurrentAvatar />
           <div className="min-w-0 flex-1">
             <h2 className="text-white text-[16px] font-semibold leading-tight">Choose an avatar</h2>
-            <p className="text-white/60 text-[12px] leading-snug">Everyone in your Watch Party sees it.</p>
+            <p className="text-white/60 text-[12px] leading-snug">Shown on your User Panel and to your Watch Party.</p>
           </div>
           {current && (
             <button
@@ -108,9 +108,7 @@ export default function PartyAvatarPicker({ onClose, overPlayer }: { onClose: ()
 
 /** The avatar in use now, at the picker's top left. */
 function CurrentAvatar() {
-  const a = getPartyAvatar();
-  const ch = useCharacter(a?.source === "anilist" ? a.characterId : null);
-  const src = a?.source === "custom" ? getPartyAvatarImage() : ch?.image ?? null;
+  const src = useOwnAvatarSrc();
   return (
     <span className="relative w-11 h-11 rounded-full flex-shrink-0 overflow-hidden bg-white/10 flex items-center justify-center">
       {src ? <AvatarPicture src={src} className="w-full h-full rounded-full" />
@@ -230,7 +228,7 @@ function LibraryTab({ onPick, onSearch }: { onPick: (c: AnimeCharacter) => void;
 
 function SearchTab({ onPick }: { onPick: (c: AnimeCharacter) => void }) {
   const [q, setQ] = useState("");
-  const [results, setResults] = useState<AnimeCharacter[] | null>(null);
+  const [results, setResults] = useState<CharacterSearch | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const seq = useRef(0);
@@ -269,10 +267,38 @@ function SearchTab({ onPick }: { onPick: (c: AnimeCharacter) => void }) {
       <div className="flex-1 min-h-0 overflow-y-auto pr-1">
         {error && <Note>{error}</Note>}
         {!error && busy && !results && <Note>Searching…</Note>}
-        {!error && results && results.length === 0 && !busy && <Note>No anime characters found.</Note>}
-        {!error && results && results.length > 0 && <CharacterGrid list={results} onPick={onPick} showAnime />}
-        {!results && !busy && !error && <Note>Type a name, like Frieren or Spike.</Note>}
+        {!error && results && results.characters.length === 0 && results.titles.length === 0 && !busy && (
+          <Note>No anime or characters found.</Note>
+        )}
+        {!error && results && <SearchResults results={results} onPick={onPick} />}
+        {!results && !busy && !error && <Note>Type a character or an anime, like Frieren or Cowboy Bebop.</Note>}
       </div>
+    </div>
+  );
+}
+
+/** A search's answer in sections: a show whose title IS the query first
+ *  ("Bleach"), then characters by name ("Ichigo"), then the other shows the
+ *  title search found. */
+function SearchResults({ results, onPick }: { results: CharacterSearch; onPick: (c: AnimeCharacter) => void }) {
+  const exact = results.titles.filter((t) => t.exact);
+  const near = results.titles.filter((t) => !t.exact);
+  const show = (t: CharacterSearch["titles"][number]) => (
+    <section key={`t${t.anilistId ?? t.title}`} aria-label={t.title}>
+      <h3 className="text-white/75 text-[12.5px] font-semibold mb-1.5 px-1 truncate">{t.title}</h3>
+      <CharacterGrid list={t.characters} onPick={onPick} />
+    </section>
+  );
+  return (
+    <div className="space-y-4">
+      {exact.map(show)}
+      {results.characters.length > 0 && (
+        <section aria-label="Characters">
+          <h3 className="text-white/55 text-[11px] font-semibold uppercase tracking-wider mb-1.5 px-1">Characters</h3>
+          <CharacterGrid list={results.characters} onPick={onPick} showAnime />
+        </section>
+      )}
+      {near.map(show)}
     </div>
   );
 }

@@ -11,6 +11,11 @@
 //! picker can simply say "try again". Anime only: a search drops characters
 //! with no anime, and a title's characters come from its anime entry.
 //!
+//! A search reads two things in ONE request: characters whose NAME matches and
+//! the casts of the anime whose TITLE matches ("BLEACH" names no character,
+//! "Ichigo" names a few shows and many characters). Title casts come back
+//! deduplicated across the shows (a sequel repeats its main cast).
+//!
 //! Nothing is stored here. Art is never copied or re-hosted: the frontend
 //! loads AniList's own small ("medium") image straight from AniList's CDN, and
 //! this module hands back only addresses on that CDN (`clean_image`).
@@ -37,7 +42,10 @@ const PAGE: u32 = 30;
 const IDS_MAX: usize = 25;
 
 const BY_IDS_QUERY: &str = "query ($ids: [Int], $n: Int) { Page(perPage: $n) { characters(id_in: $ids) { id name { userPreferred } image { medium } } } }";
-const SEARCH_QUERY: &str = "query ($q: String, $n: Int) { Page(perPage: $n) { characters(search: $q, sort: [SEARCH_MATCH]) { id name { userPreferred } image { medium } media(type: ANIME, perPage: 1, sort: [POPULARITY_DESC]) { nodes { title { userPreferred } } } } } }";
+/// Shows a search reads the cast of, and characters per show.
+const SEARCH_TITLES: u32 = 3;
+const SEARCH_TITLE_CAST: u32 = 24;
+const SEARCH_QUERY: &str = "query ($q: String, $n: Int, $t: Int, $tc: Int) { chars: Page(perPage: $n) { characters(search: $q, sort: [SEARCH_MATCH]) { id name { userPreferred } image { medium } media(type: ANIME, perPage: 1, sort: [POPULARITY_DESC]) { nodes { title { userPreferred } } } } } shows: Page(perPage: $t) { media(search: $q, type: ANIME, isAdult: false, sort: [SEARCH_MATCH]) { id title { userPreferred romaji english } characters(sort: [ROLE, RELEVANCE, ID], perPage: $tc) { nodes { id name { userPreferred } image { medium } } } } } }";
 const MEDIA_FIELDS: &str = "id title { userPreferred } characters(sort: [ROLE, RELEVANCE, ID], perPage: $n) { nodes { id name { userPreferred } image { medium } } }";
 
 #[derive(Deserialize, Debug)]
@@ -134,9 +142,19 @@ async fn search(raw: &str) -> Result<Value, String> {
     if q.chars().count() < 2 || q.chars().count() > SEARCH_MAX {
         return Err("bad_request".to_string());
     }
-    let data = post(SEARCH_QUERY, json!({ "q": q, "n": PAGE }), "character search").await?;
+    let vars = json!({ "q": q, "n": PAGE, "t": SEARCH_TITLES, "tc": SEARCH_TITLE_CAST });
+    let data = post(SEARCH_QUERY, vars, "character search").await?;
+    Ok(shape_search(&data, q))
+}
+
+/// `{ characters, titles }` from a search answer. `characters`: name matches
+/// with an anime. `titles`: each matching show's cast, minus anyone an earlier
+/// show already listed (a show left with nobody is dropped), and `exact` when
+/// one of its titles IS the query (letters and digits only, case ignored),
+/// which the picker shows before the name matches.
+fn shape_search(data: &Value, q: &str) -> Value {
     let chars: Vec<Character> = data
-        .pointer("/data/Page/characters")
+        .pointer("/data/chars/characters")
         .and_then(Value::as_array)
         .map(|a| {
             a.iter()
@@ -148,7 +166,39 @@ async fn search(raw: &str) -> Result<Value, String> {
                 .collect()
         })
         .unwrap_or_default();
-    Ok(json!({ "characters": chars }))
+    let want = squash(q);
+    let mut seen = std::collections::HashSet::new();
+    let mut titles = Vec::new();
+    for m in data.pointer("/data/shows/media").and_then(Value::as_array).into_iter().flatten() {
+        let Some(title) = m.pointer("/title/userPreferred").and_then(Value::as_str) else { continue };
+        let cast: Vec<Character> = m
+            .pointer("/characters/nodes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|c| character(c, None))
+            .filter(|c| seen.insert(c.id))
+            .collect();
+        if cast.is_empty() {
+            continue;
+        }
+        let exact = !want.is_empty()
+            && ["userPreferred", "romaji", "english"].iter().any(|k| {
+                m.pointer(&format!("/title/{k}")).and_then(Value::as_str).map(squash).as_deref() == Some(want.as_str())
+            });
+        titles.push(json!({
+            "anilistId": m.get("id").and_then(Value::as_u64),
+            "title": cap(title, TITLE_MAX),
+            "exact": exact,
+            "characters": cast,
+        }));
+    }
+    json!({ "characters": chars, "titles": titles })
+}
+
+/// Lowercase letters and digits only: "BLEACH" and "Bleach!" compare equal.
+fn squash(s: &str) -> String {
+    s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 
 async fn by_ids(mut ids: Vec<u64>) -> Result<Value, String> {
@@ -253,6 +303,36 @@ mod tests {
         assert!(clean_image("https://s4.anilist.co/file/anilistcdn/character/../media/x.png").is_none());
         assert!(clean_image("https://s4.anilist.co/file/anilistcdn/media/anime/cover/x.png").is_none());
         assert!(clean_image("http://s4.anilist.co/file/anilistcdn/character/medium/x.png").is_none());
+    }
+
+    #[test]
+    fn search_reads_title_casts_deduplicated() {
+        let img = |n: u64| format!("https://s4.anilist.co/file/anilistcdn/character/medium/b{n}-x.png");
+        let ch = |n: u64, name: &str| json!({ "id": n, "name": { "userPreferred": name }, "image": { "medium": img(n) } });
+        let data = json!({ "data": {
+            "chars": { "characters": [
+                { "id": 9, "name": { "userPreferred": "Bleach Girl" }, "image": { "medium": img(9) },
+                  "media": { "nodes": [{ "title": { "userPreferred": "Other Show" } }] } },
+                { "id": 8, "name": { "userPreferred": "Manga Only" }, "image": { "medium": img(8) }, "media": { "nodes": [] } },
+            ] },
+            "shows": { "media": [
+                { "id": 269, "title": { "userPreferred": "BLEACH", "romaji": "BLEACH", "english": "Bleach" },
+                  "characters": { "nodes": [ch(1, "Ichigo"), ch(2, "Rukia")] } },
+                { "id": 116674, "title": { "userPreferred": "BLEACH: Sennen Kessen-hen", "romaji": null, "english": null },
+                  "characters": { "nodes": [ch(1, "Ichigo"), ch(3, "Yhwach")] } },
+                { "id": 5, "title": { "userPreferred": "Recap", "romaji": null, "english": null },
+                  "characters": { "nodes": [ch(2, "Rukia")] } },
+            ] },
+        } });
+        let v = shape_search(&data, "bleach!");
+        let ids = |p: &str| v.pointer(p).and_then(Value::as_array).unwrap().iter().map(|c| c["id"].as_u64().unwrap()).collect::<Vec<_>>();
+        assert_eq!(ids("/characters"), vec![9]);
+        let titles = v["titles"].as_array().unwrap();
+        assert_eq!(titles.len(), 2, "a show with only repeats is dropped");
+        assert_eq!(titles[0]["exact"], json!(true));
+        assert_eq!(titles[1]["exact"], json!(false));
+        assert_eq!(ids("/titles/0/characters"), vec![1, 2]);
+        assert_eq!(ids("/titles/1/characters"), vec![3]);
     }
 
     #[test]

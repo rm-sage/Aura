@@ -18,6 +18,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useSyncExternalStore } from "react";
+import { getOwnAvatarVersion, getPartyAvatar, getPartyAvatarImage, subscribeOwnAvatar } from "./watchTogether/store";
 import { PersistentCache } from "./persistentCache";
 import { AVATAR_IMG_MAX, isAvatarImage } from "./watchTogether/store";
 
@@ -204,10 +205,52 @@ export function loadTitleCast(ref: { id: string; mediaType?: string; title?: str
   return p;
 }
 
-/** Any anime character by name (two characters or more). */
-export async function searchCharacters(query: string): Promise<AnimeCharacter[]> {
-  const res = await invoke<{ characters?: unknown }>("anilist_characters", { action: { kind: "search", query } });
-  return cleanCharacters(res?.characters);
+/** One anime whose title matched a search, with its cast (characters an
+ *  earlier match already listed are left out). `exact`: a title IS the query. */
+export interface TitleMatch {
+  anilistId: number | null;
+  title: string;
+  exact: boolean;
+  characters: AnimeCharacter[];
+}
+export interface CharacterSearch {
+  /** Characters whose name matched. */
+  characters: AnimeCharacter[];
+  /** Anime whose title matched, best first. */
+  titles: TitleMatch[];
+}
+
+/** Anime characters by name, and the casts of anime by title (two
+ *  characters or more), in one AniList request. */
+export async function searchCharacters(query: string): Promise<CharacterSearch> {
+  const res = await invoke<{ characters?: unknown; titles?: unknown }>("anilist_characters", { action: { kind: "search", query } });
+  const titles: TitleMatch[] = [];
+  if (Array.isArray(res?.titles)) {
+    for (const t of res.titles as Array<Record<string, unknown>>) {
+      const characters = cleanCharacters(t?.characters);
+      if (typeof t?.title !== "string" || characters.length === 0) continue;
+      titles.push({
+        anilistId: typeof t.anilistId === "number" ? t.anilistId : null,
+        title: t.title.slice(0, 120),
+        exact: t.exact === true,
+        characters,
+      });
+    }
+  }
+  const characters = cleanCharacters(res?.characters);
+  rememberCharacters(characters);
+  for (const t of titles) rememberCharacters(t.characters);
+  return { characters, titles };
+}
+
+/** The picture of this device's own avatar (a character's or an upload),
+ *  or null for none or one not looked up yet. Follows changes. */
+export function useOwnAvatarSrc(): string | null {
+  useSyncExternalStore(subscribeOwnAvatar, getOwnAvatarVersion);
+  const a = getPartyAvatar();
+  const ch = useCharacter(a?.source === "anilist" ? a.characterId : null);
+  if (a?.source === "custom") return getPartyAvatarImage();
+  return ch?.image ?? null;
 }
 
 /** What a failed AniList read tells the user. */
