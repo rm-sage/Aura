@@ -75,6 +75,16 @@ light round it (a wide blurred copy of the tile border, its own grown viewBox). 
 `contain: strict`) and the other masks sit back on the box (`inset: 32px`); the aura square is 232 px.
 Same rules: rotate only, no rest, phase lock unchanged, paused through the same `.aura-splash-band`
 lists. Checked only in a static render of index.html.
+THE RESTART BUG (2026-12-18; the user: the splash "will lag quite a bit during loading", "always near
+the end of the load time, when the background shifts to the correct theme color", on F5 and on
+startup). Not dropped frames (frame pacing was fine): the orbit SNAPPED BACK. BootSplash passed an
+inline `dangerouslySetInnerHTML={{ __html }}`, and React 19 diffs that prop by OBJECT IDENTITY, so
+every App re-render rewrote the fx innerHTML, replaced every band and restarted its animation at 0
+(about ten times per boot in dev; the mount-only phase lock never saw them). Now the prop is one
+module-level object (`SPLASH_FX_HTML`) and BootSplash is `memo`. NEVER pass an inline `{ __html }` to
+anything that animates. Measured in the dev app (scratchpad `splash/animlog.mjs`, CDP reload): before,
+33 animation objects per boot; after, the static set and one React set, phase-locked (startTime 0).
+The same bug was in v2.5.2's prism sweep.
 
 History, THE SPLASH PRISM SWEEP (2026-12-11, replaced 2026-12-18; the user: the splash logo was "a bit too static", asked for "a
 clean animation loop involving light refraction"; the maintainer picked concept 1 of three). A 4 s

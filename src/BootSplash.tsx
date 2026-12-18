@@ -1,9 +1,17 @@
 // Aura — © 2026 rm-sage. AGPL-3.0-or-later. See LICENSE for full notice.
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import AuraLogo from "./AuraLogo";
 import { SPLASH_FX_MARKUP } from "./brand/auraMark";
+
+// ONE object for the life of the app, never an inline `{ __html }`: React 19
+// diffs this prop by object identity, and a new object on a re-render makes it
+// write innerHTML again even when the string is the same. That replaced every
+// orbit layer, and their animations restarted from the first angle: the light
+// snapped back each time App re-rendered near the end of loading (about ten
+// times per boot), and the phase lock below runs only on mount.
+const SPLASH_FX_HTML = { __html: SPLASH_FX_MARKUP };
 
 // ---------------------------------------------------------------------------
 // BootSplash — Layer B of the two-layer branded loading screen
@@ -29,7 +37,11 @@ interface Props {
   visible: boolean;
 }
 
-export default function BootSplash({ visible }: Props) {
+// Memoised: its one prop changes once per boot, so App's re-renders while
+// loading skip the splash subtree entirely.
+export default memo(BootSplash);
+
+function BootSplash({ visible }: Props) {
   // Track whether we've entered the fade-out phase.
   const [fading, setFading] = useState(false);
   // Track whether the fade is fully complete (unmount gate).
@@ -160,7 +172,7 @@ export default function BootSplash({ visible }: Props) {
           ref={fxRef}
           className="aura-splash-fx"
           aria-hidden
-          dangerouslySetInnerHTML={{ __html: SPLASH_FX_MARKUP }}
+          dangerouslySetInnerHTML={SPLASH_FX_HTML}
         />
       </span>
 
