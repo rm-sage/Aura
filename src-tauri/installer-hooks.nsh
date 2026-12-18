@@ -17,3 +17,21 @@
   DetailPrint "Waiting for any previous Aura instance to close..."
   Sleep 3000
 !macroend
+
+; POSTINSTALL: tell Explorer the app's icon changed. Windows keeps its own
+; icon cache keyed by the exe path, and an update that ships a new icon in the
+; same aura.exe kept showing the OLD one on the taskbar and in Start until
+; that cache was rebuilt. SHChangeNotify(SHCNE_ASSOCCHANGED) flushes it, and
+; ie4uinit -show (Windows 10 and 11) refreshes the per-user icon cache, run
+; hidden through nsExec. The installer is 32-bit, so System32 would be
+; redirected to SysWOW64, which has no ie4uinit: Sysnative is the real
+; System32 from a 32-bit process. Both are best effort: a failure changes
+; nothing.
+!macro NSIS_HOOK_POSTINSTALL
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
+  StrCpy $1 "$WINDIR\Sysnative\ie4uinit.exe"
+  IfFileExists $1 +2 0
+    StrCpy $1 "$WINDIR\System32\ie4uinit.exe"
+  nsExec::Exec '"$1" -show'
+  Pop $1
+!macroend
