@@ -492,7 +492,7 @@ html[data-reduced-motion="true"] .aura-party-react {
   color: rgb(255 255 255 / 0.6);
 }
 .aura-wr-member.is-here .aura-wr-state { color: rgb(167 243 208); }
-.aura-wr-state:has(svg) { color: rgb(252 211 77); }
+.aura-wr-member .aura-wr-state.is-buffering { color: rgb(252 211 77); }
 .aura-wr-more { align-self: center; font-size: 12px; color: rgb(255 255 255 / 0.7); }
 .aura-wr-tray {
   padding: 2px 4px;

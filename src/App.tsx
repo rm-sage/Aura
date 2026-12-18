@@ -77,10 +77,11 @@ import CastSessionBar from "./CastSessionBar";
 import { useCastSession, type CastSession } from "./useCastSession";
 import WatchTogetherPanel from "./WatchTogetherPanel";
 import PlayerPartyHud from "./PlayerPartyHud";
+import { waitingRoomShown } from "./PartyWaitingRoom";
 import PartyVotesOverlay from "./PartyVotesOverlay";
 import {
   setPlaybackBridge, notifyLocalControl, notifyLocalVideo, resyncToRoom, startPartyStream, setLocalStaging, getWatchState, isPartyPlaybackLive, leaveRoom, getPartyStartPosition,
-  openRoomVideo, startPartyCountdown, setPendingInvite,
+  openRoomVideo, startPartyCountdown, setPendingInvite, setPreparingPartyStage,
 } from "./watchTogether/store";
 import { useWatchTogether } from "./watchTogether/useWatchTogether";
 import { resolveNextEpisode, probeNextEpisode, pickFirstStreamForEpisode, pickPartyStreamForEpisode, findNextEpisode, findPreviousEpisode, resolveCanonSkipTarget, autoSkipApplies, formatEpisodeTag } from "./nextUp";
@@ -535,6 +536,8 @@ export default function App() {
   const wtFirstFrameRef = useRef(firstFrameSeen); wtFirstFrameRef.current = firstFrameSeen;
   const wtTargetRef = useRef(activeTarget); wtTargetRef.current = activeTarget;
   const wtSeekRef = useRef(seekAbsolute); wtSeekRef.current = seekAbsolute;
+  /** The held position this player was last sent to exactly (see apply). */
+  const wtStagedSeekRef = useRef<number | null>(null);
   /** Follow the host to another episode (set below, where Next-Up lives). */
   const wtFollowRef = useRef<(t: {
     metaId: string; mediaType: string | null; videoKey: string | null;
@@ -704,9 +707,22 @@ export default function App() {
         // change must not cut this player off from the room.
         if (castHoldsPlayer()) return;
         // A held stream lands on the host's exact frame (the film may open on
-        // its first shot); a running one is close enough within 0.4 s.
-        const tolerance = remotePaused && getWatchState().staging ? 0.05 : 0.4;
-        if (Math.abs(wtTimeRef.current - position) > tolerance) wtSeekRef.current(position);
+        // its first shot); a running one is close enough within 0.4 s. The
+        // exact seek is made ONCE per held position: a file whose first frame
+        // sits a little past it (or a playhead not yet updated after the seek)
+        // would otherwise be sent back on every state frame of the wait.
+        const held = remotePaused && getWatchState().staging;
+        if (!held) wtStagedSeekRef.current = null;
+        const off = Math.abs(wtTimeRef.current - position);
+        if (held && off > 0.05 && off <= 0.4) {
+          if (wtStagedSeekRef.current !== position) {
+            wtStagedSeekRef.current = position;
+            wtSeekRef.current(position);
+          }
+        } else if (off > 0.4) {
+          if (held) wtStagedSeekRef.current = position;
+          wtSeekRef.current(position);
+        }
         // The host is replaying, or went back: the end screen would stay over it.
         // Against the MEDIA end, where the end screen came up: a container can run
         // half a minute past it, and the host's last tick then closed it for good.
@@ -794,6 +810,7 @@ export default function App() {
       // loaded): pause + stage it for the party.
       wtHoldForParty();
     } else if (leading) {
+      if (!wtPendingStageRef.current) setPreparingPartyStage(false);
       // The leader reloaded or swapped the source of the running party stream.
       // The room follows THEM, so tell it where they came back and which source
       // it is now, and never snap them to a room state they wrote themselves.
@@ -802,12 +819,17 @@ export default function App() {
       if (joined) resyncToRoom(true);
       else if (w.inSync) notifyLocalControl();
     } else {
+      setPreparingPartyStage(false);
       // A member who just joined the party's title — now that the stream has a
       // decodable frame, snap to the room's live state (pause if staging, or
       // seek to the current play-head). No-op unless we're in sync.
       resyncToRoom();
     }
   }, [firstFrameSeen]);
+  // Leaving the player ends any load the waiting room was covering.
+  useEffect(() => {
+    if (!isPlayerActive) setPreparingPartyStage(false);
+  }, [isPlayerActive]);
   // The first frame landed while the host was reconnecting: stage it now.
   useEffect(() => {
     if (reactiveParty.status !== "connected" || !firstFrameSeen || !wtPendingStageRef.current) return;
@@ -949,6 +971,7 @@ export default function App() {
     const at = reactiveParty.countdownAt;
     if (at == null || !reactiveParty.staging) return;
     if (!reactiveParty.amStaging && (!reactiveParty.inSync || reactiveParty.hostAway)) return;
+    let reconcile: ReturnType<typeof setTimeout> | null = null;
     const timer = setTimeout(() => {
       const w = getWatchState();
       if (w.countdownAt == null || !w.staging) return;
@@ -958,8 +981,18 @@ export default function App() {
         wtTogglePauseRef.current();
         wtIntendedPausedRef.current = false;
       }
+      // The host's start should follow within a relay hop. If the room is
+      // still held well after (the host dropped, or the start was lost), go
+      // back to the room's state rather than play on alone.
+      reconcile = setTimeout(() => {
+        const r = getWatchState();
+        if (r.staging && r.inSync && !r.amStaging) resyncToRoom();
+      }, 1500);
     }, Math.max(0, at - performance.now()));
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      if (reconcile) clearTimeout(reconcile);
+    };
   }, [reactiveParty.countdownAt, reactiveParty.staging, reactiveParty.amStaging, reactiveParty.inSync,
     reactiveParty.hostAway, wtStartParty]);
   // NB: NO auto-start. Even once every member is on the party's stream, playback
@@ -7263,6 +7296,7 @@ export default function App() {
           partyFollower={reactiveParty.status === "connected" && !reactiveParty.isLeader
             && reactiveParty.inSync && !reactiveParty.hostAway}
           partyHeld={reactiveParty.staging && reactiveParty.inSync && !reactiveParty.hostAway}
+          partyCover={waitingRoomShown(reactiveParty)}
           onControlsVisibleChange={setPlayerControlsVisible}
           castActive={castBusy}
           togglePause={wtTogglePause}
@@ -7335,7 +7369,7 @@ export default function App() {
       {isPlayerActive && (
         <PlayerPartyHud
           onStart={wtBeginStart} isFullscreen={isFullscreen} controlsVisible={playerControlsVisible}
-          volume={volume} target={activeTarget}
+          volume={volume} target={activeTarget} loading={!firstFrameSeen || buffering}
         />
       )}
 

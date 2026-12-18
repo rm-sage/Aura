@@ -44,7 +44,7 @@ import {
   type AddonEntry, type LibraryItem, type MetaPreview, type StreamEntry, type StreamFetchResult,
 } from "../types";
 import { type ActiveScrobbleTarget } from "../useScrobble";
-import { getPartyStartPosition, getWatchState, joinsParty } from "../watchTogether/store";
+import { getPartyStartPosition, getWatchState, joinsParty, setPreparingPartyStage } from "../watchTogether/store";
 import { streamLabel, streamMatchKey } from "../watchTogether/streamMatch";
 import { activeTargetIsAnime } from "./appHelpers";
 import {
@@ -334,6 +334,7 @@ export async function playStream(
         !isLive && (party.status === "connected" || party.status === "connecting") &&
         party.isLeader && target.id !== party.roomVideoKey;
       wtPendingStageRef.current = establishingParty;
+      setPreparingPartyStage(establishingParty);
       // A join stays one until a frame has used it: the second source of a title
       // whose first never opened is still catching up to the room.
       wtJoinLoadRef.current =
@@ -1774,6 +1775,7 @@ export async function playStream(
     console.error("Stream load failed", e);
     // Never leave party staging armed for a load that failed.
     wtPendingStageRef.current = false;
+    setPreparingPartyStage(false);
     wtJoinLoadRef.current = false;
     // Nor name it to the party: the stream before it is still the one playing.
     if (wtStreamBefore && wtStreamRef.current === wtStreamNow) wtStreamRef.current = wtStreamBefore;

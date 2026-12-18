@@ -403,6 +403,12 @@ export class Room {
             updatedAt: Date.now(),
             driverId: me.id ?? null,
           };
+          // A running countdown outlives a re-stage of the same stream (a host
+          // who reconnects, or swaps the source while held, sends one): only a
+          // start, another stream or the end of the hold calls it off.
+          if (next.staging && prev.staging && next.videoKey === prev.videoKey && typeof prev.countdownAt === "number") {
+            next.countdownAt = prev.countdownAt;
+          }
           await this.saveState(next);
           this.broadcast({ t: "control", ...next }, ws);
           break;

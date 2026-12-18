@@ -172,6 +172,10 @@ export interface WatchUiState {
   /** A room code from an invite link, waiting for the member to act on it in
    *  the panel. Never joined by itself. */
   inviteCode: string | null;
+  /** HOST: a new party stream is loading and will be held on its first frame.
+   *  The waiting room covers it from the start, so the opening is not shown
+   *  (then shown again after the countdown). */
+  preparingStage: boolean;
 }
 
 const BLANK_ROOM = {
@@ -202,6 +206,7 @@ const ui: WatchUiState = {
   countdownAt: null,
   followHost: readFollowHost(),
   inviteCode: null,
+  preparingStage: false,
 };
 
 function readFollowHost(): boolean {
@@ -546,6 +551,7 @@ function resetSession() {
   ui.caps = [];
   ui.hostTracks = null;
   ui.countdownAt = null;
+  setPreparingPartyStage(false, true);
   lastSentTracks = null;
   previousMemberIds = new Set();
   toastedMembers = new Set();
@@ -1042,7 +1048,8 @@ function handleMessage(data: string, goneMs: number) {
     case "countdown": {
       // Only for the hold it was started on (a late frame after the start, or
       // after the host left, is old news).
-      ui.countdownAt = msg.at == null || !ui.staging ? null : msg.at - serverClockOffset;
+      const local = msg.at == null || !ui.staging ? null : msg.at - serverClockOffset;
+      ui.countdownAt = local != null && local > performance.now() - 1000 ? local : null;
       emit();
       break;
     }
@@ -1118,8 +1125,10 @@ function ingestRoomState(state: RoomState, drive = true) {
   ui.roomStreamKey = state.streamKey ?? null;
   ui.roomPaused = state.paused;
   ui.staging = !!state.staging;
-  ui.countdownAt = ui.staging && typeof state.countdownAt === "number"
-    ? state.countdownAt - serverClockOffset : null;
+  // A countdown that ended over a second ago never started (its host went
+  // before the start): never act on it (the hold stands until the relay lifts it).
+  const cdLocal = ui.staging && typeof state.countdownAt === "number" ? state.countdownAt - serverClockOffset : null;
+  ui.countdownAt = cdLocal != null && cdLocal > performance.now() - 1000 ? cdLocal : null;
   if (ui.hostTracks && ui.hostTracks.videoKey !== state.videoKey) ui.hostTracks = null;
   recomputeSync();
   // With the host away nobody is driving: what is stored is where they left it,
@@ -1480,6 +1489,7 @@ export function startPartyStream(at?: number): void {
   if (ui.status !== "connected" || !bridge || !ui.isLeader) return;
   if (bridge.getLocal().videoKey == null) return;
   localStaging = true;
+  setPreparingPartyStage(false, true);
   // Where the host really is: a resumed episode is held at its resume point, so
   // members who join during the hold buffer there and not at the start. `at`
   // is the exact point the host's player was just sent back to (its reported
@@ -1894,4 +1904,16 @@ export function acceptInviteFromRoom(): void {
   ui.inviteCode = null;
   leaveRoom();
   joinRoom(code);
+}
+
+let preparingTimer: ReturnType<typeof setTimeout> | null = null;
+/** HOST: a load that will be held for the party started (true) or is over
+ *  (false). Bounded: a load that never reaches a frame drops the cover after a
+ *  minute, so it can never stay up by itself. */
+export function setPreparingPartyStage(on: boolean, quiet = false): void {
+  if (preparingTimer) { clearTimeout(preparingTimer); preparingTimer = null; }
+  if (on) preparingTimer = setTimeout(() => setPreparingPartyStage(false), 60_000);
+  if (ui.preparingStage === on) return;
+  ui.preparingStage = on;
+  if (!quiet) emit();
 }

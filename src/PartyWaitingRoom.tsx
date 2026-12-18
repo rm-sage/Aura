@@ -41,8 +41,19 @@ export interface WaitingRoomTarget {
   logo?: string | null;
 }
 
+/** Is the waiting room up for this party state? Exported so the player can
+ *  keep its own loading art from drawing under it. */
+export function waitingRoomShown(w: {
+  status: string; staging: boolean; inSync: boolean; amStaging: boolean; preparingStage: boolean; isLeader: boolean;
+}): boolean {
+  return w.status === "connected"
+    && ((w.staging && (w.inSync || w.amStaging)) || (w.preparingStage && w.isLeader));
+}
+
 interface Props {
   onStart: () => void;
+  /** This player has no frame yet (or is buffering). */
+  loading: boolean;
   /** Player volume, 0 to 150 (0 is muted): the countdown's sound follows it. */
   volume: number;
   target: WaitingRoomTarget | null;
@@ -51,10 +62,10 @@ interface Props {
 /** The last stretch in which the host can still call the countdown off. */
 const CANCEL_UNTIL_MS = 1200;
 
-function PartyWaitingRoom({ onStart, volume, target }: Props) {
+function PartyWaitingRoom({ onStart, loading, volume, target }: Props) {
   const w = useWatchTogether();
-  const holding = w.status === "connected" && w.staging && (w.inSync || w.amStaging);
-  const at = holding ? w.countdownAt : null;
+  const holding = waitingRoomShown(w);
+  const at = holding && w.staging ? w.countdownAt : null;
 
   // Past the countdown's end the room is gone even before the start frame
   // lands (a relay hop for a member): nothing may sit over the opening.
@@ -70,6 +81,17 @@ function PartyWaitingRoom({ onStart, volume, target }: Props) {
     () => (at == null ? 0 : Math.min(PARTY_COUNTDOWN_MS, Math.max(0, performance.now() - (at - PARTY_COUNTDOWN_MS)))),
     [at],
   );
+  // The host may call it off until its last stretch (then it is too late to
+  // be sure every client hears the cancel before its own start).
+  const [canCancel, setCanCancel] = useState(false);
+  useEffect(() => {
+    if (at == null) { setCanCancel(false); return; }
+    const left = at - CANCEL_UNTIL_MS - performance.now();
+    setCanCancel(left > 0);
+    if (left <= 0) return;
+    const t = setTimeout(() => setCanCancel(false), left);
+    return () => clearTimeout(t);
+  }, [at]);
   // Sound: once per countdown, scheduled on the relay's moment.
   const volRef = useLatest(volume);
   useEffect(() => {
@@ -117,7 +139,7 @@ function PartyWaitingRoom({ onStart, volume, target }: Props) {
             <span className="aura-wr-num is-3">3</span>
             <span className="aura-wr-num is-2">2</span>
             <span className="aura-wr-num is-1">1</span>
-            {w.amStaging && delay < PARTY_COUNTDOWN_MS - CANCEL_UNTIL_MS && (
+            {w.amStaging && canCancel && (
               <button type="button" className="aura-wr-cancel aura-glass-player" onClick={cancelPartyCountdown}>
                 Cancel
               </button>
@@ -149,7 +171,7 @@ function PartyWaitingRoom({ onStart, volume, target }: Props) {
                         {isHost && <span aria-hidden className="aura-wr-crown">♛</span>}
                       </span>
                       <span className="aura-wr-name">{m.name}{m.id === w.selfId ? " (you)" : ""}</span>
-                      <span className="aura-wr-state">
+                      <span className={`aura-wr-state${buffering ? " is-buffering" : ""}`}>
                         {buffering ? <><BufferingGlyph size={10} /> Buffering</>
                           : ready ? "Here" : "Joining"}
                       </span>
@@ -161,10 +183,13 @@ function PartyWaitingRoom({ onStart, volume, target }: Props) {
 
               {hasRelayCap("react") && <ReactionTray className="aura-wr-tray" />}
 
+              {loading && <p className="aura-wr-wait">Your stream is loading…</p>}
               {w.amStaging ? (
                 <button type="button" onClick={onStart} className="aura-wr-start">
                   {canCount ? "Start the countdown" : "Start now"}
                 </button>
+              ) : w.isLeader && !w.staging ? (
+                <p className="aura-wr-wait">Getting the stream ready for the party.</p>
               ) : (
                 <p className="aura-wr-wait">
                   {w.hostAway ? "The host is away. The party waits for them." : "The host starts when everyone is here."}

@@ -1245,6 +1245,9 @@ interface Props {
   partyFollower?: boolean;
   /** The party's stream is held until the host starts it: nothing can seek yet. */
   partyHeld?: boolean;
+  /** The Watch Party waiting room covers the player: its own loading art
+   *  (logo, title, status) would draw between the room's layers. */
+  partyCover?: boolean;
 
   /** Mirrors the overlay's auto-hide `controlsVisible` to the parent, so the
    *  sibling PlayerPartyHud pill can fade in lockstep with the player chrome. */
@@ -1497,6 +1500,7 @@ export default function PlayerOverlay({
   duration, paused, volume, speed, buffering, bufferPct, seekLoading = false, firstFrameSeen,
   partyFollower = false,
   partyHeld = false,
+  partyCover = false,
   onControlsVisibleChange,
   castActive = false,
   togglePause, seekRelative, seekAbsolute, commitVolume, commitSpeed,
@@ -2882,7 +2886,7 @@ export default function PlayerOverlay({
               Manual user pause is NOT covered (intentional pause shouldn't
               hide the frame the user is looking at). ── */}
       <BufferingOverlay
-        show={!firstFrameSeen || buffering || seekLoading || isTrailerResolving}
+        show={!partyCover && (!firstFrameSeen || buffering || seekLoading || isTrailerResolving)}
         statusText={isTrailerResolving ? "Switching quality" : !firstFrameSeen ? "Loading" : buffering ? "Buffering" : "Seeking"}
         bufferPct={bufferPct}
         title={titleForBuffer}

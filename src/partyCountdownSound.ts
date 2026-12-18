@@ -5,13 +5,17 @@
 // start and a short chord on it, synthesised with Web Audio (no files).
 //
 // Loudness: it follows the PLAYER's volume (0 to 150, mpv percent; 0 is
-// muted), capped at 100%, under a low base gain and a limiter, so it sits
-// well under the film that starts right after it whatever the Windows volume
-// is. The ticks peak around -18 dBFS at full player volume. Muted player: no
-// sound at all. The context is closed once the chord has rung out.
+// muted), capped at 100%, under a low base gain, so it sits well under the
+// film that starts right after it whatever the Windows volume is. No
+// compressor: a DynamicsCompressorNode adds automatic makeup gain (about 3.5x
+// at the settings a limiter needs), which made it louder, not safer. The peak
+// is bounded by the sum of the voices' amplitudes instead: at 100% player
+// volume the ticks reach at most 0.108 of full scale (about -19 dBFS) and the
+// closing chord 0.151 (about -16 dBFS). Muted player: no sound at all. The
+// context is closed once the chord has rung out.
 
-/** Peak gain at 100% player volume. */
-const BASE_GAIN = 0.13;
+/** Master gain at 100% player volume. */
+const BASE_GAIN = 0.1;
 
 /** Schedule the countdown against `atMs` (a `performance.now()` time: the
  *  start), with ticks at `atMs - 3000`, `- 2000` and `- 1000`. Events already
@@ -35,13 +39,7 @@ export function playPartyCountdown(atMs: number, playerVolume: number): () => vo
   // sounds than a straight line.
   const master = ctx.createGain();
   master.gain.value = BASE_GAIN * level * level;
-  const limiter = ctx.createDynamicsCompressor();
-  limiter.threshold.value = -20;
-  limiter.knee.value = 6;
-  limiter.ratio.value = 12;
-  limiter.attack.value = 0.002;
-  limiter.release.value = 0.12;
-  master.connect(limiter).connect(ctx.destination);
+  master.connect(ctx.destination);
 
   const nowMs = performance.now();
   const t0 = ctx.currentTime;
