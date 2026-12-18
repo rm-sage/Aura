@@ -110,7 +110,7 @@ export default function PartyAvatarPicker({ onClose, overPlayer }: { onClose: ()
 function CurrentAvatar() {
   const src = useOwnAvatarSrc();
   return (
-    <span className="relative w-11 h-11 rounded-full flex-shrink-0 overflow-hidden bg-white/10 flex items-center justify-center">
+    <span className="relative w-[51px] h-[51px] rounded-full flex-shrink-0 overflow-hidden bg-white/10 flex items-center justify-center">
       {src ? <AvatarPicture src={src} className="w-full h-full rounded-full" />
         : <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"
                className="text-white/55" aria-hidden><circle cx="12" cy="8" r="4" /><path d="M4 21a8 8 0 0 1 16 0" /></svg>}
@@ -122,7 +122,7 @@ function CharacterGrid({ list, onPick, showAnime }: { list: AnimeCharacter[]; on
   const a = getPartyAvatar();
   const selectedId = a?.source === "anilist" ? a.characterId : null;
   return (
-    <ul className="grid grid-cols-[repeat(auto-fill,minmax(84px,1fr))] gap-1.5">
+    <ul className="grid grid-cols-[repeat(auto-fill,minmax(96px,1fr))] gap-1.5">
       {list.map((c) => (
         <li key={c.id}>
           <button
@@ -132,7 +132,7 @@ function CharacterGrid({ list, onPick, showAnime }: { list: AnimeCharacter[]; on
             title={showAnime && c.anime ? `${c.name} (${c.anime})` : c.name}
             className="aura-glass-item w-full rounded-xl px-1 pt-2 pb-1.5 flex flex-col items-center gap-1.5"
           >
-            <AvatarPicture src={c.image} className="w-14 h-14 rounded-full" />
+            <AvatarPicture src={c.image} className="w-16 h-16 rounded-full" />
             <span className="w-full text-center text-[11.5px] leading-tight text-white/85 line-clamp-2">{c.name}</span>
             {showAnime && c.anime && (
               <span className="w-full text-center text-[10.5px] leading-tight text-white/55 truncate">{c.anime}</span>
@@ -319,7 +319,7 @@ function UploadTab({ onDone }: { onDone: () => void }) {
   };
   return (
     <div className="h-full flex flex-col items-center justify-center gap-4 text-center">
-      <span className="w-24 h-24 rounded-full overflow-hidden bg-white/10 flex items-center justify-center">
+      <span className="w-[110px] h-[110px] rounded-full overflow-hidden bg-white/10 flex items-center justify-center">
         {img ? <AvatarPicture src={img} className="w-full h-full rounded-full" />
           : <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6"
                  className="text-white/45" aria-hidden><rect x="3" y="3" width="18" height="18" rx="4" />

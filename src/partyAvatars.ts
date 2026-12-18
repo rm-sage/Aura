@@ -26,6 +26,8 @@ export interface AnimeCharacter {
   id: number;
   name: string;
   image: string;
+  /** AniList's bigger picture, for the hover preview. */
+  large?: string;
   /** The anime it is from (search results only). */
   anime?: string;
 }
@@ -45,6 +47,7 @@ function cleanCharacters(raw: unknown): AnimeCharacter[] {
       id,
       name: typeof c.name === "string" ? c.name.slice(0, 80) : "",
       image: c.image,
+      ...(isCharacterImage(c.large) ? { large: c.large } : {}),
       ...(typeof c.anime === "string" ? { anime: c.anime.slice(0, 120) } : {}),
     });
   }
@@ -53,9 +56,15 @@ function cleanCharacters(raw: unknown): AnimeCharacter[] {
 
 // ── Characters by id ─────────────────────────────────────────────────────────
 
-type StoredCharacter = { n: string; i: string };
+type StoredCharacter = { n: string; i: string; l?: string };
+// v2 keeps the bigger picture too. v1 never shipped (built and dropped
+// during development); its leftover blob, with no live cache, just goes.
+try {
+  localStorage.removeItem("aura:anilist-characters:v1");
+  localStorage.removeItem("aura:anilist-title-cast:v1");
+} catch { /* ignore */ }
 const characters = new PersistentCache<StoredCharacter>({
-  storageKey: "aura:anilist-characters:v1",
+  storageKey: "aura:anilist-characters:v2",
   ttlMs: 30 * 24 * 60 * 60 * 1000,
   maxEntries: 600,
 });
@@ -78,8 +87,9 @@ export function rememberCharacters(list: AnimeCharacter[]): void {
     if (!isCharacterImage(c.image)) continue;
     const key = String(c.id);
     const had = characters.get(key);
-    if (had?.i === c.image && had.n === c.name) continue;
-    characters.set(key, { n: c.name, i: c.image });
+    const large = c.large && isCharacterImage(c.large) ? c.large : undefined;
+    if (had?.i === c.image && had.n === c.name && had.l === large) continue;
+    characters.set(key, large ? { n: c.name, i: c.image, l: large } : { n: c.name, i: c.image });
     changed = true;
   }
   if (changed) notify();
@@ -137,7 +147,7 @@ async function flush() {
 }
 
 /** A character's name and picture, looked up when not cached. */
-export function useCharacter(id: number | null): { name: string; image: string } | null {
+export function useCharacter(id: number | null): { name: string; image: string; large: string | null } | null {
   useSyncExternalStore(subscribe, () => version);
   const hit = id == null ? undefined : characters.get(String(id));
   const missing = id != null && !hit;
@@ -147,7 +157,9 @@ export function useCharacter(id: number | null): { name: string; image: string }
   useEffect(() => {
     if (id != null && missing) request(id);
   }, [id, missing]);
-  return hit && isCharacterImage(hit.i) ? { name: hit.n, image: hit.i } : null;
+  return hit && isCharacterImage(hit.i)
+    ? { name: hit.n, image: hit.i, large: isCharacterImage(hit.l) ? hit.l : null }
+    : null;
 }
 
 /** The character id of an "al:" tag, else null. */
@@ -163,9 +175,9 @@ export interface TitleCast {
   title: string | null;
   characters: AnimeCharacter[];
 }
-type StoredCast = { a: number | null; t: string | null; c: Array<[number, string, string]> };
+type StoredCast = { a: number | null; t: string | null; c: Array<[number, string, string, string?]> };
 const casts = new PersistentCache<StoredCast>({
-  storageKey: "aura:anilist-title-cast:v1",
+  storageKey: "aura:anilist-title-cast:v2",
   ttlMs: 7 * 24 * 60 * 60 * 1000,
   maxEntries: 40,
 });
@@ -177,7 +189,7 @@ export function cachedTitleCast(key: string): TitleCast | null {
   return {
     anilistId: hit.a,
     title: hit.t,
-    characters: cleanCharacters(hit.c.map(([id, name, image]) => ({ id, name, image }))),
+    characters: cleanCharacters(hit.c.map(([id, name, image, large]) => ({ id, name, image, large }))),
   };
 }
 
@@ -198,7 +210,7 @@ export function loadTitleCast(ref: { id: string; mediaType?: string; title?: str
         characters: cleanCharacters(res?.characters),
       };
       if (cast.characters.length > 0) {
-        casts.set(key, { a: cast.anilistId, t: cast.title, c: cast.characters.map((c) => [c.id, c.name, c.image]) });
+        casts.set(key, { a: cast.anilistId, t: cast.title, c: cast.characters.map((c) => [c.id, c.name, c.image, c.large]) });
       }
       rememberCharacters(cast.characters);
       return cast;

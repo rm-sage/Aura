@@ -237,7 +237,13 @@ function PartyWaitingRoom({ onStart, aside, loading, volume, target }: Props) {
                       className={`aura-wr-member is-${st.kind}${ready ? " is-ready" : ""}`}
                       title={st.kind === "buffered" ? `${m.name}: ${Math.floor(st.seconds)} s buffered` : `${m.name}: ${label}`}
                     >
-                      <PartyAvatar member={m} images={w.memberImages} className="aura-wr-avatar">
+                      <PartyAvatar
+                        member={m}
+                        images={w.memberImages}
+                        className="aura-wr-avatar"
+                        // Another member's picture grows on hover.
+                        preview={m.id === w.selfId ? undefined : { glass: "player", caption: m.name }}
+                      >
                         <svg aria-hidden className="aura-wr-ring" viewBox="0 0 44 44">
                           <circle className="aura-wr-ring-track" cx="22" cy="22" r={RING_R} />
                           <circle

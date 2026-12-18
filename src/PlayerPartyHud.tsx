@@ -221,7 +221,14 @@ function PlayerPartyHud({ onStart, isFullscreen, controlsVisible, volume, loadin
                   member={m}
                   images={w.memberImages}
                   title={`${m.name}${m.id === w.selfId ? " (you)" : ""}${isLeader ? " · host" : ""}${!w.roomVideoKey || on ? "" : " · different title"}${buffering ? " · buffering" : ""}`}
-                  className="relative w-6 h-6 rounded-full flex items-center justify-center text-[10px] font-semibold uppercase"
+                  // Another member's picture grows on hover (over the video: the player material).
+                  // Not while the pill is faded: the card is portalled, so it
+                  // would stay up under a pointer that never moved.
+                  preview={m.id === w.selfId || !pillVisible ? undefined : {
+                    glass: "player",
+                    caption: `${m.name}${isLeader ? " · host" : ""}${buffering ? " · buffering" : ""}`,
+                  }}
+                  className="relative w-[28px] h-[28px] rounded-full flex items-center justify-center text-[11.5px] font-semibold uppercase"
                   initialsClassName={on ? "bg-emerald-500/40 text-emerald-50"
                     : w.roomVideoKey ? "bg-amber-500/40 text-amber-50" : "bg-white/20 text-white/90"}
                   pictureClassName={on ? PICTURE_RING_ON : w.roomVideoKey ? PICTURE_RING_OFF : PICTURE_RING_IDLE}
@@ -233,7 +240,7 @@ function PlayerPartyHud({ onStart, isFullscreen, controlsVisible, volume, loadin
                   {isLeader && (
                     <span
                       aria-hidden
-                      className="absolute -top-2 left-1/2 -translate-x-1/2 text-[9px] leading-none text-amber-300
+                      className="absolute -top-2.5 left-1/2 -translate-x-1/2 text-[10px] leading-none text-amber-300
                                  [text-shadow:_0_1px_2px_rgba(0,0,0,0.9)]"
                     >
                       ♛
@@ -245,8 +252,8 @@ function PlayerPartyHud({ onStart, isFullscreen, controlsVisible, volume, loadin
             {total > 5 && (
               <span
                 title={w.members.slice(5).map((m) => m.name).join(", ")}
-                className="h-6 min-w-[24px] px-1.5 rounded-full flex items-center justify-center bg-white/10
-                           text-white/80 text-[10.5px] font-semibold tabular-nums"
+                className="h-[28px] min-w-[28px] px-1.5 rounded-full flex items-center justify-center bg-white/10
+                           text-white/80 text-[11.5px] font-semibold tabular-nums"
               >
                 +{total - 5}
               </span>

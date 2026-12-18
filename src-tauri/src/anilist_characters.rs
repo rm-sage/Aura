@@ -17,7 +17,8 @@
 //! deduplicated across the shows (a sequel repeats its main cast).
 //!
 //! Nothing is stored here. Art is never copied or re-hosted: the frontend
-//! loads AniList's own small ("medium") image straight from AniList's CDN, and
+//! loads AniList's own small ("medium") image straight from AniList's CDN (the
+//! "large" one only for a hover preview), and
 //! this module hands back only addresses on that CDN (`clean_image`).
 //! Logs name the action and counts, never the search text or a URL.
 
@@ -41,12 +42,12 @@ const PAGE: u32 = 30;
 /// Ids per `byIds` call.
 const IDS_MAX: usize = 25;
 
-const BY_IDS_QUERY: &str = "query ($ids: [Int], $n: Int) { Page(perPage: $n) { characters(id_in: $ids) { id name { userPreferred } image { medium } } } }";
+const BY_IDS_QUERY: &str = "query ($ids: [Int], $n: Int) { Page(perPage: $n) { characters(id_in: $ids) { id name { userPreferred } image { medium large } } } }";
 /// Shows a search reads the cast of, and characters per show.
 const SEARCH_TITLES: u32 = 3;
 const SEARCH_TITLE_CAST: u32 = 24;
-const SEARCH_QUERY: &str = "query ($q: String, $n: Int, $t: Int, $tc: Int) { chars: Page(perPage: $n) { characters(search: $q, sort: [SEARCH_MATCH]) { id name { userPreferred } image { medium } media(type: ANIME, perPage: 1, sort: [POPULARITY_DESC]) { nodes { title { userPreferred } } } } } shows: Page(perPage: $t) { media(search: $q, type: ANIME, isAdult: false, sort: [SEARCH_MATCH]) { id title { userPreferred romaji english } characters(sort: [ROLE, RELEVANCE, ID], perPage: $tc) { nodes { id name { userPreferred } image { medium } } } } } }";
-const MEDIA_FIELDS: &str = "id title { userPreferred } characters(sort: [ROLE, RELEVANCE, ID], perPage: $n) { nodes { id name { userPreferred } image { medium } } }";
+const SEARCH_QUERY: &str = "query ($q: String, $n: Int, $t: Int, $tc: Int) { chars: Page(perPage: $n) { characters(search: $q, sort: [SEARCH_MATCH]) { id name { userPreferred } image { medium large } media(type: ANIME, perPage: 1, sort: [POPULARITY_DESC]) { nodes { title { userPreferred } } } } } shows: Page(perPage: $t) { media(search: $q, type: ANIME, isAdult: false, sort: [SEARCH_MATCH]) { id title { userPreferred romaji english } characters(sort: [ROLE, RELEVANCE, ID], perPage: $tc) { nodes { id name { userPreferred } image { medium large } } } } } }";
+const MEDIA_FIELDS: &str = "id title { userPreferred } characters(sort: [ROLE, RELEVANCE, ID], perPage: $n) { nodes { id name { userPreferred } image { medium large } } }";
 
 #[derive(Deserialize, Debug)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -76,6 +77,9 @@ pub struct Character {
     pub id: u64,
     pub name: String,
     pub image: String,
+    /// The bigger picture, for the hover preview (absent when AniList has none).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub large: Option<String>,
     /// The anime it is from (search only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub anime: Option<String>,
@@ -236,7 +240,8 @@ fn character(c: &Value, anime: Option<String>) -> Option<Character> {
     let id = c.get("id").and_then(Value::as_u64).filter(|n| *n > 0)?;
     let image = clean_image(c.pointer("/image/medium").and_then(Value::as_str)?)?;
     let name = c.pointer("/name/userPreferred").and_then(Value::as_str).map(|s| cap(s, NAME_MAX)).unwrap_or_default();
-    Some(Character { id, name, image, anime })
+    let large = c.pointer("/image/large").and_then(Value::as_str).and_then(clean_image);
+    Some(Character { id, name, image, large, anime })
 }
 
 /// An address on AniList's character CDN, without a query, a fragment or
@@ -361,5 +366,20 @@ mod tests {
         assert_eq!(character(&with, None).map(|c| c.id), Some(5));
         let no_pic = json!({ "id": 6, "name": { "userPreferred": "X" }, "image": { "medium": null } });
         assert!(character(&no_pic, None).is_none());
+    }
+
+    #[test]
+    fn large_picture_is_optional_and_checked() {
+        let ok = json!({ "id": 7, "name": { "userPreferred": "A" }, "image": {
+            "medium": "https://s4.anilist.co/file/anilistcdn/character/medium/b7.png",
+            "large": "https://s4.anilist.co/file/anilistcdn/character/large/b7.png" } });
+        assert_eq!(character(&ok, None).and_then(|c| c.large).as_deref(),
+            Some("https://s4.anilist.co/file/anilistcdn/character/large/b7.png"));
+        // Off the CDN: dropped, but the small picture still makes a row.
+        let off = json!({ "id": 8, "name": { "userPreferred": "B" }, "image": {
+            "medium": "https://s4.anilist.co/file/anilistcdn/character/medium/b8.png",
+            "large": "https://example.com/b8.png" } });
+        let c = character(&off, None).expect("row");
+        assert!(c.large.is_none());
     }
 }

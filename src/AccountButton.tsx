@@ -120,7 +120,7 @@ export default function AccountButton({
         extraProps={{ "data-profile-trigger": true }}
         // The avatar, when one is picked, in place of the monogram.
         icon={avatar ? (
-          <AvatarPicture src={avatar} className="w-6 h-6 rounded-full" />
+          <AvatarPicture src={avatar} className="w-[28px] h-[28px] max-w-none rounded-full" />
         ) : initials ? (
           <span className="aura-rail-monogram">{initials}</span>
         ) : (
@@ -310,12 +310,20 @@ function ProfilePopover({
     >
       {/* Top: logo + identity */}
       <div className="flex items-center gap-3 px-4 pt-4 pb-3 border-b border-white/8">
-        {/* The identity circle shows the same initials as the rail row
-            (round 11: it showed the Aura "A" beside a rail that said "Vi"),
-            in the accent MARK like the rail monogram; guests keep the A.
-            The glow reads the theme accent token, never the Mica literal. */}
-        <span className="relative flex items-center justify-center w-12 h-12 rounded-full
-                         bg-white/5 border border-white/10"
+        {/* The identity circle shows the avatar, else the same initials as the
+            rail row (round 11: it showed the Aura "A" beside a rail that said
+            "Vi"), in the accent MARK like the rail monogram; guests keep the A.
+            The glow reads the theme accent token, never the Mica literal.
+            Clicking it picks the avatar (as the Watch Party panel's own avatar
+            does); a pencil shows on hover and keyboard focus. */}
+        <button
+              type="button"
+              onClick={onAvatar}
+              title={avatar ? "Change avatar" : "Choose an avatar"}
+              aria-label={avatar ? "Change avatar" : "Choose an avatar"}
+              className="group relative flex-shrink-0 flex items-center justify-center w-[55px] h-[55px] rounded-full
+                         bg-white/5 border border-white/10 focus-visible:outline focus-visible:outline-2
+                         focus-visible:outline-offset-2 focus-visible:outline-white/80"
               style={{ boxShadow: "0 0 28px rgb(var(--ln-accent-rgb) / 0.22)" }}>
           {avatar ? (
             <AvatarPicture src={avatar} className="absolute inset-0 w-full h-full rounded-full" />
@@ -325,10 +333,19 @@ function ProfilePopover({
             <AuraLogo size={36} />
           )}
           <span aria-hidden
+                className="absolute inset-0 rounded-full flex items-center justify-center bg-black/55 text-white/90
+                           opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity duration-150">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"
+                 strokeLinecap="round" strokeLinejoin="round">
+              <path d="M12 20h9" /><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
+            </svg>
+          </span>
+          {/* The sign-in dot, over the pencil. */}
+          <span aria-hidden
                 className={`absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-black/75
                             ${loggedIn ? "bg-emerald-400" : "bg-white/30"}`}
                 style={{ boxShadow: loggedIn ? "0 0 8px rgba(110,231,183,0.65)" : undefined }} />
-        </span>
+        </button>
         <div className="flex-1 min-w-0 selectable">
           {!loggedIn ? (
             <>
@@ -390,16 +407,6 @@ function ProfilePopover({
           ref={droplet.ref}
           aria-hidden
           className="aura-glass-hl aura-glass-hl-inset"
-        />
-        <PopoverButton
-          icon={
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"
-                 strokeLinecap="round" aria-hidden>
-              <circle cx="12" cy="12" r="10" /><circle cx="12" cy="10" r="3" /><path d="M6.2 18.6a7 7 0 0 1 11.6 0" />
-            </svg>
-          }
-          label={avatar ? "Change avatar" : "Choose an avatar"}
-          onClick={onAvatar}
         />
         {loggedIn && (
           <PopoverButton

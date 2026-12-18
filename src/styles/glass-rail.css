@@ -230,7 +230,7 @@ html[data-glass="liquid"] .aura-rail-urow.is-active {
 /* The same initials in the profile popover's 48 px identity circle
    (AccountButton.tsx), scaled to the circle. */
 .aura-profile-monogram {
-  font-size: 19px;
+  font-size: 22px;
   letter-spacing: 0;
 }
 /* Watch party member count. The count badges fill with the accent MARK (the

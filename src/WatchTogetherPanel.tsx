@@ -403,6 +403,7 @@ const WatchTogetherPanelBody = memo(function WatchTogetherPanelBody({ open, onCl
             onTransfer={transferLeader}
             memberImages={w.memberImages}
             onAvatar={() => setPickingAvatar(true)}
+            overPlayer={overPlayer}
           />
         )}
       </div>
@@ -465,8 +466,8 @@ function SelfAvatarButton({ name, onClick }: { name: string; onClick: () => void
       onClick={onClick}
       title="Choose an avatar"
       aria-label="Choose an avatar"
-      className="aura-glass-flat relative w-9 h-9 rounded-full flex-shrink-0 flex items-center justify-center overflow-hidden
-                 text-[12px] font-semibold uppercase text-white/85"
+      className="aura-glass-flat relative w-[41px] h-[41px] rounded-full flex-shrink-0 flex items-center justify-center overflow-hidden
+                 text-[13.5px] font-semibold uppercase text-white/85"
     >
       {src ? <AvatarPicture src={src} className="absolute inset-0 w-full h-full rounded-full" />
         : Array.from(name.trim() || "?").slice(0, 2).join("")}
@@ -563,8 +564,9 @@ function Room({
   code, status, members, selfId, leaderId, roomVideoKey, roomMetaId, roomMediaType,
   roomTitle, roomStreamLabel, staging, inSync, isLeader, copied, votes, memberStats,
   onCopy, onJoin, onLeave, onClearStream, onTransfer,
-  linkCopied, hasLink, followHost, onFollowHost, onCopyLink, memberImages, onAvatar,
+  linkCopied, hasLink, followHost, onFollowHost, onCopyLink, memberImages, onAvatar, overPlayer,
 }: {
+  overPlayer: boolean;
   linkCopied: boolean | null; hasLink: boolean; followHost: boolean;
   onFollowHost: (on: boolean) => void; onCopyLink: () => void;
   code: string | null; status: string; members: WatchMember[];
@@ -693,7 +695,12 @@ function Room({
                       member={m}
                       images={memberImages}
                       title={onTitle ? "Watching the party title" : roomVideoKey ? "On a different title" : undefined}
-                      className="relative w-6 h-6 rounded-full flex-shrink-0 flex items-center justify-center text-[10px] font-semibold uppercase"
+                      className="relative w-[28px] h-[28px] rounded-full flex-shrink-0 flex items-center justify-center text-[11.5px] font-semibold uppercase"
+                      // Another member's picture grows on hover.
+                      preview={m.id === selfId ? undefined : {
+                        glass: overPlayer ? "player" : "float",
+                        caption: `${m.name}${isHost ? " · host" : ""}`,
+                      }}
                       initialsClassName={onTitle ? "bg-emerald-500/40 text-emerald-50"
                         : roomVideoKey ? "bg-amber-500/40 text-amber-50" : "bg-white/20 text-white/90"}
                       pictureClassName={onTitle ? "shadow-[0_0_0_1.5px_rgb(52_211_153_/_0.9)]"
