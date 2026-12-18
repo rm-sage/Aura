@@ -638,6 +638,28 @@ fn yuna_candidates(answer: Option<u64>) -> Vec<Candidate> {
 /// time, deduplicated. After the first failed lookup in a call the rest are
 /// answered not-ready without a request (a per-call circuit breaker), and a
 /// failure starts a process-wide `YUNA_BACKOFF`.
+/// One title's AniList id from the exact sources alone (an AIOMetadata or
+/// anime-database id, the Fribb map), with no sign-in and no title match: the
+/// Watch Party avatar picker (`anilist_characters.rs`) falls back to its own
+/// title search. None for a miss, a map still loading or a failed lookup.
+pub(crate) async fn resolve_public_one(id: &str, media_type: Option<&str>) -> Option<u64> {
+    let r = TitleRef {
+        key: String::new(),
+        id: id.to_string(),
+        media_type: media_type.map(str::to_string),
+        season: None,
+        anilist_id: None,
+        pick: false,
+        episode: None,
+        title: None,
+        year: None,
+        episodes: None,
+        ask: false,
+    };
+    let answer = resolve_refs(std::slice::from_ref(&r)).await.into_iter().next()?;
+    answer.ok()?.into_iter().map(|c| c.anilist_id).find(|n| *n > 0)
+}
+
 async fn resolve_refs(refs: &[TitleRef]) -> Vec<Result<Vec<Candidate>, NotReady>> {
     use futures_util::stream::{self, StreamExt};
     use std::sync::atomic::{AtomicBool, Ordering};

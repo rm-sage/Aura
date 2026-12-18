@@ -32,6 +32,11 @@ const LS_CLIENT_SECRET = "aura.watch.clientSecret";
 /** "0" when the member turned off following the host to the next episode
  *  (on by default). Machine-local like the rest of the party config. */
 const LS_FOLLOW_HOST = "aura.watch.followHost";
+/** The member's avatar, machine-local like the name: an AniList character id
+ *  (`{ source: "anilist", characterId }`, never the art) or "custom". */
+const LS_AVATAR = "aura.watch.avatar";
+/** The uploaded picture behind a "custom" avatar: a small data: image. */
+const LS_AVATAR_IMG = "aura.watch.avatarImg";
 
 /** Stable per-install id sent as `cid`. The relay keys the member on it so a
  *  reconnect reclaims the same roster slot + leader-election ordering (instead
@@ -160,6 +165,9 @@ export interface WatchUiState {
    *  id, broadcast over the relay (throttled). Drives the per-member buffer
    *  readout in the party panel. Includes self. Pruned to the live roster. */
   memberStats: Record<string, MemberStat>;
+  /** Uploaded avatar pictures by member id (self included), pruned to the
+   *  roster. Only for members whose `avatar` is a "c:" tag. */
+  memberImages: Record<string, string>;
   /** What our relay supports beyond the original protocol (`welcome.caps`);
    *  empty on an older relay, which turns the newer features off. */
   caps: string[];
@@ -202,6 +210,7 @@ const ui: WatchUiState = {
   wonVotes: [],
   voteError: null,
   memberStats: {},
+  memberImages: {},
   caps: [],
   hostTracks: null,
   countdownAt: null,
@@ -407,6 +416,86 @@ export function setWatchConfig(cfg: { relayUrl?: string; displayName?: string; a
     ui.error = null;
   }
   emit();
+}
+
+// ── Avatar ─────────────────────────────────────────────────────────────────
+
+export type PartyAvatarChoice = { source: "anilist"; characterId: number } | { source: "custom" };
+
+/** The longest data: address an uploaded picture may be (the relay's cap). */
+export const AVATAR_IMG_MAX = 16000;
+const AVATAR_IMG_RE = /^data:image\/(webp|png|jpeg);base64,[A-Za-z0-9+/]+={0,2}$/;
+export function isAvatarImage(v: unknown): v is string {
+  return typeof v === "string" && v.length <= AVATAR_IMG_MAX && AVATAR_IMG_RE.test(v);
+}
+
+export function getPartyAvatar(): PartyAvatarChoice | null {
+  try {
+    const raw = JSON.parse(localStorage.getItem(LS_AVATAR) || "null") as { source?: unknown; characterId?: unknown } | null;
+    if (raw?.source === "anilist" && Number.isSafeInteger(raw.characterId) && (raw.characterId as number) > 0) {
+      return { source: "anilist", characterId: raw.characterId as number };
+    }
+    if (raw?.source === "custom" && getPartyAvatarImage()) return { source: "custom" };
+  } catch { /* ignore */ }
+  return null;
+}
+export function getPartyAvatarImage(): string | null {
+  try {
+    const v = localStorage.getItem(LS_AVATAR_IMG);
+    return isAvatarImage(v) ? v : null;
+  } catch { return null; }
+}
+
+/** FNV-1a, 8 hex: names an uploaded picture so a new one reads as a change. */
+function pictureTag(img: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < img.length; i++) {
+    h ^= img.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16).padStart(8, "0");
+}
+
+/** The avatar tag the relay carries for us ("al:<id>", "c:<hash>"), or null. */
+function wireAvatar(): string | null {
+  const a = getPartyAvatar();
+  if (a?.source === "anilist") return `al:${a.characterId}`;
+  if (a?.source === "custom") {
+    const img = getPartyAvatarImage();
+    return img ? `c:${pictureTag(img)}` : null;
+  }
+  return null;
+}
+
+/** Set (or clear, with null) this install's avatar. A custom one needs its
+ *  picture (`img`, a small data: image). Tells the room at once when the relay
+ *  supports avatars; otherwise it applies from the next party. */
+export function setPartyAvatar(choice: PartyAvatarChoice | null, img?: string): boolean {
+  if (choice?.source === "custom" && !isAvatarImage(img)) return false;
+  const hadCustom = getPartyAvatar()?.source === "custom";
+  try {
+    if (choice) localStorage.setItem(LS_AVATAR, JSON.stringify(choice));
+    else localStorage.removeItem(LS_AVATAR);
+    if (choice?.source === "custom" && img) localStorage.setItem(LS_AVATAR_IMG, img);
+    else localStorage.removeItem(LS_AVATAR_IMG);
+  } catch {
+    return false;
+  }
+  const self = ui.selfId;
+  const images = { ...ui.memberImages };
+  if (self) {
+    if (choice?.source === "custom" && img) images[self] = img;
+    else delete images[self];
+  }
+  ui.memberImages = images;
+  if (ui.status === "connected" && hasRelayCap("avatar")) {
+    // The picture first, so the roster that names it finds it already here.
+    if (choice?.source === "custom" && img) send({ t: "avatar-img", img });
+    else if (hadCustom) send({ t: "avatar-img", img: null });
+    send({ t: "hello", avatar: wireAvatar() });
+  }
+  emit();
+  return true;
 }
 
 /** The host app registers how to read + drive local playback. */
@@ -744,6 +833,8 @@ function buildUrl(base: string, code: string, intent: "join" | "create"): string
   params.set("rc", "1"); // we read refusals from the close code (an older relay ignores this)
   const v = bridge?.getLocal().videoKey ?? "";
   if (v) params.set("video", v);
+  const av = wireAvatar();
+  if (av) params.set("av", av); // an older relay ignores it
   const token = getAppToken();
   if (token) params.set("t", token);
   // `new URL` validates the result and throws on garbage.
@@ -757,6 +848,7 @@ function teardown() {
   clearHostOffTitle();
   clearPendingLeaves(); // stale deferred-leave toasts must not fire across a (re)connect
   ui.memberStats = {}; // transient buffer stats don't survive a (re)connect — they repopulate
+  ui.memberImages = {}; // the relay re-sends everyone's pictures after the welcome
   if (statEmitTimer) { clearTimeout(statEmitTimer); statEmitTimer = null; }
   if (rosterEmitTimer) { clearTimeout(rosterEmitTimer); rosterEmitTimer = null; }
   clearRosterToasts();
@@ -849,6 +941,18 @@ function handleMessage(data: string, goneMs: number) {
       // The host's tracks are re-sent to a relay that may have forgotten them.
       lastSentTracks = null;
       ui.members = msg.members;
+      // Pictures: the relay sends everyone else's next; ours is local.
+      ui.memberImages = {};
+      if (ui.caps.includes("avatar")) {
+        const mine = getPartyAvatar()?.source === "custom" ? getPartyAvatarImage() : null;
+        if (mine) {
+          ui.memberImages[msg.selfId] = mine;
+          send({ t: "avatar-img", img: mine });
+        }
+        // Changed while this socket was being opened.
+        const me = msg.members.find((m) => m.id === msg.selfId);
+        if (me && (me.avatar ?? null) !== wireAvatar()) send({ t: "hello", avatar: wireAvatar() });
+      }
       previousMemberIds = new Set(msg.members.map((m) => m.id)); // seed (no join toasts on welcome)
       toastedMembers = new Set(msg.members.map((m) => m.id)); // everyone present is already "announced"
       recomputeLeader(); // needs members + selfId + leaderId — before ingest so we know ownership
@@ -978,6 +1082,11 @@ function handleMessage(data: string, goneMs: number) {
       }
       previousMemberIds = newIds;
       ui.members = msg.members;
+      // A leaver's picture goes. One whose tag is not "c:" right now stays: its
+      // picture can land a frame before the roster that names it.
+      if (Object.keys(ui.memberImages).some((id) => !newIds.has(id))) {
+        ui.memberImages = Object.fromEntries(Object.entries(ui.memberImages).filter(([id]) => newIds.has(id)));
+      }
       // Drop buffer stats for members who left.
       for (const id of Object.keys(ui.memberStats)) {
         if (!newIds.has(id)) delete ui.memberStats[id];
@@ -1095,6 +1204,18 @@ function handleMessage(data: string, goneMs: number) {
         ui.wonVotes = [msg.vote, ...ui.wonVotes].slice(0, 5);
       }
       ui.activeVotes = ui.activeVotes.filter((v) => v.id !== msg.vote.id);
+      emit();
+      break;
+    }
+    case "avatar-img": {
+      if (typeof msg.id !== "string" || msg.id === ui.selfId) break;
+      if (msg.img === null) {
+        if (!(msg.id in ui.memberImages)) break;
+        const { [msg.id]: _gone, ...rest } = ui.memberImages;
+        ui.memberImages = rest;
+      } else if (isAvatarImage(msg.img)) {
+        ui.memberImages = { ...ui.memberImages, [msg.id]: msg.img };
+      } else break;
       emit();
       break;
     }
@@ -1282,7 +1403,8 @@ function recomputeSync() {
 
 function sameRoster(a: WatchMember[], b: WatchMember[]): boolean {
   return a.length === b.length && a.every((m, i) =>
-    m.id === b[i].id && m.name === b[i].name && (m.videoKey ?? null) === (b[i].videoKey ?? null));
+    m.id === b[i].id && m.name === b[i].name && (m.videoKey ?? null) === (b[i].videoKey ?? null)
+    && (m.avatar ?? null) === (b[i].avatar ?? null));
 }
 
 /** Fallback leader = lowest member id (deterministic across clients). Used only
@@ -1901,7 +2023,7 @@ export function partyCodeFromLink(raw: string): string | null {
  *  keeps reporting about every 2 s, so a report older than STALL_FRESH_MS is
  *  a member who went quiet, not one still buffering. Display only: the party
  *  is never paused for it (the host decides). */
-const STALL_FRESH_MS = 12_000;
+export const STALL_FRESH_MS = 12_000;
 export function memberIsBuffering(stat: MemberStat | undefined): boolean {
   return !!stat?.stalled && Date.now() - stat.ts < STALL_FRESH_MS;
 }

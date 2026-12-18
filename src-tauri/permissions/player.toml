@@ -314,6 +314,7 @@ commands.allow = [
   "get_anilist_id_map",
   "set_anilist_id_map",
   "anilist_list",
+  "anilist_characters",
   "simkl_list",
 ]
 

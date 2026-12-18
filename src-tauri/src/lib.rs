@@ -45,6 +45,7 @@ mod downloads;
 mod history_store;
 mod log_export;
 mod manga_chapters;
+mod anilist_characters;
 mod anilist_list;
 mod anilist_title_match;
 mod anime_id_map;
@@ -2715,6 +2716,7 @@ pub fn run() {
             scrobble_anilist::get_anilist_id_map,
             scrobble_anilist::set_anilist_id_map,
             anilist_list::anilist_list,
+            anilist_characters::anilist_characters,
             scrobble_simkl::simkl_list,
             // ── Phase 3C: Discord RPC ─────────────────────────────────────────
             window_logic::discord_set_presence,

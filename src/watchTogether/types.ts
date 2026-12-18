@@ -14,6 +14,10 @@ export interface WatchMember {
   /** What this member is currently watching (so the UI can show who's in
    *  sync vs. on a different title, and compute "ready" during staging). */
   videoKey: string | null;
+  /** Their avatar's tag: "al:<AniList character id>" or "c:<8 hex>" for an
+   *  uploaded picture (sent in an `avatar-img` frame). Absent on an older
+   *  relay or client: initials, as before. */
+  avatar?: string | null;
 }
 
 /** The shared room playback state (also what a late joiner receives). */
@@ -113,6 +117,9 @@ export type ServerMsg =
     reactLimit?: { rate: number; burst: number };
   }
   | { t: "members"; members: WatchMember[]; leaderId: string | null }
+  /** A member's uploaded avatar picture (a small data: image), or null when
+   *  they dropped it. */
+  | { t: "avatar-img"; id: string; img: string | null }
   | ({ t: "control" } & RoomState)
   | { t: "tick"; position: number; paused: boolean; speed?: number; driverId: string | null }
   | { t: "video"; from: string; videoKey: string | null; title: string | null }

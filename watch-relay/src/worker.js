@@ -54,7 +54,9 @@ const MAX_POSTER = 1024;
 //   tracks     the host's audio / subtitle languages, for "match the host"
 //   countdown  a synced start countdown while the host holds the stream
 //   join-page  GET /join/<code>: an invite page with an "Open in Aura" button
-const RELAY_CAPS = ["react", "tracks", "countdown", "join-page"];
+//   avatar     a member's avatar: an AniList character id or a small uploaded
+//              picture (the `avatar` and `avatar-img` frames)
+const RELAY_CAPS = ["react", "tracks", "countdown", "join-page", "avatar"];
 // The only reactions the relay forwards (anything else is dropped).
 const REACTIONS = new Set(["\u{1F44F}", "\u{1F602}", "\u{1F62E}", "\u{1F60D}", "\u{1F525}", "\u{1F631}", "\u{1F622}", "\u{1F389}"]);
 // Reactions get their own budget, well below the frame limit (30 a second): a
@@ -62,6 +64,17 @@ const REACTIONS = new Set(["\u{1F44F}", "\u{1F602}", "\u{1F62E}", "\u{1F60D}", "
 // that bucket. Sent in `welcome.reactLimit` so the client keeps inside it.
 const REACT_RATE = 6;  // per second, sustained
 const REACT_BURST = 15;
+// Avatars. The roster carries only a short tag: "al:<AniList character id>"
+// (each client looks the picture up itself, so no member hands another an
+// address to load) or "c:<8 hex>" for an uploaded picture, which travels in
+// its own `avatar-img` frame (the socket attachment holds 2 KB in all). An
+// uploaded picture is a small data: image, kept per member in storage while
+// they are in the room so a later joiner gets it, and dropped when they leave.
+const avatarOf = (v) => (typeof v === "string" && /^(al:[1-9][0-9]{0,8}|c:[0-9a-f]{8})$/.test(v) ? v : null);
+const AVATAR_IMG_MAX = 16000; // characters of the data: address (about 12 KB of image)
+const AVATAR_IMG_RE = /^data:image\/(webp|png|jpeg);base64,[A-Za-z0-9+/]+={0,2}$/;
+const AVATAR_RATE = 0.2; // pictures per second, sustained: one every 5 s
+const AVATAR_BURST = 3;
 // How long a start countdown runs (the host's client asks; clamped here).
 const COUNTDOWN_MIN_MS = 2000;
 const COUNTDOWN_MAX_MS = 6000;
@@ -213,6 +226,8 @@ export class Room {
     this.rates = new Map();
     /** Reactions' own bucket per socket (REACT_RATE / REACT_BURST). */
     this.reactRates = new Map();
+    /** Uploaded avatar pictures' own bucket per socket (AVATAR_RATE / AVATAR_BURST). */
+    this.avatarRates = new Map();
     this.lastSweep = 0;
     // Answer a client's heartbeat without waking the room. The runtime also
     // stamps each socket with its last ping, which sweepStale() reads.
@@ -272,6 +287,7 @@ export class Room {
         if (s.readyState !== 1 || (s.deserializeAttachment() || {}).id !== memberId) continue;
         this.rates.delete(s);
         this.reactRates.delete(s);
+        this.avatarRates.delete(s);
         try { s.close(4000, "replaced by a newer connection"); } catch { /* already closing */ }
       }
     }
@@ -290,6 +306,7 @@ export class Room {
       id: memberId,
       name: str(url.searchParams.get("name"), MAX_NAME) || "Guest",
       videoKey: str(url.searchParams.get("video"), MAX_VIDEOKEY),
+      avatar: avatarOf(url.searchParams.get("av")),
     };
     const pair = new WebSocketPair();
     const client = pair[0];
@@ -340,6 +357,16 @@ export class Room {
     if (votesNow.length > 0) {
       server.send(JSON.stringify({ t: "votes", votes: votesNow }));
     }
+    // The uploaded pictures of everyone here (their own comes back from the
+    // client, which sends it after the welcome).
+    try {
+      const here = new Set(this.roster().map((m) => m.id));
+      const imgs = await this.state.storage.list({ prefix: "avimg:" });
+      for (const [key, img] of imgs) {
+        const id = key.slice(6);
+        if (id !== member.id && here.has(id)) server.send(JSON.stringify({ t: "avatar-img", id, img }));
+      }
+    } catch { /* pictures are decoration */ }
     this.broadcastMembers();
 
     return new Response(null, { status: 101, webSocket: client });
@@ -368,10 +395,11 @@ export class Room {
       switch (msg.t) {
         case "hello": {
           // Update name / current video, then refresh the roster for everyone.
-          const was = `${me.name}\n${me.videoKey}`;
+          const was = `${me.name}\n${me.videoKey}\n${me.avatar}`;
           if (typeof msg.name === "string") me.name = str(msg.name, MAX_NAME) || me.name;
           if ("videoKey" in msg) me.videoKey = str(msg.videoKey, MAX_VIDEOKEY);
-          if (`${me.name}\n${me.videoKey}` === was) break; // nothing to tell anyone
+          if ("avatar" in msg) me.avatar = avatarOf(msg.avatar);
+          if (`${me.name}\n${me.videoKey}\n${me.avatar}` === was) break; // nothing to tell anyone
           ws.serializeAttachment(me);
           this.broadcastMembers();
           break;
@@ -542,6 +570,20 @@ export class Room {
           this.broadcast({ t: "react", from: me.id, emoji: msg.emoji }, ws);
           break;
         }
+        case "avatar-img": {
+          // A member's uploaded picture (null clears it), to everyone else and
+          // to later joiners. Only a small data: image; its own slow budget.
+          if (!me.id || !this.allowAvatar(ws)) break;
+          if (msg.img === null) {
+            await this.state.storage.delete(`avimg:${me.id}`);
+            this.broadcast({ t: "avatar-img", id: me.id, img: null }, ws);
+            break;
+          }
+          if (typeof msg.img !== "string" || msg.img.length > AVATAR_IMG_MAX || !AVATAR_IMG_RE.test(msg.img)) break;
+          await this.state.storage.put(`avimg:${me.id}`, msg.img);
+          this.broadcast({ t: "avatar-img", id: me.id, img: msg.img }, ws);
+          break;
+        }
         case "countdown": {
           // The host starts (or cancels) a countdown on a held stream. The relay
           // sets the moment on its own clock and tells EVERYONE, the host too,
@@ -622,11 +664,18 @@ export class Room {
     await this.ensureMeta();
     this.rates.delete(ws); // drop the leaver's rate-limit bucket
     this.reactRates.delete(ws);
+    this.avatarRates.delete(ws);
     try { ws.close(); } catch { /* already closing */ }
     // effectiveLeader() recomputes here: a departed leader (graceful bye already
     // moved leaderId; an ungraceful drop falls through to the longest-present
     // remaining member) is reflected in the leaderId this carries.
     this.broadcastMembers();
+    // Their uploaded picture goes with them, unless they are still here on a
+    // newer connection (a reconnect closes the old socket after the new one).
+    try {
+      const gone = (ws.deserializeAttachment() || {}).id;
+      if (gone && !this.roster().some((m) => m.id === gone)) await this.state.storage.delete(`avimg:${gone}`);
+    } catch { /* keep the room alive */ }
     // A departure can complete a pending vote (the lone hold-out left). Await it
     // so the read-modify-write finishes inside this event's input gate.
     try { await this.reevaluateVotes(); } catch { /* keep the room alive */ }
@@ -651,9 +700,14 @@ export class Room {
     // doesn't leave storage resident forever.
     if (this.roster().length === 0) {
       try { await this.state.storage.delete(["state", "votes", "meta", "tracks"]); } catch { /* ignore */ }
+      try {
+        const imgs = await this.state.storage.list({ prefix: "avimg:" });
+        if (imgs.size > 0) await this.state.storage.delete([...imgs.keys()]);
+      } catch { /* ignore */ }
       this.meta = { order: [], leaderId: null, secrets: {} };
       this.rates.clear();
       this.reactRates.clear();
+      this.avatarRates.clear();
     }
   }
 
@@ -695,6 +749,18 @@ export class Room {
     return true;
   }
 
+  /** The uploaded-picture bucket (AVATAR_RATE sustained, AVATAR_BURST at once). */
+  allowAvatar(ws) {
+    const now = Date.now();
+    let r = this.avatarRates.get(ws);
+    if (!r) { r = { tokens: AVATAR_BURST, last: now }; this.avatarRates.set(ws, r); }
+    r.tokens = Math.min(AVATAR_BURST, r.tokens + ((now - r.last) / 1000) * AVATAR_RATE);
+    r.last = now;
+    if (r.tokens < 1) return false;
+    r.tokens -= 1;
+    return true;
+  }
+
   /** Drop members whose client used to ping and has stopped. Their socket can
    *  stay OPEN here long after the machine is gone, and a ghost host keeps the
    *  crown while everyone else is locked out. Clients that never ping (older
@@ -730,7 +796,7 @@ export class Room {
       .filter((s) => s.readyState === 1)
       .map((s) => {
         const a = s.deserializeAttachment() || {};
-        return { id: a.id, name: a.name, videoKey: a.videoKey ?? null };
+        return { id: a.id, name: a.name, videoKey: a.videoKey ?? null, avatar: a.avatar ?? null };
       });
   }
 
