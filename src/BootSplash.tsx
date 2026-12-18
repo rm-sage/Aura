@@ -35,10 +35,10 @@ export default function BootSplash({ visible }: Props) {
   // Track whether the fade is fully complete (unmount gate).
   const [gone, setGone] = useState(false);
 
-  // The prism sweep over the logo (generated CSS in styles/aura-logo.css,
+  // The orbiting light over the logo (generated CSS in styles/aura-logo.css,
   // markup from auraMark.ts; index.html draws the same overlay). Before the
-  // first paint, pin every sweep animation to the document timeline's 0, as
-  // index.html's inline script does for the static copy, so the sweep is on
+  // first paint, pin every orbit animation to the document timeline's 0, as
+  // index.html's inline script does for the static copy, so the orbit is on
   // the same phase in both layers and the hand-off shows no jump. A running
   // animation takes startTime 0. A paused one (App.css's scroll / idle lists)
   // takes the same phase as a currentTime instead: setting its startTime
@@ -146,7 +146,7 @@ export default function BootSplash({ visible }: Props) {
         aria-hidden
       />
 
-      {/* The neon logo, bevel tier, under the prism sweep that signals
+      {/* The neon logo, bevel tier, under the orbiting light that signals
           loading. Layer A (index.html) draws the same box: the mark as a
           static string (markSvg, at the key light) under the same overlay,
           phase-locked, so the hand-off shows no jump. No bloom breath: it

@@ -12,7 +12,7 @@ paths:
   - "index.html"
 ---
 
-# The neon glass logo: light tier, bevel, splash sweep, idle motion
+# The neon glass logo: light tier, bevel, splash orbit, idle motion
 
 > Split from `frontend-ui.md` (the shared rules: materials, which class, hooks, motion). Read that first.
 
@@ -50,7 +50,23 @@ dark; reduced motion, Cursor glow off and High Contrast keep the key. The index.
 centres below the 36 px title strip and its wordmark takes line-height 1.5, so the React splash lands
 on it (harness `logo/t3`: offset 0, inside-tile diff mean under 0.5 at 1 / 1.25 / 1.5). A moved
 bevel light costs about 5 ms over two frames with hardware acceleration off.
-THE SPLASH PRISM SWEEP (2026-12-11; the user: the splash logo was "a bit too static", asked for "a
+THE SPLASH ORBIT (2026-12-18; it REPLACED the prism sweep below, the user: the installed app "loads
+too quickly so the new shine on the splash screen doesn't ever fully play", asked for something "not
+too flashy but also 'persistent' in the sense that it doesn't matter where it starts/ends"). A soft
+light circles the mark without a pause, one linear turn every 9 s (`SPLASH_FX_PERIOD_S`): a conic
+lobe (purple trailing, a lilac-white core capped at 0.68, mint leading, about 124 deg wide) in the
+tube mask, a fainter one (0.26) in the halo mask as the bloom lift, and a small radial reflection
+(0.075) gliding just inside the glass rim. Same three STATIC masks and markup as before; each layer
+is a 144 x 144 gradient square centred on the tile (covers it at every angle) that ONLY rotates
+(`aura-splash-orbit`, compositor only). Every frame looks alike, so there is no rest phase and no
+pass to cut off: NEVER go back to a loop with a rest or a one-way pass for the splash. The lobe sits
+at 180 deg in its conic, clear of the 0 / 360 seam, and the turn starts up-right (-135 deg) so the
+first frames light the open top corner. Phase lock, reduced motion, pause lists and generation are
+unchanged (the notes below still apply; read "sweep" as the orbit). Not checked in the installed
+app; checked in a static render of index.html (stills at several phases: a visible but quiet
+highlight, at most about 30 levels over the still mark at 3x).
+
+History, THE SPLASH PRISM SWEEP (2026-12-11, replaced 2026-12-18; the user: the splash logo was "a bit too static", asked for "a
 clean animation loop involving light refraction"; the maintainer picked concept 1 of three). A 4 s
 loop over the boot splash logo, both layers: in the first 66% a slanted band crosses the tile left to
 right (an eased translate), a faint straight sheen in the glass; inside the strokes and the border it
