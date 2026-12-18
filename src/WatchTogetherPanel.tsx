@@ -26,7 +26,11 @@ import { peekRichestCachedDetailById } from "./metaCache";
 import { shrinkPoster } from "./posterSize";
 import { scheduleHoverOpen, scheduleHoverClose, closeHoverNow } from "./catalogHoverStore";
 import type { MetaPreview } from "./types";
-import type { MemberStat, VotePoll } from "./watchTogether/types";
+import type { MemberStat, VotePoll, WatchMember } from "./watchTogether/types";
+import { AvatarPicture, PartyAvatar } from "./PartyAvatar";
+import PartyAvatarPicker from "./PartyAvatarPicker";
+import { getPartyAvatar, getPartyAvatarImage } from "./watchTogether/store";
+import { useCharacter } from "./partyAvatars";
 
 interface Props {
   open: boolean;
@@ -103,6 +107,11 @@ const WatchTogetherPanelBody = memo(function WatchTogetherPanelBody({ open, onCl
   const [copied, setCopied] = useState<boolean | null>(null); // null: not tried, false: failed
   const [linkCopied, setLinkCopied] = useState<boolean | null>(null);
   const [editingConfig, setEditingConfig] = useState(false);
+  // The avatar picker, opened from here (above this panel, portalled).
+  const [pickingAvatar, setPickingAvatar] = useState(false);
+  const pickingRef = useRef(false);
+  useLayoutEffect(() => { pickingRef.current = pickingAvatar; }, [pickingAvatar]);
+  useEffect(() => { if (!open) setPickingAvatar(false); }, [open]);
   // Mount + animation lifecycle (usePopPresence). `render` keeps the card alive
   // through the exit animation; `visible` drives the enter/exit transition;
   // `anchor` pins the card next to whichever party button opened it (top-left
@@ -159,7 +168,9 @@ const WatchTogetherPanelBody = memo(function WatchTogetherPanelBody({ open, onCl
       if (e.key !== "Escape") return;
       e.preventDefault();
       e.stopPropagation();
-      onClose();
+      // The avatar picker is a layer above this panel: it goes first.
+      if (pickingRef.current) setPickingAvatar(false);
+      else onClose();
     };
     window.addEventListener("keydown", onKey, true);
     const releaseKeys = keepPanelKeysFromPlayer("[data-party-panel]");
@@ -196,7 +207,7 @@ const WatchTogetherPanelBody = memo(function WatchTogetherPanelBody({ open, onCl
       if (pop.ref.current?.contains(t)) return;
       // The hover card the party's video row raises is part of the panel too
       // (now reachable: the catcher used to cover it).
-      if (t.closest("[data-aura-context-menu], [data-perf-monitor], [data-aura-titlebar], [data-hover-panel]")) return;
+      if (t.closest("[data-aura-context-menu], [data-perf-monitor], [data-aura-titlebar], [data-hover-panel], [data-party-avatar-picker]")) return;
       const eat = t.closest("[data-party-anchor], [data-player-click-layer]");
       if (eat) swallowNextClickIn(eat);
       onClose();
@@ -359,6 +370,7 @@ const WatchTogetherPanelBody = memo(function WatchTogetherPanelBody({ open, onCl
             onTryAgain={(c) => { setWatchConfig({ displayName: name }); joinRoom(c); }}
             onCreateWithCode={(c) => { setWatchConfig({ displayName: name }); createRoomWithCode(c); }}
             onEditRelay={() => setEditingConfig(true)}
+            onAvatar={() => setPickingAvatar(true)}
           />
         ) : (
           <Room
@@ -390,9 +402,12 @@ const WatchTogetherPanelBody = memo(function WatchTogetherPanelBody({ open, onCl
             onLeave={leaveRoom}
             onClearStream={clearPartyStream}
             onTransfer={transferLeader}
+            memberImages={w.memberImages}
+            onAvatar={() => setPickingAvatar(true)}
           />
         )}
       </div>
+      {pickingAvatar && <PartyAvatarPicker overPlayer={overPlayer} onClose={() => setPickingAvatar(false)} />}
     </>
   );
 });
@@ -441,10 +456,32 @@ function ConfigNotice({
   );
 }
 
+/** Our own avatar beside the name field: opens the picker. Initials until one
+ *  is picked. */
+function SelfAvatarButton({ name, onClick }: { name: string; onClick: () => void }) {
+  const a = getPartyAvatar();
+  const ch = useCharacter(a?.source === "anilist" ? a.characterId : null);
+  const src = a?.source === "custom" ? getPartyAvatarImage() : ch?.image ?? null;
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      title="Choose an avatar"
+      aria-label="Choose an avatar"
+      className="aura-glass-flat relative w-9 h-9 rounded-full flex-shrink-0 flex items-center justify-center overflow-hidden
+                 text-[12px] font-semibold uppercase text-white/85"
+    >
+      {src ? <AvatarPicture src={src} className="absolute inset-0 w-full h-full rounded-full" />
+        : Array.from(name.trim() || "?").slice(0, 2).join("")}
+    </button>
+  );
+}
+
 function Lobby({
   name, joinCode, notFoundCode, rejoinCode, onRejoin,
-  onName, onJoinCode, onCreate, onJoin, onTryAgain, onCreateWithCode, onEditRelay,
+  onName, onJoinCode, onCreate, onJoin, onTryAgain, onCreateWithCode, onEditRelay, onAvatar,
 }: {
+  onAvatar: () => void;
   name: string; joinCode: string; notFoundCode: string | null;
   rejoinCode: string | null; onRejoin: () => void;
   onName: (v: string) => void; onJoinCode: (v: string) => void;
@@ -466,8 +503,11 @@ function Lobby({
         </div>
       )}
 
-      <Field label="Your name">
-        <input value={name} onChange={(e) => onName(e.target.value)} maxLength={40} className={inputCls} />
+      <Field label="Your name and avatar">
+        <div className="flex items-center gap-2">
+          <SelfAvatarButton name={name} onClick={onAvatar} />
+          <input value={name} onChange={(e) => onName(e.target.value)} maxLength={40} className={inputCls} />
+        </div>
       </Field>
 
       <button type="button" onClick={onCreate} className={primaryBtn}>
@@ -526,11 +566,11 @@ function Room({
   code, status, members, selfId, leaderId, roomVideoKey, roomMetaId, roomMediaType,
   roomTitle, roomStreamLabel, staging, inSync, isLeader, copied, votes, memberStats,
   onCopy, onJoin, onLeave, onClearStream, onTransfer,
-  linkCopied, hasLink, followHost, onFollowHost, onCopyLink,
+  linkCopied, hasLink, followHost, onFollowHost, onCopyLink, memberImages, onAvatar,
 }: {
   linkCopied: boolean | null; hasLink: boolean; followHost: boolean;
   onFollowHost: (on: boolean) => void; onCopyLink: () => void;
-  code: string | null; status: string; members: { id: string; name: string; videoKey: string | null }[];
+  code: string | null; status: string; members: WatchMember[];
   selfId: string | null; leaderId: string | null; roomVideoKey: string | null;
   roomMetaId: string | null; roomMediaType: string | null; roomTitle: string | null;
   roomStreamLabel: string | null; staging: boolean;
@@ -538,6 +578,7 @@ function Room({
   memberStats: Record<string, MemberStat>;
   onCopy: () => void; onJoin: () => void; onLeave: () => void; onClearStream: () => void;
   onTransfer: (id: string) => void;
+  memberImages: Record<string, string>; onAvatar: () => void;
 }) {
   const readyHere = roomVideoKey ? members.filter((m) => m.videoKey === roomVideoKey).length : 0;
   return (
@@ -649,11 +690,27 @@ function Room({
                 key={m.id}
                 className="aura-glass-row group relative flex items-center gap-2 text-[13.5px] rounded-xl px-2 py-1.5 -mx-2"
               >
-                <span
-                  className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${
-                    onTitle ? "bg-emerald-400" : roomVideoKey ? "bg-amber-400/70" : "bg-white/30"}`}
-                  title={onTitle ? "Watching the party title" : roomVideoKey ? "On a different title" : undefined}
-                />
+                {(() => {
+                  const face = (
+                    <PartyAvatar
+                      member={m}
+                      images={memberImages}
+                      title={onTitle ? "Watching the party title" : roomVideoKey ? "On a different title" : undefined}
+                      className="relative w-6 h-6 rounded-full flex-shrink-0 flex items-center justify-center text-[10px] font-semibold uppercase"
+                      initialsClassName={onTitle ? "bg-emerald-500/40 text-emerald-50"
+                        : roomVideoKey ? "bg-amber-500/40 text-amber-50" : "bg-white/20 text-white/90"}
+                      pictureClassName={onTitle ? "shadow-[0_0_0_1.5px_rgb(52_211_153_/_0.9)]"
+                        : roomVideoKey ? "shadow-[0_0_0_1.5px_rgb(251_191_36_/_0.9)]" : "shadow-[0_0_0_1.5px_rgb(255_255_255_/_0.35)]"}
+                    />
+                  );
+                  // Our own avatar opens the picker.
+                  return m.id === selfId ? (
+                    <button type="button" onClick={onAvatar} title="Change your avatar" aria-label="Change your avatar"
+                            className="rounded-full flex-shrink-0 focus-visible:outline focus-visible:outline-2 focus-visible:outline-white/80">
+                      {face}
+                    </button>
+                  ) : face;
+                })()}
                 <span className="text-white/90 truncate flex items-center gap-1.5 min-w-0">
                   <span className="truncate">{m.name}{m.id === selfId ? " (you)" : ""}</span>
                   {isHost && (

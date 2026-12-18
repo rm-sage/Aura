@@ -27,6 +27,7 @@
 
 import { memo, useEffect, useMemo, useState } from "react";
 import { useWatchTogether } from "./watchTogether/useWatchTogether";
+import { PartyAvatar } from "./PartyAvatar";
 import { memberIsBuffering, cancelPartyCountdown, hasRelayCap, PARTY_COUNTDOWN_MS } from "./watchTogether/store";
 import type { MemberStat } from "./watchTogether/types";
 import { peekRichestCachedDetailById } from "./metaCache";
@@ -236,7 +237,7 @@ function PartyWaitingRoom({ onStart, aside, loading, volume, target }: Props) {
                       className={`aura-wr-member is-${st.kind}${ready ? " is-ready" : ""}`}
                       title={st.kind === "buffered" ? `${m.name}: ${Math.floor(st.seconds)} s buffered` : `${m.name}: ${label}`}
                     >
-                      <span className="aura-wr-avatar">
+                      <PartyAvatar member={m} images={w.memberImages} className="aura-wr-avatar">
                         <svg aria-hidden className="aura-wr-ring" viewBox="0 0 44 44">
                           <circle className="aura-wr-ring-track" cx="22" cy="22" r={RING_R} />
                           <circle
@@ -246,9 +247,8 @@ function PartyWaitingRoom({ onStart, aside, loading, volume, target }: Props) {
                             strokeDashoffset={RING_C * (1 - fill)}
                           />
                         </svg>
-                        {Array.from(m.name || "?").slice(0, 2).join("")}
                         {isHost && <span aria-hidden className="aura-wr-crown">♛</span>}
-                      </span>
+                      </PartyAvatar>
                       <span className="aura-wr-name">{m.name}{m.id === w.selfId ? " (you)" : ""}</span>
                       <span className="aura-wr-state">
                         {st.kind === "buffering" && <BufferingGlyph size={10} />}

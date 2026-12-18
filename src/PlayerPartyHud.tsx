@@ -15,9 +15,11 @@
 // carry pointer-events so clicking them never falls through to play/pause.
 // ---------------------------------------------------------------------------
 
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useEffect, useReducer, useRef, useState } from "react";
 import { useWatchTogether } from "./watchTogether/useWatchTogether";
-import { memberIsBuffering, hasRelayCap } from "./watchTogether/store";
+import { memberIsBuffering, hasRelayCap, STALL_FRESH_MS } from "./watchTogether/store";
+import type { MemberStat } from "./watchTogether/types";
+import { PartyAvatar } from "./PartyAvatar";
 import { ReactionLayer, ReactionTray } from "./PartyReactions";
 import PartyWaitingRoom, { type WaitingRoomTarget } from "./PartyWaitingRoom";
 import { useTrackMatchOffer, dismissTrackMatch } from "./watchTogether/trackMatch";
@@ -55,6 +57,16 @@ function PlayerPartyHud({ onStart, isFullscreen, controlsVisible, volume, loadin
   const [trayOpen, setTrayOpen] = useState(false);
   const canReact = w.status === "connected" && hasRelayCap("react");
   const chromeShown = controlsVisible || wake;
+  // A buffering mark lasts STALL_FRESH_MS past its last readout. A member who
+  // stops sending (they closed the player) sends nothing that would redraw
+  // this, so redraw when the freshest one runs out.
+  const [, redraw] = useReducer((n: number) => n + 1, 0);
+  const staleAt = bufferingEndsAt(w.memberStats, w.selfId);
+  useEffect(() => {
+    if (staleAt == null) return;
+    const t = setTimeout(redraw, Math.max(0, staleAt - Date.now()) + 50);
+    return () => clearTimeout(t);
+  }, [staleAt]);
   useEffect(() => {
     if (!trayOpen) return;
     // A layer above the player: Escape closes it here and goes no further
@@ -129,6 +141,24 @@ function PlayerPartyHud({ onStart, isFullscreen, controlsVisible, volume, loadin
 
   const onTitle = (vk: string | null) => w.roomVideoKey != null && vk === w.roomVideoKey;
   const total = w.members.length;
+  // What is wrong with whom, for the notice icon: everyone but us, hidden
+  // behind the "+N" chip or not. Buffering first, then off the party's title.
+  const notices: Notice[] = [];
+  for (const m of w.members) {
+    if (m.id === w.selfId) continue;
+    const stat = w.memberStats[m.id];
+    if (memberIsBuffering(stat)) {
+      notices.push({ id: m.id, name: m.name, kind: "buffering", detail: bufferDetail(stat) });
+    }
+  }
+  if (w.roomVideoKey != null) {
+    for (const m of w.members) {
+      if (m.id === w.selfId || onTitle(m.videoKey)) continue;
+      notices.push(m.videoKey == null
+        ? { id: m.id, name: m.name, kind: "away", detail: "Hasn't opened the stream" }
+        : { id: m.id, name: m.name, kind: "away", detail: "On another title" });
+    }
+  }
 
   // A follower with a party stream they haven't joined yet → call attention to
   // the pill (animate) and KEEP it visible until they join, regardless of the
@@ -145,17 +175,11 @@ function PlayerPartyHud({ onStart, isFullscreen, controlsVisible, volume, loadin
           long title; above the overlay so it's never washed out; click to open
           the party panel. Fades with the player chrome (Request B); pulses while
           a stream is waiting to be joined (Request C). */}
-      <button
-        type="button"
-        data-party-anchor
-        onClick={openPanel}
-        title={needsAttention ? "Stream selected: open to watch" : "Watch Party: open"}
-        className={[
-          // Over the mpv video: the player material (no backdrop pass).
-          "aura-glass-player aura-party-pill fixed right-4 z-[10000] flex items-center gap-1.5 px-2.5 h-9",
-          "rounded-full",
-          needsAttention ? "aura-party-attention" : "",
-        ].join(" ")}
+      {/* The pill and, to its left, the notice icon: one positioned row, so the
+          icon steps aside with the pill (aura-party-pill) for the Episodes
+          drawer and the Stats OSD. */}
+      <div
+        className="aura-party-pill fixed right-4 z-[10000] flex items-center gap-2"
         style={{
           top: isFullscreen ? 60 : 96,
           opacity: pillVisible ? 1 : 0,
@@ -163,55 +187,71 @@ function PlayerPartyHud({ onStart, isFullscreen, controlsVisible, volume, loadin
           transition: "opacity 320ms ease",
         }}
       >
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-             strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="text-ln-accent" aria-hidden>
-          <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" />
-          <path d="M23 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75" />
-        </svg>
-        {/* Five avatars side by side, each whole (an overlap hid all but a
-            sliver of the middle ones), then a "+N" chip for the rest. */}
-        <div className="flex items-center gap-2">
-          {w.members.slice(0, 5).map((m) => {
-            const isLeader = m.id === w.leaderId;
-            const buffering = memberIsBuffering(w.memberStats[m.id]);
-            return (
+        {notices.length > 0 && <PartyNotice notices={notices} open={pillVisible} />}
+        <button
+          type="button"
+          data-party-anchor
+          data-party-pill
+          onClick={openPanel}
+          title={needsAttention ? "Stream selected: open to watch" : "Watch Party: open"}
+          className={[
+            // Over the mpv video: the player material (no backdrop pass).
+            "aura-glass-player flex items-center gap-1.5 px-2.5 h-9 rounded-full",
+            needsAttention ? "aura-party-attention" : "",
+          ].join(" ")}
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+               strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="text-ln-accent" aria-hidden>
+            <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" />
+            <path d="M23 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75" />
+          </svg>
+          {/* Five avatars side by side, each whole (an overlap hid all but a
+              sliver of the middle ones), then a "+N" chip for the rest. A
+              picture shows the member's state as a thin ring instead of a tint. */}
+          <div className="flex items-center gap-2">
+            {w.members.slice(0, 5).map((m) => {
+              const isLeader = m.id === w.leaderId;
+              const buffering = memberIsBuffering(w.memberStats[m.id]);
+              const on = onTitle(m.videoKey);
+              return (
+                <PartyAvatar
+                  key={m.id}
+                  member={m}
+                  images={w.memberImages}
+                  title={`${m.name}${m.id === w.selfId ? " (you)" : ""}${isLeader ? " · host" : ""}${!w.roomVideoKey || on ? "" : " · different title"}${buffering ? " · buffering" : ""}`}
+                  className="relative w-6 h-6 rounded-full flex items-center justify-center text-[10px] font-semibold uppercase"
+                  initialsClassName={on ? "bg-emerald-500/40 text-emerald-50"
+                    : w.roomVideoKey ? "bg-amber-500/40 text-amber-50" : "bg-white/20 text-white/90"}
+                  pictureClassName={on ? PICTURE_RING_ON : w.roomVideoKey ? PICTURE_RING_OFF : PICTURE_RING_IDLE}
+                >
+                  {buffering && (
+                    // A still amber ring: buffering, so the host can pause if they like.
+                    <span aria-hidden className="aura-party-buffering absolute inset-[-3px] rounded-full pointer-events-none" />
+                  )}
+                  {isLeader && (
+                    <span
+                      aria-hidden
+                      className="absolute -top-2 left-1/2 -translate-x-1/2 text-[9px] leading-none text-amber-300
+                                 [text-shadow:_0_1px_2px_rgba(0,0,0,0.9)]"
+                    >
+                      ♛
+                    </span>
+                  )}
+                </PartyAvatar>
+              );
+            })}
+            {total > 5 && (
               <span
-                key={m.id}
-                title={`${m.name}${m.id === w.selfId ? " (you)" : ""}${isLeader ? " · host" : ""}${!w.roomVideoKey || onTitle(m.videoKey) ? "" : " · different title"}${buffering ? " · buffering" : ""}`}
-                className={[
-                  "relative w-6 h-6 rounded-full flex items-center justify-center text-[10px] font-semibold uppercase",
-                  onTitle(m.videoKey) ? "bg-emerald-500/40 text-emerald-50"
-                    : w.roomVideoKey ? "bg-amber-500/40 text-amber-50" : "bg-white/20 text-white/90",
-                ].join(" ")}
+                title={w.members.slice(5).map((m) => m.name).join(", ")}
+                className="h-6 min-w-[24px] px-1.5 rounded-full flex items-center justify-center bg-white/10
+                           text-white/80 text-[10.5px] font-semibold tabular-nums"
               >
-                {Array.from(m.name || "?").slice(0, 2).join("")}
-                {buffering && (
-                  // A still amber ring: buffering, so the host can pause if they like.
-                  <span aria-hidden className="aura-party-buffering absolute inset-[-3px] rounded-full pointer-events-none" />
-                )}
-                {isLeader && (
-                  <span
-                    aria-hidden
-                    className="absolute -top-2 left-1/2 -translate-x-1/2 text-[9px] leading-none text-amber-300
-                               [text-shadow:_0_1px_2px_rgba(0,0,0,0.9)]"
-                  >
-                    ♛
-                  </span>
-                )}
+                +{total - 5}
               </span>
-            );
-          })}
-          {total > 5 && (
-            <span
-              title={w.members.slice(5).map((m) => m.name).join(", ")}
-              className="h-6 min-w-[24px] px-1.5 rounded-full flex items-center justify-center bg-white/10
-                         text-white/80 text-[10.5px] font-semibold tabular-nums"
-            >
-              +{total - 5}
-            </span>
-          )}
-        </div>
-      </button>
+            )}
+          </div>
+        </button>
+      </div>
 
       {/* Match the host's tracks: under the pill, only while this member's
           audio or subtitles differ from the host's (and they have the host's
@@ -295,6 +335,95 @@ function PlayerPartyHud({ onStart, isFullscreen, controlsVisible, volume, loadin
       <PartyWaitingRoom onStart={onStart} aside={dialogOpen} loading={loading} volume={volume} target={target} />
 
     </>
+  );
+}
+
+const PICTURE_RING_ON = "shadow-[0_0_0_1.5px_rgb(52_211_153_/_0.9)]";
+const PICTURE_RING_OFF = "shadow-[0_0_0_1.5px_rgb(251_191_36_/_0.9)]";
+const PICTURE_RING_IDLE = "shadow-[0_0_0_1.5px_rgb(255_255_255_/_0.35)]";
+
+interface Notice { id: string; name: string; kind: "buffering" | "away"; detail: string }
+
+/** When the last fresh buffering mark (not ours) runs out, or null. */
+function bufferingEndsAt(stats: Record<string, MemberStat>, selfId: string | null): number | null {
+  let end: number | null = null;
+  for (const [id, st] of Object.entries(stats)) {
+    if (id === selfId || !memberIsBuffering(st)) continue;
+    const at = st.ts + STALL_FRESH_MS;
+    if (end == null || at > end) end = at;
+  }
+  return end;
+}
+
+function bufferDetail(st: MemberStat | undefined): string {
+  if (st && typeof st.seconds === "number" && st.seconds > 0) return `Buffering, ${Math.floor(st.seconds)} s ready`;
+  if (st && typeof st.pct === "number" && st.pct > 0) return `Buffering, ${Math.round(st.pct)}%`;
+  return "Buffering";
+}
+
+/** The notice icon left of the pill: shown while anyone in the party has a
+ *  problem; its list opens on hover or keyboard focus (and on a click, for
+ *  touch). Over the video, so the player material. */
+function PartyNotice({ notices, open }: { notices: Notice[]; open: boolean }) {
+  const [shown, setShown] = useState(false);
+  const pinned = useRef(false);
+  // The chrome hid: the list goes with it.
+  useEffect(() => {
+    if (!open) { pinned.current = false; setShown(false); }
+  }, [open]);
+  const buffering = notices.some((n) => n.kind === "buffering");
+  const label = notices.length === 1 ? `${notices[0].name}: ${notices[0].detail}` : `${notices.length} party notices`;
+  return (
+    <div
+      className="relative"
+      onPointerEnter={() => setShown(true)}
+      onPointerLeave={() => { if (!pinned.current) setShown(false); }}
+      onFocus={() => setShown(true)}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) { pinned.current = false; setShown(false); }
+      }}
+    >
+      <button
+        type="button"
+        aria-label={label}
+        aria-expanded={shown}
+        onClick={() => { pinned.current = !pinned.current; setShown(pinned.current); }}
+        className={`aura-glass-player relative w-9 h-9 rounded-full flex items-center justify-center ${
+          buffering ? "text-amber-300" : "text-white/80"}`}
+      >
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"
+             strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+          <path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z" />
+          <path d="M12 9v4M12 17h.01" />
+        </svg>
+        {notices.length > 1 && (
+          <span aria-hidden className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-amber-400
+                                      text-black/85 text-[10px] font-bold leading-4 text-center tabular-nums">
+            {notices.length}
+          </span>
+        )}
+      </button>
+      {shown && (
+        <div
+          role="status"
+          className="aura-glass-player absolute right-0 top-full mt-2 w-[15rem] rounded-2xl px-3 py-2.5"
+        >
+          <ul className="space-y-1.5">
+            {notices.slice(0, 8).map((n) => (
+              <li key={`${n.kind}:${n.id}`} className="flex items-center gap-2 min-w-0">
+                <span aria-hidden className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${
+                  n.kind === "buffering" ? "bg-amber-300" : "bg-white/45"}`} />
+                <span className={`text-[12.5px] text-white/90 font-medium truncate ${TEXT_SHADOW}`}>{n.name}</span>
+                <span className={`ml-auto text-[12px] text-white/65 whitespace-nowrap ${TEXT_SHADOW}`}>{n.detail}</span>
+              </li>
+            ))}
+          </ul>
+          {notices.length > 8 && (
+            <p className="mt-1.5 text-[11.5px] text-white/60">and {notices.length - 8} more</p>
+          )}
+        </div>
+      )}
+    </div>
   );
 }
 
