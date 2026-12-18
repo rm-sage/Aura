@@ -102,6 +102,9 @@ panel from the real app code with an invented playlist, guide and room (`demo/da
 `demo/init.js` mocks the Tauri commands and the relay socket). It needs no running Aura: it starts
 its own Vite server and headless Edge, blocks every non-local request, and closes both when done.
 Use it when the signed-in account has no playlist or party room.
+`--only waiting-room,party-reactions,party-countdown` adds the Watch Party waiting room as the host
+(an invented four-person roster in every loading state), reactions over it, and the countdown at "3",
+each the whole window at 1920 x 1080.
 
 ## Filler data (privacy)
 

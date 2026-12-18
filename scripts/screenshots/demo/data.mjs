@@ -108,3 +108,18 @@ export const POSTER = b64(`<svg xmlns='http://www.w3.org/2000/svg' width='300' h
 <rect x='190' y='146' width='36' height='22' rx='3' fill='#ffe9a8'/><path d='M186 146l22-20 22 20z' fill='#2a1a3a'/>
 <text x='150' y='398' text-anchor='middle' font-family='Georgia, serif' font-size='30' letter-spacing='3' fill='#fff'>THE LANTERN</text>
 <text x='150' y='430' text-anchor='middle' font-family='Georgia, serif' font-size='30' letter-spacing='3' fill='#fff'>COAST</text></svg>`);
+
+/** Generated 16:9 backdrop for the same invented title: the lighthouse coast
+ *  at dusk, no text (the waiting room draws the title over it). */
+export const BACKDROP = b64(`<svg xmlns='http://www.w3.org/2000/svg' width='1920' height='1080' viewBox='0 0 1920 1080'>
+<defs><linearGradient id='s' x1='0' y1='0' x2='0' y2='1'><stop offset='0' stop-color='#141640'/><stop offset='.42' stop-color='#6b3570'/><stop offset='.66' stop-color='#e07a55'/><stop offset='.8' stop-color='#f6c98a'/></linearGradient>
+<linearGradient id='w' x1='0' y1='0' x2='0' y2='1'><stop offset='0' stop-color='#3b2b5f'/><stop offset='1' stop-color='#0b0e2a'/></linearGradient>
+<linearGradient id='b' x1='1' y1='0' x2='0' y2='0'><stop offset='0' stop-color='#ffe9a8' stop-opacity='.9'/><stop offset='1' stop-color='#ffe9a8' stop-opacity='0'/></linearGradient></defs>
+<rect width='1920' height='1080' fill='url(#s)'/><circle cx='560' cy='690' r='110' fill='#ffe0a0'/>
+<path d='M1350 330L180 170v330z' fill='url(#b)'/>
+<rect y='760' width='1920' height='320' fill='url(#w)'/>
+<path d='M420 800h280M380 836h360M450 872h220M480 908h160' stroke='#ffd79a' stroke-width='9' stroke-linecap='round' opacity='.6'/>
+<path d='M980 820c160-170 330-200 500-190s300 80 440 150v300H920z' fill='#090b22'/>
+<path d='M1290 680l26-420h92l26 420z' fill='#f2ebe2'/><path d='M1300 500h120l5 80h-130zM1308 340h104l4 70h-112z' fill='#c4423e'/>
+<rect x='1300' y='196' width='120' height='70' rx='8' fill='#ffe9a8'/><path d='M1288 198l72-62 72 62z' fill='#26173a'/>
+<path d='M0 900c240-30 420-10 640 20' stroke='#f8c48a' stroke-width='3' opacity='.25' fill='none'/></svg>`);

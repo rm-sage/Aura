@@ -4,6 +4,8 @@
 // process. Nothing in the repo is written; all non-local traffic is blocked.
 //
 //   node scripts/screenshots/demo/capture-demo.mjs [--out <dir>] [--only live-tv,watch-together] [--port N]
+//   Also: --only waiting-room,party-reactions,party-countdown (the Watch Party waiting room as the host,
+//   reactions over it, and the countdown at "3", each the whole window at 1920x1080).
 // WebP (and a PNG copy for viewing) land in <temp>/aura-demo-shots unless --out
 // names a folder; copy the WebP into docs/screenshots/ after looking at it.
 import { createRequire } from "node:module";
@@ -11,7 +13,7 @@ import { pathToFileURL, fileURLToPath } from "node:url";
 import { readFileSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { tmpdir } from "node:os";
-import { buildM3u, buildXmltv, favorites, POSTER } from "./data.mjs";
+import { buildM3u, buildXmltv, favorites, POSTER, BACKDROP } from "./data.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const arg = (n, d) => { const i = process.argv.indexOf(`--${n}`); return i > 0 ? process.argv[i + 1] : d; };
@@ -44,7 +46,7 @@ const now = new Date().setHours(20, 25, 0, 0);
 const SRC = "demo", SRC_NAME = "Demo playlist";
 const PARTY = { guest: "Guest", leader: "Leader", title: "The Lantern Coast", metaId: "demo:lantern-coast",
   videoKey: "demo:lantern-coast:1:3", streamLabel: "Demo Addon · 1080p", guestBuffer: 164, selfBuffer: 180, code: "HKQ7M4XP" };
-const detail = { id: PARTY.metaId, name: PARTY.title, media_type: "series", poster: POSTER, background: null, logo: null,
+const detail = { id: PARTY.metaId, name: PARTY.title, media_type: "series", poster: POSTER, background: BACKDROP, logo: null,
   description: null, release_info: "2026-", released: null, runtime: null, imdb_rating: null, genres: [], cast: [], cast_detailed: [],
   director: [], writer: [], producer: [], producer_detailed: [], composer: [], creator: [], voice_actors: [], studios: [], videos: [] };
 const DEMO = {
@@ -142,6 +144,78 @@ try {
     await page.waitForTimeout(2000);
     const b = await dlg.boundingBox(); const pad = 16;
     await grab("watch-together", { x: b.x - pad, y: b.y - pad, width: b.width + 2 * pad, height: b.height + 2 * pad });
+  }
+
+  // ── Watch Party waiting room, reactions and countdown: the real store, room and reaction layer ──
+  // A fresh page (a new store), a roster in every loading state, the host holding the stream.
+  const ROOM_SHOTS = ["waiting-room", "party-reactions", "party-countdown"];
+  if (ROOM_SHOTS.some((n) => ONLY.includes(n))) {
+    await page.goto(ORIGIN, { waitUntil: "load", timeout: 120000 });
+    await page.locator(".aura-rail").waitFor({ timeout: 60000 });
+    await page.waitForTimeout(9500);
+    await page.evaluate(async ({ P, code }) => {
+      const urls = performance.getEntriesByType("resource").map((e) => e.name);
+      const dep = (re) => urls.find((u) => re.test(new URL(u).pathname));
+      const at = (p) => dep(new RegExp(`^${p.replace(/\./g, "\\.")}$`)) ?? p;
+      const react = await import(dep(/deps\/react\.js$/)); const React = react.default ?? react;
+      const client = await import(dep(/deps\/react-dom_client\.js$/));
+      const createRoot = client.createRoot ?? client.default.createRoot;
+      const store = await import(at("/src/watchTogether/store.ts"));
+      const Room = (await import(at("/src/PartyWaitingRoom.tsx"))).default;
+      const { ReactionLayer } = await import(at("/src/PartyReactions.tsx"));
+      window.__demoScenario = {
+        members: (cid) => [
+          { id: cid, name: "Rin", videoKey: P.videoKey },
+          { id: "m-maya", name: "Maya", videoKey: P.videoKey },
+          { id: "m-jun", name: "Jun", videoKey: P.videoKey },
+          { id: "m-ana", name: "Ana", videoKey: null },
+        ],
+        stats: [
+          { from: "m-maya", pct: null, seconds: 12, stalled: false },
+          { from: "m-jun", pct: 40, seconds: 2, stalled: true },
+        ],
+      };
+      store.setPlaybackBridge({ apply() {}, openVideo() {}, getLocal: () => ({ paused: true, position: 0, loading: false, speed: 1,
+        videoKey: P.videoKey, metaId: P.metaId, mediaType: "series", title: P.title, streamLabel: P.streamLabel, streamKey: "demo" }) });
+      store.createRoomWithCode(code);
+      await new Promise((r) => setTimeout(r, 400));
+      store.startPartyStream(0); // the host holds the stream, as after its load
+      store.notifyLocalBuffer({ pct: null, seconds: 45, stalled: false });
+      const host = document.createElement("div");
+      document.body.append(host);
+      document.documentElement.classList.add("playing-video");
+      const target = { id: P.videoKey, series_id: P.metaId, name: P.title, episode: "S01E03", episode_title: "The Night Ferry" };
+      createRoot(host).render(React.createElement(React.Fragment, null,
+        React.createElement(Room, { onStart() {}, aside: false, loading: false, volume: 0, target }),
+        React.createElement(ReactionLayer, { bottom: 0 })));
+    }, { P: PARTY, code: PARTY.code });
+    await page.locator(".aura-wr-card").waitFor();
+    await page.mouse.move(1590, 890);
+    await page.waitForTimeout(1800);
+    const whole = { x: 0, y: 0, width: 1600, height: 900, scale: 0.6 }; // 1920x1080
+    if (ONLY.includes("waiting-room")) await grab("waiting-room", whole);
+    if (ONLY.includes("party-reactions")) {
+      // Members reacting, staggered so they climb at different heights.
+      await page.evaluate(async () => {
+        const sock = window.__demoSockets.at(-1);
+        const seq = [["m-maya", "\u{1F525}"], ["m-jun", "\u{1F602}"], ["m-maya", "\u{1F389}"], ["m-ana", "\u{1F60D}"],
+          ["m-jun", "\u{1F631}"], ["m-maya", "\u{1F44F}"], ["m-jun", "\u{1F525}"]];
+        for (const [from, emoji] of seq) {
+          sock.push({ t: "react", from, emoji });
+          await new Promise((r) => setTimeout(r, 230));
+        }
+      });
+      await page.waitForTimeout(500);
+      await grab("party-reactions", whole);
+      await page.waitForTimeout(3200); // all gone before the countdown
+    }
+    if (ONLY.includes("party-countdown")) {
+      // The relay's countdown frame, placed so "3" is on screen and the art is half dimmed.
+      await page.evaluate(() => window.__demoSockets.at(-1).push({ t: "countdown", at: Date.now() + 6000 - 2800 }));
+      await page.locator(".aura-wr-leader").waitFor();
+      await page.waitForTimeout(80);
+      await grab("party-countdown", whole);
+    }
   }
   await report();
 } catch (e) {
