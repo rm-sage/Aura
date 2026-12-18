@@ -6,6 +6,8 @@
 //   node scripts/screenshots/demo/capture-demo.mjs [--out <dir>] [--only live-tv,watch-together] [--port N]
 //   Also: --only waiting-room,party-reactions,party-countdown (the Watch Party waiting room as the host,
 //   reactions over it, and the countdown at "3", each the whole window at 1920x1080).
+//   And --only party-member,party-pill: the panel as a member (follow the host, a member
+//   buffering) and the in-player party pill with the emoji tray open and the track-match offer.
 // WebP (and a PNG copy for viewing) land in <temp>/aura-demo-shots unless --out
 // names a folder; copy the WebP into docs/screenshots/ after looking at it.
 import { createRequire } from "node:module";
@@ -215,6 +217,100 @@ try {
       await page.locator(".aura-wr-leader").waitFor();
       await page.waitForTimeout(80);
       await grab("party-countdown", whole);
+    }
+  }
+
+  // ── Watch Party as a member: the panel, then the in-player pill (a fresh page and store) ──
+  const MEMBER_SHOTS = ["party-member", "party-pill"];
+  if (MEMBER_SHOTS.some((n) => ONLY.includes(n))) {
+    await page.goto(ORIGIN, { waitUntil: "load", timeout: 120000 });
+    await page.locator(".aura-rail").waitFor({ timeout: 60000 });
+    await page.waitForTimeout(9500);
+    await page.evaluate(async ({ P, code, art }) => {
+      const urls = performance.getEntriesByType("resource").map((e) => e.name);
+      const dep = (re) => urls.find((u) => re.test(new URL(u).pathname));
+      const at = (p) => dep(new RegExp(`^${p.replace(/\./g, "\\.")}$`)) ?? p;
+      const react = await import(dep(/deps\/react\.js$/)); const React = react.default ?? react;
+      const client = await import(dep(/deps\/react-dom_client\.js$/));
+      const createRoot = client.createRoot ?? client.default.createRoot;
+      const store = await import(at("/src/watchTogether/store.ts"));
+      const track = await import(at("/src/watchTogether/trackMatch.ts"));
+      window.__demoParts = {
+        React, createRoot, store, track,
+        Panel: (await import(at("/src/WatchTogetherPanel.tsx"))).default,
+        Hud: (await import(at("/src/PlayerPartyHud.tsx"))).default,
+      };
+      // Maya hosts; this member (Rin) is in sync; Jun is buffering, Ana is still joining.
+      window.__demoScenario = {
+        held: false, leader: "m-maya",
+        members: (cid) => [
+          { id: "m-maya", name: "Maya", videoKey: P.videoKey },
+          { id: cid, name: "Rin", videoKey: P.videoKey },
+          { id: "m-jun", name: "Jun", videoKey: P.videoKey },
+          { id: "m-ana", name: "Ana", videoKey: null },
+        ],
+        stats: [
+          { from: "m-maya", pct: null, seconds: 150, stalled: false },
+          { from: "m-jun", pct: 40, seconds: 2, stalled: true },
+        ],
+      };
+      store.setPlaybackBridge({ apply() {}, openVideo() {}, getLocal: () => ({ paused: false, position: 412, loading: false, speed: 1,
+        videoKey: P.videoKey, metaId: P.metaId, mediaType: "series", title: P.title, streamLabel: P.streamLabel, streamKey: "demo" }) });
+      store.joinRoom(code);
+      await new Promise((r) => setTimeout(r, 400));
+      store.notifyLocalBuffer({ pct: null, seconds: 96, stalled: false });
+      // Stand-ins for the video (a page render has no mpv): a plain gradient
+      // behind the panel, as in the watch-together shot, and the title's sky
+      // behind the pill (the art scaled from its bottom left corner).
+      const plain = document.createElement("div");
+      plain.id = "demo-plain";
+      plain.style.cssText = "position:fixed;inset:0;z-index:9991;background:linear-gradient(160deg,#1a1f2e,#0c0e15 70%)";
+      const bg = document.createElement("img");
+      bg.src = art;
+      bg.style.cssText = "position:fixed;inset:0;width:100%;height:100%;object-fit:cover;z-index:9990;transform:scale(1.8);transform-origin:0 100%";
+      document.body.append(bg, plain);
+      document.documentElement.classList.add("playing-video");
+    }, { P: PARTY, code: PARTY.code, art: BACKDROP });
+    await page.waitForTimeout(600);
+
+    if (ONLY.includes("party-member")) {
+      await page.evaluate(() => {
+        const { React, createRoot, Panel } = window.__demoParts;
+        const host = document.createElement("div");
+        host.id = "demo-panel";
+        document.body.append(host);
+        window.__demoPanelRoot = createRoot(host);
+        window.__demoPanelRoot.render(React.createElement(Panel, { open: true, onClose() {}, overPlayer: true }));
+      });
+      const dlg = page.locator("[role='dialog'][aria-label='Watch Party']");
+      await dlg.waitFor();
+      await page.mouse.move(1590, 890);
+      await page.waitForTimeout(2000);
+      const b = await dlg.boundingBox(); const pad = 16;
+      await grab("party-member", { x: b.x - pad, y: b.y - pad, width: b.width + 2 * pad, height: b.height + 2 * pad });
+      await page.evaluate(() => { window.__demoPanelRoot.unmount(); document.getElementById("demo-panel").remove(); });
+    }
+    await page.evaluate(() => document.getElementById("demo-plain")?.remove());
+    {
+    }
+
+    if (ONLY.includes("party-pill")) {
+      await page.evaluate(() => {
+        const { React, createRoot, Hud, track } = window.__demoParts;
+        // The member's audio differs from the host's: the offer under the pill.
+        track.setTrackMatchOffer({ key: "demo", label: "Host: Japanese audio \u00b7 English subtitles", apply() {} });
+        const host = document.createElement("div");
+        document.body.append(host);
+        createRoot(host).render(React.createElement(Hud, {
+          onStart() {}, isFullscreen: true, controlsVisible: true, volume: 0, loading: false, dialogOpen: false,
+          target: { id: "demo:lantern-coast:1:3", series_id: "demo:lantern-coast", name: "The Lantern Coast" },
+        }));
+      });
+      await page.getByRole("button", { name: "React" }).click();
+      await page.mouse.move(1000, 600);
+      await page.waitForTimeout(1200);
+      // The top-right corner of a 1600 x 900 window: pill, emoji tray, match offer.
+      await grab("party-pill", { x: 1200, y: 40, width: 400, height: 170 });
     }
   }
   await report();

@@ -27,11 +27,15 @@
         // A scenario set by the page before it opens the room (the waiting room
         // shots) replaces the roster and the hold; the relay's caps are today's.
         const sc = window.__demoScenario || null;
-        this.push({ t: "welcome", selfId: cid, serverNow: now, leaderId: cid,
+        // `leader` names another member as host (a member's view); `held` is
+        // false for a room that is already playing.
+        const held = !!sc && sc.held !== false;
+        const lead = (sc && sc.leader) || cid;
+        this.push({ t: "welcome", selfId: cid, serverNow: now, leaderId: lead,
           caps: ["react", "tracks", "countdown", "join-page"],
           members: sc ? sc.members(cid) : [{ id: "guest001", name: P.guest, videoKey: P.videoKey }, { id: cid, name: P.leader, videoKey: P.videoKey }],
-          state: { paused: !!sc, position: sc ? 0 : 412, speed: 1, videoKey: P.videoKey, metaId: P.metaId, mediaType: "series",
-            title: P.title, streamLabel: P.streamLabel, streamKey: "demo", staging: !!sc, updatedAt: now, driverId: cid } });
+          state: { paused: held, position: held ? 0 : 412, speed: 1, videoKey: P.videoKey, metaId: P.metaId, mediaType: "series",
+            title: P.title, streamLabel: P.streamLabel, streamKey: "demo", staging: held, updatedAt: now, driverId: lead } });
         for (const st of sc ? sc.stats : [{ from: "guest001", pct: null, seconds: P.guestBuffer, stalled: false }]) {
           this.push({ t: "stat", ...st });
         }
