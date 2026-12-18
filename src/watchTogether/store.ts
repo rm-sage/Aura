@@ -22,6 +22,7 @@ import type {
 } from "./types";
 import { PARTY_REACTIONS } from "./types";
 import { showPartyToast } from "../PartyToast";
+import { PARTY_COUNTDOWN_MS } from "../partyCountdownTimeline";
 
 const LS_URL = "aura.watch.relayUrl";
 const LS_NAME = "aura.watch.displayName";
@@ -843,6 +844,7 @@ function handleMessage(data: string, goneMs: number) {
       ui.leaderId = msg.leaderId ?? null;
       serverClockOffset = msg.serverNow - performance.now();
       ui.caps = Array.isArray(msg.caps) ? msg.caps.filter((c): c is string => typeof c === "string") : [];
+      setReactLimit(msg.reactLimit);
       ui.hostTracks = cleanTracks(msg.tracks);
       // The host's tracks are re-sent to a relay that may have forgotten them.
       lastSentTracks = null;
@@ -1821,18 +1823,26 @@ function fireReaction(e: PartyReactionEvent) {
 function isPartyReaction(v: unknown): v is string {
   return typeof v === "string" && (PARTY_REACTIONS as readonly string[]).includes(v);
 }
-// The relay allows 2 a second with a burst of 5; stay inside it here so a held
-// key shows nothing that the room will not see.
-const REACT_BURST = 5;
-const REACT_REFILL_MS = 500;
-let reactTokens = REACT_BURST;
+// The relay's own limit (`welcome.reactLimit`), else the first relay's 2 a
+// second with a burst of 5. The sender stays inside it (at 90% of its rate,
+// for network jitter), so a held key shows nothing the room will not see.
+const REACT_DEFAULT = { rate: 2, burst: 5 };
+let reactLimit = REACT_DEFAULT;
+let reactTokens = REACT_DEFAULT.burst;
 let reactRefilledAt = 0;
+function setReactLimit(v: unknown): void {
+  const o = (v && typeof v === "object" ? v : {}) as { rate?: unknown; burst?: unknown };
+  const rate = typeof o.rate === "number" && Number.isFinite(o.rate) ? Math.max(0.5, Math.min(20, o.rate)) : null;
+  const burst = typeof o.burst === "number" && Number.isFinite(o.burst) ? Math.max(1, Math.min(40, Math.floor(o.burst))) : null;
+  reactLimit = rate != null && burst != null ? { rate, burst } : REACT_DEFAULT;
+  reactTokens = Math.min(reactTokens, reactLimit.burst);
+}
 /** Send a reaction and show it locally. False when it was not sent (not in a
  *  party, an older relay, or faster than the room allows). */
 export function sendReaction(emoji: string): boolean {
   if (!isPartyReaction(emoji) || !hasRelayCap("react") || ui.selfId == null) return false;
   const now = performance.now();
-  reactTokens = Math.min(REACT_BURST, reactTokens + (now - reactRefilledAt) / REACT_REFILL_MS);
+  reactTokens = Math.min(reactLimit.burst, reactTokens + ((now - reactRefilledAt) / 1000) * reactLimit.rate * 0.9);
   reactRefilledAt = now;
   if (reactTokens < 1) return false;
   reactTokens -= 1;
@@ -1842,8 +1852,9 @@ export function sendReaction(emoji: string): boolean {
   return true;
 }
 
-/** How long the start countdown runs. The relay clamps it to 2 to 6 s. */
-export const PARTY_COUNTDOWN_MS = 3600;
+/** How long the start countdown runs (partyCountdownTimeline.ts). The relay
+ *  clamps it to 2 to 6 s. */
+export { PARTY_COUNTDOWN_MS };
 /** HOST, holding a stream: start the countdown on every client. False when it
  *  cannot run (an older relay), so the caller starts at once as before. */
 let countdownAskedAt = -Infinity;

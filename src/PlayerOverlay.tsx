@@ -1246,8 +1246,13 @@ interface Props {
   /** The party's stream is held until the host starts it: nothing can seek yet. */
   partyHeld?: boolean;
   /** The Watch Party waiting room covers the player: its own loading art
-   *  (logo, title, status) would draw between the room's layers. */
+   *  (logo, title, status) would draw between the room's layers, and the
+   *  click-to-pause layer would sit over the room's panel (which is under
+   *  this overlay, so every menu opens over it): both stand down. */
   partyCover?: boolean;
+  /** The party's start countdown is running: the held pause no longer keeps
+   *  the chrome up, so it can hide for the show like during playback. */
+  partyCountdown?: boolean;
 
   /** Mirrors the overlay's auto-hide `controlsVisible` to the parent, so the
    *  sibling PlayerPartyHud pill can fade in lockstep with the player chrome. */
@@ -1501,6 +1506,7 @@ export default function PlayerOverlay({
   partyFollower = false,
   partyHeld = false,
   partyCover = false,
+  partyCountdown = false,
   onControlsVisibleChange,
   castActive = false,
   togglePause, seekRelative, seekAbsolute, commitVolume, commitSpeed,
@@ -1550,7 +1556,7 @@ export default function PlayerOverlay({
   // menu is open, playback is paused, OR the scrubber is hovered. Fading
   // should only happen during active playback — a paused frame doesn't need
   // its UI to disappear; the user is likely about to re-engage.
-  const controlsVisible = useAutoHide(3000, anyMenuOpen || paused || scrubberHovered, silentWakeCodes);
+  const controlsVisible = useAutoHide(3000, anyMenuOpen || (paused && !partyCountdown) || scrubberHovered, silentWakeCodes);
   // Publish controls-visibility to the parent so the sibling PlayerPartyHud pill
   // can fade with the chrome (it lives outside this overlay).
   useEffect(() => { onControlsVisibleChange?.(controlsVisible); }, [controlsVisible, onControlsVisibleChange]);
@@ -2874,7 +2880,7 @@ export default function PlayerOverlay({
         onMouseDown={handleVideoMouseDown}
         onClick={handleVideoClick}
         onDoubleClick={handleVideoDoubleClick}
-        className="absolute inset-0 pointer-events-auto cursor-pointer"
+        className={`absolute inset-0 cursor-pointer ${partyCover ? "pointer-events-none" : "pointer-events-auto"}`}
         style={{ background: "transparent" }}
       />
 

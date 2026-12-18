@@ -3,29 +3,32 @@
 
 // The Watch Party waiting room: while the host holds a new party stream (the
 // store's `staging`), the held player shows this instead of a paused frame.
-// The title's art, blurred and dimmed under letterbox bars, who is here and
-// who is still joining (and who is buffering), and the reaction tray to pass
-// the time. The host starts it; with a relay that has it, that runs a synced
-// film-leader countdown (3, 2, 1) with a quiet sound, and the backdrop clears
-// during the last beat, so the held first frame is on screen, uncovered, the
-// moment playback starts: nothing of the film's opening is hidden.
+// The title's art, blurred and dimmed under letterbox bars, every member with
+// how much of the stream they have buffered (or that they are still joining),
+// and the reaction tray to pass the time. The host starts it: at once, or,
+// with a relay that has it, through a synced film-leader countdown (5 to 1)
+// with 808 hits at the player's volume, while the art dims to black; the black
+// then fades up onto the held first frame just before playback starts, so
+// nothing of the film's opening is hidden (partyCountdownTimeline.ts).
 //
 // It is a VIEW of the existing hold, not a state of its own: it shows exactly
 // while the hold does (staging, and this player is on the party's stream or
 // is the host's), and goes with it (a start, the stream cleared, the host
 // leaving, a disconnect).
 //
-// Layers: the backdrop sits UNDER PlayerOverlay (z 9998 against its 9999), so
-// the player's own chrome (back, volume, fullscreen) stays usable over it;
-// the stage (title, members, Start, reactions) is at the party HUD's 10000,
-// click-through but for its panel. No backdrop-filter anywhere (over the
-// video it samples nothing): the art's blur is a plain `filter` on one image,
-// drawn once. Motion is transform and opacity only, on one-off animations;
-// nothing loops but the countdown's sweep, which runs three turns and stops.
+// Layers: both sit UNDER PlayerOverlay (backdrop z 9997, stage 9998, against
+// its 9999), so every player menu, panel and dialog opens OVER the room and
+// stays usable. PlayerOverlay drops its click-to-pause layer while the room is
+// up (`partyCover`), which is what lets the stage's panel take the pointer
+// from underneath it. No backdrop-filter anywhere (over the video it samples
+// nothing): the art's blur is a plain `filter` on one image, drawn once.
+// Motion is transform and opacity only, on one-off animations; nothing loops
+// but the countdown's sweep, which runs five turns and stops.
 
 import { memo, useEffect, useMemo, useState } from "react";
 import { useWatchTogether } from "./watchTogether/useWatchTogether";
 import { memberIsBuffering, cancelPartyCountdown, hasRelayCap, PARTY_COUNTDOWN_MS } from "./watchTogether/store";
+import type { MemberStat } from "./watchTogether/types";
 import { peekRichestCachedDetailById } from "./metaCache";
 import { shrinkPoster, sizedLogo } from "./posterSize";
 import { playPartyCountdown } from "./partyCountdownSound";
@@ -54,7 +57,8 @@ export function waitingRoomShown(w: {
 }
 
 interface Props {
-  onStart: () => void;
+  /** The host's start: with the countdown, or at once (`false`). */
+  onStart: (countdown: boolean) => void;
   /** A player dialog (stream lost, Switch source) is up: the card steps aside
    *  so it never covers one. The backdrop stays (it sits under them). */
   aside: boolean;
@@ -65,8 +69,49 @@ interface Props {
   target: WaitingRoomTarget | null;
 }
 
-/** The last stretch in which the host can still call the countdown off. */
-const CANCEL_UNTIL_MS = 1200;
+/** The last stretch in which the host can still call the countdown off: it
+ *  closes before "1" (and its big hit), with time for the cancel to reach
+ *  every client before its own start. */
+const CANCEL_UNTIL_MS = 1600;
+/** Buffered this far ahead, a member is ready: the ring is full. */
+const READY_SECONDS = 30;
+/** A readout older than this is a member who went quiet: shown as loading. */
+const STAT_FRESH_MS = 12_000;
+
+/** The ring's radius in the 44 x 44 box round a 40 px avatar. */
+const RING_R = 21;
+const RING_C = 2 * Math.PI * RING_R;
+
+type MemberState =
+  | { kind: "joining" }
+  | { kind: "loading" }
+  | { kind: "buffering"; pct: number | null }
+  | { kind: "buffered"; seconds: number };
+
+/** What a member's cell says: not on the stream yet (joining), on it with no
+ *  readout yet (loading), stalled (buffering, with mpv's fill percent), or
+ *  playing-ready with so many seconds buffered ahead. */
+function memberState(onStream: boolean, stat: MemberStat | undefined): MemberState {
+  if (!onStream) return { kind: "joining" };
+  if (memberIsBuffering(stat)) return { kind: "buffering", pct: stat?.pct ?? null };
+  if (!stat || stat.seconds == null || Date.now() - stat.ts > STAT_FRESH_MS) return { kind: "loading" };
+  return { kind: "buffered", seconds: stat.seconds };
+}
+function ringFill(st: MemberState): number {
+  switch (st.kind) {
+    case "joining": case "loading": return 0;
+    case "buffering": return st.pct == null ? 0 : Math.max(0, Math.min(1, st.pct / 100));
+    case "buffered": return Math.max(0, Math.min(1, st.seconds / READY_SECONDS));
+  }
+}
+function stateLabel(st: MemberState): string {
+  switch (st.kind) {
+    case "joining": return "Joining";
+    case "loading": return "Loading";
+    case "buffering": return st.pct == null ? "Buffering" : `Buffering ${Math.round(st.pct)}%`;
+    case "buffered": return st.seconds >= READY_SECONDS ? "Ready" : `${Math.floor(st.seconds)} s buffered`;
+  }
+}
 
 function PartyWaitingRoom({ onStart, aside, loading, volume, target }: Props) {
   const w = useWatchTogether();
@@ -84,9 +129,11 @@ function PartyWaitingRoom({ onStart, aside, loading, volume, target }: Props) {
     return () => clearTimeout(t);
   }, [at]);
   // The countdown's place in its timeline when it (re)mounts: a member who
-  // joins mid-countdown sees the rest of it, in step.
-  const delay = useMemo(
-    () => (at == null ? 0 : Math.min(PARTY_COUNTDOWN_MS, Math.max(0, performance.now() - (at - PARTY_COUNTDOWN_MS)))),
+  // joins mid-countdown sees the rest of it, in step. Negative (a wait) when
+  // the relay gave more lead than this client's countdown runs: the timeline
+  // still ends on the start.
+  const elapsed = useMemo(
+    () => (at == null ? 0 : Math.min(PARTY_COUNTDOWN_MS, performance.now() - (at - PARTY_COUNTDOWN_MS))),
     [at],
   );
   // The host may call it off until its last stretch (then it is too late to
@@ -106,7 +153,7 @@ function PartyWaitingRoom({ onStart, aside, loading, volume, target }: Props) {
     if (at == null) return;
     const stop = playPartyCountdown(at, volRef.current);
     // Called off before the start: silence it. At the start itself `at` goes
-    // null too, and the chord rings out (the sound closes itself after it).
+    // null too, and the big hit rings out (the sound closes itself after it).
     return () => { if (performance.now() < at - 50) stop(); };
   }, [at]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -128,7 +175,7 @@ function PartyWaitingRoom({ onStart, aside, loading, volume, target }: Props) {
   const logo = sizedLogo(target?.logo ?? null, 520);
   const sub = [target?.episode, target?.episode_title].filter(Boolean).join(" · ");
   const canCount = hasRelayCap("countdown");
-  const timeline = { ["--wr-delay" as string]: `${-delay}ms` };
+  const timeline = { ["--wr-delay" as string]: `${-elapsed}ms` };
 
   return (
     <>
@@ -147,6 +194,8 @@ function PartyWaitingRoom({ onStart, aside, loading, volume, target }: Props) {
             <span className="aura-wr-leader-cross is-h" />
             <span className="aura-wr-leader-cross is-v" />
             <span className="aura-wr-leader-sweep" />
+            <span className="aura-wr-num is-5">5</span>
+            <span className="aura-wr-num is-4">4</span>
             <span className="aura-wr-num is-3">3</span>
             <span className="aura-wr-num is-2">2</span>
             <span className="aura-wr-num is-1">1</span>
@@ -176,18 +225,34 @@ function PartyWaitingRoom({ onStart, aside, loading, volume, target }: Props) {
               <ul className="aura-wr-members">
                 {shown.map((m) => {
                   const isHost = m.id === w.leaderId;
-                  const ready = onTitle(m.videoKey);
-                  const buffering = memberIsBuffering(w.memberStats[m.id]);
+                  // Until the new stream is held, every readout is the last one's.
+                  const st = preparing ? { kind: "loading" } as const : memberState(onTitle(m.videoKey), w.memberStats[m.id]);
+                  const fill = ringFill(st);
+                  const ready = st.kind === "buffered" && st.seconds >= READY_SECONDS;
+                  const label = stateLabel(st);
                   return (
-                    <li key={m.id} className={`aura-wr-member${ready ? " is-here" : ""}`}>
+                    <li
+                      key={m.id}
+                      className={`aura-wr-member is-${st.kind}${ready ? " is-ready" : ""}`}
+                      title={st.kind === "buffered" ? `${m.name}: ${Math.floor(st.seconds)} s buffered` : `${m.name}: ${label}`}
+                    >
                       <span className="aura-wr-avatar">
+                        <svg aria-hidden className="aura-wr-ring" viewBox="0 0 44 44">
+                          <circle className="aura-wr-ring-track" cx="22" cy="22" r={RING_R} />
+                          <circle
+                            className="aura-wr-ring-fill"
+                            cx="22" cy="22" r={RING_R}
+                            strokeDasharray={RING_C}
+                            strokeDashoffset={RING_C * (1 - fill)}
+                          />
+                        </svg>
                         {Array.from(m.name || "?").slice(0, 2).join("")}
                         {isHost && <span aria-hidden className="aura-wr-crown">♛</span>}
                       </span>
                       <span className="aura-wr-name">{m.name}{m.id === w.selfId ? " (you)" : ""}</span>
-                      <span className={`aura-wr-state${buffering ? " is-buffering" : ""}`}>
-                        {buffering ? <><BufferingGlyph size={10} /> Buffering</>
-                          : ready ? "Here" : "Joining"}
+                      <span className="aura-wr-state">
+                        {st.kind === "buffering" && <BufferingGlyph size={10} />}
+                        {label}
                       </span>
                     </li>
                   );
@@ -199,9 +264,21 @@ function PartyWaitingRoom({ onStart, aside, loading, volume, target }: Props) {
 
               {loading && !preparing && <p className="aura-wr-wait">Your stream is loading…</p>}
               {w.amStaging ? (
-                <button type="button" onClick={onStart} className="aura-wr-start">
-                  {canCount ? "Start the countdown" : "Start now"}
-                </button>
+                <div className="aura-wr-actions">
+                  {canCount && (
+                    <button type="button" onClick={() => onStart(true)} className="aura-wr-start">
+                      Start the countdown
+                    </button>
+                  )}
+                  {/* Binging a series: skip the show and start at once. */}
+                  <button
+                    type="button"
+                    onClick={() => onStart(false)}
+                    className={canCount ? "aura-glass-flat aura-wr-start-now" : "aura-wr-start"}
+                  >
+                    Start now
+                  </button>
+                </div>
               ) : preparing ? (
                 <p className="aura-wr-wait">Getting the stream ready for the party.</p>
               ) : (

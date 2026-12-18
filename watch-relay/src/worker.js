@@ -57,10 +57,11 @@ const MAX_POSTER = 1024;
 const RELAY_CAPS = ["react", "tracks", "countdown", "join-page"];
 // The only reactions the relay forwards (anything else is dropped).
 const REACTIONS = new Set(["\u{1F44F}", "\u{1F602}", "\u{1F62E}", "\u{1F60D}", "\u{1F525}", "\u{1F631}", "\u{1F622}", "\u{1F389}"]);
-// Reactions get their own budget, far below the frame limit: a held key must
-// not crowd out the host's control and tick frames, which share that bucket.
-const REACT_RATE = 2;  // per second, sustained
-const REACT_BURST = 5;
+// Reactions get their own budget, well below the frame limit (30 a second): a
+// held key must not crowd out the host's control and tick frames, which share
+// that bucket. Sent in `welcome.reactLimit` so the client keeps inside it.
+const REACT_RATE = 6;  // per second, sustained
+const REACT_BURST = 15;
 // How long a start countdown runs (the host's client asks; clamped here).
 const COUNTDOWN_MIN_MS = 2000;
 const COUNTDOWN_MAX_MS = 6000;
@@ -328,6 +329,7 @@ export class Room {
       members: this.roster(),
       leaderId: this.effectiveLeader(),
       caps: RELAY_CAPS,
+      reactLimit: { rate: REACT_RATE, burst: REACT_BURST },
       // The host's tracks for the title the room is on (older ones are stale).
       tracks: tracksNow && tracksNow.videoKey != null && tracksNow.videoKey === stateNow.videoKey ? tracksNow : null,
     }));

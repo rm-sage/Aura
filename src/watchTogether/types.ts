@@ -109,6 +109,8 @@ export type ServerMsg =
     caps?: string[];
     /** The host's tracks for the room's title, when it has sent them. */
     tracks?: HostTracks | null;
+    /** The relay's reaction limit per member (absent on older relays: 2 / 5). */
+    reactLimit?: { rate: number; burst: number };
   }
   | { t: "members"; members: WatchMember[]; leaderId: string | null }
   | ({ t: "control" } & RoomState)

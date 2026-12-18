@@ -23,8 +23,8 @@ import PartyWaitingRoom, { type WaitingRoomTarget } from "./PartyWaitingRoom";
 import { useTrackMatchOffer, dismissTrackMatch } from "./watchTogether/trackMatch";
 
 interface Props {
-  /** Host override: start the party now (stop waiting). */
-  onStart: () => void;
+  /** The host's start: through the countdown, or at once (`false`). */
+  onStart: (countdown: boolean) => void;
   isFullscreen: boolean;
   /** Player chrome visibility — the pill fades in lockstep with it. */
   controlsVisible: boolean;

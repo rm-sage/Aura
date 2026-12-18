@@ -964,9 +964,10 @@ export default function App() {
   }, [togglePause, wtBehindCast, wtPosition]);
   // The host's start button: a synced countdown on a relay that has one, else
   // the start at once (as before).
-  const wtBeginStart = useCallback(() => {
+  // `countdown` false is the host's "Start now" (binging a series: no show).
+  const wtBeginStart = useCallback((countdown = true) => {
     if (getWatchState().countdownAt != null) return;
-    if (!startPartyCountdown()) wtStartParty();
+    if (!countdown || !startPartyCountdown()) wtStartParty();
   }, [wtStartParty]);
   // The countdown's last beat, on every client at the same moment (the relay
   // set it on its own clock). The host starts the party; a held member starts
@@ -7310,6 +7311,7 @@ export default function App() {
             && reactiveParty.inSync && !reactiveParty.hostAway}
           partyHeld={reactiveParty.staging && reactiveParty.inSync && !reactiveParty.hostAway}
           partyCover={waitingRoomShown(reactiveParty)}
+          partyCountdown={waitingRoomShown(reactiveParty) && reactiveParty.countdownAt != null}
           onControlsVisibleChange={setPlayerControlsVisible}
           castActive={castBusy}
           togglePause={wtTogglePause}

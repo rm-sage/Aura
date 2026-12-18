@@ -1,7 +1,7 @@
 // Aura — © 2026 rm-sage. AGPL-3.0-or-later. See LICENSE for full notice.
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { loadAuraSettings } from "./auraSettings";
 import { useWindowHidden } from "./windowVisibility";
@@ -113,13 +113,46 @@ function StatSection({ label }: { label: string }) {
   );
 }
 
+/** While the OSD is up it publishes its width on `<html>` (`data-aura-osd`,
+ *  `--aura-osd-w`): the Watch Party pill stack, also at the top right but
+ *  App level and above this overlay, moves to its left instead of covering
+ *  it (glass-player.css). Written through `el.style` (the release CSP drops
+ *  a `style` attribute set by script). */
+function usePublishOsdWidth() {
+  const ref = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const root = document.documentElement;
+    let last = -1;
+    const write = () => {
+      const w = Math.round(el.getBoundingClientRect().width);
+      if (w === last) return;
+      last = w;
+      root.style.setProperty("--aura-osd-w", `${w}px`);
+    };
+    write();
+    root.setAttribute("data-aura-osd", "");
+    const ro = new ResizeObserver(write);
+    ro.observe(el);
+    return () => {
+      ro.disconnect();
+      root.removeAttribute("data-aura-osd");
+      root.style.removeProperty("--aura-osd-w");
+    };
+  }, []);
+  return ref;
+}
+
 function OsdOverlay({ stats, topPx }: { stats: OsdStats; topPx: number }) {
+  const ref = usePublishOsdWidth();
   const fpsValue = stats.display_fps > 0
     ? stats.display_fps.toFixed(2)
     : (stats.estimated_vf_fps > 0 ? stats.estimated_vf_fps.toFixed(2) : "n/a");
   const containerFps = stats.container_fps > 0 ? stats.container_fps.toFixed(2) : null;
   return (
     <div
+      ref={ref}
       // Over the mpv video: the player material (no backdrop pass).
       className="aura-glass-player fixed right-4 z-50 pointer-events-none
                  rounded-xl px-4 py-3 font-mono text-[11px] text-white/75

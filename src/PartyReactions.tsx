@@ -4,16 +4,18 @@
 // Watch Party reactions: a tray of eight emoji (ReactionTray) and the layer
 // they float up on over the video (ReactionLayer). A reaction is not UI state
 // (it is gone in under three seconds): the store hands them to listeners
-// (`subscribeReactions`), the relay limits a member to 2 a second (burst 5)
-// and the store keeps the sender inside that, so a held key shows nothing the
-// room will not see. Over the video: player material only, no backdrop pass.
+// (`subscribeReactions`), the relay limits each member (6 a second with a
+// burst of 15 on a current relay, 2 and 5 on the first one) and the store
+// keeps the sender inside that, so a held key shows nothing the room will not
+// see. Over the video: player material only, no backdrop pass.
 
 import { memo, useEffect, useRef, useState } from "react";
 import { PARTY_REACTIONS } from "./watchTogether/types";
 import { sendReaction, subscribeReactions, type PartyReactionEvent } from "./watchTogether/store";
 
-/** At most this many on screen; the oldest goes first. */
-const MAX_FLOATING = 18;
+/** At most this many on screen; the oldest goes first. A whole party
+ *  spamming at the relay's limit still stays a few dozen compositor layers. */
+const MAX_FLOATING = 32;
 /** Matches `aura-party-react-rise` in glass-player.css. */
 const FLOAT_MS = 2800;
 
