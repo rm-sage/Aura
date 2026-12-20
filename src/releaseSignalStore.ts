@@ -39,6 +39,10 @@ function subscribe(cb: () => void): () => void {
   return () => { listeners.delete(cb); };
 }
 
+/** Imperative subscription for code that must react to a signal change
+ *  without re-rendering (Home's Continue Watching long-wait sweep). */
+export const subscribeReleaseSignals = subscribe;
+
 /** Reactive store version — React components subscribed via the
  *  hook below re-render when it changes. */
 export function useReleaseSignalsVersion(): number {

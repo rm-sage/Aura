@@ -169,9 +169,12 @@ export function recheckSeriesWatchedFlag(
   // aired AND nothing further is scheduled. If upcoming episodes still
   // exist the show is "caught up", not complete — un-mark it so it returns
   // to Continue Watching (the state.timeOffset from the last watch is
-  // intact). No auto-bump: the user follows airing shows from CW and wants
-  // it there while waiting for the next episode. This also self-heals any
-  // series an earlier build wrongly marked complete on catch-up.
+  // intact). No auto-bump here: the user follows airing shows from CW and
+  // wants it there while waiting for the next episode. A wait of more than
+  // four weeks (a season break) is the exception, but Home's long-wait sweep
+  // parks those (HomeView.tsx, `cwWaitsLong`), off the same next-up pick as
+  // the CW card. This also self-heals any series an earlier build wrongly
+  // marked complete on catch-up.
   if (hasFutureEpisode(sorted)) {
     setManualWatchedState(seriesId, null);
     return;

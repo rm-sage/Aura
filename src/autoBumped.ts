@@ -139,15 +139,16 @@ export function isAutoBumped(seriesId: string): boolean {
   return _active.has(seriesId);
 }
 
-function write(ids: string[], bumped: boolean): void {
+function write(ids: string[], bumped: boolean, at?: number): void {
   ensureHydrated();
   const now = Date.now();
+  const stamp = at != null && Number.isFinite(at) && at > 0 ? Math.min(at, now) : now;
   const next = { ..._entries };
   let changed = false;
   for (const id of ids) {
     if (!id) continue;
     if (bumped === _active.has(id)) continue;
-    next[id] = bumped ? now : -now;
+    next[id] = bumped ? stamp : -now;
     changed = true;
   }
   if (!changed) return;
@@ -157,9 +158,25 @@ function write(ids: string[], bumped: boolean): void {
 }
 
 /** Record a series as auto-bumped. Called by recheckSeriesWatchedFlag
- *  immediately after clearing the watched mark. Idempotent. */
-export function markAutoBumped(seriesId: string): void {
-  write([seriesId], true);
+ *  immediately after clearing the watched mark, and by Home's long-wait
+ *  sweep. Idempotent. `at` (ms, never later than now) dates the bump for the
+ *  cross-device merge (newest wins): the sweep passes the library row's
+ *  mtime it decided on, so a clear made anywhere after that row write beats
+ *  it, whichever device syncs first. */
+export function markAutoBumped(seriesId: string, at?: number): void {
+  write([seriesId], true, at);
+}
+
+/** When the series' bump was last CLEARED (its tombstone time, ms), or null
+ *  when it is bumped or has no record (never bumped, or the tombstone aged
+ *  out). Home's long-wait sweep reads it so a user's clear (play or mark,
+ *  here or synced from another device) is not undone from a library row that
+ *  has not changed since. */
+export function autoBumpClearedAt(seriesId: string): number | null {
+  if (!seriesId) return null;
+  ensureHydrated();
+  const v = _entries[seriesId];
+  return typeof v === "number" && v < 0 ? -v : null;
 }
 
 /** Clear a series from the auto-bumped set. Called when the user

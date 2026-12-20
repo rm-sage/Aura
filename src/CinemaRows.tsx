@@ -12,12 +12,12 @@ import { useLibraryProgress, episodeIsBeforeResume } from "./LibraryContext";
 import WatchedBadge, { useWatchedVariant, WatchedBadgeStatic } from "./WatchedBadge";
 import { getManualWatchedState, useManualWatchedVersion } from "./manualWatched";
 import { isSkipped, useSkipMarksVersion } from "./skipMarks";
-import { getMetaDetailFallback, useCanonicalReleaseYear } from "./metaCache";
+import { getMetaDetailFallback, peekMetaDetailFallback, useCanonicalReleaseYear } from "./metaCache";
 import { closeHoverNow } from "./catalogHoverStore";
 import { useHoverCardActivation } from "./useHoverCardActivation";
 import { getReleaseSignal, useReleaseSignalsVersion } from "./releaseSignalStore";
 import { formatCountdown, formatTargetDate, nextAiringEpisode, useAvailableEarlyVersion, useCountdownNow } from "./releaseCountdown";
-import { cloudNextIsOut } from "./availableEarly";
+import { cloudNextIsOut, releasedMs } from "./availableEarly";
 import { useLandscapeArt, LANDSCAPE_CARD_WIDTH } from "./landscapeArt";
 import { findLandscapeArtAddon, isAnimeMeta } from "./aiometadata";
 import { useAddonHints } from "./addonHints";
@@ -549,6 +549,22 @@ function useCwDetail(
   return detailState;
 }
 
+/** Synchronous, cache-only twin of useCwDetail: the list the CW card for
+ *  `item` resolves against (stored type first, then the alternate), or null
+ *  when it is not known without a fetch. Keep the two walks in step. */
+export function peekCwDetail(item: LibraryItem, addons: AddonEntry[] | undefined): MetaDetail | null {
+  const mediaType = (item.media_type ?? "").toLowerCase();
+  if ((mediaType !== "series" && mediaType !== "anime") || !addons || addons.length === 0) return null;
+  const hasVideos = (d: MetaDetail | null | undefined): d is MetaDetail =>
+    !!d && !!d.videos && d.videos.length > 0;
+  const first = peekMetaDetailFallback(addons, item.media_type, item.id);
+  if (first === undefined) return null;
+  if (hasVideos(first)) return first;
+  const altType = mediaType === "series" ? "anime" : "series";
+  const alt = peekMetaDetailFallback(addons, altType, item.id);
+  return hasVideos(alt) ? alt : null;
+}
+
 /**
  * Story-arc key art for a Continue Watching tile, matching the arc the item's
  * resume pointer sits in. Null unless every gate passes.
@@ -789,6 +805,40 @@ function resolveCwProgress(
   // Everything in the meta is watched.
   const last = sorted[sorted.length - 1];
   return { currentSeason: last.season ?? null, nextUpId: null };
+}
+
+/** How far off the next episode may be for a caught-up series to stay in
+ *  Continue Watching: more than four weeks reads as a season break (user's
+ *  call, 2026-12-20). */
+export const CW_LONG_WAIT_MS = 28 * 24 * 60 * 60 * 1000;
+
+/** True when the CW card for `item` would offer nothing to watch: the episode
+ *  it badges (the same pick as the card: resolveCwProgress, then the cloud
+ *  `next_aired` fallback when every listed episode is watched) has not aired
+ *  and airs more than CW_LONG_WAIT_MS from `now`. Undated, already aired or
+ *  unknown (no list, no signal) all answer false, so the series stays. */
+export function cwWaitsLong(detail: MetaDetail | null, item: LibraryItem, now: number): boolean {
+  if (!detail) return false;
+  // A hand-set "in progress" (the series, or any listed episode) is the user
+  // saying they are watching it: never park that.
+  if (getManualWatchedState(item.id) === "in-progress") return false;
+  if (detail.videos?.some((v) => getManualWatchedState(v.id) === "in-progress")) return false;
+  const { currentSeason, nextUpId } = resolveCwProgress(detail, item);
+  let targetMs: number | null = null;
+  if (nextUpId) {
+    const ep = detail.videos?.find((v) => v.id === nextUpId);
+    targetMs = ep ? releasedMs(ep) : null;
+  } else if (currentSeason != null) {
+    // Every listed main-run episode is watched: the card badges the cloud's
+    // next episode instead (main run only, not one already out early).
+    const sigNext = getReleaseSignal(item.id)?.next_aired;
+    const sigMs = sigNext?.aired_at ? Date.parse(sigNext.aired_at) : NaN;
+    if (sigNext && sigNext.season !== 0 && Number.isFinite(sigMs)
+        && !cloudNextIsOut(sigNext, detail.videos)) {
+      targetMs = sigMs;
+    }
+  }
+  return targetMs != null && targetMs - now > CW_LONG_WAIT_MS;
 }
 
 // Centered "next episode" countdown pill, overlaid on the CW tile art just

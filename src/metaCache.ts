@@ -381,6 +381,29 @@ export async function getMetaDetailFallback(
   return thin;
 }
 
+/** Synchronous mirror of getMetaDetailFallback over the cache, no network:
+ *  the detail that walk would return right now, or `undefined` when it would
+ *  have to fetch first (an elected provider before the answer has no fresh
+ *  entry). For a caller that must decide on exactly the list a card shows
+ *  (Home's Continue Watching long-wait sweep), not the richest one. */
+export function peekMetaDetailFallback(
+  addons: AddonEntry[],
+  mediaType: string,
+  id: string,
+): MetaDetail | null | undefined {
+  const isEpisodic = mediaType === "series" || mediaType === "anime";
+  const now = Date.now();
+  for (const a of electMetaAddons(addons, mediaType, id)) {
+    const hit = cache.get(cacheKey(a.url, mediaType, id));
+    if (!hit || now - hit.ts >= ttlForEntry(mediaType, hit.detail)) return undefined;
+    const d = hit.detail;
+    if (!d) continue;
+    if (!isEpisodic) return d;
+    if (d.videos && d.videos.length > 0) return d;
+  }
+  return null;
+}
+
 /** Synchronous best-effort peek — the freshest non-stale cached detail
  *  for an id across any addon / media type. No network and no fetch:
  *  for call sites that must stay synchronous and can only use what's

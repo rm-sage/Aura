@@ -7,14 +7,16 @@ import {
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { AddonEntry, MetaPreview, LibraryItem } from "../types";
-import { getMetaDetail } from "../metaCache";
+import { getMetaDetail, subscribeMetaCache } from "../metaCache";
+import { subscribeReleaseSignals } from "../releaseSignalStore";
+import { subscribeAvailableEarly } from "../availableEarly";
 import type { CatalogInfo } from "../CatalogPicker";
 import type { UserSession } from "../LoginView";
 import HeroCarousel, { HERO_MAX_WIDTH } from "../HeroCarousel";
 import { HERO_SETTLE_MS, nextHeroSource, settledHeroRow, type HeroCandidate, type HeroSource } from "../heroSource";
 import { isManuallyWatched, onManualWatchedChange } from "../manualWatched";
-import { isAutoBumped, onAutoBumpedChange } from "../autoBumped";
-import { ContinueWatchingRow, DiscoveryRow, HOME_VISIBLE } from "../CinemaRows";
+import { autoBumpClearedAt, isAutoBumped, markAutoBumped, onAutoBumpedChange } from "../autoBumped";
+import { ContinueWatchingRow, DiscoveryRow, HOME_VISIBLE, cwWaitsLong, peekCwDetail } from "../CinemaRows";
 import NoProvidersWarning from "../NoProvidersWarning";
 import ErrorBoundary from "../ErrorBoundary";
 import { useRowWindow } from "../useRowWindow";
@@ -865,6 +867,66 @@ function HomeViewBody({
   // (CinemaRows.tsx ContinueWatchingRow), so the whole list costs only the
   // array, which the library already holds.
   [library, manualVersion]);
+
+  // Caught up with the next episode more than four weeks off (a season break,
+  // a long hiatus): the card would only show a countdown, so the series is
+  // parked in the auto-bumped set, which holds it out of CW until the user
+  // plays or marks something in it (user's call, 2026-12-20: no automatic
+  // return when the episode airs). `cwWaitsLong` makes the card's own next-up
+  // pick on the card's own list (`peekCwDetail`, never the richest list: a
+  // list with other numbering or id shapes can read "all watched"). Reads
+  // cached details only (no fetch): a series with no fresh cached list stays
+  // until its card or the airing check loads one.
+  // A clear the user made (play or mark, here or synced from another device)
+  // holds until the library row changes after it: the row is not written
+  // until 120 s into a play, so re-deciding from the unchanged row would undo
+  // the clear at once. The park is dated with the row's mtime, not now, so a
+  // clear made on any device after that row write wins the newest-wins sync
+  // merge, even when this device decided before it pulled the clear.
+  // Nothing is decided while a video plays (Home stays mounted under the
+  // player, and a row flushed mid-session, at 95 % or on a switch, is not
+  // where the user ends up): it waits for playback to end.
+  // Runs off store subscriptions, never React state (a meta-cache write must
+  // not re-render Home), at most once per 1.5 s.
+  const cwSweepRef = useRef<{ items: LibraryItem[]; addons: AddonEntry[] }>({ items: continueWatching, addons });
+  useEffect(() => {
+    cwSweepRef.current = { items: continueWatching, addons };
+    let timer: number | null = null;
+    const run = () => {
+      timer = null;
+      if (document.documentElement.classList.contains("playing-video")) {
+        timer = window.setTimeout(run, 10_000);
+        return;
+      }
+      const now = Date.now();
+      const { items, addons: sweepAddons } = cwSweepRef.current;
+      for (const i of items) {
+        const mt = (i.media_type ?? "").toLowerCase();
+        if (mt !== "series" && mt !== "anime") continue;
+        if (isAutoBumped(i.id)) continue;
+        const rowMs = i.mtime ? Date.parse(i.mtime) : NaN;
+        const clearedAt = autoBumpClearedAt(i.id);
+        if (clearedAt != null && (!Number.isFinite(rowMs) || rowMs <= clearedAt)) continue;
+        if (cwWaitsLong(peekCwDetail(i, sweepAddons), i, now)) {
+          console.debug(`[cw] long wait, held out of Continue Watching: ${i.id}`);
+          markAutoBumped(i.id, Number.isFinite(rowMs) ? rowMs : undefined);
+        }
+      }
+    };
+    const schedule = () => {
+      if (timer == null) timer = window.setTimeout(run, 1500);
+    };
+    schedule();
+    const offs = [
+      subscribeMetaCache(schedule),
+      subscribeReleaseSignals(schedule),
+      subscribeAvailableEarly(schedule),
+    ];
+    return () => {
+      if (timer != null) window.clearTimeout(timer);
+      for (const off of offs) off();
+    };
+  }, [continueWatching, addons]);
 
   // Search commit / clear handlers — feed the Stremio-style SearchView.
   // Stable, and the bar's element is memoized on them and the query: the bar

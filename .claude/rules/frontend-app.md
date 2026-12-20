@@ -31,6 +31,31 @@ The write is built from a FRESH `library_get` of the title's raw records, never 
 snapshot; a title with no record left (removed on another device) is dropped locally and nothing is
 written, and a failed or empty read writes nothing and rolls back like a failed write.
 
+### Continue Watching: caught up with a long wait
+
+A caught-up series stays in CW while it waits for its next episode, unless that episode is more than
+four weeks off (`CW_LONG_WAIT_MS`, CinemaRows.tsx; user's call 2026-12-20, prompted by a finished
+season whose next season was announced months out). Home's sweep (HomeView.tsx, after the
+`continueWatching` memo) then calls `markAutoBumped`, so the series stays out until the user plays or
+marks something in it; it does NOT come back by itself when the episode airs (also the user's call).
+`cwWaitsLong` makes the CW card's own pick (`resolveCwProgress`, then the cloud `next_aired` fallback),
+on the card's OWN list (`peekCwDetail`, a cache-only twin of `useCwDetail` through
+`peekMetaDetailFallback`; keep the walks in step), so it parks exactly the cards that would show only
+a countdown. Never the richest list: another addon's numbering or id shape (`kitsu:50023:6` read as
+season 50023) makes every episode read as before the resume pointer. It reads cached details only and
+answers false with no list, no date or an aired episode. A clear the user made (play, mark, or a
+tombstone synced from another device, `autoBumpClearedAt`) holds until the library row's `mtime` is
+newer than it: the row is written only 120 s into a play, and re-deciding from the unchanged row
+re-parked a show the user had just started and, stamped later, beat the clear in the cross-device
+merge (review 2026-12-20). The park is dated with that row `mtime` (`markAutoBumped(id, at)`), never
+now, so any later clear wins the newest-wins merge on every device, whichever decided first. Nothing is
+decided while a video plays (`html.playing-video`; Home stays mounted under the player and a mid-session
+flush is not where the user ends up), and a hand-set "in progress" on the series or any listed
+episode is never parked. The sweep runs off store subscriptions
+(meta cache, release signals, available early), never React state, at most once per 1.5 s. Never
+mark the series root "watched" for this: that mark writes `aura_watched` to the Stremio library, and
+`recheckSeriesWatchedFlag` would undo it on the next Detail visit.
+
 ### Detail page exit fade
 
 `closeDetail` (App.tsx) is the ONLY place `selectedMeta` goes null. It stashes the leaving meta in
