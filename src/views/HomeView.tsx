@@ -15,11 +15,28 @@ import type { UserSession } from "../LoginView";
 import HeroCarousel, { HERO_MAX_WIDTH } from "../HeroCarousel";
 import { HERO_SETTLE_MS, nextHeroSource, settledHeroRow, type HeroCandidate, type HeroSource } from "../heroSource";
 import { isManuallyWatched, onManualWatchedChange } from "../manualWatched";
-import { autoBumpClearedAt, isAutoBumped, markAutoBumped, onAutoBumpedChange } from "../autoBumped";
-import { ContinueWatchingRow, DiscoveryRow, HOME_VISIBLE, cwWaitsLong, peekCwDetail } from "../CinemaRows";
+import { autoBumpClearedAt, autoBumpedScopeGen, isAutoBumped, markAutoBumped, onAutoBumpedChange } from "../autoBumped";
+import {
+  ContinueWatchingRow, DiscoveryRow, HOME_VISIBLE, cwResolvesInFlight, cwWaitsLong, isCwResolving, peekCwDetail,
+  resolveCwDetail, subscribeCwResolved,
+} from "../CinemaRows";
 import NoProvidersWarning from "../NoProvidersWarning";
 import ErrorBoundary from "../ErrorBoundary";
 import { useRowWindow } from "../useRowWindow";
+import { isWindowHidden, subscribeWindowVisibility } from "../windowVisibility";
+
+/** Continue Watching series whose list Home's long-wait sweep may be walking
+ *  at once (see the sweep in HomeViewBody). */
+const CW_SWEEP_RESOLVES = 3;
+/** When the sweep last walked each Continue Watching series itself, so one
+ *  whose answer the shared record no longer holds (it is capped below the
+ *  uncapped CW list, and a no-list answer lives 90 s in the meta cache) is
+ *  not walked again on every pass. Pruned on each pass to the ids in the
+ *  current list, so it is bounded by the library. Tied to the addon list the
+ *  walk used, like the record: a new list walks again at once. */
+const cwSweepWalkedAt = new Map<string, { at: number; addons: AddonEntry[] }>();
+/** How long after the sweep walked a series it does not walk it again. */
+const CW_SWEEP_REWALK_MS = 60 * 60 * 1000;
 
 /** Per-row cap on the initial home payload. Matches the home grid's
  *  visible-cell count: at ultrawide we render 10 cells per row, at
@@ -842,7 +859,11 @@ function HomeViewBody({
   // switch): it walks and sorts the whole library, and a fresh array every
   // render also defeated ContinueWatchingRow's memo, so every Home render (a
   // row-window step while scrolling, a row answering) rebuilt the CW row.
-  const continueWatching: LibraryItem[] = useMemo(() => library
+  // The version is READ in the callback (as a value: `void` would be dropped):
+  // the React Compiler trial keys a memo on what its callback reads, and the
+  // filter reads the two stores directly, so a deps-only version was dropped
+  // and a park or a mark left the list stale until the library changed.
+  const continueWatching: LibraryItem[] = useMemo(() => (manualVersion < 0 ? [] : library)
     .filter((i) => {
       if (i.removed) return false;
       if ((i.media_type ?? "").toLowerCase() === "other") return false;
@@ -874,9 +895,14 @@ function HomeViewBody({
   // plays or marks something in it (user's call, 2026-12-20: no automatic
   // return when the episode airs). `cwWaitsLong` makes the card's own next-up
   // pick on the card's own list (`peekCwDetail`, never the richest list: a
-  // list with other numbering or id shapes can read "all watched"). Reads
-  // cached details only (no fetch): a series with no fresh cached list stays
-  // until its card or the airing check loads one.
+  // list with other numbering or id shapes can read "all watched").
+  // A series whose list is not known yet (its card is not mounted: the row
+  // mounts only its first cards; or the cached copy aged out) is walked here
+  // the card's way (`resolveCwDetail`), a few at a time (CW_SWEEP_RESOLVES in
+  // flight), never while the window is hidden (`isWindowHidden`: minimized
+  // too, which a borderless WebView2 does not always report); each walk's answer is recorded
+  // for 4 h (an hour when it found no list), so a series is walked once, not
+  // on every pass.
   // A clear the user made (play or mark, here or synced from another device)
   // holds until the library row changes after it: the row is not written
   // until 120 s into a play, so re-deciding from the unchanged row would undo
@@ -886,28 +912,54 @@ function HomeViewBody({
   // Nothing is decided while a video plays (Home stays mounted under the
   // player, and a row flushed mid-session, at 95 % or on a switch, is not
   // where the user ends up): it waits for playback to end.
+  // Nothing is decided either while the library on hand arrived under another
+  // account scope than the set's (an account switch swaps the set first and
+  // clears the library after an await): parking then would write one
+  // account's rows into another account's synced set.
   // Runs off store subscriptions, never React state (a meta-cache write must
   // not re-render Home), at most once per 1.5 s.
-  const cwSweepRef = useRef<{ items: LibraryItem[]; addons: AddonEntry[] }>({ items: continueWatching, addons });
+  // The gen is taken when the library array changes, in an effect keyed on it
+  // (declared before the sweep, so it runs first in a commit), never a
+  // useMemo whose callback does not read the library: the React Compiler
+  // trial drops such a dependency and would compute the gen once.
+  const libraryScopeGenRef = useRef(autoBumpedScopeGen());
   useEffect(() => {
-    cwSweepRef.current = { items: continueWatching, addons };
+    libraryScopeGenRef.current = autoBumpedScopeGen();
+  }, [library]);
+  useEffect(() => {
     let timer: number | null = null;
     const run = () => {
       timer = null;
+      if (autoBumpedScopeGen() !== libraryScopeGenRef.current) return;
       if (document.documentElement.classList.contains("playing-video")) {
         timer = window.setTimeout(run, 10_000);
         return;
       }
       const now = Date.now();
-      const { items, addons: sweepAddons } = cwSweepRef.current;
-      for (const i of items) {
+      let slots = isWindowHidden() ? 0 : CW_SWEEP_RESOLVES - cwResolvesInFlight();
+      const listed = new Set(continueWatching.map((i) => i.id));
+      for (const id of [...cwSweepWalkedAt.keys()]) {
+        if (!listed.has(id)) cwSweepWalkedAt.delete(id);
+      }
+      for (const i of continueWatching) {
         const mt = (i.media_type ?? "").toLowerCase();
         if (mt !== "series" && mt !== "anime") continue;
         if (isAutoBumped(i.id)) continue;
         const rowMs = i.mtime ? Date.parse(i.mtime) : NaN;
         const clearedAt = autoBumpClearedAt(i.id);
         if (clearedAt != null && (!Number.isFinite(rowMs) || rowMs <= clearedAt)) continue;
-        if (cwWaitsLong(peekCwDetail(i, sweepAddons), i, now)) {
+        const detail = peekCwDetail(i, addons);
+        if (detail === undefined) {
+          const walked = cwSweepWalkedAt.get(i.id);
+          if (slots > 0 && !isCwResolving(i, addons)
+              && (walked == null || walked.addons !== addons || now - walked.at >= CW_SWEEP_REWALK_MS)) {
+            slots -= 1;
+            cwSweepWalkedAt.set(i.id, { at: now, addons });
+            void resolveCwDetail(i, addons);
+          }
+          continue;
+        }
+        if (cwWaitsLong(detail, i, now)) {
           console.debug(`[cw] long wait, held out of Continue Watching: ${i.id}`);
           markAutoBumped(i.id, Number.isFinite(rowMs) ? rowMs : undefined);
         }
@@ -921,6 +973,8 @@ function HomeViewBody({
       subscribeMetaCache(schedule),
       subscribeReleaseSignals(schedule),
       subscribeAvailableEarly(schedule),
+      subscribeCwResolved(schedule),
+      subscribeWindowVisibility(() => { if (!isWindowHidden()) schedule(); }),
     ];
     return () => {
       if (timer != null) window.clearTimeout(timer);

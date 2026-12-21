@@ -48,6 +48,16 @@ let _activeScope = "guest";
 let _entries: AutoBumpedEntries = {};
 let _active: Set<string> = new Set();
 let _hydrated = false;
+/** Bumped each time the active account scope changes (not on a re-apply of
+ *  the same one). */
+let _scopeGen = 0;
+
+/** Which account scope the set is on, as a counter: it moves on every real
+ *  scope change. Home's long-wait sweep compares it with the one its library
+ *  arrived under, so it never parks one account's rows in another's set. */
+export function autoBumpedScopeGen(): number {
+  return _scopeGen;
+}
 
 export function autoBumpedStorageKey(scope: string): string {
   // "v1" was the legacy key's suffix; no scope is called that ("guest" or
@@ -123,6 +133,7 @@ function migrateLegacy(scope: string): void {
 export function setAutoBumpedScope(scope: string | null): void {
   const next = scope || "guest";
   if (next === _activeScope && _hydrated) return;
+  if (next !== _activeScope) _scopeGen += 1;
   _activeScope = next;
   migrateLegacy(next);
   setEntries(loadFromStorage(next));

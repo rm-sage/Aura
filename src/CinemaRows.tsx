@@ -507,8 +507,80 @@ function ContinuousProgressBar({
   );
 }
 
-/** Pull the current season's episode list from the meta cache.
- *  Returns null while fetching, returns [] for non-episodic items. */
+/** What each Continue Watching series' card list resolved to, for Home's
+ *  long-wait sweep (HomeView.tsx) to decide on exactly the list the card
+ *  shows. Written by every walk (`resolveCwDetail`: the card's, and the
+ *  sweep's own for series whose card is not mounted, past the row's first
+ *  cards). Keyed by stored type + id and tied to the addon list it was walked
+ *  with. Bounded: CW_RESOLVED_CAP entries, oldest written first out; a list
+ *  is trusted for the series meta TTL, an answer with no list for an hour. */
+const CW_RESOLVED_CAP = 300;
+const CW_RESOLVED_TTL_MS = 4 * 60 * 60 * 1000;
+const CW_RESOLVED_NONE_TTL_MS = 60 * 60 * 1000;
+type CwResolved = { detail: MetaDetail | null; at: number; addons: AddonEntry[] };
+const cwResolved = new Map<string, CwResolved>();
+const cwResolving = new Map<string, { addons: AddonEntry[]; p: Promise<MetaDetail | null> }>();
+const cwResolvedSubs = new Set<() => void>();
+
+function cwResolvedKey(item: LibraryItem): string {
+  return `${(item.media_type ?? "").toLowerCase()}|${item.id}`;
+}
+
+/** Subscribe to new entries in the resolved-list record (the sweep). */
+export function subscribeCwResolved(cb: () => void): () => void {
+  cwResolvedSubs.add(cb);
+  return () => { cwResolvedSubs.delete(cb); };
+}
+
+/** How many sweep or card walks are in flight right now. */
+export function cwResolvesInFlight(): number {
+  return cwResolving.size;
+}
+
+/** True while a walk for `item` with this addon list is in flight. */
+export function isCwResolving(item: LibraryItem, addons: AddonEntry[]): boolean {
+  return cwResolving.get(cwResolvedKey(item))?.addons === addons;
+}
+
+/** The FULL meta detail (all seasons) a CW/Airing card resolves against: the
+ *  elected providers for the stored type, then for the alternate type when
+ *  that gave no videos (the dual-indexed anime case: an IMDb-id'd anime saved
+ *  under media_type=series via Cinemeta, but its episode list lives on a
+ *  Kitsu/AniList addon that only answers to type=anime). Null for a
+ *  non-episodic item or when nothing lists videos. The one walk for the card
+ *  and the sweep; it records what it found (`cwResolved`). */
+export function resolveCwDetail(item: LibraryItem, addons: AddonEntry[]): Promise<MetaDetail | null> {
+  const mediaType = (item.media_type ?? "").toLowerCase();
+  if ((mediaType !== "series" && mediaType !== "anime") || addons.length === 0) return Promise.resolve(null);
+  const key = cwResolvedKey(item);
+  const flight = cwResolving.get(key);
+  if (flight && flight.addons === addons) return flight.p;
+  const p = (async () => {
+    let detail: MetaDetail | null = null;
+    try {
+      detail = await getMetaDetailFallback(addons, item.media_type, item.id);
+      if (!detail || !detail.videos || detail.videos.length === 0) {
+        detail = await getMetaDetailFallback(addons, mediaType === "series" ? "anime" : "series", item.id);
+      }
+    } catch {
+      detail = null;
+    }
+    const out = detail && detail.videos && detail.videos.length > 0 ? detail : null;
+    cwResolved.delete(key);
+    cwResolved.set(key, { detail: out, at: Date.now(), addons });
+    while (cwResolved.size > CW_RESOLVED_CAP) {
+      cwResolved.delete(cwResolved.keys().next().value as string);
+    }
+    return out;
+  })();
+  cwResolving.set(key, { addons, p });
+  void p.finally(() => {
+    if (cwResolving.get(key)?.p === p) cwResolving.delete(key);
+    for (const cb of cwResolvedSubs) cb();
+  });
+  return p;
+}
+
 /** Fetch the FULL meta detail (all seasons) for a CW/Airing card. The season
  *  slice + next-up are derived reactively in the component via resolveCwProgress
  *  so they follow manual watched marks, not just the resume pointer. */
@@ -526,42 +598,38 @@ function useCwDetail(
       return;
     }
     let cancelled = false;
-    (async () => {
-      // Some library items get added under one media_type but only resolve their
-      // episode list under the other (the dual-indexed anime case: an IMDb-id'd
-      // anime saved under media_type=series via Cinemeta, but its episode list
-      // lives on a Kitsu/AniList addon that only answers to type=anime). Try the
-      // stored type first; if it returns no videos, retry with the alternate.
-      let detail = await getMetaDetailFallback(addons, item.media_type, item.id);
-      if (cancelled) return;
-      const altType = mediaType === "series" ? "anime"
-                    : mediaType === "anime"  ? "series"
-                    : null;
-      if ((!detail || !detail.videos || detail.videos.length === 0) && altType) {
-        detail = await getMetaDetailFallback(addons, altType, item.id);
-        if (cancelled) return;
-      }
-      setDetailState(detail && detail.videos && detail.videos.length > 0 ? detail : null);
-    })();
+    void resolveCwDetail(item, addons).then((detail) => {
+      if (!cancelled) setDetailState(detail);
+    });
     return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [item.id, item.media_type, isEpisodic, addons]);
 
   return detailState;
 }
 
-/** Synchronous, cache-only twin of useCwDetail: the list the CW card for
- *  `item` resolves against (stored type first, then the alternate), or null
- *  when it is not known without a fetch. Keep the two walks in step. */
-export function peekCwDetail(item: LibraryItem, addons: AddonEntry[] | undefined): MetaDetail | null {
+/** Synchronous twin of useCwDetail for Home's sweep: the list the CW card for
+ *  `item` resolves against, with no fetch. Null when it is known that no
+ *  list exists (or the item is not episodic); `undefined` when it cannot be
+ *  told without a walk (`resolveCwDetail`). The record of the last walk wins
+ *  while it is fresh and was made with this addon list; else the meta cache
+ *  is walked the same way. Keep the walks in step. */
+export function peekCwDetail(item: LibraryItem, addons: AddonEntry[] | undefined): MetaDetail | null | undefined {
   const mediaType = (item.media_type ?? "").toLowerCase();
   if ((mediaType !== "series" && mediaType !== "anime") || !addons || addons.length === 0) return null;
+  const rec = cwResolved.get(cwResolvedKey(item));
+  if (rec && rec.addons === addons
+      && Date.now() - rec.at < (rec.detail ? CW_RESOLVED_TTL_MS : CW_RESOLVED_NONE_TTL_MS)) {
+    return rec.detail;
+  }
   const hasVideos = (d: MetaDetail | null | undefined): d is MetaDetail =>
     !!d && !!d.videos && d.videos.length > 0;
   const first = peekMetaDetailFallback(addons, item.media_type, item.id);
-  if (first === undefined) return null;
+  if (first === undefined) return undefined;
   if (hasVideos(first)) return first;
   const altType = mediaType === "series" ? "anime" : "series";
   const alt = peekMetaDetailFallback(addons, altType, item.id);
+  if (alt === undefined) return undefined;
   return hasVideos(alt) ? alt : null;
 }
 
@@ -754,9 +822,9 @@ function resolveCurrentEpisode(
 function resolveCwProgress(
   detail: MetaDetail | null,
   item: LibraryItem,
-): { currentSeason: number | null; nextUpId: string | null } {
+): { currentSeason: number | null; nextUpId: string | null; resuming: boolean } {
   const mains = (detail?.videos ?? []).filter((v) => v.season != null && v.season !== 0);
-  if (mains.length === 0) return { currentSeason: null, nextUpId: null };
+  if (mains.length === 0) return { currentSeason: null, nextUpId: null, resuming: false };
   const sorted = [...mains].sort(
     (a, b) => (a.season! - b.season!) || ((a.episode ?? 0) - (b.episode ?? 0)),
   );
@@ -790,7 +858,7 @@ function resolveCwProgress(
       const laterWatched = sorted
         .slice(curIdx + 1)
         .some((v) => getManualWatchedState(v.id) === "watched");
-      if (!laterWatched) return { currentSeason: cur.season, nextUpId: cur.id };
+      if (!laterWatched) return { currentSeason: cur.season, nextUpId: cur.id, resuming: true };
     }
   }
 
@@ -800,17 +868,21 @@ function resolveCwProgress(
     if (isWatched(sorted[i])) frontierIdx = i;
   }
   const nextUp = sorted[frontierIdx + 1] ?? null;
-  if (nextUp?.season != null) return { currentSeason: nextUp.season, nextUpId: nextUp.id };
+  if (nextUp?.season != null) return { currentSeason: nextUp.season, nextUpId: nextUp.id, resuming: false };
 
   // Everything in the meta is watched.
   const last = sorted[sorted.length - 1];
-  return { currentSeason: last.season ?? null, nextUpId: null };
+  return { currentSeason: last.season ?? null, nextUpId: null, resuming: false };
 }
 
 /** How far off the next episode may be for a caught-up series to stay in
  *  Continue Watching: more than four weeks reads as a season break (user's
  *  call, 2026-12-20). */
 export const CW_LONG_WAIT_MS = 28 * 24 * 60 * 60 * 1000;
+
+/** A resume offset (seconds, as libraryNormalize leaves it) at or above this
+ *  is a real start of that episode; below it, Stremio's advanced pointer. */
+const CW_STARTED_MIN_OFFSET_S = 5;
 
 /** True when the CW card for `item` would offer nothing to watch: the episode
  *  it badges (the same pick as the card: resolveCwProgress, then the cloud
@@ -823,7 +895,16 @@ export function cwWaitsLong(detail: MetaDetail | null, item: LibraryItem, now: n
   // saying they are watching it: never park that.
   if (getManualWatchedState(item.id) === "in-progress") return false;
   if (detail.videos?.some((v) => getManualWatchedState(v.id) === "in-progress")) return false;
-  const { currentSeason, nextUpId } = resolveCwProgress(detail, item);
+  const { currentSeason, nextUpId, resuming } = resolveCwProgress(detail, item);
+  // The next-up is the episode the user is partway through (resolveCwProgress
+  // took the unfinished-resume branch, which maps a resume id of another shape
+  // onto the list's own episode, so never compare ids here): they are
+  // watching it, whatever date the list gives it (a placeholder, or out
+  // earlier than the available-early check records). A real start only:
+  // Stremio advances the pointer to the next episode with a time offset of 1
+  // (0.001 s once a ms record is normalized), which is no watch at all.
+  const offset = typeof item.state?.timeOffset === "number" ? item.state.timeOffset : 0;
+  if (resuming && offset >= CW_STARTED_MIN_OFFSET_S) return false;
   let targetMs: number | null = null;
   if (nextUpId) {
     const ep = detail.videos?.find((v) => v.id === nextUpId);

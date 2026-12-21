@@ -39,22 +39,41 @@ season whose next season was announced months out). Home's sweep (HomeView.tsx, 
 `continueWatching` memo) then calls `markAutoBumped`, so the series stays out until the user plays or
 marks something in it; it does NOT come back by itself when the episode airs (also the user's call).
 `cwWaitsLong` makes the CW card's own pick (`resolveCwProgress`, then the cloud `next_aired` fallback),
-on the card's OWN list (`peekCwDetail`, a cache-only twin of `useCwDetail` through
-`peekMetaDetailFallback`; keep the walks in step), so it parks exactly the cards that would show only
-a countdown. Never the richest list: another addon's numbering or id shape (`kitsu:50023:6` read as
-season 50023) makes every episode read as before the resume pointer. It reads cached details only and
-answers false with no list, no date or an aired episode. A clear the user made (play, mark, or a
-tombstone synced from another device, `autoBumpClearedAt`) holds until the library row's `mtime` is
-newer than it: the row is written only 120 s into a play, and re-deciding from the unchanged row
-re-parked a show the user had just started and, stamped later, beat the clear in the cross-device
-merge (review 2026-12-20). The park is dated with that row `mtime` (`markAutoBumped(id, at)`), never
-now, so any later clear wins the newest-wins merge on every device, whichever decided first. Nothing is
-decided while a video plays (`html.playing-video`; Home stays mounted under the player and a mid-session
-flush is not where the user ends up), and a hand-set "in progress" on the series or any listed
-episode is never parked. The sweep runs off store subscriptions
-(meta cache, release signals, available early), never React state, at most once per 1.5 s. Never
-mark the series root "watched" for this: that mark writes `aura_watched` to the Stremio library, and
-`recheckSeriesWatchedFlag` would undo it on the next Detail visit.
+on the card's OWN list, so it parks exactly the cards that would show only a countdown. Never the
+richest list: another addon's numbering or id shape (`kitsu:50023:6` read as season 50023) makes every
+episode read as before the resume pointer. The card and the sweep share ONE walk, `resolveCwDetail`
+(stored type, then the alternate), which records each answer in `cwResolved` (cap 300, a list 4 h, no
+list 1 h, tied to the addon list it was walked with); `peekCwDetail` reads that record first, else the
+meta cache the same way (`peekMetaDetailFallback`), and answers `undefined` when only a walk can tell.
+The sweep then walks those itself, CW_SWEEP_RESOLVES (3) in flight and never while the window is hidden
+(`isWindowHidden`, never `document.hidden` alone: minimized and the unparked tray go unreported),
+because the row mounts only its first cards: a series further down never got a card to load its list.
+It walks one series at most once an hour per addon list (`cwSweepWalkedAt`, pruned to the current CW ids): the record is
+capped below the uncapped CW list and a no-list answer lives 90 s in the meta cache, so without it an
+evicted series read unknown again and the walks never settled.
+`cwWaitsLong` answers false with no list, no date, an aired episode, or a next-up that is the episode
+the user is partway through (a placeholder date or an episode out earlier than the available-early
+check knows must not hide what they are watching): `resolveCwProgress`'s `resuming` flag, never an id
+compare (that branch maps a resume id of another shape onto the list's own episode), and a real start
+only, an offset of at least 5 s (`CW_STARTED_MIN_OFFSET_S`): Stremio advances the pointer to the next
+episode with a time offset of 1 (0.001 s once normalized), which is the finished-season case itself. A clear the user
+made (play, mark, or a tombstone synced from another device, `autoBumpClearedAt`) holds until the
+library row's `mtime` is newer than it: the row is written only 120 s into a play, and re-deciding from
+the unchanged row re-parked a show the user had just started and, stamped later, beat the clear in the
+cross-device merge (review 2026-12-20). The park is dated with that row `mtime` (`markAutoBumped(id, at)`),
+never now, so any later clear wins the newest-wins merge on every device, whichever decided first.
+Nothing is decided while a video plays (`html.playing-video`; Home stays mounted under the player and a
+mid-session flush is not where the user ends up), a hand-set "in progress" on the series or any listed
+episode is never parked, and nothing is decided while the library on hand arrived under another
+account scope than the auto-bumped set's (`autoBumpedScopeGen`, taken into a ref by an effect keyed on the
+library array, never a useMemo that does not read it, which the React Compiler trial computes once: an
+account switch swaps the set first and clears the library after an await, and a park then would write
+one account's rows into the other's synced set). The sweep runs off store subscriptions (meta cache,
+release signals, available early, `subscribeCwResolved`, window visibility), never React state, at most once per
+1.5 s. The `continueWatching` memo READS its store version in the callback (`manualVersion < 0 ? [] : library`):
+under the React Compiler trial a deps-only version is dropped, and a park would stay on screen.
+Never mark the series root "watched" for this: that mark writes `aura_watched` to the Stremio library,
+and `recheckSeriesWatchedFlag` would undo it on the next Detail visit.
 
 ### Detail page exit fade
 
