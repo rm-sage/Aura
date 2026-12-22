@@ -72,7 +72,7 @@ export default function ListSearchInput({
         // text sitting visibly lower than the search icon beside it.
         className="w-full bg-transparent border-0 rounded-full
                    pl-8 pr-8 pt-[5px] pb-[7px] text-xs text-white/85
-                   placeholder:text-white/30 outline-none"
+                   outline-none"
       />
       {value && (
         <button

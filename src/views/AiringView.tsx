@@ -17,6 +17,7 @@ import type { AddonEntry, LibraryItem, MetaDetail, MetaPreview } from "../types"
 import { loadAuraSettings, saveAuraSettings } from "../auraSettings";
 import { getMetaDetailFallback } from "../metaCache";
 import { PAGE_CONTENT_MAX_W } from "../pageLayout";
+import GlassSelect from "../GlassSelect";
 import { SegmentedControl } from "../settingsControls";
 import { ContinueWatchingCard } from "../CinemaRows";
 import { useEpisodesBehind } from "../LibraryContext";
@@ -281,18 +282,14 @@ export default function AiringView({ library, addons, onSelectMeta }: Props) {
                   options={GROUP_OPTIONS.map((g) => ({ value: g.id, label: g.label }))}
                 />
                 {/* Sort dropdown */}
-                <select
+                <GlassSelect<SortMode>
                   value={sort}
-                  onChange={(e) => setSortMode(e.target.value as SortMode)}
-                  className="aura-glass-flat aura-glass-select pl-3 py-1.5 rounded-full text-xs font-medium
-                             text-white/75 hover:text-white/90 appearance-none cursor-pointer
-                             focus:outline-none focus-visible:ring-2 focus-visible:ring-ln-accent/60"
-                  aria-label="Sort airing shows"
-                >
-                  {SORT_OPTIONS.map((o) => (
-                    <option key={o.id} value={o.id} className="bg-zinc-900">{o.label}</option>
-                  ))}
-                </select>
+                  onChange={setSortMode}
+                  options={SORT_OPTIONS.map((o) => ({ value: o.id, label: o.label }))}
+                  ariaLabel="Sort airing shows"
+                  sizeToOptions
+                  className="pl-3 py-1.5 rounded-full text-xs font-medium text-white/75 hover:text-white/90"
+                />
                 {/* Tile size: the shared glass segmented control. */}
                 <SegmentedControl<TileSize>
                   value={tileSize}

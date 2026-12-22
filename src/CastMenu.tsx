@@ -69,12 +69,12 @@ export default function CastMenu({
 
         <div className="overflow-y-auto px-2 py-2 aura-scroll">
           {scanning && devices.length === 0 ? (
-            <div className="py-10 flex flex-col items-center gap-3 text-white/50">
+            <div className="py-10 flex flex-col items-center gap-3 text-white/60">
               <Spinner />
               <span className="text-[13px]">Looking for devices on your network…</span>
             </div>
           ) : devices.length === 0 ? (
-            <div className="py-10 px-6 text-center text-white/45 text-[13px] leading-relaxed">
+            <div className="py-10 px-6 text-center text-white/60 text-[13px] leading-relaxed">
               No cast devices found. Make sure the TV / Chromecast is powered
               on and on the same network, then rescan.
             </div>
@@ -106,7 +106,7 @@ export default function CastMenu({
                         {stageLabel(connectingStage, d)}
                       </p>
                     ) : (
-                      <p className="text-white/40 text-[11px] leading-snug truncate">
+                      <p className="text-white/60 text-[11px] leading-snug truncate">
                         {d.kind === "chromecast" ? "Chromecast" : "DLNA"}
                         {d.model ? ` · ${d.model}` : ""}
                         {d.audio_only ? " · audio only" : ""}
@@ -123,7 +123,7 @@ export default function CastMenu({
           )}
         </div>
 
-        <div className="px-5 py-2.5 border-t border-white/8 text-white/35 text-[11px]">
+        <div className="px-5 py-2.5 border-t border-white/8 text-white/60 text-[11px]">
           Local playback pauses while casting · Esc to close
         </div>
       </div>

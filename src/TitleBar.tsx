@@ -330,7 +330,7 @@ function TitleBar({ subtitle, opaque }: Props) {
       >
         <span className="aura-title">AURA</span>
         {subtitle && (
-          <span className="ml-3 text-white/30 text-xs">· {subtitle}</span>
+          <span className="ml-3 text-white/55 text-xs">· {subtitle}</span>
         )}
       </div>
 

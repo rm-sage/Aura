@@ -221,10 +221,8 @@ export default function RuntimeComponentsSection() {
                 type="button"
                 disabled={working}
                 onClick={() => (updateMode ? updateYtdlp() : download(d.name))}
-                className={`flex-shrink-0 px-3.5 py-1.5 rounded-lg text-[12.5px] font-medium tracking-wide transition-colors
-                            ${working
-                              ? "text-white/55 bg-white/[0.04] border border-white/8 cursor-progress"
-                              : "text-ln-accent bg-ln-accent/15 border border-ln-accent/35 hover:bg-ln-accent/25 hover:border-ln-accent/55"}`}
+                className={`aura-glass-flat flex-shrink-0 px-3.5 py-1.5 rounded-lg text-[12.5px] font-medium tracking-wide
+                            ${working ? "text-white/55 cursor-progress" : "aura-glass-press is-primary"}`}
               >
                 {downloading
                   ? "Downloading…"

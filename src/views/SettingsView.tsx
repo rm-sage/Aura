@@ -88,6 +88,7 @@ import {
 import { subtitleLanguageOptions } from "../languages";
 import { patchBackendSettings } from "../backendSettings";
 import { REAL_GLASS_AVAILABLE, realGlassAvailable, setRealGlassEnabled, useRealGlassState } from "../realGlass";
+import GlassSelect from "../GlassSelect";
 import { useGlassState } from "../glassStyle";
 import HdrModeSetting from "../HdrModeSetting";
 import { GlassStyleRows } from "../GlassStyleSetting";
@@ -595,7 +596,7 @@ function SubLangFilterInput({
         }}
         spellCheck={false}
         className="aura-glass-field w-full rounded-xl px-4 py-2.5 text-sm font-mono
-                   placeholder:text-white/25 outline-none"
+                   outline-none"
         style={{ color: "var(--text-primary)" }}
       />
     </div>
@@ -660,7 +661,7 @@ function AudioPriorityInput({
         }}
         spellCheck={false}
         className="aura-glass-field w-full rounded-xl px-4 py-2.5 text-sm font-mono
-                   placeholder:text-white/25 outline-none"
+                   outline-none"
         style={{ color: "var(--text-primary)" }}
       />
     </div>
@@ -811,10 +812,9 @@ function HeroCatalogPicker({
         Default uses your first row; <span className="text-white/65">Disable</span> hides the hero.
       </p>
       <div className="flex flex-wrap gap-2 items-center">
-        <select
+        <GlassSelect
           value={disabled ? HERO_DISABLE_OPT : (selectedUrl ?? "")}
-          onChange={(e) => {
-            const v = e.target.value;
+          onChange={(v) => {
             if (v === HERO_DISABLE_OPT) {
               setSelectedUrl(null);
               onChange({ disabled: true, catalog: null });
@@ -826,41 +826,37 @@ function HeroCatalogPicker({
             // until a new one is picked, and always re-enables the hero.
             onChange({ disabled: false, catalog: null });
           }}
-          className="aura-glass-flat aura-glass-select appearance-none cursor-pointer rounded-lg px-3 py-1.5 text-xs
-                     outline-none min-w-[180px]"
-          style={{ color: "var(--text-primary)" }}
-        >
-          <option value={HERO_DISABLE_OPT}>Disable (no hero)</option>
-          <option value="">Default (first row)</option>
-          {catalogAddons.map((a) => (
-            <option key={a.url} value={a.url}>{a.name}</option>
-          ))}
-        </select>
+          options={[
+            { value: HERO_DISABLE_OPT, label: "Disable (no hero)" },
+            { value: "", label: "Default (first row)" },
+            ...catalogAddons.map((a) => ({ value: a.url, label: a.name })),
+          ]}
+          ariaLabel="Hero Carousel Source: addon"
+          sizeToOptions
+          className="rounded-lg px-3 py-1.5 text-xs min-w-[180px] max-w-full text-[color:var(--text-primary)]"
+        />
         {selectedUrl && (
-          <select
+          <GlassSelect
             value={value && value.addonUrl === selectedUrl
               ? `${value.mediaType}:${value.catalogId}` : ""}
-            onChange={(e) => {
-              if (!selectedUrl || !e.target.value) { onChange({ disabled: false, catalog: null }); return; }
-              const [mediaType, catalogId] = e.target.value.split(":", 2);
+            onChange={(v) => {
+              if (!v) { onChange({ disabled: false, catalog: null }); return; }
+              const [mediaType, catalogId] = v.split(":", 2);
               if (mediaType && catalogId) {
                 onChange({ disabled: false, catalog: { addonUrl: selectedUrl, mediaType, catalogId } });
               }
             }}
-            className="aura-glass-flat aura-glass-select appearance-none cursor-pointer rounded-lg px-3 py-1.5 text-xs
-                     outline-none min-w-[200px]"
-            style={{ color: "var(--text-primary)" }}
-          >
-            <option value="">Pick a catalog</option>
-            {browseable.map((c) => (
-              <option
-                key={`${c.media_type}:${c.id}`}
-                value={`${c.media_type}:${c.id}`}
-              >
-                {c.name} ({c.media_type})
-              </option>
-            ))}
-          </select>
+            options={[
+              { value: "", label: "Pick a catalog" },
+              ...browseable.map((c) => ({
+                value: `${c.media_type}:${c.id}`,
+                label: `${c.name} (${c.media_type})`,
+              })),
+            ]}
+            ariaLabel="Hero Carousel Source: catalog"
+            sizeToOptions
+            className="rounded-lg px-3 py-1.5 text-xs min-w-[200px] max-w-full text-[color:var(--text-primary)]"
+          />
         )}
         {(value || disabled) && (
           <button
@@ -980,7 +976,7 @@ function UnifiedHomeSourcesPicker({
                       <p className="text-sm font-medium truncate" style={{ color: "var(--text-muted)" }}>
                         {a.name}
                       </p>
-                      <p className="text-[10px] text-white/25 font-mono truncate">
+                      <p className="text-[10px] text-white/55 font-mono truncate">
                         {a.url.replace(/^https?:\/\//, "")}
                       </p>
                     </div>
@@ -2079,7 +2075,7 @@ function KeyringApiKeyInput({
           spellCheck={false}
           autoComplete="off"
           className={`aura-glass-field w-full rounded-xl px-4 py-2.5 pr-20
-                      text-sm font-mono placeholder:text-white/25 outline-none
+                      text-sm font-mono outline-none
                       ${!loaded ? "opacity-50" : ""}`}
           style={{ color: "var(--text-primary)" }}
         />
@@ -2488,7 +2484,7 @@ function AboutSection() {
           notice that covers those surfaces. It is unconditional on purpose:
           a credit that appears only sometimes is worse than one that always
           does, and it costs one line. */}
-      <p className="text-white/25 text-[10px] leading-relaxed">
+      <p className="text-white/55 text-[10px] leading-relaxed">
         Metadata from TMDB, MyAnimeList via Tenrai, and AniList. This product uses
         the TMDB API but is not endorsed or certified by TMDB. Story arc artwork
         from Fandom, licensed CC BY-SA.
@@ -2752,7 +2748,7 @@ function Section({ id, title, children }: { id?: string; title: string; children
         data-advanced-id={advanced ? id : undefined}
         hidden={state === "hidden"}
       >
-        <h2 className="text-white/40 text-xs font-semibold tracking-[0.1em] uppercase">
+        <h2 className="text-white/55 text-xs font-semibold tracking-[0.1em] uppercase">
           {title}
           {state === "marked" && <AdvancedPill />}
         </h2>
@@ -3270,6 +3266,11 @@ function SettingsToc({ scrollRoot, groups, advanced, search, pin }: SettingsTocP
 // KeybindRow - captures a KeyboardEvent.code on press
 // ---------------------------------------------------------------------------
 
+/** The key cap while its row waits for a press: the raised flat face (the
+ *  lift is inline, so a hover does not lower it) under an accent label. */
+const CAPTURING_CAP = "aura-glass-flat text-[color:var(--ln-accent-mark-text)]";
+const CAPTURING_LIFT = { "--lg-lift": 0.08 } as React.CSSProperties;
+
 interface KeybindRowProps {
   action: KeybindAction;
   label: string;
@@ -3350,11 +3351,12 @@ function KeybindRow({ action, label, description, code, onChange, lostTo }: Keyb
         className={`flex-shrink-0 min-w-[64px] px-2.5 py-1 rounded-md text-xs font-mono
                     text-center transition-colors
                     ${capturing
-                      ? "bg-ln-accent/25 text-ln-accent border border-ln-accent/50"
+                      ? CAPTURING_CAP
                       : lost
                         ? "bg-rose-500/15 text-rose-200 border border-rose-400/45"
                         : "bg-white/8 text-white/75 border border-white/12"
                     }`}
+        style={capturing ? CAPTURING_LIFT : undefined}
       >
         {capturing
           ? "Press a key…"
@@ -3458,9 +3460,10 @@ function MouseBindRow({
         className={`flex-shrink-0 min-w-[96px] px-2.5 py-1 rounded-md text-xs font-mono
                     text-center transition-colors
                     ${capturing
-                      ? "bg-ln-accent/25 text-ln-accent border border-ln-accent/50"
+                      ? CAPTURING_CAP
                       : "bg-white/8 text-white/75 border border-white/12"
                     }`}
+        style={capturing ? CAPTURING_LIFT : undefined}
       >
         {capturing ? "Press a button…" : (MOUSE_BTN_LABELS[button] ?? "Middle click")}
       </kbd>
@@ -3856,6 +3859,10 @@ export default function SettingsView({ addons, session }: Props) {
         // even if two settings happen to share a label.
         matchedNow.push(String(idx));
         r.classList.add("settings-row-matched");
+        // The row's own label, which Clear lights in the accent.
+        Array.from(r.querySelectorAll("p.font-medium"))
+          .find((p) => label && p.textContent?.trim().startsWith(label))
+          ?.classList.add("settings-row-title");
         // A match inside an advanced unit reveals the unit. With the switch
         // off, every unit is mounted `hidden` while a query is active, so
         // this walk sees its rows; the re-render this schedules (before
@@ -4446,7 +4453,7 @@ export default function SettingsView({ addons, session }: Props) {
                       value={backend.screenshot_dir ?? ""}
                       placeholder="Default: Pictures\Aura"
                       onChange={(e) => patchBackend({ screenshot_dir: e.target.value })}
-                      className="aura-glass-field flex-1 min-w-0 rounded-lg px-3 py-2 text-[13px] text-white/85 placeholder:text-white/30 focus:outline-none"
+                      className="aura-glass-field flex-1 min-w-0 rounded-lg px-3 py-2 text-[13px] text-white/85 focus:outline-none"
                     />
                     <button
                       type="button"
@@ -4882,7 +4889,7 @@ export default function SettingsView({ addons, session }: Props) {
                     value={backend.download_dir ?? ""}
                     placeholder="Not set yet"
                     readOnly
-                    className="aura-glass-field flex-1 min-w-0 rounded-lg px-3 py-2 text-[13px] text-white/85 placeholder:text-white/30 focus:outline-none"
+                    className="aura-glass-field flex-1 min-w-0 rounded-lg px-3 py-2 text-[13px] text-white/85 focus:outline-none"
                   />
                   <button
                     type="button"

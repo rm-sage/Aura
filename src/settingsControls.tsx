@@ -9,8 +9,8 @@
 // settings" block comment).
 //
 // They are also the template for the glass system (App.css "GLASS SYSTEM"):
-// buttons and selects are .aura-glass-flat, text inputs .aura-glass-field, the
-// switch .aura-glass-toggle / .aura-glass-knob (ToggleSwitch, a rim-lit
+// buttons are .aura-glass-flat, dropdowns GlassSelect, text inputs
+// .aura-glass-field, the switch .aura-glass-toggle / .aura-glass-knob (ToggleSwitch, a rim-lit
 // track; every switch in the app, decorative inside a role=switch row), the
 // segmented control a rim-lit field-tier track with ONE sliding raised thumb
 // (.aura-glass-seg-ind.aura-seg-thumb) on the --lg-springy spring (round 12).
@@ -20,6 +20,7 @@
 // ---------------------------------------------------------------------------
 
 import { createContext, useContext, useEffect, useId, useLayoutEffect, useRef } from "react";
+import GlassSelect from "./GlassSelect";
 import { useGlassStyle } from "./glassStyle";
 
 /** True inside a unit that is on screen only because of a search or a deep
@@ -191,24 +192,15 @@ export function SettingDropdown({
         </div>
         <p id={descId} className="text-white/55 text-xs mt-0.5">{description}</p>
       </div>
-      <select
-        aria-label={label}
-        aria-describedby={descId}
+      <GlassSelect
+        ariaLabel={label}
+        ariaDescribedBy={descId}
         value={value ?? ""}
         disabled={disabled}
-        onChange={(e) => onChange(e.target.value || null)}
-        className={`aura-glass-flat aura-glass-select w-full rounded-xl px-4 py-2.5
-                   text-sm outline-none appearance-none
-                   ${disabled ? "cursor-not-allowed" : "cursor-pointer"}`}
-        style={{ color: "var(--text-primary)" }}
-      >
-        {!required && <option value="">System default</option>}
-        {options.map((opt) => (
-          <option key={opt.value} value={opt.value}>
-            {opt.label}
-          </option>
-        ))}
-      </select>
+        onChange={(v) => onChange(v || null)}
+        options={required ? options : [{ value: "", label: "System default" }, ...options]}
+        className="w-full rounded-xl px-4 py-2.5 text-sm text-[color:var(--text-primary)]"
+      />
     </div>
   );
 }
@@ -445,9 +437,9 @@ export interface ChoiceOption<T extends string> {
   tags?: React.ReactNode;
 }
 
-/** A stacked radio choice: one bordered row per option, which (unlike a
- *  native <select>) can carry a styled tag. role=radiogroup / radio with a
- *  roving tab stop: Tab lands on the selected option, the arrow keys (and
+/** A stacked radio choice: one bordered row per option, always in view, which
+ *  (unlike a GlassSelect option) can carry a styled tag. role=radiogroup /
+ *  radio with a roving tab stop: Tab lands on the selected option, the arrow keys (and
  *  Home / End) move AND select, Space / Enter selects the focused one. A
  *  `value` matching no option leaves the first option as the tab stop. */
 export function ChoiceList<T extends string>({
@@ -562,7 +554,7 @@ export function SettingText({
           onChange={(e) => onChange(e.target.value)}
           spellCheck={false}
           className={`aura-glass-field w-full rounded-xl px-4 py-2.5
-                      text-sm font-mono placeholder:text-white/25 outline-none
+                      text-sm font-mono outline-none
                       ${validate ? "pr-9" : ""}
                       ${validState === "valid" ? "is-valid" : validState === "invalid" ? "is-invalid" : ""}
                       ${disabled ? "cursor-not-allowed" : ""}`}

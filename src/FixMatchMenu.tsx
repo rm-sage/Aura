@@ -489,7 +489,7 @@ function Panel({
         aria-controls={rows.length > 0 ? listId : undefined}
         placeholder="Search AniList"
         className="aura-glass-field aura-al-fm-field mx-1 h-8 rounded-[10px] px-3 text-[12.5px] text-white/90
-                   placeholder:text-white/55 outline-none"
+                   outline-none"
       />
       <div className="aura-al-fm-body mt-1.5 mx-1 mb-1" aria-busy={loading || undefined}>
         {rows.length > 0 ? (

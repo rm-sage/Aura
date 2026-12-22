@@ -47,7 +47,7 @@ export default function LandingView({ onSignedIn, onContinueGuest }: Props) {
         className="absolute inset-0 pointer-events-none"
         style={{
           background:
-            "radial-gradient(ellipse at center, rgba(91,164,255,0.06) 0%, rgba(0,0,0,0) 70%)",
+            "radial-gradient(ellipse at center, rgb(var(--ln-accent-rgb) / 0.06) 0%, rgba(0,0,0,0) 70%)",
         }}
       />
 

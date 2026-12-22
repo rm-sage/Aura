@@ -8,8 +8,8 @@
    keyboard focus collapses A and opens B, with the width animated
    (interpolate-size lets `width` run between 0 and auto) and the text
    cross-faded, so the button GROWS into "Remove from ..." and shrinks back
-   instead of jumping. The host also carries `.aura-glass-morph-w` so a
-   Liquid lens stays bound (a sliced filter) through the width change.
+   instead of jumping. The host is CSS glass in Clear (`data-liquid="off"`,
+   for its denser tint, glass-misc.css), so there is no lens to rebind.
    Both labels sit in ONE flex item (`.aura-swap-labels`): the collapsed one
    is still in flow at width 0, so as two items the button's gap-2 would
    count twice (a phantom 8 px).
@@ -108,12 +108,8 @@
   inherits: false;
   initial-value: 0;
 }
-/* The whole shorthand, not just property + duration: the selected toggle
-   also carries .aura-glass-morph-w, whose Clear rule (App.css, 0,2,1) would
-   otherwise lend its overshooting --lg-springy curve to these colour, shadow
-   and wash fades. The host's own width is `auto` and never transitions
-   (its grow comes from the inner labels' animated widths), so dropping the
-   morph-w width transition here costs nothing. */
+/* The host's own width is `auto` and never transitions: its grow comes from
+   the inner labels' animated widths. */
 .aura-detail-toggle.aura-swap-host.is-selected {
   transition: color 200ms ease, border-color 200ms ease, box-shadow 200ms ease, --lg-lift 200ms ease, --aura-remove-a 200ms ease;
 }

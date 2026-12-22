@@ -246,6 +246,19 @@ html[data-glass="liquid"]:not([data-theme="contrast"]):not([data-theme="contrast
 /* not a selection state, in both materials). Everything goes through  */
 /* the glass hooks; Liquid's border stays the tier's face ring.        */
 /* ------------------------------------------------------------------ */
+/* Clear: the buttons sit on the key art, so they take the HUD tab bar's
+   denser tint (glass-detail.css; `data-liquid="off"`, since the lens cannot
+   carry a per-element tint), and the selected label is the lit one. At the
+   rail's 0.30 with the bare accent "In Library" measured 2.0:1 over bright
+   art; now about 6:1. Before the hover rules: the rose cue still wins. */
+html[data-glass="liquid"] .aura-detail-toggle {
+  --lg-ctl-tint-top: 0.58;
+  --lg-ctl-tint-bottom: 0.58;
+}
+html:not([data-glass="liquid"]) .aura-detail-toggle.is-selected { color: var(--ln-accent-mark-text); }
+html[data-glass="liquid"] .aura-detail-toggle.is-selected {
+  color: color-mix(in srgb, var(--ln-accent-mark) 34%, white);
+}
 .aura-detail-toggle {
   transition: color 150ms ease, border-color 160ms ease, box-shadow 200ms ease, --lg-lift 160ms ease;
 }
@@ -302,11 +315,11 @@ html[data-glass="liquid"] .aura-glass-flat.is-primary.aura-primary-strong {
 /* The right half of a split button: one shared seam, not two borders. */
 .aura-glass-flat.aura-split-r { border-left-width: 0; }
 
-/* A glass <select> in a narrow column (AuraSkip's segment Type): a
+/* A GlassSelect in a narrow column (AuraSkip's segment Type): a
    tighter chevron so "Opening (mixed)" still fits. */
 .aura-glass-select.aura-select-compact {
   padding-right: 24px;
-  --lg-deco: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 24 24' fill='rgba(255,255,255,0.45)'%3E%3Cpath d='M7 10l5 5 5-5z'/%3E%3C/svg%3E") right 8px center / 10px 10px no-repeat;
+  --lg-deco: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 24 24' fill='rgba(255,255,255,0.55)'%3E%3Cpath d='M7 10l5 5 5-5z'/%3E%3C/svg%3E") right 8px center / 10px 10px no-repeat;
 }
 
 /* ToggleSwitch size="xs" (32 x 18 track, 14 px knob): the knob travels 14 px. */

@@ -59,9 +59,8 @@ function ScrobbleRunBar({ suppressed = false }: { suppressed?: boolean }) {
         <button
           type="button"
           onClick={cancelScrobbleRun}
-          className="px-3 py-1 rounded-full text-xs font-medium border transition-colors
-                     bg-white/5 text-white/70 border-white/15
-                     hover:bg-rose-500/20 hover:text-rose-200 hover:border-rose-300/40"
+          className="aura-glass-flat aura-glass-press is-danger-hover px-3 py-1 rounded-full text-xs font-medium
+                     text-white/70 hover:text-rose-200"
         >
           Cancel
         </button>

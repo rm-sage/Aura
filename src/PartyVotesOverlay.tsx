@@ -163,16 +163,16 @@ function ActiveCard({ vote, memberCount }: { vote: VotePoll; memberCount: number
             <button
               type="button"
               onClick={() => castVote(vote.id, "yes")}
-              className="px-3 h-7 rounded-lg text-[12px] font-semibold bg-ln-accent text-ln-accent-ink
-                         hover:brightness-110 active:brightness-95 transition-[filter]"
+              className="aura-glass-flat aura-glass-press is-cta px-3 h-7 rounded-lg text-[12px] font-semibold
+                         text-ln-accent-ink"
             >
               Yes
             </button>
             <button
               type="button"
               onClick={() => castVote(vote.id, "no")}
-              className="px-3 h-7 rounded-lg text-[12px] font-semibold bg-white/8 text-white/75
-                         border border-white/12 hover:bg-white/14 transition-colors"
+              className="aura-glass-flat aura-glass-press px-3 h-7 rounded-lg text-[12px] font-semibold
+                         text-white/75 hover:text-white"
             >
               No
             </button>
@@ -207,11 +207,12 @@ function WonCard({ vote, burst }: { vote: VotePoll; burst: Set<string> }) {
       detail: { metaId: vote.metaId, mediaType: vote.mediaType ?? undefined },
     }));
   return (
+    // The poll card's surface; the accent is on the label only. The hover lift
+    // goes through the glass hook (this one card is clickable).
     <div
-      className={`${fresh ? "aura-vote-won-pop" : ""} pointer-events-auto relative w-full overflow-hidden rounded-2xl cursor-pointer
-                 bg-gradient-to-br from-ln-accent/25 to-ln-accent/5 border border-ln-accent/40
-                 shadow-[0_8px_30px_rgb(var(--ln-accent-rgb)/0.25)] p-3 flex gap-3 items-start
-                 hover:from-ln-accent/30 transition-colors`}
+      className={`${fresh ? "aura-vote-won-pop" : ""} aura-glass-player pointer-events-auto relative w-full overflow-hidden
+                 rounded-2xl cursor-pointer p-3 flex gap-3 items-start
+                 hover:[--lg-lift:0.04] [transition:160ms_ease_--lg-lift]`}
       onClick={open}
       role="button"
       tabIndex={0}
@@ -226,7 +227,7 @@ function WonCard({ vote, burst }: { vote: VotePoll; burst: Set<string> }) {
       {fresh && <VoteBurst />}
       <Poster vote={vote} />
       <div className="flex-1 min-w-0">
-        <p className="text-ln-accent text-[9.5px] uppercase tracking-[0.12em] font-bold flex items-center gap-1">
+        <p className="text-[color:var(--ln-accent-mark-text)] text-[9.5px] uppercase tracking-[0.12em] font-bold flex items-center gap-1">
           <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden>
             <path d="M9 16.17 4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z" />
           </svg>

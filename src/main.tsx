@@ -54,6 +54,7 @@ import { installLiquidGlass } from "./liquidGlass";
 import { installGlassGlint } from "./glassGlint";
 import { installThemeAccent } from "./themeAccent";
 import { installCardGlow } from "./cardGlow";
+import { installNativeTitleTip } from "./nativeTitleTip";
 
 // Synchronous reduced-motion gate, fired BEFORE React mounts so the
 // initial paint already carries `<html data-reduced-motion="true|false">`.
@@ -71,6 +72,8 @@ const glassCleanups = [installGlassStyle(), installLiquidGlass(), installGlassGl
 glassCleanups.push(installThemeAccent());
 // The hovered catalog card's art-tinted underglow (one delegated listener).
 glassCleanups.push(installCardGlow());
+// Every native `title` drawn as the glass tip (one delegated listener).
+glassCleanups.push(installNativeTitleTip());
 if (import.meta.hot) {
   import.meta.hot.dispose(() => { for (const c of glassCleanups) c(); });
 }

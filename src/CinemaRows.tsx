@@ -1920,8 +1920,9 @@ function RowFailedNotice({ onRetry, withTitle }: { onRetry?: () => void; withTit
         <button
           type="button"
           onClick={onRetry}
-          className="px-3 py-1.5 rounded-full text-xs font-medium
-                     bg-white/8 hover:bg-white/15 text-white/80 transition-colors"
+          // 1 px less padding a side: the glass draws a 1 px border.
+          className="aura-glass-flat aura-glass-press px-[11px] py-[5px] rounded-full text-xs font-medium
+                     text-white/80 hover:text-white"
         >
           Retry
         </button>

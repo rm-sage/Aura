@@ -277,7 +277,7 @@ export default function SeasonSelect({
               >
                 {baseLabel(s)}
                 {extraName(s) && (
-                  <span className={isActive ? "opacity-70" : "text-white/50"}>
+                  <span className={isActive ? "opacity-70" : "text-white/60"}>
                     {" "}· {extraName(s)}
                   </span>
                 )}

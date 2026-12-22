@@ -773,7 +773,7 @@ function SubtitleSyncPanel({
               data-aura-search
               spellCheck={false}
               className="aura-glass-field w-full h-9 rounded-lg px-3
-                         text-[13.5px] placeholder:text-white/55 outline-none"
+                         text-[13.5px] outline-none"
               style={{ color: "var(--text-primary)" }}
             />
           </div>

@@ -894,7 +894,7 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
 // no bg / border utilities here: a direct one would override both materials.
 const inputCls =
   "aura-glass-field w-full h-9 px-3 rounded-xl text-[13.5px] text-white/90 " +
-  "placeholder:text-white/40 focus:outline-none";
+  "focus:outline-none";
 const primaryBtn =
   "aura-glass-flat is-primary w-full h-9 rounded-xl text-[13.5px] font-medium " +
   "disabled:opacity-40 disabled:cursor-not-allowed";

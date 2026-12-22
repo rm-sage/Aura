@@ -1478,9 +1478,8 @@ function HistoryHeader({
                   type="button"
                   aria-label="Cancel selection"
                   onClick={() => { restoreFocusOnExit.current = true; onCancelSelection(); }}
-                  className="w-[30px] h-[30px] rounded-full grid place-items-center shrink-0
-                             bg-white/5 text-white/70 border border-white/15
-                             hover:bg-white/12 hover:text-white transition-colors"
+                  className="aura-glass-flat w-[30px] h-[30px] rounded-full grid place-items-center shrink-0
+                             text-white/70 hover:text-white"
                 >
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                        strokeWidth="2.5" strokeLinecap="round" aria-hidden>
@@ -1718,9 +1717,9 @@ const DayHeader = memo(function DayHeader({
     <header
       data-hist-item={itemKey}
       style={{ position: "absolute", left: 0, right: 0, top, height }}
-      className={`group/day flex items-end justify-between gap-3 border-b pb-2 px-2 -mx-2 rounded-t-lg
+      className={`group/day flex items-end justify-between gap-3 border-b border-white/8 pb-2 px-2 -mx-2 rounded-t-lg
                   transition-colors duration-500 [html[data-reduced-motion="true"]_&]:transition-none
-                  ${flash ? "bg-ln-accent/15 border-ln-accent/60" : "bg-transparent border-white/8"}`}
+                  ${flash ? "bg-[color:color-mix(in_srgb,var(--ln-accent-mark)_18%,transparent)]" : "bg-transparent"}`}
     >
       <div className="flex items-center gap-3 min-w-0">
         {/* Select every shown play on this date. Hidden until hover unless
@@ -2198,7 +2197,9 @@ const HistoryCard = memo(function HistoryCard({
       )}
 
       {/* Hover "every play of this title": the quickest way from one play
-          of a show to its whole watch log. Left of the X, never under it. */}
+          of a show to its whole watch log. Left of the X, never under it.
+          Both are faux frost (`is-faux`, glass-cards.css), the library
+          remove button's look: no backdrop pass per card. */}
       {!selectionActive && !titleFilterActive && (
         <button
           type="button"
@@ -2209,13 +2210,11 @@ const HistoryCard = memo(function HistoryCard({
             e.preventDefault();
             onShowTitle(item.titleKey);
           }}
-          className="absolute top-1.5 right-9 w-6 h-6 rounded-full
-                     bg-black/70 border border-white/20
-                     text-white/85 hover:text-white hover:bg-ln-accent/40
-                     hover:border-ln-accent/60
+          data-glass-light="rim"
+          className="aura-frost aura-frost-btn is-faux is-accent absolute top-1.5 right-9 w-6 h-6 rounded-full
+                     text-white/85 hover:text-white
                      flex items-center justify-center
-                     opacity-0 group-hover:opacity-100 focus:opacity-100
-                     transition-all duration-150 z-10"
+                     opacity-0 group-hover:opacity-100 focus:opacity-100 z-10"
         >
           <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden>
             <path d="M3 5h2v2H3V5zm4 0h14v2H7V5zM3 11h2v2H3v-2zm4 0h14v2H7v-2zm-4 6h2v2H3v-2zm4 0h14v2H7v-2z" />
@@ -2238,13 +2237,11 @@ const HistoryCard = memo(function HistoryCard({
             if (e.detail > 0 && (e.detail > 1 || performance.now() - lastRowRemoveAt < 450)) return;
             remove();
           }}
-          className="absolute top-1.5 right-1.5 w-6 h-6 rounded-full
-                     bg-black/70 border border-white/20
-                     text-white/85 hover:text-white hover:bg-rose-500/40
-                     hover:border-rose-300/50
+          data-glass-light="rim"
+          className="aura-frost aura-frost-btn is-faux is-remove absolute top-1.5 right-1.5 w-6 h-6 rounded-full
+                     text-white/85 hover:text-rose-200
                      flex items-center justify-center
-                     opacity-0 group-hover:opacity-100 focus:opacity-100
-                     transition-all duration-150 z-10"
+                     opacity-0 group-hover:opacity-100 focus:opacity-100 z-10"
         >
           <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden>
             <path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z" />
@@ -2318,15 +2315,16 @@ function ScrobbleButton({
         e.preventDefault();
         onClick();
       }}
-      className={`inline-flex items-center gap-1 px-2 py-1 rounded-full
+      // Done is the emerald label and tick; no success tone exists on the flat
+      // glass, and a tick is enough at this size.
+      className={`aura-glass-flat inline-flex items-center gap-1 px-2 py-1 rounded-full
                   text-[10.5px] font-medium leading-none
-                  transition-colors
                   disabled:cursor-default
                   ${unavailable
-                    ? "bg-white/5 text-white/30 border border-white/10 line-through"
+                    ? "text-white/55 line-through opacity-60"
                     : done
-                      ? "bg-emerald-400/15 text-emerald-200 border border-emerald-300/35 hover:bg-emerald-400/25 disabled:opacity-50"
-                      : "bg-white/10 text-white/85 border border-white/20 hover:bg-ln-accent/25 hover:text-white hover:border-ln-accent/50 disabled:opacity-50"}`}
+                      ? "text-emerald-200 hover:text-emerald-100 disabled:opacity-50"
+                      : "is-accent-hover text-white/85 hover:text-white disabled:opacity-50"}`}
     >
       {busy ? (
         <svg

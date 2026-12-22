@@ -1640,12 +1640,15 @@ function HoverPanel({
               : (reduced ? "none" : "opacity 120ms ease-out, visibility 0s linear 120ms"),
           }}
         >
+          {/* Faux frost: a real pass inside the panel would sample only the
+              panel (Backdrop Root). */}
           <div
-            className="flex items-center gap-2 max-w-full rounded-full px-3.5 py-1.5
-                       bg-black/60 border border-white/10 shadow-[0_8px_24px_-8px_rgba(0,0,0,0.9)]"
+            className="aura-frost is-faux flex items-center gap-2 max-w-full rounded-full px-3.5 py-1.5"
+            data-glass-light="rim"
+            data-glass-glint="off"
           >
             <Spinner className="w-3.5 h-3.5 flex-shrink-0 text-white/75" spinning={pending} />
-            <span className="min-w-0 truncate text-[12px] text-white/55">
+            <span className="min-w-0 truncate text-[12px] text-white/70">
               Loading <span className="text-white/90 font-medium">{loadingLabelRef.current}</span>
             </span>
           </div>

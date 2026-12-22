@@ -102,7 +102,7 @@ export default function LoginView({ onSuccess, onGuest }: Props) {
               autoComplete="email"
               disabled={loading}
               className="aura-glass-field rounded-xl px-4 py-2.5
-                         text-white text-sm placeholder:text-white/40 outline-none
+                         text-white text-sm outline-none
                          disabled:opacity-40"
             />
           </div>
@@ -117,7 +117,7 @@ export default function LoginView({ onSuccess, onGuest }: Props) {
               autoComplete="current-password"
               disabled={loading}
               className="aura-glass-field rounded-xl px-4 py-2.5
-                         text-white text-sm placeholder:text-white/40 outline-none
+                         text-white text-sm outline-none
                          disabled:opacity-40"
             />
           </div>

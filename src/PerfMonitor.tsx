@@ -696,8 +696,14 @@ function Panel({ onClose }: { onClose: () => void }) {
         <div ref={graphBoxRef} className="relative flex-1 min-w-0">
           <canvas ref={canvasRef} className="absolute inset-0 w-full h-full" />
           {hover && hoverText && (
-            <div className="absolute left-1.5 right-1.5 top-1 pointer-events-none rounded bg-black/75 px-1.5 py-1
-                            text-[10.5px] leading-snug text-white/85">
+            // The dense no-backdrop material: a blur would re-run on every
+            // canvas draw (App.css .aura-perf-monitor). No light, no drop.
+            <div
+              data-glass-glint="off"
+              className="aura-glass-player absolute left-1.5 right-1.5 top-1 pointer-events-none rounded px-[5px] py-[3px]
+                         text-[10.5px] leading-snug text-white/85"
+              style={{ "--lg-drop": "0 0 #0000" } as React.CSSProperties}
+            >
               {hoverText}
               {topOf != null && hover.metric && (
                 <span className="text-white/50">. Top of the graph: {hover.metric.text(topOf)}</span>

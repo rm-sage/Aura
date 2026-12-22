@@ -90,10 +90,18 @@ export default function ResumePrompt({ pending }: { pending: PendingResume | nul
       // detected on the OUTGOING stream must not swallow the decision that
       // starts the incoming one. Below PlaybackEngineGate (10600), which is a
       // genuine "you cannot play anything yet" wall.
-      className="fixed inset-0 z-[10550] flex items-center justify-center
-                 bg-black/70 backdrop-blur-md animate-[fade-in_120ms_ease-out]"
+      className="fixed inset-0 z-[10550] flex items-center justify-center"
     >
-      <div className="aura-glass-player rounded-[20px] max-w-[420px] w-[92%] p-6 text-white">
+      {/* The dim + blur is a SIBLING layer, not the wrapper: a backdrop-filter
+          (or a fading opacity) on an ancestor would blind the card's own glass.
+          pointer-events-none keeps the wrapper the target of an outside click. */}
+      <div
+        aria-hidden
+        className="absolute inset-0 pointer-events-none bg-black/70 backdrop-blur-md
+                   animate-[fade-in_120ms_ease-out]"
+      />
+      <div className="relative aura-glass-player rounded-[20px] max-w-[420px] w-[92%] p-6 text-white
+                      animate-[fade-in_120ms_ease-out]">
         <h2
           id="resume-prompt-title"
           className="text-[16px] font-semibold tracking-tight mb-1"

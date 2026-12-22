@@ -7105,8 +7105,7 @@ export default function App() {
           doesn't flash on/off between attempts. */}
       {(liveReconnecting || vodReconnecting) && isPlayerActive && (
         <div className="fixed inset-0 z-[10500] flex items-center justify-center pointer-events-none">
-          <div className="flex items-center gap-2.5 px-4 py-2.5 rounded-xl
-                          bg-black/70 backdrop-blur-md border border-white/12 text-white/85">
+          <div className="aura-glass-player flex items-center gap-2.5 px-4 py-2.5 rounded-xl text-white/85">
             <span className="w-3.5 h-3.5 rounded-full border-2 border-white/30 border-t-ln-accent animate-spin" />
             <span className="text-[13px] font-medium">
               {liveReconnecting ? "Reconnecting to channel…" : "Reconnecting to stream…"}

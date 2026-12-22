@@ -1085,9 +1085,9 @@ function HomeViewBody({
         >
           {/* Empty state when no addons */}
           {addons.length === 0 && bootstrapped && (
-            <div className="h-full flex flex-col items-center justify-center gap-3 text-white/35">
+            <div className="h-full flex flex-col items-center justify-center gap-3 text-white/55">
               <p className="text-sm">No addons installed yet.</p>
-              <p className="text-xs text-white/25">Open the Addons tab to add one.</p>
+              <p className="text-xs text-white/55">Open the Addons tab to add one.</p>
             </div>
           )}
 

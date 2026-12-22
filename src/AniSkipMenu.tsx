@@ -33,6 +33,7 @@
 // ---------------------------------------------------------------------------
 
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import GlassSelect, { type GlassSelectOption } from "./GlassSelect";
 import { SegmentedControl, type SegmentOption } from "./settingsControls";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
@@ -103,6 +104,13 @@ interface Props {
 
 type SkipMode = "off" | "prompt" | "auto";
 type SkipType = "op" | "ed" | "mixed-op" | "recap";
+
+const SKIP_TYPE_OPTIONS: readonly GlassSelectOption<SkipType>[] = [
+  { value: "op",       label: "Opening" },
+  { value: "mixed-op", label: "Opening (mixed)" },
+  { value: "ed",       label: "Ending" },
+  { value: "recap",    label: "Recap" },
+];
 
 interface BackendSettingsLite {
   skip_op_mode: string;
@@ -579,11 +587,15 @@ export default function AniSkipMenu({
   useMenuOpenSync(open);
 
   // Esc closes (capture phase so it wins over the player's global keybinds,
-  // which would otherwise also leave fullscreen).
+  // which would otherwise also leave fullscreen). The open Type list takes it
+  // first.
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); onClose(); }
+      if (e.key !== "Escape" || document.querySelector("[data-aura-context-menu]")) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onClose();
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
@@ -753,8 +765,8 @@ export default function AniSkipMenu({
                         title={onCooldown ? "Cooling down…" : "Upvote segment"}
                         className={`w-7 h-7 rounded-lg transition-colors flex items-center justify-center
                                     ${lastUp
-                                      ? "text-ln-accent bg-ln-accent/20"
-                                      : "text-ln-accent/85 hover:text-ln-accent hover:bg-ln-accent/15"}
+                                      ? "text-[color:var(--ln-accent-mark-text)] bg-white/12"
+                                      : "text-ln-accent/85 hover:text-ln-accent hover:bg-white/8"}
                                     disabled:opacity-45 disabled:cursor-not-allowed
                                     disabled:hover:bg-transparent`}
                       >
@@ -855,21 +867,17 @@ export default function AniSkipMenu({
               <div className="grid grid-cols-3 gap-2">
                 <div>
                   <FieldLabel>Type</FieldLabel>
-                  <select
+                  <GlassSelect
                     value={formType}
-                    onChange={(e) => setFormType(e.target.value as SkipType)}
-                    // A glass select: the chevron rides --lg-deco (an inline
-                    // backgroundImage would erase the glass layers);
-                    // aura-select-compact tightens it for this narrow column.
-                    className="aura-glass-flat aura-glass-select aura-select-compact appearance-none
-                               w-full h-8 mt-1 rounded-lg px-2.5
-                               text-[13px] text-white/90 outline-none cursor-pointer"
-                  >
-                    <option value="op">Opening</option>
-                    <option value="mixed-op">Opening (mixed)</option>
-                    <option value="ed">Ending</option>
-                    <option value="recap">Recap</option>
-                  </select>
+                    onChange={setFormType}
+                    options={SKIP_TYPE_OPTIONS}
+                    ariaLabel="Segment type"
+                    overPlayer
+                    // aura-select-compact: a tighter chevron for this narrow
+                    // column.
+                    className="aura-select-compact w-full h-8 mt-1 rounded-lg px-2.5
+                               text-[13px] text-white/90"
+                  />
                 </div>
                 <TimeField label="Start" value={startInput} onChange={setStartInput}
                            placeholder="0:00" onNow={() => setStartInput(fmtTime(getTime()))} />
@@ -981,7 +989,7 @@ function TimeField({
           placeholder={placeholder}
           aria-label={`${label} time`}
           className="min-w-0 flex-1 bg-transparent px-2.5 text-[13px] font-mono text-white/90
-                     outline-none placeholder:text-white/50"
+                     outline-none"
         />
         <button
           type="button"

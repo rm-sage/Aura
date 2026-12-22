@@ -390,7 +390,9 @@ const Tile = memo(function Tile({
       title={`${channel.name}\nClick: audio · Double-click: open in player`}
       className={[
         "group relative rounded-xl overflow-hidden bg-black cursor-pointer border transition-colors",
-        audio ? "border-ln-accent/60" : "border-white/10 hover:border-white/25",
+        // The tile with sound: a bright neutral edge plus the accent speaker
+        // below (never an accent border). Well above the hover edge.
+        audio ? "border-white/80" : "border-white/10 hover:border-white/25",
       ].join(" ")}
     >
       <video ref={videoRef} className="w-full h-full object-contain bg-black" playsInline autoPlay muted />
@@ -404,13 +406,13 @@ const Tile = memo(function Tile({
       {status === "error" && (
         <span className="absolute inset-0 flex flex-col items-center justify-center gap-1 text-white/55 text-[12px] px-3 text-center">
           <span className="text-red-300/80 font-medium">Stream offline</span>
-          <span className="text-white/35 text-[11px]">Provider may be throttling. Try another channel.</span>
+          <span className="text-white/55 text-[11px]">Provider may be throttling. Try another channel.</span>
         </span>
       )}
       {status === "unsupported" && (
         <span className="absolute inset-0 flex flex-col items-center justify-center gap-1 text-white/55 text-[12px] px-3 text-center">
           <span className="text-white/70 font-medium">Not previewable here</span>
-          <span className="text-white/35 text-[11px]">This stream isn't HLS. Double-click to open it in the player.</span>
+          <span className="text-white/55 text-[11px]">This stream isn't HLS. Double-click to open it in the player.</span>
         </span>
       )}
 
@@ -421,7 +423,7 @@ const Tile = memo(function Tile({
               style={{ boxShadow: "0 0 5px rgba(239,68,68,0.7)" }} />
         <span className="text-[11.5px] text-white/90 font-medium truncate flex-1">{channel.name}</span>
         {audio ? (
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" className="text-ln-accent flex-shrink-0">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" className="text-[color:var(--ln-accent-mark)] flex-shrink-0">
             <path d="M3 10v4h4l5 5V5L7 10H3zm13.5 2a4.5 4.5 0 0 0-2.5-4v8a4.5 4.5 0 0 0 2.5-4z" />
           </svg>
         ) : (
@@ -490,7 +492,7 @@ function ChannelPicker({
           placeholder="Search channels to add…"
           data-aura-search
           className="aura-glass-field h-10 px-3 mb-3 rounded-xl text-[13px]
-                     text-white/90 placeholder:text-white/30 outline-none"
+                     text-white/90 outline-none"
         />
         <div
           className="relative flex-1 overflow-y-auto -mx-1 px-1"

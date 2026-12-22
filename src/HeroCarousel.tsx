@@ -350,15 +350,14 @@ function HeroCarouselInner({ items, onSelect, sourceLabel, sourceKey, paused }: 
           which catalog produced these hero items. Subtle styling so
           it doesn't compete with the title / synopsis treatment below;
           uppercase mono spacing keeps it feeling like a label rather
-          than a primary headline. Hidden when no source is available. */}
+          than a primary headline. Hidden when no source is available.
+          The Home badges' frost: still the chip's one backdrop pass. */}
       {sourceLabel && (
         <div className="absolute top-3 left-4 z-10 pointer-events-none">
-          <span className="px-2.5 py-1 rounded-md
-                           bg-black/40 backdrop-blur-md
-                           border border-white/10
-                           text-white/65 text-[10.5px] font-mono uppercase
-                           tracking-[0.18em]
-                           shadow-[0_2px_8px_rgba(0,0,0,0.45)]">
+          <span className="aura-frost px-2.5 py-1 rounded-md
+                           text-white/80 text-[10.5px] font-mono uppercase
+                           tracking-[0.18em]"
+                data-glass-light="rim">
             {sourceLabel}
           </span>
         </div>

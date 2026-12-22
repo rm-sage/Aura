@@ -315,7 +315,7 @@ function AddAddonForm({
           spellCheck={false}
           disabled={adding}
           className="aura-glass-field flex-1 rounded-xl px-4 py-2.5
-                     text-white/85 text-sm font-mono placeholder:text-white/20 outline-none
+                     text-white/85 text-sm font-mono outline-none
                      disabled:opacity-40"
         />
         <button

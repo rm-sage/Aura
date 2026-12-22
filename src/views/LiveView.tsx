@@ -456,8 +456,7 @@ function LiveBody({ active, playerActive, onPlayChannel }: Props) {
                 // Glass text field (App.css GLASS SYSTEM): the fill, border and
                 // focus edge come from the class in both materials.
                 className="aura-glass-field h-9 w-64 max-w-full px-3 rounded-xl
-                           text-[13px] text-white/90 placeholder:text-white/30
-                           outline-none"
+                           text-[13px] text-white/90 outline-none"
               />
               {favoritesView ? (
                 <span className="text-white/55 text-xs">
@@ -651,7 +650,9 @@ const ChannelCard = memo(function ChannelCard({
                  rounded-[12px] overflow-hidden cursor-pointer focus:outline-none"
     >
       {/* Favourite toggle — visible on hover, or always when favourited.
-          stopPropagation so the star doesn't trigger playback. */}
+          stopPropagation so the star doesn't trigger playback. Faux frost
+          with no data-glass-light: up to 400 cards mount, and each marked
+          element is re-measured after every scroll. */}
       <button
         type="button"
         aria-label={favorited ? "Remove from favorites" : "Add to favorites"}
@@ -661,10 +662,10 @@ const ChannelCard = memo(function ChannelCard({
           onToggleFavorite();
         }}
         className={[
-          "absolute top-1.5 right-1.5 z-10 w-7 h-7 rounded-lg flex items-center justify-center transition-all",
+          "aura-frost aura-frost-btn is-faux absolute top-1.5 right-1.5 z-10 w-7 h-7 rounded-lg flex items-center justify-center",
           favorited
-            ? "opacity-100 text-amber-300 bg-black/40 hover:bg-black/55"
-            : "opacity-0 group-hover:opacity-100 text-white/70 bg-black/40 hover:bg-black/55 hover:text-amber-300",
+            ? "opacity-100 text-amber-300"
+            : "opacity-0 group-hover:opacity-100 text-white/70 hover:text-amber-300",
         ].join(" ")}
       >
         <svg width="16" height="16" viewBox="0 0 24 24" fill={favorited ? "currentColor" : "none"}

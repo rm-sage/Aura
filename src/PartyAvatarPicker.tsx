@@ -262,7 +262,7 @@ function SearchTab({ onPick }: { onPick: (c: AnimeCharacter) => void }) {
         onChange={(e) => setQ(e.target.value.slice(0, 80))}
         placeholder="Search for an anime character"
         aria-label="Search for an anime character"
-        className="aura-glass-field w-full h-9 px-3 rounded-xl text-[13.5px] text-white/90 placeholder:text-white/45 focus:outline-none"
+        className="aura-glass-field w-full h-9 px-3 rounded-xl text-[13.5px] text-white/90 focus:outline-none"
       />
       <div className="flex-1 min-h-0 overflow-y-auto pr-1">
         {error && <Note>{error}</Note>}

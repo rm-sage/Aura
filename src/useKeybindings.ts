@@ -117,6 +117,9 @@ export function isTypingTarget(t: EventTarget | null): boolean {
   const tag = t.tagName;
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
   if (t.isContentEditable) return true;
+  // A GlassSelect trigger holds the focus while its list is open: its
+  // type-ahead letters are no shortcuts, as on a native <select>.
+  if (t.classList.contains("aura-glass-select") && t.getAttribute("role") === "combobox") return true;
   return false;
 }
 

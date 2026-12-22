@@ -103,7 +103,7 @@ html[data-glass="liquid"] .aura-search-shell:focus-within {
 .aura-list-search:focus-within { width: 18rem; }
 html:not([data-glass="liquid"]) .aura-list-search:hover:not(:focus-within) { --lg-border-c: rgba(255, 255, 255, 0.20); }
 .aura-list-search .aura-list-search-icon { transition: color 160ms ease; }
-.aura-list-search:focus-within .aura-list-search-icon { color: rgb(var(--ln-accent-rgb) / 0.85); }
+.aura-list-search:focus-within .aura-list-search-icon { color: var(--ln-accent-mark); }
 html[data-glass="liquid"] .aura-list-search {
   transition:
     width 340ms var(--lg-springy),
@@ -135,7 +135,7 @@ html[data-glass="liquid"] .aura-filter-chip:is([aria-pressed="true"], [aria-chec
   /* Lifted toward white: the Liquid flat face is luminous now, and the bare
      accent label fell to 2.7:1 over a light page (3.9 with this, 3.6 on the
      old dark face). */
-  color: color-mix(in oklab, rgb(var(--ln-accent-rgb)) 70%, white);
+  color: color-mix(in oklab, var(--ln-accent-mark) 70%, white);
 }
 /* An idle chip's dim label (text-white/55) over the luminous Liquid face:
    white 0.70 keeps it at 4.5:1 or better over a light page (5.1; 0.55 gave

@@ -1191,8 +1191,7 @@ function InlineTextInput({
         onKeyDown={(e) => { if (e.key === "Enter") (e.currentTarget as HTMLInputElement).blur(); }}
         spellCheck={false}
         aria-label={label}
-        className="aura-glass-field w-full h-8 rounded-lg px-2.5 text-[13px] font-mono outline-none
-                   placeholder:text-white/55"
+        className="aura-glass-field w-full h-8 rounded-lg px-2.5 text-[13px] font-mono outline-none"
         style={{ color: "var(--text-primary)" }}
       />
     </div>
@@ -3255,7 +3254,8 @@ export default function PlayerOverlay({
             ) : (
               <div className="ml-2 flex items-center gap-2 text-white/85 font-mono text-[12.5px] tabular-nums">
                 <span>{fmt(displayTime)}</span>
-                <span className="text-white/50">/</span>
+                {/* Arbitrary value: the player's dim-text floor would lift /50 to the duration's 0.6. */}
+                <span className="text-white/[0.5]">/</span>
                 <span className="aura-player-time-dim text-white/60">{fmt(duration)}</span>
               </div>
             )}

@@ -338,9 +338,7 @@ function EosSpotlight({
       // the recovery modal (10500). pointer-events-auto + click/pointer
       // stop so the dark scrim swallows stray taps (no pause toggle on
       // the dead controls beneath).
-      className="fixed inset-0 z-[10300] flex items-center justify-center
-                 bg-black/80 backdrop-blur-md
-                 animate-[fade-in_160ms_ease-out]"
+      className="fixed inset-0 z-[10300] flex items-center justify-center"
       role="dialog"
       aria-modal="true"
       aria-label={isNextUp ? "Next episode" : loading ? "Finding the next episode" : "Playback finished"}
@@ -349,7 +347,16 @@ function EosSpotlight({
       onMouseDown={(e) => e.stopPropagation()}
       onDoubleClick={(e) => e.stopPropagation()}
     >
-      <div className="relative aura-glass-player rounded-3xl w-[92%] max-w-[760px] p-7 text-white">
+      {/* The dim + blur is a SIBLING layer, not the wrapper: a backdrop-filter
+          (or a fading opacity) on an ancestor would blind the card's own glass.
+          Both fade together, as the wrapper did. */}
+      <div
+        aria-hidden
+        className="absolute inset-0 pointer-events-none bg-black/80 backdrop-blur-md
+                   animate-[fade-in_160ms_ease-out]"
+      />
+      <div className="relative aura-glass-player rounded-3xl w-[92%] max-w-[760px] p-7 text-white
+                      animate-[fade-in_160ms_ease-out]">
         {/* Dismiss — hides the Spotlight without tearing playback down.
             The reverted DXGI flip model retains the last decoded frame,
             so the user is left on the paused final frame. Distinct from

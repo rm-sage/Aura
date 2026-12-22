@@ -1919,39 +1919,6 @@ input[type="range"]::-moz-range-thumb {
   cursor: pointer;
 }
 
-/* ------------------------------------------------------------------ */
-/* Global select & option styling                                      */
-/*                                                                     */
-/* WebView2/Chromium honours `background-color` and `color` on <option>*/
-/* — without these, the OS picks a high-luminance default ("blinding   */
-/* white") that breaks the dark UI when the picker drops open.         */
-/*                                                                     */
-/* We pull from the theme-scoped --glass-bg / --text-primary tokens so */
-/* every theme (Mica/Glass/Midnight) keeps the dropdown legible.       */
-/* ------------------------------------------------------------------ */
-select {
-  background-color: transparent;
-  color: var(--text-primary);
-  color-scheme: dark; /* tells the engine to render the dropdown in dark */
-}
-
-select:focus {
-  outline: none;
-}
-
-select option {
-  background-color: var(--glass-bg);
-  color: var(--text-primary);
-  /* Some Chromium versions render selected/hovered options with the
-     system accent — keep it subtle and on-brand. */
-}
-
-select option:checked,
-select option:hover {
-  background-color: var(--glass-bg-soft);
-  color: var(--text-primary);
-}
-
 /* ---------------------------------------------------------------------------
    Home-view layout breakpoints — driven by CSS custom properties so the
    React side stays oblivious to viewport size.
@@ -2091,6 +2058,23 @@ select option:hover {
               0 0 0 4px rgb(var(--ln-accent-rgb) /0.10),
               0 8px 22px -8px rgb(var(--ln-accent-rgb) /0.30);
   transition: background-color 180ms ease-out, box-shadow 180ms ease-out;
+}
+/* Clear never marks anything with an accent ring or glow: the raised face
+   of a selected row, and the accent on the row's own label. */
+html[data-glass="liquid"] .settings-row-matched {
+  background: linear-gradient(rgb(255 255 255 / 0.085), rgb(255 255 255 / 0.05));
+  box-shadow:
+    inset 0 6px 10px -8px rgb(255 255 255 / 0.10),
+    inset 0 -8px 12px -9px rgb(0 0 0 / 0.30),
+    0 1px 2px rgb(0 0 0 / 0.30),
+    0 4px 10px -4px rgb(0 0 0 / 0.25);
+}
+/* The label is marked by SettingsView's search effect: rows can hold other
+   medium-weight text (the storage report), and a rose label keeps its rose. */
+html[data-glass="liquid"] .settings-row-matched .settings-row-title:not([class*="text-rose"]) { color: var(--ln-accent-mark-text); }
+/* High Contrast keeps an edge in every state. */
+html[data-glass="liquid"]:is([data-theme="contrast"], [data-theme="contrast-azure"]) .settings-row-matched {
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.35);
 }
 
 /* ---------------------------------------------------------------- */
@@ -2524,7 +2508,7 @@ html[data-reduced-motion="true"] .aura-poster-retry-dot {
 /*                                                                    */
 /* Two materials, one set of classes. <html data-glass> picks the     */
 /* material (src/glassStyle.ts): "frosted" (default, the cleaned-up    */
-/* .aura-float-glass) or "liquid" (opt-in, the glass study's style B). */
+/* .aura-float-glass; shown as "Matte") or "liquid" (shown as "Clear"). */
 /* Liquid falls back to Frosted with hardware acceleration off.        */
 /*                                                                    */
 /* EVERY glass class paints from the same four declarations (the      */
@@ -2550,8 +2534,8 @@ html[data-reduced-motion="true"] .aura-poster-retry-dot {
 /*                                                                    */
 /* Liquid floating glass is refracted by src/liquidGlass.ts: it gives  */
 /* each element a per-size SVG filter (`--lg-filter`, attribute        */
-/* data-lg-bound) that bakes the face, the meniscus and the caustic    */
-/* pickup into the backdrop pass. Unbound (first frame, oversized,     */
+/* data-lg-bound) that bakes the face and the refraction into the      */
+/* backdrop pass (the control tier has no meniscus band). Unbound (first frame, oversized,     */
 /* tooltips, the zero-blur themes) the same face is drawn in CSS here. */
 /* ================================================================== */
 
@@ -3276,11 +3260,11 @@ html[data-reduced-motion="true"] .aura-row-title {
   --lg-face: linear-gradient(rgb(var(--ln-accent-rgb) / 0.10), rgb(var(--ln-accent-rgb) / 0.10));
   --lg-border-c: rgb(var(--ln-accent-rgb) / 0.40);
 }
-/* A native <select> styled as a flat control: the chevron is a background
-   layer, so it must ride --lg-deco (an inline backgroundImage would erase
-   the glass layers). */
+/* A dropdown trigger (GlassSelect, SeasonSelect), a flat control: the
+   chevron is a background layer, so it must ride --lg-deco (an inline
+   backgroundImage would erase the glass layers). */
 .aura-glass-select {
-  --lg-deco: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='rgba(255,255,255,0.3)'%3E%3Cpath d='M7 10l5 5 5-5z'/%3E%3C/svg%3E") right 14px center / 12px 12px no-repeat;
+  --lg-deco: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='rgba(255,255,255,0.55)'%3E%3Cpath d='M7 10l5 5 5-5z'/%3E%3C/svg%3E") right 14px center / 12px 12px no-repeat;
   padding-right: 36px;
 }
 .aura-glass-select:focus { --lg-border-c: rgba(255, 255, 255, 0.25); }
@@ -3538,9 +3522,9 @@ html[data-accent-light]:not([data-glass="liquid"]) .aura-glass-toggle[aria-check
    bound while it moves: no CSS-face hold, no rebind at rest. */
 .aura-glass-morph-w { transition: width 240ms var(--lg-cinematic); }
 
-/* ---- Liquid (style B) ----------------------------------------------- */
-/* Control tier: milky face a little lighter than what it covers, deep
-   inner meniscus, no white rim, colour pooled low (the filter's pickup). */
+/* ---- Liquid ("Clear") ------------------------------------------------ */
+/* Control tier (the A face): a flat neutral dark tint with an even white
+   lift, no meniscus and no colour pickup; the idle rim is its edge. */
 html[data-glass="liquid"] :is(.aura-float-glass, .aura-glass-control) {
   --lg-face:
     linear-gradient(rgb(255 255 255 / var(--lg-ctl-sheen-top)), rgb(255 255 255 / var(--lg-ctl-sheen-bottom))),
@@ -3697,7 +3681,7 @@ html[data-glass="liquid"] .aura-glass-flat:focus-visible { --lg-lift: var(--lg-l
 html[data-glass="liquid"] .aura-glass-flat.is-primary {
   --lg-deco: linear-gradient(rgb(var(--ln-accent-rgb) / 0.08), rgb(var(--ln-accent-rgb) / 0.14));
   --lg-ring: inset 0 -8px 12px -9px rgb(var(--ln-accent-rgb) / 0.30), inset 0 0 0 1px rgb(var(--ln-accent-rgb) / 0.16);
-  color: color-mix(in oklab, rgb(var(--ln-accent-rgb)) 60%, white);
+  color: color-mix(in oklab, var(--ln-accent-mark) 60%, white);
 }
 html[data-glass="liquid"] .aura-glass-flat.is-danger {
   --lg-deco: linear-gradient(rgb(244 63 94 / 0.05), rgb(244 63 94 / 0.11));
@@ -4352,6 +4336,11 @@ html[data-reduced-motion="true"] .aura-cast-stage { animation: none; }
 .aura-dl-btn.is-open {
   background: rgb(var(--ln-accent-rgb) / 0.12);
   box-shadow: inset 0 0 0 1px rgb(var(--ln-accent-rgb) / 0.42);
+}
+/* Clear: the raised face, no accent wash or ring (the icon carries it). */
+html[data-glass="liquid"] .aura-dl-btn.is-open {
+  background: linear-gradient(rgb(255 255 255 / 0.12), rgb(255 255 255 / 0.055));
+  box-shadow: inset 0 6px 10px -8px rgb(255 255 255 / 0.12), inset 0 -8px 12px -9px rgb(0 0 0 / 0.35);
 }
 
 /* In-icon progress arc. `linear`, never an ease: an eased segment per tick

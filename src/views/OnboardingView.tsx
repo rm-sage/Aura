@@ -104,7 +104,8 @@ interface Props {
 // Shared class strings
 // ---------------------------------------------------------------------------
 
-const FOCUS_RING = "focus:outline-none focus-visible:ring-2 focus-visible:ring-ln-accent/60";
+// An outline, not a ring: a ring utility replaces the whole glass box-shadow.
+const FOCUS_RING = "focus:outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--ln-accent-mark)]";
 
 // Glass buttons (GLASS SYSTEM in App.css, glass-settings.css): the fills,
 // rings and hover tints ride the glass hooks so both glass materials draw
@@ -123,7 +124,7 @@ const ROW_ACTION_NEUTRAL = `aura-glass-flat aura-glass-press px-3 py-1 rounded-l
   text-white/75 text-[11px] font-medium tracking-wide
   disabled:opacity-50 disabled:cursor-not-allowed ${FOCUS_RING}`;
 
-const TEXT_BUTTON = `text-white/45 hover:text-white/80 text-xs font-medium
+const TEXT_BUTTON = `text-white/55 hover:text-white/80 text-xs font-medium
   transition-colors rounded ${FOCUS_RING}`;
 
 // ---------------------------------------------------------------------------
@@ -401,12 +402,12 @@ function Stepper({ steps, index }: { steps: readonly OnboardingStepId[]; index: 
                             ? "bg-ln-accent text-ln-accent-ink border-ln-accent"
                             : state === "done"
                               ? "bg-white/[0.06] text-[color:var(--ln-accent-mark-text)] border-white/15"
-                              : "bg-white/5 text-white/45 border-white/10"}`}
+                              : "bg-white/5 text-white/55 border-white/10"}`}
             >
               {state === "done" ? <CheckGlyph /> : i + 1}
             </span>
             <span
-              className={`text-[12px] font-medium ${state === "current" ? "text-white/80" : "text-white/45"}`}
+              className={`text-[12px] font-medium ${state === "current" ? "text-white/80" : "text-white/55"}`}
             >
               {STEP_META[id].label}
               {state === "done" && <span className="sr-only"> (done)</span>}
@@ -650,7 +651,7 @@ function ImportBox({ signedIn, addons }: { signedIn: boolean; addons: AddonEntry
           placeholder="Paste an export string here"
           spellCheck={false}
           className="aura-glass-field w-full h-28 rounded-xl px-4 py-3
-                     text-[11.5px] font-mono placeholder:text-white/25 outline-none
+                     text-[11.5px] font-mono outline-none
                      resize-none break-all"
           style={{ color: "var(--text-primary)" }}
         />
@@ -1300,7 +1301,7 @@ function AddonCard({
             spellCheck={false}
             autoComplete="off"
             className="aura-glass-field w-full rounded-xl px-4 py-2.5
-                       text-sm font-mono placeholder:text-white/25 outline-none"
+                       text-sm font-mono outline-none"
             style={{ color: "var(--text-primary)" }}
           />
           <div className="flex items-center justify-end gap-2">

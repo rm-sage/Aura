@@ -3058,11 +3058,19 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
                   // Floating glass controls (App.css GLASS SYSTEM). In the
                   // library = SELECTED (is-selected); the hover-to-remove rose
                   // wash and the hover states are .aura-detail-toggle in
-                  // glass-misc.css, through the glass hooks.
+                  // glass-misc.css, through the glass hooks, and so is the
+                  // selected label's colour: no accent utility here.
+                  // data-liquid="off" on every button of this row: over the
+                  // art they take a denser per-element tint in Clear, which
+                  // the shared lens cannot carry. No lens, so no
+                  // .aura-glass-morph-w either (it only keeps one bound
+                  // through the hover grow; the grow itself is
+                  // swap-label.css).
+                  data-liquid="off"
                   className={`group/lib aura-float-glass aura-glass-control aura-detail-toggle
-                              ${inLibrary ? "aura-swap-host aura-glass-morph-w" : ""}
+                              ${inLibrary ? "aura-swap-host" : ""}
                               flex shrink-0 whitespace-nowrap items-center gap-2 px-4 py-2 rounded-full text-[13px] font-medium
-                              ${inLibrary ? "is-selected text-ln-accent" : "text-white/85 hover:text-ln-accent"}`}
+                              ${inLibrary ? "is-selected" : "text-white/85 hover:text-ln-accent"}`}
                 >
                   {inLibrary ? (
                     <>
@@ -3118,10 +3126,11 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
                     onFocus={releaseSwapFocus}
                     onBlur={releaseSwapHolds}
                     aria-label={inQueue ? "In Queue, remove from Queue" : undefined}
+                    data-liquid="off"
                     className={`group/queue aura-float-glass aura-glass-control aura-detail-toggle
-                                ${inQueue ? "aura-swap-host aura-glass-morph-w" : ""}
+                                ${inQueue ? "aura-swap-host" : ""}
                                 flex shrink-0 whitespace-nowrap items-center gap-2 px-4 py-2 rounded-full text-[13px] font-medium
-                                ${inQueue ? "is-selected text-ln-accent" : "text-white/85 hover:text-ln-accent"}`}
+                                ${inQueue ? "is-selected" : "text-white/85 hover:text-ln-accent"}`}
                   >
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden>
                       <path d="M17 3H7c-1.1 0-2 .9-2 2v16l7-3 7 3V5c0-1.1-.9-2-2-2z" />
@@ -3161,6 +3170,7 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
                     }}
                     onPointerMove={releaseSwapRowHold}
                     onPointerLeave={releaseSwapHover}
+                    data-liquid="off"
                     className={`aura-float-glass aura-glass-control aura-detail-toggle
                                flex shrink-0 whitespace-nowrap items-center gap-2 px-4 py-2 rounded-full text-[13px] font-medium text-white/85
                                ${launching ? "cursor-progress" : "hover:text-ln-accent"}`}
@@ -6862,16 +6872,15 @@ function StreamFormatHint({ onTurnOff, onDismiss }: { onTurnOff: () => void; onD
         <button
           type="button"
           onClick={onTurnOff}
-          className="px-2.5 h-7 rounded-md text-[11.5px] font-medium
-                     bg-amber-400/15 text-amber-100 border border-amber-300/30 hover:bg-amber-400/25 transition-colors"
+          className="aura-glass-flat aura-glass-press is-warning px-2.5 h-7 rounded-md text-[11.5px] font-medium"
         >
           Turn off formatting
         </button>
         <button
           type="button"
           onClick={onDismiss}
-          className="px-2.5 h-7 rounded-md text-[11.5px] font-medium
-                     text-white/55 hover:text-white/85 hover:bg-white/8 transition-colors"
+          className="aura-glass-flat aura-glass-press px-2.5 h-7 rounded-md text-[11.5px] font-medium
+                     text-white/70 hover:text-white"
         >
           Dismiss
         </button>

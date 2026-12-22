@@ -278,7 +278,7 @@ export default function PlaylistForm({ onClose, onAdded, editSource }: Props) {
 
 const inputCls =
   "aura-glass-field w-full h-10 px-3 rounded-xl text-[13px] " +
-  "text-white/90 placeholder:text-white/30 focus:outline-none";
+  "text-white/90 focus:outline-none";
 
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
   return (

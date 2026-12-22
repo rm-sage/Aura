@@ -163,7 +163,11 @@ export default function DownloadsButton() {
         aria-expanded={panelOpen}
         onClick={toggleDownloadsPanel}
         className={cls}
-        style={{ color: TONE_COLOR[tone], opacity: tone === "idle" && !jobs.length ? 0.45 : 0.85 }}
+        // Open, a neutral icon takes the accent (the open state's mark in Clear).
+        style={{
+          color: panelOpen && tone === "idle" ? "var(--ln-accent-mark)" : TONE_COLOR[tone],
+          opacity: tone === "idle" && !jobs.length && !panelOpen ? 0.45 : 0.85,
+        }}
       >
         <span className="relative flex-shrink-0 w-4 h-4 flex items-center justify-center">
           <DownloadGlyph
@@ -180,7 +184,7 @@ export default function DownloadsButton() {
               className="absolute -top-1 -right-1.5 min-w-[14px] h-[14px] px-[3px]
                          rounded-full flex items-center justify-center
                          text-[9px] font-semibold leading-none
-                         bg-ln-accent text-ln-accent-ink aura-bell-badge-pop"
+                         bg-[var(--ln-accent-mark)] text-[rgb(var(--ln-accent-mark-ink-rgb))] aura-bell-badge-pop"
             >
               {active > 9 ? "9+" : active}
             </span>

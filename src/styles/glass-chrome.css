@@ -61,3 +61,22 @@ html[data-glass="liquid"] .aura-glass-flat.aura-chrome-warn {
   --lg-deco: linear-gradient(rgb(245 158 11 / 0.05), rgb(245 158 11 / 0.11));
   --lg-ring: inset 0 -8px 12px -9px rgb(251 191 36 / 0.30), inset 0 0 0 1px rgb(251 191 36 / 0.14);
 }
+
+/* ------------------------------------------------------------------ */
+/* Legibility floors on floating glass ("Text on glass is white 0.55 or */
+/* brighter"), both materials. The same two tiers as the sheets          */
+/* (glass-pages.css) and the Detail panels (glass-detail.css). `:where`  */
+/* keeps a utility's own specificity, so hover: / group-hover: colours   */
+/* still win. Decorative /15 to /25 and disabled controls keep theirs.   */
+/* The player's floor is in glass-player.css.                            */
+/* ------------------------------------------------------------------ */
+.aura-float-glass :where(.text-white\/30, .text-white\/35, .text-white\/40):where(:not(:disabled, :disabled *, [aria-disabled="true"], [aria-disabled="true"] *)) {
+  color: rgb(255 255 255 / 0.56);
+}
+.aura-float-glass :where(.text-white\/45, .text-white\/50):where(:not(:disabled, :disabled *, [aria-disabled="true"], [aria-disabled="true"] *)) {
+  color: rgb(255 255 255 / 0.64);
+}
+/* One placeholder colour for every glass field, on the element itself or on
+   an input inside a field wrapper: sites carry no placeholder utility. */
+.aura-glass-field::placeholder,
+.aura-glass-field input::placeholder { color: rgb(255 255 255 / 0.55); }

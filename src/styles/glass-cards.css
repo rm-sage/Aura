@@ -119,7 +119,8 @@ html[data-reduced-motion="true"] .aura-card-glow { transition: none; }
    tracks keep the real frost. */
 html[data-glass-gpu="off"] .aura-frost,
 .aura-cw-card .aura-frost {
-  background: var(--lg-rim-layer), rgb(26 29 38 / 0.66);
+  /* The fallback: a surface without `data-glass-light` never defines it. */
+  background: var(--lg-rim-layer, linear-gradient(transparent, transparent)), rgb(26 29 38 / 0.66);
   border-color: rgb(255 255 255 / 0.13);
   box-shadow: inset 0 0 8px rgb(255 255 255 / 0.03);
   -webkit-backdrop-filter: none;
@@ -188,6 +189,34 @@ html[data-glass-gpu="off"] .aura-frost.aura-watch-mark,
 html[data-glass-gpu="off"] .aura-frost-btn:hover,
 .aura-cw-card .aura-frost-btn:hover {
   background: var(--lg-rim-layer), rgb(26 29 38 / 0.82);
+}
+/* `.is-faux`: frost with no backdrop pass, for a button or badge that is
+   repeated many times or sits inside a glass panel (History cards, Live TV's
+   star, the hover card's loading badge). The rim layer has a fallback because
+   a surface without `data-glass-light` never defines it. */
+.aura-frost.is-faux {
+  background: var(--lg-rim-layer, linear-gradient(transparent, transparent)), rgb(26 29 38 / 0.66);
+  border-color: rgb(255 255 255 / 0.13);
+  box-shadow: inset 0 0 8px rgb(255 255 255 / 0.03);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+.aura-frost.is-faux.aura-frost-btn:hover {
+  background: var(--lg-rim-layer, linear-gradient(transparent, transparent)), rgb(26 29 38 / 0.82);
+}
+.aura-frost.is-faux.aura-frost-btn.is-remove:hover {
+  background:
+    var(--lg-rim-layer, linear-gradient(transparent, transparent)),
+    linear-gradient(rgb(244 63 94 / 0.32), rgb(244 63 94 / 0.32)),
+    rgb(26 29 38 / 0.82);
+  border-color: rgb(253 164 175 / 0.45);
+}
+.aura-frost.is-faux.aura-frost-btn.is-accent:hover {
+  background:
+    var(--lg-rim-layer, linear-gradient(transparent, transparent)),
+    linear-gradient(color-mix(in srgb, var(--ln-accent-mark) 32%, transparent), color-mix(in srgb, var(--ln-accent-mark) 32%, transparent)),
+    rgb(26 29 38 / 0.82);
+  border-color: color-mix(in srgb, var(--ln-accent-mark) 45%, transparent);
 }
 
 /* Glass tracks (the mockup's .trk): a frost pill 8px in from the sides and

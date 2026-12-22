@@ -291,10 +291,10 @@ function SearchViewBody({ addons, installedAddons, query, onSelectMeta }: Props)
             <h1 data-glass-light="text" className="aura-row-title text-2xl font-semibold tracking-tight">
               Search
             </h1>
-            <p className="text-white/45 text-xs font-mono tracking-wider truncate">
+            <p className="text-white/55 text-xs font-mono tracking-wider truncate">
               “{query}”
               {slots && totalAddons > 0 && (
-                <span className="text-white/30 ml-2">
+                <span className="text-white/55 ml-2">
                   {stillSearching
                     ? `· ${settledCount}/${totalAddons} addon${totalAddons === 1 ? "" : "s"} searched`
                     : `· ${summary || `${totalItems} result${totalItems === 1 ? "" : "s"}`}`
@@ -312,7 +312,7 @@ function SearchViewBody({ addons, installedAddons, query, onSelectMeta }: Props)
           {stillSearching && rows.length === 0 && (
             <div className="px-6 space-y-3">
               <div className="h-px bg-gradient-to-r from-transparent via-ln-accent/60 to-transparent animate-pulse" />
-              <p className="text-white/40 text-xs px-1">
+              <p className="text-white/55 text-xs px-1">
                 Searching across {totalAddons} addon{totalAddons === 1 ? "" : "s"}…
               </p>
             </div>
@@ -396,7 +396,7 @@ function SearchViewBody({ addons, installedAddons, query, onSelectMeta }: Props)
               {stillSearching && (
                 <div className="px-6 mt-8">
                   <div className="h-px bg-gradient-to-r from-transparent via-ln-accent/40 to-transparent animate-pulse" />
-                  <p className="text-white/35 text-[11px] mt-2 text-center font-mono tracking-wider uppercase">
+                  <p className="text-white/55 text-[11px] mt-2 text-center font-mono tracking-wider uppercase">
                     {pendingCount} addon{pendingCount === 1 ? "" : "s"} still searching…
                   </p>
                 </div>

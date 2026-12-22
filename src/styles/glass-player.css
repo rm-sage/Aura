@@ -731,3 +731,13 @@ html[data-reduced-motion="true"] .aura-wr-ring-fill { transition: none; }
   html:not([data-reduced-motion="false"]) :is(.aura-wr-num, .aura-wr-leader) { transform: none !important; }
   html:not([data-reduced-motion="false"]) .aura-wr-ring-fill { transition: none; }
 }
+
+/* ---- Legibility floor ----------------------------------------------- */
+/* Small grey text over the video is white 0.6 or more (0.55 is only just
+   4.5:1 on this face over a white frame). `:where` keeps hover utilities
+   winning; decorative /15 to /25 and disabled controls keep their value. */
+.aura-glass-player :where(.text-white\/30, .text-white\/35, .text-white\/40, .text-white\/45, .text-white\/50, .text-white\/55):where(:not(:disabled, :disabled *, [aria-disabled="true"], [aria-disabled="true"] *)) {
+  color: rgb(255 255 255 / 0.6);
+}
+.aura-glass-player .aura-glass-field::placeholder,
+.aura-glass-player .aura-glass-field input::placeholder { color: rgb(255 255 255 / 0.6); }

@@ -150,7 +150,7 @@ export default function CastSessionBar({
             </span>
           )}
         </p>
-        <p className="text-white/45 text-[11px] tabular-nums leading-tight">
+        <p className="text-white/60 text-[11px] tabular-nums leading-tight">
           {buffering
             ? "buffering…"
             : status && positionSec != null

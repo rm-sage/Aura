@@ -7,6 +7,7 @@ import type { SubtitleEntry } from "./types";
 import type { StreamHash } from "./subtitleExtras";
 import { PlayerMenuChip } from "./playerMenu";
 import { useListDroplet } from "./glassListDroplet";
+import GlassSelect from "./GlassSelect";
 
 // ---------------------------------------------------------------------------
 // SubtitlePicker — glass overlay floating over the player
@@ -46,16 +47,16 @@ interface Props {
 }
 
 const LANG_PRESETS = [
-  { code: "en", label: "English" },
-  { code: "es", label: "Spanish" },
-  { code: "fr", label: "French" },
-  { code: "de", label: "German" },
-  { code: "ja", label: "Japanese" },
-  { code: "ko", label: "Korean" },
-  { code: "zh", label: "Chinese" },
-  { code: "pt", label: "Portuguese" },
-  { code: "ru", label: "Russian" },
-  { code: "it", label: "Italian" },
+  { value: "en", label: "English" },
+  { value: "es", label: "Spanish" },
+  { value: "fr", label: "French" },
+  { value: "de", label: "German" },
+  { value: "ja", label: "Japanese" },
+  { value: "ko", label: "Korean" },
+  { value: "zh", label: "Chinese" },
+  { value: "pt", label: "Portuguese" },
+  { value: "ru", label: "Russian" },
+  { value: "it", label: "Italian" },
 ];
 
 const SearchIcon = () => (
@@ -94,11 +95,14 @@ function SubtitlePicker({
   }, [open, initialQuery]);
 
   // Esc closes (capture phase, or App's listener would exit playback and the
-  // overlay's would leave fullscreen).
+  // overlay's would leave fullscreen). The open language list takes it first.
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); onClose(); }
+      if (e.key !== "Escape" || document.querySelector("[data-aura-context-menu]")) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onClose();
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
@@ -218,21 +222,18 @@ function SubtitlePicker({
             data-aura-search
             spellCheck={false}
             className="aura-glass-field flex-1 h-9 rounded-lg px-3
-                       text-[13.5px] placeholder:text-white/55 outline-none"
+                       text-[13.5px] outline-none"
             style={{ color: "var(--text-primary)" }}
           />
-          <select
+          <GlassSelect
             value={language}
-            onChange={(e) => setLanguage(e.target.value)}
-            aria-label="Subtitle language"
-            className="aura-glass-flat aura-glass-select appearance-none h-9 rounded-lg pl-3 text-[13.5px]
-                       outline-none cursor-pointer"
-            style={{ color: "var(--text-primary)" }}
-          >
-            {LANG_PRESETS.map((l) => (
-              <option key={l.code} value={l.code}>{l.label}</option>
-            ))}
-          </select>
+            onChange={setLanguage}
+            options={LANG_PRESETS}
+            ariaLabel="Subtitle language"
+            overPlayer
+            sizeToOptions
+            className="flex-shrink-0 h-9 rounded-lg pl-3 text-[13.5px] text-[color:var(--text-primary)]"
+          />
         </div>
 
         {/* Status bar */}

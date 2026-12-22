@@ -60,6 +60,19 @@ interface Props {
   children: ReactNode;
 }
 
+/** The tip's look and layer, shared with nativeTitleTip.ts.
+ *  aura-float-glass, not glass-panel-elevated: that composites --ln-glass-3,
+ *  which is TINTED per theme, so a tooltip over key art picked up an
+ *  accent-coloured wash. This is the same surface the search bar and the menus
+ *  use. aura-glass-tip keeps it on the cheap tier in Liquid: the dense menu
+ *  material, never refracted. */
+export const TIP_CLASS =
+  "aura-float-glass aura-glass-tip fixed z-[10700] pointer-events-none px-2.5 py-1.5 rounded-lg "
+  + "text-[11px] font-medium tracking-wide transition-opacity duration-150";
+/** Plain text wraps past this width. `w-max` keeps the width independent of
+ *  the current `left` (shrink-to-fit would squeeze a tip near the right edge). */
+export const TIP_WRAP_CLASS = "w-max max-w-[22rem] break-words";
+
 const VIEWPORT_PAD = 8;
 const TIP_GAP      = 8;
 
@@ -102,7 +115,7 @@ function overlaps(
   return false;
 }
 
-function computePos(
+export function computePos(
   preferred: TooltipPos,
   anchor: DOMRect,
   tipW: number,
@@ -256,6 +269,8 @@ export default function Tooltip({ text, content, pos = "right", shortcut, delay 
   return (
     <span
       ref={triggerRef}
+      // Read by nativeTitleTip.ts, so a native title never shows a second tip.
+      data-aura-tip={open && !dismissed ? "open" : ""}
       className={`relative inline-flex${className ? ` ${className}` : ""}`}
       // detail is the click count: 0 for Enter / Space. Read on the click only,
       // since a contextmenu event can carry 0 from a mouse too.
@@ -271,15 +286,8 @@ export default function Tooltip({ text, content, pos = "right", shortcut, delay 
         <span
           ref={tipRef}
           role="tooltip"
-          // aura-float-glass, not glass-panel-elevated: that composites
-          // --ln-glass-3, which is TINTED per theme, so a tooltip over key art
-          // picked up an accent-coloured wash. This is the same surface the
-          // search bar and the menus use. aura-glass-tip keeps it on the cheap
-          // tier in Liquid: the dense menu material, never refracted.
-          className="aura-float-glass aura-glass-tip fixed z-[10700] pointer-events-none whitespace-nowrap
-                     px-2.5 py-1.5 rounded-lg
-                     text-[11px] font-medium tracking-wide
-                     transition-opacity duration-150"
+          // Rich content lays itself out; only plain text wraps.
+          className={`${TIP_CLASS} ${content == null ? `${TIP_WRAP_CLASS} whitespace-normal` : "whitespace-nowrap"}`}
           style={{
             color: "var(--text-primary)",
             left: coords.left,
@@ -289,7 +297,7 @@ export default function Tooltip({ text, content, pos = "right", shortcut, delay 
         >
           {content ?? text}
           {shortcut && (
-            <span className="ml-2 opacity-60 font-mono">{shortcut}</span>
+            <span className="ml-2 opacity-60 font-mono whitespace-nowrap">{shortcut}</span>
           )}
         </span>,
         document.body,

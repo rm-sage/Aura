@@ -39,8 +39,7 @@ export function BarTooltip({ tip }: { tip: BarTip | null }) {
   if (!tip) return null;
   return createPortal(
     <div
-      className="pointer-events-none fixed z-[300] px-2 py-0.5 rounded-md
-                 bg-black/85 backdrop-blur-sm border border-white/15
+      className="aura-float-glass aura-glass-tip pointer-events-none fixed z-[300] px-2 py-0.5 rounded-md
                  text-white text-[11px] font-medium whitespace-nowrap
                  -translate-x-1/2 -translate-y-full"
       style={{

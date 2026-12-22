@@ -96,7 +96,7 @@ function StatRow({ label, value, valueClass }: {
 }) {
   return (
     <div className="flex justify-between gap-8">
-      <span className="text-white/40">{label}</span>
+      <span className="text-white/60">{label}</span>
       <span className={valueClass ?? ""}>{value}</span>
     </div>
   );
@@ -106,7 +106,7 @@ function StatRow({ label, value, valueClass }: {
  *  groups (Video / Audio / Network / Decode). */
 function StatSection({ label }: { label: string }) {
   return (
-    <div className="text-white/30 text-[9.5px] font-mono uppercase tracking-[0.18em] pt-1.5 pb-0.5
+    <div className="text-white/60 text-[9.5px] font-mono uppercase tracking-[0.18em] pt-1.5 pb-0.5
                     border-t border-white/8 first:border-0 first:pt-0">
       {label}
     </div>
@@ -201,7 +201,7 @@ function OsdOverlay({ stats, topPx }: { stats: OsdStats; topPx: number }) {
                   ? `On → ${stats.display_fps.toFixed(0)} Hz`
                   : "On (display-resample)")
               : "Off"}
-            valueClass={interpOn ? "text-ln-accent" : "text-white/45"}
+            valueClass={interpOn ? "text-ln-accent" : "text-white/60"}
           />
         );
       })()}
