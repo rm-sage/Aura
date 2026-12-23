@@ -45,7 +45,7 @@ lower-case 6 digits, at most `MAX_THEME_ACCENTS` 32 entries). An id this build d
   `ln-accent-hover` / `-press` / `-dim` read those (`-dim` was a fixed `#3D7FCC`).
   Selected and checked LABEL text on dark glass (a selected `.aura-glass-item` / `-row`, a selected
   Liquid control, checked choice labels, `.aura-glass-flat.is-selected`, the Matte rail's lit row, and
-  `.is-primary` at 78% into white) uses `--ln-accent-mark`, never the raw accent; so do ChoiceList's
+  `.is-primary` at 78% into white in Matte, 60% in Liquid) uses `--ln-accent-mark`, never the raw accent; so do ChoiceList's
   selected ring and dot (`settingsControls.tsx`). Washes, hairlines and backgrounds keep the raw
   accent. Built-ins are unchanged (all above the floor).
 - Text on a SOLID accent fill is `text-ln-accent-ink` (`--ln-accent-ink-rgb`), never `text-black`: black

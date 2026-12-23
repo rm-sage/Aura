@@ -77,7 +77,7 @@ unbinds every element and drops every filter.
   `data-glass-base`) finds
   `.aura-float-glass` (not tips, not player) and `.aura-glass-control` (`.aura-glow` in
   `BIND_SELECTOR` is a dead entry since the rail; the rail pill is never bound); one
-  ResizeObserver sizes them (`borderBoxSize`, no layout reads). `data-liquid="off"` opts an element
+  ResizeObserver sizes them (`borderBoxSize`, no layout reads). `data-liquid="off"` (large panels, sheets, the Detail action row) opts an element
   out (it keeps the CSS face, just no lens: CatalogHoverCard, a page-wide History bar, the Watch Party
   panel over the player), `data-liquid="rim"` keeps the face (plus a pickup on a tier whose rim is above 0: none today) without displacement, any other
   `data-liquid` opts an element in.

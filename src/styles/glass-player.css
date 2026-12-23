@@ -741,3 +741,8 @@ html[data-reduced-motion="true"] .aura-wr-ring-fill { transition: none; }
 }
 .aura-glass-player .aura-glass-field::placeholder,
 .aura-glass-player .aura-glass-field input::placeholder { color: rgb(255 255 255 / 0.6); }
+
+/* A GlassSelect list opens OVER a player dialog's own text, which the 0.86
+   face let through ("Esc to close" read under an option): a solid
+   layer of the same tint under the face (at 0.80 a trace still showed). */
+.aura-glass-player[data-glass-select] { --lg-base: rgb(14 16 22); }

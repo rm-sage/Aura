@@ -304,9 +304,12 @@ paths:
   and GROWS into "Remove from Library" / "Remove from Queue" on hover and on `:focus-visible`, then
   shrinks back: the two labels are one flex item (`.aura-swap-labels`, so the collapsed one adds no
   phantom gap-2), A `width: auto` to 0 and B 0 to `auto` over 260 ms through `interpolate-size:
-  allow-keywords`, the text cross-faded (the incoming one 70 ms late), the check / X icon turned. The
-  host keeps `.aura-glass-morph-w` so a Clear lens stays bound (sliced filter) while it grows; its own
-  width is `auto` and never transitions. Rose remove cues (wash via the registered
+  allow-keywords`, the text cross-faded (the incoming one 70 ms late), the check / X icon turned. All
+  three action-row buttons are CSS glass in Clear (`data-liquid="off"`, no `.aura-glass-morph-w`)
+  with their own denser tint (0.58, glass-misc.css): they are text labels straight on the
+  backdrop art, and the refracted control tier left "In Library" at 1.99:1 over bright art (6.1 now, its
+  label the mark 34% into white in Clear, `--ln-accent-mark-text` in Matte). The host's width is `auto`
+  and never transitions. Rose remove cues (wash via the registered
   `--aura-remove-a`, label, Matte hairline) on hover AND keyboard focus, never on a mouse click.
   HELD AFTER A PRESS: a pointer press, or a keyboard press on a hovered button, sets `data-swap-hold`
   (cleared when a mouse or pen leaves, never a

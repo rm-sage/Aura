@@ -414,6 +414,8 @@ labels, caches, provider rules) is in `docs/agents/codebase-map.md`.
   phase-lock script (`--check` fails when any of it drifts);
   `scripts/logo/overlay.mjs` compares the vector to the source artwork (stroke-mask IoU). The rules
   (logo light tier, bevel, splash hand-off, idle motion): `.claude/rules/ui-logo.md` "Logo surfaces".
+- **Dropdown and title tips**: `GlassSelect.tsx` (the one single-choice dropdown, a portalled glass list),
+  `nativeTitleTip.ts` (draws every plain `title=` as the glass tooltip; installed in `main.tsx`).
 - **Settings shared pieces** (used by Settings and the wizard): `settingsControls.tsx` (ToggleSwitch,
   SettingDropdown, SettingToggle, SettingText, AttachedSettings, SegmentedControl (the one glass
   segmented control: rim-lit track, thumb sprung on `--lg-springy`, a radiogroup), ChoiceList (radio

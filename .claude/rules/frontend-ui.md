@@ -18,6 +18,8 @@ paths:
   - "src/auraSettings.ts"
   - "src/ContextMenu.tsx"
   - "src/Tooltip.tsx"
+  - "src/nativeTitleTip.ts"
+  - "src/GlassSelect.tsx"
   - "src/*Panel*.tsx"
   - "src/*Toast*.tsx"
   - "src/NotificationsBell.tsx"
@@ -220,7 +222,7 @@ All in the GLASS SYSTEM block of `src/App.css`; per-surface rules in `src/styles
 | `.aura-float-glass.aura-glass-control` | Floating controls on art: the left rail (`.aura-rail`, one surface), Home search bar, hero arrows, detail floating buttons, HUD tabs | control tier (the A face), refracted, idle rim |
 | `.aura-float-glass.aura-glass-tip` | Tooltips, toasts, transient bars | menu chain with lighter tokens, NEVER refracted (cheap) |
 | `.aura-glass-sheet` (via `glassSheet.ts` `sheet()`) | In-page sections and cards ON a page: Settings sections and TOC, empty / error states, Calendar cells, the Live TV group rail, the Addons list and account box | the A control face with NO backdrop pass, never refracted, never lifts; idle rim + cursor light as a panel ("In-page sheets and pages" below) |
-| `.aura-glass-flat` | In-page buttons, selects (`+ .aura-glass-select`), chips (`+ .aura-filter-chip`); tones `.is-primary` / `.is-danger` / `.is-warning` (`+ .is-strong`) | luminous face + specular rim (`--lg-spec`) on a faint lit ring (`--lg-spec-ring`), no backdrop pass |
+| `.aura-glass-flat` | In-page buttons, `GlassSelect` triggers (`+ .aura-glass-select`), chips (`+ .aura-filter-chip`); tones `.is-primary` / `.is-danger` / `.is-warning` (`+ .is-strong`) | luminous face + specular rim (`--lg-spec`) on a faint lit ring (`--lg-spec-ring`), no backdrop pass |
 | `.aura-glass-field` | Text fields (an `<input>` or a wrapper holding one) | shallow sunken well, lit lower lip |
 | `.aura-glass-player` | ANYTHING over the mpv video (player menus, bars, panels, party HUD, OSD, the stream-lost modal, the cast bar) | material only, no backdrop: the A face at a 0.86 tint with the idle rim and cursor light (`styles/glass-player.css`, "The player A face" below) |
 | `.aura-glass-item` / `.aura-glass-row` | Tabs / nav-like items and rows inside menus; selected = `aria-selected` / `aria-current` / `aria-pressed` / `aria-checked` true or `.is-selected` | raised face + accent label |
@@ -237,6 +239,21 @@ through the `--lg-menu-*` tokens on the tip itself, never `--lg-face` / `--lg-ba
 zero-blur rule still wins): bare-page face about 44 (Liquid) / 47 (Frosted). White 0.9 text keeps at
 least 4.5:1 even over a pure white backdrop (measured 5.27 Liquid, 4.71 Frosted; about 11.5 over the
 page). Re-measure that worst case before lightening a tip further.
+
+A plain `title=` is DRAWN as this tip too: `src/nativeTitleTip.ts` (one delegated host, installed in
+`main.tsx`) blanks the attribute of the hovered element, shows it as `.aura-glass-tip` after 400 ms, and
+puts it back only when the pointer leaves (put back under a resting pointer, it would bring up the OS
+tooltip). A press, key or blur hides the tip until the pointer leaves, a scroll only until it moves.
+`title=""` suppresses it (and an ancestor's). Use `Tooltip` when the tip needs a position, keyboard
+focus or rich content. SVG `<title>` children are not covered.
+
+Dim text on glass has a CSS floor, so a component does not hand-tune it: inside `.aura-float-glass`
+(glass-chrome.css) `text-white/30` to `/40` draw at 0.56 and `/45`, `/50` at 0.64; inside
+`.aura-glass-player` (glass-player.css) `/30` to `/55` draw at 0.60. Disabled controls are exempt and
+hover colours still win; something that must stay dim takes an arbitrary value (`text-white/[0.5]`).
+Text OUTSIDE a glass surface is not covered: write 0.55 or brighter there. A field's placeholder is set
+the same way (0.55, 0.60 over the player): never add a `placeholder:text-*` utility to an
+`.aura-glass-field`.
 
 Glass is the navigation and control layer. A list, table or form row on a page is content and never
 takes `.aura-glass-flat` / `-item` / `-choice`; a control INSIDE a content row (a Remove button, a

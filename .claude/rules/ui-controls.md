@@ -7,6 +7,7 @@ paths:
   - "src/ListSearchInput.tsx"
   - "src/EpisodeGroupingToggle.tsx"
   - "src/SeasonSelect.tsx"
+  - "src/GlassSelect.tsx"
   - "src/styles/glass-search.css"
   - "src/styles/glass-chrome.css"
   - "src/styles/glass-misc.css"
@@ -48,8 +49,8 @@ measured):
   control tier (next section) and their edge the idle rim. Menus get no spec rim either.
 - Tinted tones: an even wash and a faint pool (`--lg-ring` pool 0.30, hairline 0.14-0.16, was 0.7-0.8
   and 0.18-0.2) for `.is-primary`, `.is-danger`, `.is-warning`, `.aura-chrome-warn`; their labels are
-  lifted toward white in Liquid (primary accent 60% + white, danger `rgb(254 194 201)`, a selected chip
-  accent 70% + white), because the lighter face dropped an accent label's contrast on a light page.
+  lifted toward white in Liquid (primary `--ln-accent-mark` 60% + white, danger `rgb(254 194 201)`, a
+  selected chip the mark 70% + white; never the raw accent, which a dark custom colour makes unreadable), because the lighter face dropped an accent label's contrast on a light page.
   An idle chip's `text-white/55` is white 0.70 in Liquid (a `:where` rule, so a hover utility wins).
 - `.is-cta` / `.is-cta-danger` take the rim but KEEP the old meniscus's two dark insets: white on a
   light accent is already under 4.5:1 (Haze about 3.2, a pre-existing gap) and the lighter flat edge
@@ -317,3 +318,24 @@ they're more cohesive with the style of the glass style and interact with the cu
 - Cost: each switch and each segmented track and thumb is a rim-only light candidate (about 0.03 ms of
   recalc each when lit). Settings mounts about 60 switches; only those within reach of the pointer are
   lit (at most 64 surfaces), and the transparent-skip keeps a hidden thumb (opacity 0) out.
+
+### Dropdown (`src/GlassSelect.tsx`)
+
+Every single-choice dropdown is `GlassSelect`, never a native `<select>`: Windows draws a native list
+itself (square, opaque, its own blue), so it matched neither material. The trigger is
+`.aura-glass-flat.aura-glass-select` (`role="combobox"`), the list is portalled to `document.body` at
+z 10650 on `.aura-float-glass`, or `.aura-glass-player` with `overPlayer` (there with a solid base,
+glass-player.css, because it opens over the dialog's own text). Arrows, Home / End, Page keys,
+type-ahead, Enter, Escape and Tab work as in a native list. `SeasonSelect` stays separate (two-line rows).
+
+- The list carries `data-aura-context-menu`, so a host's outside-press check must exempt that, and a
+  host with its own window CAPTURE Escape listener must return early while one is open
+  (`SubtitlePicker.tsx`, `AniSkipMenu.tsx`), or Escape closes the host along with the list.
+- Focus stays on the trigger while the list is open, and `isTypingTarget` (`useKeybindings.ts`) counts
+  the trigger as a typing target. Any new window key listener must ask it, or a type-ahead letter also
+  fires a shortcut (X skipped the segment).
+- A value no option carries (options still loading) shows the first option, and re-picking that writes
+  nothing, as in a native select, so it cannot replace the saved value.
+- A Settings search match in Clear (`.settings-row-matched`) is the raised selected-row face with the
+  row's label (`.settings-row-title`, marked by SettingsView's search effect) in
+  `--ln-accent-mark-text`: no accent ring or glow. Matte keeps its accent wash and ring.

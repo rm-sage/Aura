@@ -114,6 +114,11 @@ App.css, so it beats App.css `@layer components` (`.glass-panel`, `.cal-today`) 
   and fills `--ln-accent-mark`; a solid accent CTA is `aura-glass-flat aura-glass-press is-cta` with
   `text-ln-accent-ink` (Login, Landing, Onboarding: white or black on a custom accent failed contrast).
   Hand-rolled accent buttons became `aura-glass-flat is-primary`.
+- A small button or badge ON a card or poster is `.aura-frost` (`+ .aura-frost-btn`, tones `.is-accent` /
+  `.is-remove`), with `.is-faux` (glass-cards.css) when it is repeated many times or sits inside a glass
+  panel: the same face, denser, with no backdrop pass (History cards, Live TV's star, the hover card's
+  loading badge). Skip `data-glass-light` where hundreds mount; any rule that then sets the background
+  needs the `var(--lg-rim-layer, ...)` fallback, or the whole face drops.
 - Legibility floor on these pages: secondary text at least white 0.55 (was 0.25 to 0.45 in places).
   Inside a sheet the floor is CSS (glass-pages.css, the Detail panels' two tiers: `text-white/30` to
   `/40` at 0.56, `/45` and `/50` at 0.64, `:where` so hovers win), so every Settings description is

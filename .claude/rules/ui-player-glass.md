@@ -47,7 +47,8 @@ built: everything in the A language that is not the blur.
   dispersion and the 3.5% interior light reach the bar, menus and dialogs.
 - Text: one tight shadow (`0 1px 1px` black 0.35) instead of the 2 px + 1 px pair; the stack, toast and
   party HUD inline shadows were tightened to match. Small grey text is white 0.6 or more in every
-  player file (was 0.35 to 0.5 in places), the time separator 0.5. Accent TEXT inside a player surface
+  player file (was 0.35 to 0.5 in places; a CSS floor in glass-player.css now draws `/30` to `/55` at
+  0.60), the time separator 0.5 (`text-white/[0.5]`, which the floor does not match). Accent TEXT inside a player surface
   is `--ln-accent-mark-text` (a CSS remap of `.text-ln-accent` and its /80 /85 /90 inside
   `.aura-glass-player`, so Cast and the subtitle sync panel follow); the raw Mica accent measured 2.1 to
   2.6:1 on a menu over a white frame.
