@@ -770,6 +770,7 @@ const menuModules = {
   "react-dom": { createPortal: nothing },
   "@tauri-apps/api/core": { invoke: (cmd, args) => globalThis.__invoke(cmd, args) },
   "./settingsControls": { SegmentedControl: nothing },
+  "./GlassSelect": { default: nothing },
   "./introdb": {
     introDbHasKey: async () => false, introDbImdbRoot: nothing, introDbPrimaryNumbering: nothing, submitToIntroDb: nothing,
   },
