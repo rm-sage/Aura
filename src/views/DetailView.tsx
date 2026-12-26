@@ -7000,6 +7000,56 @@ const RawStreamRow = memo(function RawStreamRow({
 // BOTTOM (under faint hr) — rectangular tag pills for the parsed meta.
 // ---------------------------------------------------------------------------
 
+/** A fact about the stream as a whole, shown at the top of the quality box. */
+interface StreamMark {
+  kind: "library" | "preload" | "early-ok" | "early-maybe";
+  /** One short word: the box is 100 px wide. */
+  label: string;
+  tip: string;
+  /** Its accessible name when the tip is too long to lead the row's name (the
+   *  row carries the full text as its description). Defaults to the tip. */
+  name?: string;
+}
+
+const CLOUD_PATH = "M7 18.5a4.5 4.5 0 0 1-.6-8.96 6 6 0 0 1 11.6 1.2A3.9 3.9 0 0 1 17.6 18.5z";
+
+function StreamMarkIcon({ kind }: { kind: StreamMark["kind"] }) {
+  return (
+    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2"
+         strokeLinecap="round" strokeLinejoin="round" className="flex-shrink-0" aria-hidden>
+      {kind === "library" ? (
+        <path d={CLOUD_PATH} fill="currentColor" />
+      ) : kind === "preload" ? (
+        <path d="M12 3.5v11M7.5 10.5L12 15l4.5-4.5M4.5 20h15" />
+      ) : (
+        <>
+          <rect x="3.5" y="5" width="17" height="15.5" rx="2.5" />
+          <path d="M3.5 10h17M8 3v4M16 3v4" />
+          {kind === "early-ok" && <path d="M9 15.2l2 2 4-4" />}
+        </>
+      )}
+    </svg>
+  );
+}
+
+/** The strip across the top of a stream's quality box (`.aura-stream-marks`,
+ *  glass-detail.css). One mark has its word beside the icon; several share the
+ *  width as icons alone, each with its own hover. */
+function StreamMarks({ marks }: { marks: StreamMark[] }) {
+  return (
+    <div className="aura-stream-marks">
+      {marks.map((m) => (
+        <Tooltip key={m.kind} text={m.tip} pos="top" className="flex-1 min-w-0">
+          <span className="aura-stream-mark font-mono" data-mark={m.kind} role="img" aria-label={m.name ?? m.tip}>
+            <StreamMarkIcon kind={m.kind} />
+            {marks.length === 1 && <span aria-hidden>{m.label}</span>}
+          </span>
+        </Tooltip>
+      ))}
+    </div>
+  );
+}
+
 // Memoized with stable handlers from StreamsPanel: a row is the heaviest
 // subtree on the page (a parse, chip lines, a tooltip per chip) and it only
 // changes with its own props.
@@ -7060,6 +7110,21 @@ const StreamRow = memo(function StreamRow({
         ? `Early release (verified): ${earlyWhen}. AIOStreams verified the leak from other files.`
         : `Early release (unverified): ${earlyWhen}. AIOStreams let it through as an early release; no leak check is behind it.`
     : "";
+  const marks: StreamMark[] = [];
+  if (parsed.library) {
+    marks.push({ kind: "library", label: "Library", tip: "Already in your debrid library" });
+  }
+  if (parsed.preloading) {
+    marks.push({ kind: "preload", label: "Preload", tip: "Being preloaded to your debrid service" });
+  }
+  if (early) {
+    marks.push({
+      kind: earlyVerified ? "early-ok" : "early-maybe",
+      label: "Early",
+      tip: earlyHover,
+      name: `Early release (${earlyVerified ? "verified" : "unverified"})`,
+    });
+  }
   // The headline is clamped to two lines; its hover gives all of it, then
   // the release filename when that says something more.
   const headlineHover = [headline, stream.filename]
@@ -7119,7 +7184,9 @@ const StreamRow = memo(function StreamRow({
       {refreshing && <LinkRefreshingPill />}
       {/* TOP — quality summary on left, title/details on right. */}
       <div className="flex items-stretch gap-3">
-        {/* Quality summary box. Three slots:
+        {/* Quality summary box. Four slots:
+              • StreamMarks (debrid library, preloading, early release) is a
+                tinted strip across the top edge, only when there is one
               • main content (resolution / ripType / direct / cached) is
                 centered vertically via the inner flex-1 + justify-center
               • service ([TB]) and scraper (Comet) anchor to the bottom,
@@ -7131,6 +7198,7 @@ const StreamRow = memo(function StreamRow({
               their font via addonFontClass instead of stretching the box. */}
         <div className="aura-stream-quality flex-shrink-0 flex flex-col items-center
                         px-3 py-2 w-[100px]">
+          {marks.length > 0 && <StreamMarks marks={marks} />}
           {/* Centered main content. flex-1 absorbs whatever extra height
               the row gives the box (when the vertical chip stack stretches
               the row tall) so resolution / ripType / direct / cached stay
@@ -7189,41 +7257,15 @@ const StreamRow = memo(function StreamRow({
             now starts straight with the title. */}
         <div className="flex-1 min-w-0 flex flex-col gap-1.5 py-0.5">
           {/* HEADER - the title block, then the Best / Alt Best badge and the
-              stars (or Unreliable) in their own column on the right. In the
+              stars (or Unreliable) in their own column on the right. Nothing
+              ever sits before the title, so it starts at the same height on
+              every row (a mark goes in the quality box: StreamMarks). In the
               flow, not absolute: an absolute corner rode over the first chip
               row and needed a guessed clearance on the title. */}
           {(headline || parsed.episode || parsed.year || parsed.date ||
-            parsed.library || parsed.preloading || early || hasBadge || unreliable || parsed.stars > 0) && (
+            hasBadge || unreliable || parsed.stars > 0) && (
           <div className="flex items-start gap-3">
             <div className="flex-1 min-w-0 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-              {early && (
-                <Tooltip text={earlyHover} pos="top">
-                  <span
-                    className={`self-center inline-flex items-center justify-center w-[18px] h-[18px] rounded-full border
-                                ${earlyVerified
-                                  ? "bg-emerald-500/20 text-emerald-300 border-emerald-400/45"
-                                  : "bg-amber-500/15 text-amber-200 border-dashed border-amber-400/55"}`}
-                    aria-label={earlyHover}
-                  >
-                    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4"
-                         strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-                      <rect x="3.5" y="5" width="17" height="15.5" rx="2.5" />
-                      <path d="M3.5 10h17M8 3v4M16 3v4" />
-                      {earlyVerified && <path d="M9 15.2l2 2 4-4" />}
-                    </svg>
-                  </span>
-                </Tooltip>
-              )}
-              {parsed.library && (
-                <Tooltip text="Already in your debrid library" pos="top">
-                  <span className="text-cyan-300/85 text-[12px] leading-none" aria-label="already in your debrid library">☁</span>
-                </Tooltip>
-              )}
-              {parsed.preloading && (
-                <Tooltip text="Being preloaded to your debrid service" pos="top">
-                  <span className="text-amber-300/85 text-[12px] leading-none" aria-label="preloading to debrid">➤</span>
-                </Tooltip>
-              )}
               {headline && (
                 <p
                   className="min-w-0 text-white/95 text-[15px] leading-snug font-semibold [overflow-wrap:anywhere] selectable line-clamp-2"

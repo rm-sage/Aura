@@ -153,7 +153,7 @@ behind a "+N" chip whose hover lists it, and every chip's hover carries its full
 re-fits the rows; hidden chips keep their place (visibility only) so a fit never moves anything. The size chip carries
 the pack or folder size as a dim tail ("6.45 GB of 159 GB"), the subtitles are ONE chip ("SUB EN · EN forced"), and the
 running time sits beside the episode tag. An early release tints the whole row (emerald verified, dashed amber
-unverified) with a calendar icon in the title line.
+unverified) with a calendar mark in the quality box (`StreamMarks`, ui-detail.md).
 
 There are no tests here; the practical check is to run the real `parseStream` over hand-rendered
 old-format and new-format samples and diff the field sets. Node runs the `.ts` file directly.

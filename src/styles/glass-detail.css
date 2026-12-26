@@ -319,6 +319,42 @@ html:not([data-glass="liquid"]) .aura-stream-row.is-early-maybe:hover { backgrou
   border-radius: 10px;
   background: rgb(255 255 255 / 0.045);
 }
+/* Its marks (StreamMarks: debrid library, preloading, early release): a tinted
+   strip on the box's own top edge, out to its sides over the padding (px-3
+   py-2), so the title beside it never moves. Several marks share the width. */
+.aura-stream-marks {
+  align-self: stretch;
+  display: flex;
+  gap: 1px;
+  margin: -8px -12px 6px;
+  border-radius: 10px 10px 0 0;
+  overflow: hidden;
+}
+.aura-stream-mark {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 21px;
+  background: rgb(var(--mark-rgb) / 0.15);
+  color: color-mix(in srgb, rgb(var(--mark-rgb)) 72%, white);
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+.aura-stream-mark[data-mark="library"] { --mark-rgb: 34 211 238; }
+.aura-stream-mark[data-mark="preload"] { --mark-rgb: 251 191 36; }
+.aura-stream-mark[data-mark="early-ok"] { --mark-rgb: 52 211 153; }
+/* Unverified: the row's own dashed amber edge, under the mark. */
+.aura-stream-mark[data-mark="early-maybe"] {
+  --mark-rgb: 251 191 36;
+  background:
+    repeating-linear-gradient(to right, rgb(var(--mark-rgb) / 0.6) 0 5px, transparent 5px 9px) bottom / 100% 1px no-repeat,
+    rgb(var(--mark-rgb) / 0.10);
+}
 /* "Party pick": the accent MARK with its dark ink (a dark custom accent's
    raw fill vanished on the glass). */
 .aura-party-pick {

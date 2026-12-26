@@ -65,7 +65,11 @@ paths:
   (One Piece is about 1100 rows; every `[data-glass-light]` is a light-registry candidate).
   Early-release streams: `.is-early-ok` (3 px emerald bar + emerald 0.06 wash) / `.is-early-maybe`
   (3 px dashed amber edge + amber 0.04). The quality box is a borderless well (`.aura-stream-quality`,
-  white 0.045, 10 px). "Party pick" and the episode progress fill are the accent MARK with its ink. The
+  white 0.045, 10 px). NOTHING sits before a stream's title (the user, 2026-12-25: the title must always
+  start flush with the top of the box; a glyph there wrapped a long title onto the next line): a fact about
+  the whole stream (debrid library, preloading, early release) is a mark in `StreamMarks`, a 21 px tinted
+  strip on the quality box's top edge (`.aura-stream-marks`, colour per `data-mark`): one mark shows icon and
+  word, several share the width as icons, each with its own hover. "Party pick" and the episode progress fill are the accent MARK with its ink. The
   chip lines (ChipRow / fitChipRows / measureChipRow) are untouched.
 - Because the lists are `relative`, they are their rows' offsetParent: landing code measures from rects
   (`rowOffsetIn` in DetailView, ArcGrid's land), never `row.offsetTop - list.offsetTop`. Both scale the
