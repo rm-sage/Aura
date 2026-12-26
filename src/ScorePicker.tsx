@@ -139,7 +139,7 @@ function clamp(n: number, lo: number, hi: number): number {
  *  list unmounts on Tab, and a focused node that leaves the DOM drops focus
  *  to <body>. A start that is not itself tabbable (the part list, tabIndex
  *  -1) goes to the nearest control after (or before) it in document order. */
-function wrapTab(panel: HTMLElement, from: EventTarget | null, back: boolean): void {
+export function wrapTab(panel: HTMLElement, from: EventTarget | null, back: boolean): void {
   const items = Array.from(panel.querySelectorAll<HTMLElement>(
     "button, [href], input, select, textarea, [tabindex]",
   )).filter((el) => el.tabIndex >= 0

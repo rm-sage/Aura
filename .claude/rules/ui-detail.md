@@ -3,6 +3,8 @@ paths:
   - "src/views/DetailView.tsx"
   - "src/DetailHud.tsx"
   - "src/DetailFacts.tsx"
+  - "src/StreamSearchReport.tsx"
+  - "src/streamReport.ts"
   - "src/EpisodePanel.tsx"
   - "src/AnilistDetailBlock.tsx"
   - "src/ScorePicker.tsx"
@@ -99,9 +101,20 @@ paths:
   `.aura-card-bezel` as the last child of the art box (no border, no hover ring), the hovered tile's
   name (`.aura-tile` / `.aura-tile-name`) takes accent 34% into white. Badges on art inside a panel or the
   arc grid are `.aura-frost` made FAUX by `:is(.aura-detail-panel, .aura-arc-grid) .aura-frost` (no
-  backdrop: inside a glass panel a real one samples only the panel, and there can be dozens). The
-  AIOStreams notice badges (`.aura-notice-badge.is-<kind>`, kind colour on glyph and count only) are
-  REAL frost: bounded (0 to 4) and on the key art.
+  backdrop: inside a glass panel a real one samples only the panel, and there can be dozens). 
+- SEARCH REPORT (2026-12-26; the user wanted the floating AIOStreams notice icons folded into the UI, and
+  picked this over a strip under the list): the Streams header's "N found" count is a button
+  (`.aura-detail-count.is-button`) that opens ONE report, `StreamSearchReport.tsx`: notes, what was
+  filtered out and why, rules that let streams through, each addon's result, and the timings folded away.
+  An addon that failed or answered with errors puts an amber dot on the count, so trouble shows without
+  opening it. It opens on click (never hover: it scrolls), under the header at the panel's width, by the
+  ScorePicker recipe (portal, Escape, outside press, wheel elsewhere, `closing`). No messages: the plain
+  chip. No streams: `StreamMessagesEmptyState` as before. `suppressNoisyNotices` still leaves only the
+  Digital Release Filter notice when there is one. `src/streamReport.ts` reads AIOStreams' text (its
+  statistics.ts, filterer.ts, fetcher.ts): a message or line that does not match is SHOWN as a note, never
+  dropped, and every address is cut to its host (it can carry a token). "X of Y kept" counts only the
+  streams of the addons that sent the report, and is left out when an addon gave no count. Check:
+  `node scripts/check-streamReport.mjs`.
 - HERO META PLATE (2026-12-03; the user wanted the black strip under the logo redesigned): ONE real
   frost plate, `.aura-frost.aura-hero-head` (glass-detail.css, `HeroMetaPlate` in DetailView.tsx), a
   COLUMN: the wrapping facts row `.aura-hero-meta` (role=list) and an optional second tier (`tier` prop,
@@ -300,9 +313,7 @@ paths:
   cheapest documented per-season source; `/sync/all-items` has whole-show counts only and its
   `extended=full` episode arrays are far heavier), cached in Rust per account and Simkl id while the
   activities stamp is unchanged (24 entries) and in `simklStore.ts` (20 entries, 3 min).
-  With neither service connected the plate is the facts row alone. The notice cluster (StreamMetaBadges, portalled) sits
-  in the GUTTER between the two panels, 38 px left of the aside (the left section's 48 px right padding
-  plus the aside's 12 px): at 48 px it sat on the info panel's rounded corner and rim.
+  With neither service connected the plate is the facts row alone.
 - LIBRARY / QUEUE TOGGLES AND THE ACTION ROW (`styles/swap-label.css`, 2026-12-04). Selected ("In
   Library" / "In Queue", `.aura-swap-host`) the button is COMPACT at rest (the resting label's width)
   and GROWS into "Remove from Library" / "Remove from Queue" on hover and on `:focus-visible`, then

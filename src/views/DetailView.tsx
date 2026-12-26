@@ -3,7 +3,7 @@
 
 import { episodeDayMs, titleDayMs } from "../calendarDay";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactElement } from "react";
-import { createPortal, flushSync } from "react-dom";
+import { flushSync } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AddonEntry,
@@ -45,6 +45,7 @@ import { buildStreamMenu, type StreamMenuContext } from "../downloadsMenu";
 import { getMetaDetail, keptWithoutStreams, peekRichestCachedDetailById, TTL_EMBEDDED_STREAMS_MS } from "../metaCache";
 import DetailHud from "../DetailHud";
 import DetailFacts from "../DetailFacts";
+import StreamSearchReport from "../StreamSearchReport";
 import { resolveCourMalIds, type CourRef } from "../animeExtras";
 import { getAnilistMatchesVersion, getAnilistPick, subscribeAnilistMatches } from "../anilistMatches";
 import { PersistentCache } from "../persistentCache";
@@ -1200,26 +1201,6 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
   });
   const [streamsLoading, setStreamsLoading] = useState(false);
   const [opening, setOpening]               = useState(true);
-  // Flips true once the entrance transform has finished settling.
-  // StreamMetaBadges must NOT measure its anchor while the root is
-  // still mid-transform — getBoundingClientRect() returns the animating
-  // (scaled-toward-center) rect. On a cached re-entry the streams render
-  // synchronously, so the badges mount DURING the 380 ms open
-  // transition; without this gate the cluster froze near screen centre
-  // because no resize/scroll/ResizeObserver event re-fires once the
-  // transform lands (an ancestor transform doesn't resize the aside).
-  // The root's onTransitionEnd flips this the instant the transform
-  // settles; this timeout is the belt-and-braces fallback for the
-  // cases where that event never fires — prefers-reduced-motion
-  // stripping the transition, or openTransform equalling the resting
-  // transform so no transition runs at all.
-  const [entered, setEntered]               = useState(false);
-  useEffect(() => {
-    if (entered) return;
-    const t = setTimeout(() => setEntered(true), 480);
-    return () => clearTimeout(t);
-  }, [entered]);
-
   // Re-arm the hero latch when the page swaps to a different id WITHOUT
   // remounting (App renders <DetailView> unkeyed, so `selectedMeta` changing
   // reuses this instance — the same reason every fetch effect below is keyed
@@ -1282,10 +1263,6 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
   useEffect(() => {
     setRevealedSynopses(new Set());
   }, [activeVideo?.id]);
-  // Ref to the streams-panel aside — used by StreamMetaBadges to anchor
-  // its portal-rendered badge cluster in the gutter outside the panel.
-  const asideRef = useRef<HTMLElement>(null);
-
   // Re-evaluate the series-level "watched" flag whenever a fresh meta
   // detail lands. Addons can add new aired episodes to the videos
   // array between visits — if the series was previously fully watched
@@ -2635,16 +2612,6 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
       inert={closing || undefined}
       aria-hidden={closing || undefined}
       onContextMenu={onHeroContextMenu}
-      onTransitionEnd={(e) => {
-        // Only the transform settle matters for badge anchoring (the
-        // opacity transition finishes earlier, at a different time).
-        // `e.target === e.currentTarget` rejects bubbled transitionend
-        // events from descendants (e.g. a badge's hover-scale, which
-        // also has propertyName "transform").
-        if (e.propertyName === "transform" && e.target === e.currentTarget) {
-          setEntered(true);
-        }
-      }}
       style={{
         // top: 36 px — leave the custom Tauri title bar uncovered so the user
         // can still drag / minimise / close the window while a detail page
@@ -3403,17 +3370,13 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
 
         {/* RIGHT — fixed grid column. Width is controlled entirely by the
             grid template above; the aside just fills its assigned cell.
-            X-overflow is `visible` (instead of `hidden`) so the
-            StreamMetaBadges cluster — anchored at -left-12 to sit in
-            the gutter between the left column and the streams panel —
-            isn't clipped at the aside's edge. Y-stays-hidden so vertical
-            scroll containment still works the same as before. */}
+            Y-overflow is hidden so the panel scrolls inside itself. */}
         <aside
-          ref={asideRef}
           className="h-full flex flex-col pt-20 pb-6 pr-5 pl-3 min-w-0 relative"
           style={{ overflowY: "hidden", overflowX: "visible" }}
         >
           <UnifiedPanel
+            closing={closing}
             mode={panelMode}
             partyStreamKey={partyStreamKey}
             isEpisodic={isEpisodic}
@@ -3522,16 +3485,6 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
               return Object.keys(out).length ? out : undefined;
             })()}
           />
-          {/* AIOStreams notice badges — portal-rendered into the document
-              body and anchored to the aside's left edge via getBoundingClientRect.
-              The aside has `overflowY:hidden`, which (per CSS spec) silently
-              forces overflowX to `auto` even when it's set to `visible`,
-              clipping badges that sit in the gutter. Portaling sidesteps
-              that whole overflow chain — the cluster lives in viewport
-              coordinates, immune to any ancestor's overflow rules. */}
-          {panelMode === "streams" && streams.length > 0 && (
-            <StreamMetaBadges metadata={streamMeta} anchorRef={asideRef} entered={entered} closing={closing} />
-          )}
         </aside>
       </div>
     </div>
@@ -4419,6 +4372,8 @@ interface PanelProps {
   activeVideo: VideoEntry | null;
   streams: StreamEntry[];
   streamMeta: StreamMetadata;
+  /** The Detail page is fading out: drop the portalled search report. */
+  closing: boolean;
   streamsLoading: boolean;
   /** A film's early-release line for the top of the stream list. */
   earlyNote?: EarlyNote | null;
@@ -4467,7 +4422,7 @@ interface PanelProps {
 }
 
 function UnifiedPanel({
-  mode, partyStreamKey, isEpisodic, seriesId, seriesMediaType, videos, activeVideo, streams, streamMeta, streamsLoading, earlyNote,
+  mode, partyStreamKey, isEpisodic, seriesId, seriesMediaType, videos, activeVideo, streams, streamMeta, closing, streamsLoading, earlyNote,
   groupedStreams, metaLoading, onPickEpisode, onBackToEpisodes, onPlay, refreshingKey, addons, addonsPending, onLeave, menuCtx,
   scrollToVideoId, onScrollHandled, seasonHint, seasonNames, highlightVideoId, seriesArt, detail,
 }: PanelProps) {
@@ -4518,33 +4473,27 @@ function UnifiedPanel({
           />
         </div>
       ) : (
-        <>
-          <div className="flex flex-col h-full overflow-hidden rounded-[20px]">
-            <StreamsPanel
-              isEpisodic={isEpisodic}
-              activeVideo={activeVideo}
-              streams={streams}
-              streamMeta={streamMeta}
-              loading={streamsLoading}
-              earlyNote={earlyNote}
-              groups={groupedStreams}
-              partyStreamKey={partyStreamKey}
-              onBack={isEpisodic ? onBackToEpisodes : undefined}
-              onPlay={onPlay}
-              refreshingKey={refreshingKey ?? null}
-              addons={addons}
-              addonsPending={addonsPending}
-              onLeave={onLeave}
-              menuCtx={menuCtx}
-              absoluteTag={streamAbsoluteTag}
-            />
-          </div>
-          {/* Notice badges have moved OUT of UnifiedPanel — they're
-              rendered at the aside level by the parent (DetailViewBody)
-              because UnifiedPanel's CSS mask gradient was making
-              negatively-positioned children invisible. See the
-              corresponding render block in DetailViewBody. */}
-        </>
+        <div className="flex flex-col h-full overflow-hidden rounded-[20px]">
+          <StreamsPanel
+            isEpisodic={isEpisodic}
+            activeVideo={activeVideo}
+            streams={streams}
+            streamMeta={streamMeta}
+            closing={closing}
+            loading={streamsLoading}
+            earlyNote={earlyNote}
+            groups={groupedStreams}
+            partyStreamKey={partyStreamKey}
+            onBack={isEpisodic ? onBackToEpisodes : undefined}
+            onPlay={onPlay}
+            refreshingKey={refreshingKey ?? null}
+            addons={addons}
+            addonsPending={addonsPending}
+            onLeave={onLeave}
+            menuCtx={menuCtx}
+            absoluteTag={streamAbsoluteTag}
+          />
+        </div>
       )}
     </div>
   );
@@ -6059,26 +6008,23 @@ const CAP_MOVIE_SECONDS  = 7;
 const CAP_SERIES_SECONDS = 12;
 
 // ---------------------------------------------------------------------------
-// AIOStreams metadata UI — floating status icons + empty-state message list.
+// Addon messages beside the streams (errors, warnings, info, statistics).
 //
-// AIOStreams returns four optional arrays alongside `streams` (errors,
-// warnings, info, statistics). When streams DO exist we render up to four
-// small floating icons anchored at the panel's outside top-left edge —
-// hovering one reveals the relevant messages in a glass tooltip. When
-// streams.length === 0 the messages take over the panel's empty-state body
-// so the user sees WHY the list is empty.
+// With streams in the list they are the search report behind the header's
+// "N found" count (StreamSearchReport.tsx). With none they take over the
+// panel's empty state below, so the user sees WHY the list is empty.
 // ---------------------------------------------------------------------------
 
 type MessageKind = "error" | "warning" | "info" | "stats";
 
 interface MessageKindStyle {
-  /** Tailwind classes for the floating icon button. */
+  /** Tailwind classes for the kind's icon in a group header. */
   iconBtn: string;
   /** Tailwind classes for the inline empty-state badge. */
   inlineBg: string;
   inlineFg: string;
   inlineBorder: string;
-  /** Human label for accessibility / tooltip header. */
+  /** Human label (the group header). */
   label: string;
 }
 
@@ -6145,9 +6091,6 @@ const ICONS: Record<MessageKind, ReactElement> = {
 
 const KIND_ORDER: MessageKind[] = ["error", "warning", "info", "stats"];
 
-/** Floating cluster of 1–4 status icons anchored OUTSIDE the panel's top-left
- *  corner. Each icon corresponds to a non-empty message kind and reveals the
- *  relevant rows in a hover tooltip. */
 /** When AIOStreams returns a "Digital Release Filter" notice (no digital
  *  release available yet), the other notices (errors / stats / etc.) are just
  *  noise — keep ONLY the Digital-Release-Filter message(s). */
@@ -6166,283 +6109,8 @@ function suppressNoisyNotices(metadata: StreamMetadata): StreamMetadata {
   };
 }
 
-function StreamMetaBadges({
-  metadata,
-  anchorRef,
-  entered,
-  closing,
-}: {
-  metadata: StreamMetadata;
-  anchorRef: React.RefObject<HTMLElement | null>;
-  /** True once DetailView's entrance transform has settled. Measuring
-   *  the anchor before that captures the mid-animation (scaled toward
-   *  centre) rect; on a cached re-entry the badges mount DURING that
-   *  transition, so without this gate the cluster freezes near screen
-   *  centre and never recovers (a parent transform doesn't resize the
-   *  aside, so the ResizeObserver below never re-fires). */
-  entered: boolean;
-  /** True while the detail page fades out. The cluster is portalled to
-   *  document.body, outside the fading root, so it fades on its own. */
-  closing: boolean;
-}) {
-  // Position relative to the streams-panel aside. Recomputed on resize
-  // and on scroll bubbling (capture phase, so any ancestor scroll counts).
-  // Bottom-left anchored in the GUTTER between the two panels: the gutter is
-  // the left section's 48 px right padding plus the aside's 12 px left
-  // padding, so 38 px left of the aside's edge centres a 40 px badge in it,
-  // about 10 px clear of each glass panel (round 11: at 48 px it sat on the
-  // info panel's rounded corner and rim). Floating 16 px above the panel's
-  // bottom edge so the cluster grows upward without colliding with the
-  // title/header band.
-  const [pos, setPos] = useState<{ left: number; bottom: number; ready: boolean }>({
-    left: 0, bottom: 0, ready: false,
-  });
-
-  const reposition = useCallback(() => {
-    const el = anchorRef.current;
-    if (!el) return;
-    const r = el.getBoundingClientRect();
-    setPos({
-      left:   r.left - 38,
-      bottom: window.innerHeight - r.bottom + 16,
-      ready:  true,
-    });
-  }, [anchorRef]);
-
-  useLayoutEffect(() => {
-    // Don't anchor while the entrance transform is still running — the
-    // measured rect would be the animating (centre-scaled) one, and
-    // nothing re-fires once it settles (a parent transform doesn't
-    // change the aside's border-box, so the ResizeObserver below stays
-    // silent). `entered` flips after the root transform's transitionend
-    // (or the fallback timeout in DetailViewBody).
-    if (!entered) return;
-    reposition();
-    // The entrance transform can still be settling when `entered` flips via the
-    // 480 ms fallback timeout (no transitionend fired) — the aside's rect is then
-    // the centre-scaled one, and nothing re-measures afterward (a ResizeObserver
-    // doesn't fire on an ancestor transform). Re-measure on a short cascade so the
-    // FINAL position lands post-settle and the cluster can't freeze mid-screen.
-    const raf = requestAnimationFrame(reposition);
-    const t1 = setTimeout(reposition, 220);
-    const t2 = setTimeout(reposition, 520);
-    window.addEventListener("resize", reposition);
-    window.addEventListener("scroll", reposition, true);
-    // ResizeObserver — covers panel resizes that don't fire window resize
-    // (e.g. layout shifts as detail content loads).
-    const el = anchorRef.current;
-    const ro = el ? new ResizeObserver(reposition) : null;
-    if (ro && el) ro.observe(el);
-    return () => {
-      cancelAnimationFrame(raf);
-      clearTimeout(t1);
-      clearTimeout(t2);
-      window.removeEventListener("resize", reposition);
-      window.removeEventListener("scroll", reposition, true);
-      ro?.disconnect();
-    };
-  }, [entered, reposition, anchorRef]);
-
-  const md = suppressNoisyNotices(metadata);
-  const allBuckets: { kind: MessageKind; rows: StreamMessage[] }[] = [
-    { kind: "error",   rows: md.errors   },
-    { kind: "warning", rows: md.warnings },
-    { kind: "info",    rows: md.info     },
-    { kind: "stats",   rows: md.stats    },
-  ];
-  const buckets = allBuckets.filter((b) => b.rows.length > 0);
-
-  if (buckets.length === 0) return null;
-
-  return createPortal(
-    <div
-      className="fixed z-[290] pointer-events-auto flex flex-col gap-1.5"
-      role="status"
-      aria-label="Addon status messages"
-      style={{
-        left:    pos.left,
-        bottom:  pos.bottom,
-        opacity: pos.ready && !closing ? 1 : 0,
-        transition: "opacity 180ms ease-in",
-        // The class keeps pointer-events-auto; this wins while leaving.
-        pointerEvents: closing ? "none" : undefined,
-      }}
-    >
-      {buckets.map(({ kind, rows }) => (
-        <StreamMetaBadge key={kind} kind={kind} rows={rows} closing={closing} />
-      ))}
-    </div>,
-    document.body,
-  );
-}
-
-function StreamMetaBadge({ kind, rows, closing }: { kind: MessageKind; rows: StreamMessage[]; closing: boolean }) {
-  const style = KIND_STYLES[kind];
-  const btnRef = useRef<HTMLButtonElement>(null);
-  const [open, setOpen] = useState(false);
-  const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const cancelClose = () => {
-    if (closeTimer.current) { clearTimeout(closeTimer.current); closeTimer.current = null; }
-  };
-  const scheduleClose = () => {
-    cancelClose();
-    // Small delay so the cursor can travel from the badge across the
-    // gap into the popover without dismissing it.
-    closeTimer.current = setTimeout(() => setOpen(false), 140);
-  };
-
-  return (
-    <>
-      <button
-        ref={btnRef}
-        type="button"
-        aria-label={`${rows.length} ${style.label.toLowerCase()}${rows.length === 1 ? "" : "s"} from addons`}
-        aria-expanded={open}
-        onMouseEnter={() => { cancelClose(); setOpen(true); }}
-        onMouseLeave={scheduleClose}
-        onFocus={() => { cancelClose(); setOpen(true); }}
-        onBlur={scheduleClose}
-        // Disable the parent <button> click — we don't want the badge to
-        // bubble up as a "play stream" trigger if it's ever nested.
-        onClick={(e) => e.stopPropagation()}
-        // Real frost on the key art (0 to 4 of them, bounded); the kind's
-        // colour rides the glyph and the count only. glass-detail.css.
-        data-glass-light="rim"
-        className={`aura-frost aura-notice-badge is-${kind} flex items-center gap-1 px-1.5 py-1 rounded-full
-                    focus:outline-none`}
-      >
-        {ICONS[kind]}
-        <span className="text-[10px] font-mono font-bold leading-none pr-0.5 tabular-nums">
-          {rows.length}
-        </span>
-      </button>
-      {/* The popover portals to document.body on its own (not inside the
-          badge cluster), so it would outlive the page's exit fade: drop it
-          as soon as the page starts leaving. */}
-      {open && !closing && (
-        <NoticePopover
-          anchorRef={btnRef}
-          kind={kind}
-          rows={rows}
-          onMouseEnter={cancelClose}
-          onMouseLeave={scheduleClose}
-        />
-      )}
-    </>
-  );
-}
-
-// ---------------------------------------------------------------------------
-// NoticePopover — portal-based, fixed-position popover for an AIOStreams
-// notice icon. Anchors to the LEFT of the trigger by default (stays in the
-// gutter, doesn't intersect the streams list). Falls back to RIGHT if there
-// isn't room on the left. Position is recomputed on scroll/resize.
-//
-// Why portal: the trigger lives inside an <aside> with overflowY:hidden and
-// inside parents with CSS mask gradients (UnifiedPanel) that historically
-// clipped the inline popover. Rendering into document.body escapes ALL of
-// that — the popover is laid out in viewport coordinates and can't be cut
-// off by ancestor overflow.
-//
-// Why pointer-events-auto + onWheel.stopPropagation: the user wanted scroll
-// inside the popover to take priority when they're hovering it, rather than
-// the underlying streams list scrolling under it. `overscroll-behavior:
-// contain` keeps the inner scroll from chaining out once the inner content
-// reaches its bounds.
-// ---------------------------------------------------------------------------
-
-interface NoticePopoverProps {
-  anchorRef: React.RefObject<HTMLElement | null>;
-  kind: MessageKind;
-  rows: StreamMessage[];
-  onMouseEnter: () => void;
-  onMouseLeave: () => void;
-}
-
-function NoticePopover({ anchorRef, kind, rows, onMouseEnter, onMouseLeave }: NoticePopoverProps) {
-  const popRef = useRef<HTMLDivElement>(null);
-  const style = KIND_STYLES[kind];
-  const [pos, setPos] = useState<{ left: number; top: number; ready: boolean }>({
-    left: 0, top: 0, ready: false,
-  });
-
-  const reposition = useCallback(() => {
-    const anchor = anchorRef.current;
-    const pop = popRef.current;
-    if (!anchor || !pop) return;
-    const a  = anchor.getBoundingClientRect();
-    const r  = pop.getBoundingClientRect();
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    const GAP = 8;
-    const PAD = 8;
-
-    // Prefer LEFT of the anchor.
-    let left = a.left - r.width - GAP;
-    // Flip to RIGHT if there isn't room on the left.
-    if (left < PAD) left = a.right + GAP;
-    // Clamp horizontally if even the right side overflows.
-    if (left + r.width + PAD > vw) left = Math.max(PAD, vw - r.width - PAD);
-
-    // Vertically: align top with the anchor; clamp to viewport.
-    let top = a.top;
-    if (top + r.height + PAD > vh) top = vh - r.height - PAD;
-    if (top < PAD) top = PAD;
-
-    setPos({ left, top, ready: true });
-  }, [anchorRef]);
-
-  useLayoutEffect(() => { reposition(); }, [reposition, rows.length]);
-
-  useEffect(() => {
-    const onResize = () => reposition();
-    window.addEventListener("resize", onResize);
-    window.addEventListener("scroll", onResize, true);
-    return () => {
-      window.removeEventListener("resize", onResize);
-      window.removeEventListener("scroll", onResize, true);
-    };
-  }, [reposition]);
-
-  return createPortal(
-    <div
-      ref={popRef}
-      role="tooltip"
-      onMouseEnter={onMouseEnter}
-      onMouseLeave={onMouseLeave}
-      // Stop wheel events from chaining to the streams panel beneath.
-      onWheel={(e) => e.stopPropagation()}
-      className="aura-float-glass fixed z-[300] pointer-events-auto
-                 w-[340px] max-w-[80vw] max-h-[60vh] overflow-y-auto
-                 p-3 rounded-lg
-                 transition-opacity duration-150 ease-out"
-      style={{
-        left: pos.left,
-        top:  pos.top,
-        opacity: pos.ready ? 1 : 0,
-        // overscroll-behavior keeps inner-scroll bounce from chaining to
-        // the parent scroll container when the user's wheel hits a bound.
-        overscrollBehavior: "contain",
-        scrollbarWidth: "thin",
-        scrollbarColor: "rgba(255,255,255,0.18) transparent",
-      }}
-    >
-      <p className="text-white/55 text-[10px] font-mono font-semibold uppercase tracking-[0.18em] mb-2">
-        {style.label} · {rows.length}
-      </p>
-      <div className="flex flex-col gap-2">
-        {rows.map((m, i) => (
-          <StreamMessageRow key={`${kind}-${i}`} message={m} kind={kind} />
-        ))}
-      </div>
-    </div>,
-    document.body,
-  );
-}
-
-/** Single message row — used in BOTH the floating tooltip and the panel
- *  empty state. Renders title (bold) + description with addon attribution. */
+/** Single message row in the panel's empty state: title (bold), description and
+ *  the addon it came from. */
 function StreamMessageRow({ message, kind }: { message: StreamMessage; kind: MessageKind }) {
   const style = KIND_STYLES[kind];
   return (
@@ -6518,12 +6186,14 @@ function StreamMessagesEmptyState({ metadata }: { metadata: StreamMetadata }) {
 const STREAM_FORMAT_HINT_KEY = "aura:stream-format-hint-dismissed";
 
 function StreamsPanel({
-  isEpisodic, activeVideo, streams, streamMeta, loading, earlyNote, groups, partyStreamKey, onBack, onPlay, refreshingKey, addons, addonsPending, onLeave, menuCtx, absoluteTag,
+  isEpisodic, activeVideo, streams, streamMeta, closing, loading, earlyNote, groups, partyStreamKey, onBack, onPlay, refreshingKey, addons, addonsPending, onLeave, menuCtx, absoluteTag,
 }: {
   isEpisodic: boolean;
   activeVideo: VideoEntry | null;
   streams: StreamEntry[];
   streamMeta: StreamMetadata;
+  /** The Detail page is fading out: drop the portalled search report. */
+  closing: boolean;
   loading: boolean;
   earlyNote?: EarlyNote | null;
   groups: [string, StreamEntry[]][];
@@ -6561,6 +6231,7 @@ function StreamsPanel({
         : activeVideo.title)
     : null;
 
+  const reportMeta = useMemo(() => suppressNoisyNotices(streamMeta), [streamMeta]);
   const totalMessages =
     streamMeta.errors.length +
     streamMeta.warnings.length +
@@ -6627,7 +6298,8 @@ function StreamsPanel({
     <>
       <PanelHeader
         title="Streams"
-        right={loading ? "Searching…" : `${streams.length} found`}
+        right={loading ? "Searching…" : streams.length === 0 ? "0 found"
+          : <StreamSearchReport metadata={reportMeta} streams={streams} closing={closing} />}
         backLabel={onBack ? "Episodes" : undefined}
         onBack={onBack}
         action={(

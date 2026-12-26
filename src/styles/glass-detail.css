@@ -82,6 +82,82 @@ html[data-reduced-motion="true"] .aura-hud-fit { transition: none; }
   color: var(--ln-accent-mark-text);
   background: color-mix(in srgb, var(--ln-accent-mark) 14%, transparent);
 }
+/* The streams count when it opens the search report (StreamSearchReport.tsx):
+   the same chip, a touch brighter, with a chevron and (an addon had a
+   problem) an amber dot. */
+.aura-detail-count.is-button {
+  gap: 6px;
+  color: rgb(255 255 255 / 0.78);
+  background: rgb(255 255 255 / 0.09);
+  cursor: pointer;
+  transition: background-color 150ms ease, color 150ms ease;
+}
+.aura-detail-count.is-button:is(:hover, [aria-expanded="true"]) {
+  color: #fff;
+  background: rgb(255 255 255 / 0.15);
+}
+.aura-detail-count.is-button:focus-visible { outline: 1px solid rgb(255 255 255 / 0.5); outline-offset: 1px; }
+
+/* Near the smallest window the panel is about 350 px wide: the word goes, so
+   the "Streams" title beside the back button keeps room. */
+@media (max-width: 1080px) { .aura-report-word { display: none; } }
+
+/* ---- Search report (StreamSearchReport.tsx) ---------------------------- */
+/* Content on a floating menu-tier panel: lines of label and value, no boxes
+   and no glass of their own. The same in Matte and Clear. */
+.aura-report-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 2px;
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--ln-accent-mark-text);
+}
+.aura-report-line {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  font-size: 12.5px;
+  line-height: 1.4;
+  text-align: left;
+  color: rgb(255 255 255 / 0.88);
+}
+.aura-report-line.is-small { padding-block: 2px; font-size: 11.5px; color: rgb(255 255 255 / 0.68); }
+.aura-report-label { flex: 1 1 0; min-width: 0; overflow-wrap: anywhere; }
+.aura-report-value {
+  flex: none;
+  font-size: 11.5px;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  color: rgb(255 255 255 / 0.66);
+}
+.aura-report-value.is-problem { color: rgb(252 211 77); }
+.aura-report-text {
+  font-size: 11.5px;
+  line-height: 1.45;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  color: rgb(255 255 255 / 0.64);
+}
+.aura-report-text.is-under-dot { padding-left: 15px; }
+.aura-report-dot { flex: none; width: 7px; height: 7px; border-radius: 999px; }
+.aura-report-line > .aura-report-dot { align-self: flex-start; margin-top: 0.4em; }
+.aura-report-dot.is-ok { background: rgb(52 211 153); }
+.aura-report-dot.is-problem { background: rgb(251 191 36); }
+/* A line that unfolds: its hover wash runs 8 px past the text on both sides,
+   the values stay on the column of the plain lines. */
+.aura-report-fold { width: calc(100% + 16px); margin: 0 -8px; padding: 4px 8px; border-radius: 8px; }
+.aura-report-fold:focus-visible { outline: 1px solid rgb(255 255 255 / 0.5); outline-offset: -1px; }
+.aura-report-fold .aura-report-chevron { display: inline-block; margin-left: 6px; opacity: 0.6; }
+.aura-report-chevron { flex: none; transition: transform 150ms ease; }
+[aria-expanded="true"] .aura-report-chevron { transform: rotate(180deg); }
+html[data-reduced-motion="true"] .aura-report-chevron { transition: none; }
+@media (prefers-reduced-motion: reduce) { .aura-report-chevron { transition: none; } }
+.aura-report-timing { margin-top: 10px; padding-top: 6px; border-top: 1px solid rgb(255 255 255 / 0.1); }
+
 /* Small header icon buttons (Refresh, the format cog): transparent until
    hovered, white 0.62 idle (0.55 sat under 4.5:1 on a light key art). */
 .aura-detail-iconbtn {
@@ -579,15 +655,6 @@ html[data-theme="contrast-azure"] .aura-frost.aura-hero-head {
   color: var(--ln-accent-mark-text);
 }
 .aura-hero-countdown-val.is-out { color: rgb(110 231 183); }
-
-/* ---- Notice badges (D8) ------------------------------------------------ */
-/* AIOStreams notice badges on the key art: real frost (0 to 4), the kind's
-   colour on the glyph and count only. */
-.aura-notice-badge.is-error   { color: rgb(252 165 165); }  /* red-300 */
-.aura-notice-badge.is-warning { color: rgb(165 180 252); }  /* indigo-300 */
-.aura-notice-badge.is-info    { color: rgb(125 211 252); }  /* sky-300 */
-.aura-notice-badge.is-stats   { color: rgb(255 255 255 / 0.85); }
-.aura-notice-badge:focus-visible { outline: 1px solid rgb(255 255 255 / 0.5); outline-offset: 1px; }
 
 /* ---- Details list groups (DetailFacts.tsx, 2026-12-06) ----------------- */
 /* The HUD Overview's Details list in loose groups (About, Airing,

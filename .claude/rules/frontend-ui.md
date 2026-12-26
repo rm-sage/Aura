@@ -440,5 +440,5 @@ submenu appears from nowhere. Portal the panel to `document.body` and exempt
 `[data-aura-context-menu]` from its outside-click guard (see `DownloadsPanelHost.tsx`).
 
 A surface portalled to `document.body` from inside the detail page (HeroBackdropPicker,
-StreamMetaBadges, NoticePopover) sits outside the root that fades on close, so it must react to
+StreamSearchReport) sits outside the root that fades on close, so it must react to
 DetailView's `closing` flag itself (close, or fade and go click-through).

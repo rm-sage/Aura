@@ -451,7 +451,8 @@ labels, caches, provider rules) is in `docs/agents/codebase-map.md`.
   `DownloadsClosePrompt.tsx`, `DownloadsRelinkBridge.tsx`.
 - **Data / caching**: `metaCache.ts`, `persistentCache.ts`, `libraryNormalize.ts`, `auraSettings.ts`,
   `settingsTransfer.ts`, `sessionRoute.ts`, `catalogHoverStore.ts`, `releaseSignalStore.ts`,
-  `historyStore.ts` (mirror of the Rust `history_store.rs` file), `streamMeta.ts`, `aiometadata.ts`, `mangaChapters.ts`. See "Caching boundaries".
+  `historyStore.ts` (mirror of the Rust `history_store.rs` file), `streamMeta.ts`, `streamReport.ts` (addon messages
+  into the search report behind the Streams count, `StreamSearchReport.tsx`), `aiometadata.ts`, `mangaChapters.ts`. See "Caching boundaries".
 - **Addon election**: `addonElection.ts` owns "which addons can answer this, in what order":
   Stremio's resource / type / id-prefix gates (failing open on empty cached fields) in plain
   addon order, except meta, which is tiered (declared prefix match, then the pinned or
