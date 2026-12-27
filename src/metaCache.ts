@@ -24,7 +24,8 @@ import { electMetaAddons } from "./addonElection";
 // Persistence:
 //   • Cache hydrates from localStorage at module import.
 //   • Writes are debounced (500 ms) so a burst of catalog meta lookups
-//     turns into one localStorage write.
+//     turns into one localStorage write, which then waits for an idle moment
+//     (a write serialises the whole blob on the main thread).
 //   • A soft size cap drops the oldest 25 % of entries when we cross
 //     800 entries to keep the JSON blob under ~1.5 MB (well below the
 //     browser's 5 MB quota and Aura's other localStorage tenants). A
@@ -61,7 +62,7 @@ const TTL_MOVIE_MS    = 7 * 24 * 60 * 60 * 1000;
  *  But a *transient* miss (addon slow, network blip, meta addon not yet
  *  warmed) must not stick for the full media TTL: a 7-day movie null
  *  meant "Wind River" showed "No extra details available" on hover for
- *  days while its DetailView — which bypasses this cache — loaded fine.
+ *  days while its DetailView (which always asks live) loaded fine.
  *  90 s is long enough to absorb a render storm, short enough that the
  *  next deliberate hover re-attempts. Null entries are also skipped at
  *  persist time so a miss never survives a restart. */
@@ -126,8 +127,39 @@ const STORAGE_KEY = "aura:meta-cache:v2";
 const LEGACY_STORAGE_KEY = "aura:meta-cache:v1";
 const MAX_ENTRIES = 800;
 const PERSIST_DEBOUNCE_MS = 500;
+/** The longest a due write waits for the page to go idle. */
+const PERSIST_IDLE_TIMEOUT_MS = 2000;
 
 const cache = new Map<string, CacheEntry>();
+
+// id → its cache keys (one per addon and media type that answered), so the
+// by-id peeks below, which callers loop over a whole library, need not walk
+// every entry. Keyed on the id's last `::` segment, all a stored key can give
+// back. Holds keys only and is changed by setEntry and refillCache alone, the
+// two ways an entry enters or leaves the cache. Each set keeps the cache's own
+// order, which decides a tie between two addons.
+const keysById = new Map<string, Set<string>>();
+function lastSegment(s: string): string {
+  const at = s.lastIndexOf("::");
+  return at < 0 ? s : s.slice(at + 2);
+}
+function setEntry(key: string, entry: CacheEntry) {
+  cache.set(key, entry);
+  const id = lastSegment(key);
+  const keys = keysById.get(id);
+  if (keys) keys.add(key);
+  else keysById.set(id, new Set([key]));
+}
+/** Every cached entry for `id`, whatever addon or media type, in cache order. */
+function entriesById(id: string): [string, CacheEntry][] {
+  const suffix = `::${id}`;
+  const out: [string, CacheEntry][] = [];
+  for (const k of keysById.get(lastSegment(id)) ?? []) {
+    const v = cache.get(k);
+    if (v && k.endsWith(suffix)) out.push([k, v]);
+  }
+  return out;
+}
 
 // O(1) id → canonical year index so catalog cards don't scan the whole cache
 // on every meta write (catalog-scale: many cards × many writes would be the
@@ -144,6 +176,18 @@ function noteYear(id: string, detail: MetaDetail | null, ts: number) {
   if (!year) return;
   const prev = idYearIndex.get(id);
   if (!prev || ts >= prev.ts) idYearIndex.set(id, { year, ts });
+}
+/** Replace the whole cache with `keep`, both id indexes with it so neither
+ *  outgrows it. */
+function refillCache(keep: [string, CacheEntry][]) {
+  cache.clear();
+  keysById.clear();
+  idYearIndex.clear();
+  for (const [k, v] of keep) {
+    setEntry(k, v);
+    const idPart = k.split("::")[2];
+    if (idPart) noteYear(idPart, v.detail, v.ts);
+  }
 }
 
 // Hydrate at import. Failure is silent — a corrupt or missing entry
@@ -172,7 +216,7 @@ function noteYear(id: string, detail: MetaDetail | null, ts: number) {
       // its TTL (7 days for a movie).
       if (/^aiostreamserror\./i.test(v.detail.id ?? "")) continue;
       if (now - v.ts >= TTL_MAX_MS) continue;
-      cache.set(k, v);
+      setEntry(k, v);
       const idPart = k.split("::")[2];
       if (idPart) noteYear(idPart, v.detail, v.ts);
     }
@@ -186,7 +230,7 @@ function noteYear(id: string, detail: MetaDetail | null, ts: number) {
  *  unrelated metas out. Skipped WHOLE rather than written with the streams
  *  stripped: hydrate would restore a stripped copy as a fresh hit, and after a
  *  restart Next-Up and the source switcher would then miss streams the detail
- *  page (which always fetches live) still shows. Skipped, a warm start misses
+ *  page (which always asks live) still shows. Skipped, a warm start misses
  *  and fetches live like the detail page does. For the same reason the
  *  stripped copy a failed refetch keeps (getMetaDetail) never is. Both disk
  *  writes (persistNow, reclaimSpace) filter on this; nulls are never
@@ -195,29 +239,37 @@ function persistable([, v]: [string, CacheEntry]): boolean {
   return !!v.detail && !embedsStreams(v.detail) && !strippedFrom.has(v.detail);
 }
 
+// A pending write is in one of two stages: the debounce, then the wait for an
+// idle moment.
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
-function schedulePersist() {
-  if (persistTimer) clearTimeout(persistTimer);
-  persistTimer = setTimeout(persistNow, PERSIST_DEBOUNCE_MS);
-}
-function persistNow() {
+let persistIdle: number | null = null;
+/** Drop the pending write. False when there was none. */
+function cancelPersist(): boolean {
+  const pending = persistTimer !== null || persistIdle !== null;
+  if (persistTimer !== null) clearTimeout(persistTimer);
+  if (persistIdle !== null) cancelIdleCallback(persistIdle);
   persistTimer = null;
+  persistIdle = null;
+  return pending;
+}
+function schedulePersist() {
+  if (persistIdle !== null) return; // that write takes this entry too
+  if (persistTimer !== null) clearTimeout(persistTimer);
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    persistIdle = requestIdleCallback(persistNow, { timeout: PERSIST_IDLE_TIMEOUT_MS });
+  }, PERSIST_DEBOUNCE_MS);
+}
+// A reload must not lose the write it caught waiting.
+window.addEventListener("pagehide", () => { if (cancelPersist()) persistNow(); });
+function persistNow() {
+  persistIdle = null;
   try {
     if (cache.size > MAX_ENTRIES) {
       // Evict oldest 25 %. Map preserves insertion order, but our
       // recency proxy is `ts`, so sort by ts desc and keep the top.
       const sorted = [...cache.entries()].sort((a, b) => b[1].ts - a[1].ts);
-      const keep = sorted.slice(0, Math.floor(MAX_ENTRIES * 0.75));
-      cache.clear();
-      for (const [k, v] of keep) cache.set(k, v);
-      // Co-evict the id→year index so it can't outgrow the cache (it is
-      // otherwise never pruned — a slow monotonic leak of {year,ts} records).
-      // Rebuild it from the surviving entries only.
-      idYearIndex.clear();
-      for (const [k, v] of keep) {
-        const idPart = k.split("::")[2];
-        if (idPart) noteYear(idPart, v.detail, v.ts);
-      }
+      refillCache(sorted.slice(0, Math.floor(MAX_ENTRIES * 0.75)));
     }
     // Persist only entries with real detail. A cached null is a
     // storm-suppression artifact with a 90 s in-memory life — it must
@@ -241,14 +293,7 @@ function reclaimSpace() {
   const live = [...cache.entries()]
     .filter(([, v]) => v.detail)
     .sort((a, b) => b[1].ts - a[1].ts);
-  const keep = live.slice(0, Math.max(0, Math.floor(live.length / 2)));
-  cache.clear();
-  idYearIndex.clear();
-  for (const [k, v] of keep) {
-    cache.set(k, v);
-    const idPart = k.split("::")[2];
-    if (idPart) noteYear(idPart, v.detail, v.ts);
-  }
+  refillCache(live.slice(0, Math.max(0, Math.floor(live.length / 2))));
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify([...cache.entries()].filter(persistable)));
   } catch {
@@ -327,16 +372,20 @@ export async function getMetaDetail(
     if (now - fetchedAt < ttlFor(mediaType)
         && (strippedFrom.has(cur.detail) || embedsStreams(cur.detail))) {
       const kept = strippedFrom.has(cur.detail) ? cur.detail : withoutEmbeddedStreams(cur.detail, fetchedAt);
-      cache.set(key, { detail: kept, ts: now });
+      setEntry(key, { detail: kept, ts: now });
       bumpMetaCacheVersion();
       return kept;
     }
   }
-  const ts = Date.now();
-  cache.set(key, { detail, ts });
-  noteYear(id, detail, ts);
+  const entry: CacheEntry = { detail, ts: Date.now() };
+  setEntry(key, entry);
+  noteYear(id, detail, entry.ts);
   bumpMetaCacheVersion();
-  schedulePersist();
+  // A miss or a meta that embeds streams never reaches disk, so it changes the
+  // blob only by replacing an entry that is in it. The cap needs a write too.
+  if (persistable([key, entry]) || (cur && persistable([key, cur])) || cache.size > MAX_ENTRIES) {
+    schedulePersist();
+  }
   return detail;
 }
 
@@ -404,6 +453,20 @@ export function peekMetaDetailFallback(
   return null;
 }
 
+/** Synchronous read of ONE addon's own fresh answer: what getMetaDetail would
+ *  return from the cache right now, with when it was fetched, or null when it
+ *  would have to ask (or has only a recent miss). No network, no write. Can be
+ *  a stripped copy (`keptWithoutStreams`), whose `ts` is the failed refetch's. */
+export function peekMetaDetail(
+  addon: AddonEntry,
+  mediaType: string,
+  id: string,
+): { detail: MetaDetail; ts: number } | null {
+  const hit = cache.get(cacheKey(addon.url, mediaType, id));
+  if (!hit?.detail || Date.now() - hit.ts >= ttlForEntry(mediaType, hit.detail)) return null;
+  return { detail: hit.detail, ts: hit.ts };
+}
+
 /** Synchronous best-effort peek — the freshest non-stale cached detail
  *  for an id across any addon / media type. No network and no fetch:
  *  for call sites that must stay synchronous and can only use what's
@@ -412,10 +475,9 @@ export function peekMetaDetailFallback(
  *  null on miss. */
 export function peekCachedDetailById(id: string): MetaDetail | null {
   if (!id) return null;
-  const suffix = `::${id}`;
   let best: CacheEntry | null = null;
-  for (const [k, v] of cache) {
-    if (!v.detail || !k.endsWith(suffix)) continue;
+  for (const [k, v] of entriesById(id)) {
+    if (!v.detail) continue;
     const mt = k.split("::")[1] ?? "";
     if (Date.now() - v.ts >= ttlFor(mt)) continue;
     if (!best || v.ts > best.ts) best = v;
@@ -498,11 +560,10 @@ export async function getRichestMetaDetail(
  *  miss. */
 export function peekRichestCachedDetailById(id: string): MetaDetail | null {
   if (!id) return null;
-  const suffix = `::${id}`;
   let best: MetaDetail | null = null;
   let bestCount = -1;
-  for (const [k, v] of cache) {
-    if (!v.detail || !k.endsWith(suffix)) continue;
+  for (const [k, v] of entriesById(id)) {
+    if (!v.detail) continue;
     const mt = k.split("::")[1] ?? "";
     if (Date.now() - v.ts >= ttlFor(mt)) continue;
     const count = Array.isArray(v.detail.videos) ? v.detail.videos.length : 0;
@@ -512,17 +573,16 @@ export function peekRichestCachedDetailById(id: string): MetaDetail | null {
 }
 
 /** Every fresh cached detail for an id, one per addon (and media type) that
- *  answered. No network, one pass over the cache, the same freshness rule as
- *  the peeks above. For the airing check (useAiringStreamCheck.ts), which must
- *  see every addon's air dates: the addon whose date is late is the one that
- *  matters, and it need not be the richest answer. Bounded by the cache. */
+ *  answered. No network, the same freshness rule as the peeks above. For the
+ *  airing check (useAiringStreamCheck.ts), which must see every addon's air
+ *  dates: the addon whose date is late is the one that matters, and it need
+ *  not be the richest answer. Bounded by the cache. */
 export function peekCachedDetailsById(id: string): MetaDetail[] {
   if (!id) return [];
-  const suffix = `::${id}`;
   const now = Date.now();
   const out: MetaDetail[] = [];
-  for (const [k, v] of cache) {
-    if (!v.detail || !k.endsWith(suffix)) continue;
+  for (const [k, v] of entriesById(id)) {
+    if (!v.detail) continue;
     if (now - v.ts >= ttlFor(k.split("::")[1] ?? "")) continue;
     out.push(v.detail);
   }
@@ -531,18 +591,17 @@ export function peekCachedDetailsById(id: string): MetaDetail[] {
 
 /** Every fresh cached `background` for an id, one row per cache entry that
  *  carries one: so one per addon that answered, or two when an addon answered
- *  under two media types. No network, one pass over the cache, and the same
- *  freshness rule as the peeks above. For the detail hero's backdrop picker,
- *  which offers each addon's art rather than only the richest answer's.
+ *  under two media types. No network, and the same freshness rule as the
+ *  peeks above. For the detail hero's backdrop picker, which offers each
+ *  addon's art rather than only the richest answer's.
  *  Unordered; the caller sorts by its own addon order. Bounded by the cache
  *  itself (MAX_ENTRIES), so it needs no cap of its own. */
 export function peekCachedBackgroundsById(id: string): { addonUrl: string; background: string }[] {
   if (!id) return [];
-  const suffix = `::${id}`;
   const now = Date.now();
   const out: { addonUrl: string; background: string }[] = [];
-  for (const [k, v] of cache) {
-    if (!v.detail?.background || !k.endsWith(suffix)) continue;
+  for (const [k, v] of entriesById(id)) {
+    if (!v.detail?.background) continue;
     const parts = k.split("::");
     if (now - v.ts >= ttlFor(parts[1] ?? "")) continue;
     out.push({ addonUrl: parts[0] ?? "", background: v.detail.background });
@@ -586,9 +645,7 @@ export function peekFreshestPostersByIds(ids: Iterable<string>): Map<string, str
  *  localStorage key, but also exposed here for "refresh metadata"
  *  actions that want to invalidate without touching localStorage. */
 export function clearMetaCache(): void {
-  if (persistTimer) clearTimeout(persistTimer);
-  persistTimer = null;
-  cache.clear();
-  idYearIndex.clear(); // otherwise the Storage→clear button leaves it resident
+  cancelPersist(); // or the pending write puts back what is cleared here
+  refillCache([]);
   try { localStorage.removeItem(STORAGE_KEY); } catch { /* ignore */ }
 }

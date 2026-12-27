@@ -7,6 +7,7 @@ import { useRowWindow } from "./useRowWindow";
 import { invoke } from "@tauri-apps/api/core";
 import type { MetaPreview, LibraryItem, AddonEntry, VideoEntry, MetaDetail } from "./types";
 import { isVideoAired } from "./types";
+import { useAiredCount } from "./app/libraryReads";
 import ImageLoader from "./ImageLoader";
 import { useLibraryProgress, episodeIsBeforeResume } from "./LibraryContext";
 import WatchedBadge, { useWatchedVariant, WatchedBadgeStatic } from "./WatchedBadge";
@@ -18,7 +19,7 @@ import { useHoverCardActivation } from "./useHoverCardActivation";
 import { getReleaseSignal, useReleaseSignalsVersion } from "./releaseSignalStore";
 import { formatCountdown, formatTargetDate, nextAiringEpisode, useAvailableEarlyVersion, useCountdownNow } from "./releaseCountdown";
 import { cloudNextIsOut, releasedMs } from "./availableEarly";
-import { useLandscapeArt, LANDSCAPE_CARD_WIDTH } from "./landscapeArt";
+import { isLandscapeArtPending, useLandscapeArt, LANDSCAPE_CARD_WIDTH } from "./landscapeArt";
 import { findLandscapeArtAddon, isAnimeMeta } from "./aiometadata";
 import { useAddonHints } from "./addonHints";
 import { shrinkPoster } from "./posterSize";
@@ -62,7 +63,7 @@ export const HOME_VISIBLE = 10;
  *  8 by default (ultrawide) and 6 at or under `CW_NARROW_QUERY`. The two must
  *  stay in step with the CSS. Capped at 8 because 16:9 thumbnails get
  *  illegibly small past that on 1080p. */
-const CONTINUE_VISIBLE = 8;
+export const CONTINUE_VISIBLE = 8;
 const CONTINUE_VISIBLE_NARROW = 6;
 /** The App.css breakpoint that drops `--cw-cols` to 6 (the same query). */
 const CW_NARROW_QUERY = "(max-width: 2400px)";
@@ -195,6 +196,7 @@ function SegmentedSeasonBar({
   // Skip annotations live in their own store and fire their own event, so the
   // bar subscribes to both or a skip would not repaint until something else did.
   void useSkipMarksVersion();
+  const airedCount = useAiredCount(episodes);
   // Single mousemove-driven tooltip (4b) — one element per bar, not one per
   // segment, so a row of 50 CW cards doesn't mount thousands of wrappers.
   const [tip, setTip] = useState<BarTip | null>(null);
@@ -212,7 +214,6 @@ function SegmentedSeasonBar({
   // stays comfortable up to 50 segments; we want the pivot to
   // happen on a real airing show that's actually past that, not on
   // a future-content roll-up.
-  const airedCount = episodes.filter(isVideoAired).length;
   if (airedCount > SEGMENTED_BAR_EPISODE_CAP) {
     return <ContinuousProgressBar episodes={episodes} currentId={currentId} resumeActive={resumeActive} />;
   }
@@ -542,6 +543,16 @@ export function isCwResolving(item: LibraryItem, addons: AddonEntry[]): boolean 
   return cwResolving.get(cwResolvedKey(item))?.addons === addons;
 }
 
+/** Story-arc art lookups in flight, by card id (useCwArcArt). */
+const cwArcLookups = new Map<string, number>();
+
+/** True while a card's artwork may still be swapped: its landscape art or its
+ *  story-arc art has not answered yet. */
+export function isCwArtPending(item: LibraryItem, addons: AddonEntry[]): boolean {
+  return cwArcLookups.has(item.id)
+    || (!!findLandscapeArtAddon(addons) && isLandscapeArtPending(item, LANDSCAPE_CARD_WIDTH));
+}
+
 /** The FULL meta detail (all seasons) a CW/Airing card resolves against: the
  *  elected providers for the stored type, then for the alternate type when
  *  that gave no videos (the dual-indexed anime case: an IMDb-id'd anime saved
@@ -690,12 +701,18 @@ function useCwArcArt(
   useEffect(() => {
     if (!eligible || !detail) { setArcArt(null); return; }
     let cancelled = false;
+    const id = item.id;
+    cwArcLookups.set(id, (cwArcLookups.get(id) ?? 0) + 1);
     (async () => {
       if (!(await storyArcsAvailable())) return;
-      const result = await fetchStoryArcs(detail, item.id, loadArcMode(item.id).groupingId);
+      const result = await fetchStoryArcs(detail, id, loadArcMode(id).groupingId);
       if (cancelled) return;
       setArcArt(arcArtFor(result, resumeId));
-    })();
+    })().finally(() => {
+      const left = (cwArcLookups.get(id) ?? 1) - 1;
+      if (left > 0) cwArcLookups.set(id, left);
+      else cwArcLookups.delete(id);
+    });
     return () => { cancelled = true; };
   }, [eligible, detail, item.id, resumeId]);
 

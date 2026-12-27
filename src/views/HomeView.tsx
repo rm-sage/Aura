@@ -6,6 +6,7 @@ import {
   type ReactElement, type RefObject,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import type { AddonEntry, MetaPreview, LibraryItem } from "../types";
 import { getMetaDetail, subscribeMetaCache } from "../metaCache";
 import { subscribeReleaseSignals } from "../releaseSignalStore";
@@ -17,10 +18,11 @@ import { HERO_SETTLE_MS, nextHeroSource, settledHeroRow, type HeroCandidate, typ
 import { isManuallyWatched, onManualWatchedChange } from "../manualWatched";
 import { autoBumpClearedAt, autoBumpedScopeGen, isAutoBumped, markAutoBumped, onAutoBumpedChange } from "../autoBumped";
 import {
-  ContinueWatchingRow, DiscoveryRow, HOME_VISIBLE, cwResolvesInFlight, cwWaitsLong, isCwResolving, peekCwDetail,
+  CONTINUE_VISIBLE, ContinueWatchingRow, DiscoveryRow, HOME_VISIBLE, cwResolvesInFlight, cwWaitsLong, isCwArtPending, isCwResolving, peekCwDetail,
   resolveCwDetail, subscribeCwResolved,
 } from "../CinemaRows";
 import NoProvidersWarning from "../NoProvidersWarning";
+import { isReadableArt } from "../heroAmbient";
 import ErrorBoundary from "../ErrorBoundary";
 import { useRowWindow } from "../useRowWindow";
 import { isWindowHidden, subscribeWindowVisibility } from "../windowVisibility";
@@ -68,6 +70,89 @@ const HOME_ROW_GAP = 32;
  *  (header + poster + title block) plus the gap. */
 const HOME_EST_ROW_STRIDE = 479;
 
+/** A home source whose manifest read failed is asked once more after this, so
+ *  a blip at launch does not leave its rows out until the next Home visit
+ *  (a source with no manifest has no row, and so no Retry). */
+const MANIFEST_RETRY_MS = 3000;
+
+/** The longest the boot splash stays after the first row: the fixed wait it
+ *  always had, now the cap. */
+const BOOT_ART_CAP_MS = 800;
+const BOOT_ART_POLL_MS = 25;
+/** How far in the first view's art must have faded for the splash to lift
+ *  before the cap. Catalog art settles at once under the splash (ImageLoader,
+ *  `data-boot-cover`), so this is about the hero and its colour bleed, which
+ *  keep their fades (the bleed shows in the title bar strip the splash leaves
+ *  open); the rest of a fade runs under the splash's own 400 ms dissolve. */
+const BOOT_ART_OPACITY = 0.7;
+
+/** Whether everything in Home's first view is drawn and far enough through its
+ *  fade: no row or card still on its skeleton, every image (hero, title logo,
+ *  Continue Watching, posters) loaded, and the hero's colour bleed in. An image
+ *  that keeps failing, or a view with no image at all, answers false. */
+function firstViewDrawn(scroller: HTMLElement): boolean {
+  const view = scroller.getBoundingClientRect();
+  // The parent's visibility: it leaves out the hero's waiting slides (opacity
+  // 0 around them), but not an image at the start of its own fade.
+  const seen = (el: Element) => {
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && r.top < view.bottom && r.bottom > view.top
+      && !!el.parentElement?.checkVisibility({ opacityProperty: true });
+  };
+  const fadedIn = (el: Element) => Number(getComputedStyle(el).opacity) >= BOOT_ART_OPACITY;
+  // A loaded image keeps its skeleton through the fade; one with no image
+  // beside it is still waiting (a pending row's cells, art not requested yet).
+  for (const el of scroller.querySelectorAll(".image-loader-skeleton")) {
+    if (seen(el) && !el.parentElement?.querySelector(":scope > img")) return false;
+  }
+  let images = 0;
+  let bleeds = false;
+  for (const img of scroller.querySelectorAll("img")) {
+    if (!seen(img)) continue;
+    if (!img.complete || img.naturalWidth === 0 || !fadedIn(img)) return false;
+    images += 1;
+    if (img.closest(".aura-hero-box") && isReadableArt(img.src)) bleeds = true;
+  }
+  if (images === 0) return false;
+  return !bleeds || [...document.querySelectorAll(".aura-hero-bleed-layer")].some(fadedIn);
+}
+
+/** The last answer of each catalog row, so coming back to Home shows its rows
+ *  at once instead of skeletons for an addon round trip. Never the final word:
+ *  a remembered row is requested again like any other (CatalogRow.revalidate).
+ *  Keyed by account and row key, so one account never reads another's; only
+ *  rows that answered with items are kept, ROW_MEMO_CAP of them (oldest out)
+ *  for ROW_MEMO_TTL_MS. */
+const ROW_MEMO = new Map<string, { items: MetaPreview[]; at: number }>();
+const ROW_MEMO_CAP = 100;
+const ROW_MEMO_TTL_MS = 10 * 60 * 1000;
+
+function rememberedRow(account: string, rowKey: string): MetaPreview[] | undefined {
+  const key = `${account}|${rowKey}`;
+  const hit = ROW_MEMO.get(key);
+  if (hit && Date.now() - hit.at >= ROW_MEMO_TTL_MS) {
+    ROW_MEMO.delete(key);
+    return undefined;
+  }
+  return hit?.items;
+}
+
+/** An empty answer forgets the row: remembered, it would hide a row that may
+ *  have items by the next visit. */
+function rememberRow(account: string, rowKey: string, items: MetaPreview[]): void {
+  const key = `${account}|${rowKey}`;
+  ROW_MEMO.delete(key);
+  if (items.length === 0) return;
+  ROW_MEMO.set(key, { items, at: Date.now() });
+  while (ROW_MEMO.size > ROW_MEMO_CAP) ROW_MEMO.delete(ROW_MEMO.keys().next().value as string);
+}
+
+// Module level, not in the component: Addons > Refresh fires this while Home
+// is unmounted.
+if (typeof window !== "undefined") {
+  window.addEventListener("aura:addon-manifest-refreshed", () => ROW_MEMO.clear());
+}
+
 /** Module-level cache of resolved hero-logo URLs keyed by
  *  `${media_type}:${id}`. Survives HomeView remounts (which happen when
  *  the user navigates away to Library / Search / Settings and back) so
@@ -109,10 +194,19 @@ function isDenylistedCatalog(id: string): boolean {
 import SearchBar from "../SearchBar";
 import SearchView from "./SearchView";
 import { withTypeSuffix } from "../aiometadata";
-import { loadAuraSettings, HOME_RELEVANT_SETTING_KEYS, SEARCH_RELEVANT_SETTING_KEYS, settingsChangeIncludes } from "../auraSettings";
+import {
+  loadAuraSettings, HOME_RELEVANT_SETTING_KEYS, SEARCH_RELEVANT_SETTING_KEYS, settingsChangeIncludes, type AuraSettings,
+} from "../auraSettings";
 import { electHomeAddons, electMetaAddons, electSearchAddons } from "../addonElection";
 // FilterBar moved to per-view sidebars (CatalogPageView, LibraryView,
 // QueueView, DiscoverView) — Home now only emits the unfiltered row list.
+
+/** The current values of `keys` as one string, to tell a change that names no
+ *  keys from one that touched them. */
+function settingsSignature(keys: Set<keyof AuraSettings>): string {
+  const s = loadAuraSettings();
+  return JSON.stringify([...keys].map((k) => s[k] ?? null));
+}
 
 // ---------------------------------------------------------------------------
 // Cinema Flow data shape
@@ -137,6 +231,8 @@ interface CatalogRow {
   key: string;
   /** addon URL the catalog belongs to (used for the row key + future click handlers). */
   addonUrl: string;
+  /** The addon's place in the source order, which is the row order. */
+  rank: number;
   /** addon display name — prefixed onto the row title to disambiguate sources. */
   addonName: string;
   catalog: CatalogInfo;
@@ -159,6 +255,11 @@ interface CatalogRow {
    *  network. Window-driven requests leave it off, so scrolling never
    *  re-pays a 20 s timeout on a catalog that just timed out. */
   retry?: boolean;
+  /** `items` are the last visit's (ROW_MEMO) and this build's own answer is
+   *  still to come. The row shows them (`status` is `ok`), but the fetch queue
+   *  starts it like a pending row and the hero does not count it as answered
+   *  (heroSource.ts). The answer replaces the items; a failure keeps them. */
+  revalidate?: boolean;
 }
 
 /** A half-open range of row indexes, `end` exclusive. */
@@ -287,9 +388,13 @@ function HomeViewBody({
    *  what renders. */
   const [rows, setRows] = useState<CatalogRow[]>([]);
   /** `rows` holds the current build's list (false from the start of a
-   *  rebuild until its manifests are read and the rows are laid out). The
+   *  rebuild until the first source with rows has laid them out). The
    *  hero keeps what it shows until then (heroSource.ts). */
   const [rowsBuilt, setRowsBuilt] = useState(false);
+  /** Every source's manifest has answered or failed. Until then `rows` may
+   *  hold only the first sources' rows, so an empty list is not yet "no rows"
+   *  and rows that all came back empty are not yet "no hero". */
+  const [manifestsIn, setManifestsIn] = useState(false);
   /** HERO_SETTLE_MS have passed since this build's first row with items:
    *  an earlier row still in flight no longer holds the hero back. */
   const [heroGraceOver, setHeroGraceOver] = useState(false);
@@ -311,10 +416,18 @@ function HomeViewBody({
   const fetchStartedRef = useRef<Set<string>>(new Set());
   /** Requests of this generation still in flight. */
   const fetchInflightRef = useRef(0);
+  /** Whose rows and hero these are: the library cache's short auth-key prefix,
+   *  memory only. The ref holds the one the current row list was built under,
+   *  which is the one its answers are remembered for (ROW_MEMO). */
+  const accountTag = session?.auth_key?.slice(0, 12) ?? "";
+  const rowsAccountRef = useRef(accountTag);
   /** Fires `aura:home-ready` exactly once per HomeView mount, after the first
    *  `bootstrapped` transition, so App.tsx can lower the boot splash only when
    *  catalog data has actually settled. */
   const homeReadyFiredRef = useRef(false);
+  /** Whether the data behind the first view has settled, as of the last commit
+   *  (assigned below), for the splash wait. */
+  const firstViewSettledRef = useRef<() => boolean>(() => false);
   /** Lets us re-derive the active source list when settings change in another tab. */
   const [settingsTick, setSettingsTick] = useState(0);
   /** Bumped only by a Search Providers change; see the listener below. */
@@ -328,14 +441,34 @@ function HomeViewBody({
   useEffect(() => {
     if (!bootstrapped || homeReadyFiredRef.current) return;
     homeReadyFiredRef.current = true;
-    // 800 ms gives the HeroCarousel its first stable frame AND the
-    // poster images their first paint window (a 200 ms grace was too
-    // short — splash faded WHILE images were still popping in,
-    // visible as a flicker behind the cross-dissolve).
-    const t = setTimeout(() => {
+    // The splash hides the hero mounting and the posters fading in: lifted
+    // 200 ms after the first row it faded WHILE images were still popping in,
+    // a flicker behind the cross-dissolve. So it lifts when the first view is
+    // really drawn, and after BOOT_ART_CAP_MS at the latest. Watched only
+    // while the splash is up; a later Home mount just sends the signal.
+    const t0 = performance.now();
+    let poll: number | undefined;
+    const lift = (why: string) => {
+      window.clearInterval(poll);
+      window.clearTimeout(cap);
+      if (poll !== undefined) {
+        console.debug(`[home] splash lifts ${Math.round(performance.now() - t0)} ms after the first row (${why})`);
+      }
       window.dispatchEvent(new CustomEvent("aura:home-ready"));
-    }, 800);
-    return () => clearTimeout(t);
+    };
+    const cap = window.setTimeout(() => lift("cap"), BOOT_ART_CAP_MS);
+    if (document.querySelector(".aura-splash-logo")) {
+      poll = window.setInterval(() => {
+        const scroller = leadRef.current?.closest<HTMLElement>(".aura-page-scroller");
+        if (scroller && firstViewSettledRef.current() && firstViewDrawn(scroller)) {
+          lift("first view drawn");
+        }
+      }, BOOT_ART_POLL_MS);
+    }
+    return () => {
+      window.clearInterval(poll);
+      window.clearTimeout(cap);
+    };
   }, [bootstrapped]);
 
   // Listen for cross-component settings changes. Only home-relevant
@@ -346,21 +479,28 @@ function HomeViewBody({
   // this filter every unrelated flip caused a full re-fetch of the
   // entire home grid (visible as the AIOMetadata "AI Recommendations"
   // catalog re-firing on subtitle-style saves and similar idle
-  // events). Legacy emitters that don't carry detail.keys still
-  // trigger via the settingsChangeIncludes default-to-true guard.
+  // events). An event with no detail.keys (the player's subtitle and
+  // AuraSkip menus, a settings reset, a backup restore, a storage event)
+  // counts only when the values really differ: Home stays mounted under the
+  // player, and every step of a subtitle slider rebuilt it and re-requested
+  // its catalogs.
   // Search Providers bumps its own searchTick instead, so a cloud pull
   // that changes only the search list leaves the grid and hero alone.
   useEffect(() => {
+    let homeSig = settingsSignature(HOME_RELEVANT_SETTING_KEYS);
+    let searchSig = settingsSignature(SEARCH_RELEVANT_SETTING_KEYS);
     const onChange = (e: Event) => {
-      if (e.type === "aura:settings-changed"
-          && settingsChangeIncludes(e, SEARCH_RELEVANT_SETTING_KEYS)) {
+      const home = settingsSignature(HOME_RELEVANT_SETTING_KEYS);
+      const search = settingsSignature(SEARCH_RELEVANT_SETTING_KEYS);
+      const keyed = Array.isArray((e as CustomEvent<{ keys?: string[] } | null>).detail?.keys);
+      if (keyed ? settingsChangeIncludes(e, SEARCH_RELEVANT_SETTING_KEYS) : search !== searchSig) {
         setSearchTick((t) => t + 1);
       }
-      if (e.type === "aura:settings-changed"
-          && !settingsChangeIncludes(e, HOME_RELEVANT_SETTING_KEYS)) {
-        return;
+      if (keyed ? settingsChangeIncludes(e, HOME_RELEVANT_SETTING_KEYS) : home !== homeSig) {
+        setSettingsTick((t) => t + 1);
       }
-      setSettingsTick((t) => t + 1);
+      homeSig = home;
+      searchSig = search;
     };
     // Same path as a settings change, but triggered when an addon's
     // manifest is refreshed (post-configure auto-refresh, or the user
@@ -370,7 +510,12 @@ function HomeViewBody({
     window.addEventListener("aura:settings-changed", onChange);
     window.addEventListener("storage", onChange);
     window.addEventListener("aura:addon-manifest-refreshed", onManifestRefresh);
+    // Rust's event of the same name: a day-old manifest was laid out at once
+    // (`allowStale`) and the fresh copy lists other rows. Not re-sent as the
+    // window event, which forgets the remembered rows.
+    const unlisten = listen("aura:addon-manifest-refreshed", onManifestRefresh);
     return () => {
+      void unlisten.then((off) => off()).catch(() => {});
       window.removeEventListener("aura:settings-changed", onChange);
       window.removeEventListener("storage", onChange);
       window.removeEventListener("aura:addon-manifest-refreshed", onManifestRefresh);
@@ -386,105 +531,136 @@ function HomeViewBody({
   const markBootstrapped = () => setBootstrapped(true);
 
   // Build the row list from the elected sources' manifests. Only the
-  // manifests are fetched here (24 h cached on the Rust side, so in
-  // parallel); the catalogs themselves go through the queue below.
+  // manifests are fetched here (24 h cached on the Rust side), all at once;
+  // each source's rows are laid out as soon as its manifest and those of the
+  // sources before it are in, so one slow addon holds back only the rows
+  // after its own. The catalogs themselves go through the queue below.
   useEffect(() => {
     // A new list: drop whatever the previous one still has in flight.
     fetchGenRef.current += 1;
     const gen = fetchGenRef.current;
     fetchStartedRef.current = new Set();
     fetchInflightRef.current = 0;
+    rowsAccountRef.current = accountTag;
     setWant(INITIAL_WANT);
     setHeroGraceOver(false);
     if (addons.length === 0) {
       setRows([]);
       setRowsBuilt(true);
+      setManifestsIn(true);
       setBootstrapped(true);
       return;
     }
     let cancelled = false;
     let bootstrapFallback: number | undefined;
+    let retryTimer: number | undefined;
     const sources = electHomeAddons(addons);
     if (sources.length === 0) {
       setRows([]);
       setRowsBuilt(true);
+      setManifestsIn(true);
       setBootstrapped(true);
       return;
     }
     setRowsBuilt(false);
+    setManifestsIn(false);
 
     setRows([]); // reset for the new source list
 
-    (async () => {
-      // Manifests in parallel
-      const manifests = await Promise.all(
-        sources.map(async (a) => {
-          try {
-            const m = await invoke<ManifestCache>("get_addon_manifest", { addonUrl: a.url });
-            return { addon: a, manifest: m };
-          } catch {
-            return { addon: a, manifest: null };
-          }
-        })
-      );
-      if (cancelled) return;
+    const readManifest = (a: AddonEntry) =>
+      invoke<ManifestCache>("get_addon_manifest", { addonUrl: a.url, allowStale: true }).catch(() => null);
+    // First occurrence wins: the same catalog declared twice in one
+    // manifest (or one addon URL listed twice) would otherwise mint two
+    // rows with one key.
+    const seen = new Set<string>();
 
-      // Build initial loading rows preserving source order. Search-only
-      // catalogs (Stremio extras: { name: "search", isRequired: true }) can't
-      // be browsed without a query — skip them entirely on Home.
-      // Also skip catalogs whose ids are in CATALOG_ID_DENYLIST below —
-      // these are entries declared in the addon's manifest that the
-      // addon's catalog handler doesn't actually serve. Fetching them
-      // floods the addon's logs with `[Catalog] WARN Received request
-      // for unknown catalog prefix` warnings while always returning
-      // empty. AIOMetadata's `calendar-videos` is the canonical case;
-      // extend this list as more addon manifest bugs are observed.
-      const initial: CatalogRow[] = [];
-      // First occurrence wins: the same catalog declared twice in one
-      // manifest (or one addon URL listed twice) would otherwise mint two
-      // rows with one key.
-      const seen = new Set<string>();
-      for (const { addon, manifest } of manifests) {
-        if (!manifest) continue;
-        for (const c of manifest.catalogs) {
-          if (c.is_search_only) continue;
-          // AIOMetadata's "enabled but hidden from home" toggle, plus
-          // every Stremio Discover-only catalog convention, surfaces
-          // as a required-without-default extra. The Rust manifest
-          // parser computes is_hidden_from_home; we just skip those
-          // rows here. The Discover tab still picks them up.
-          if (c.is_hidden_from_home) continue;
-          if (isDenylistedCatalog(c.id)) continue;
-          const key = `${addon.url}|${c.media_type}-${c.id}`;
-          if (seen.has(key)) continue;
-          seen.add(key);
-          initial.push({
-            key,
-            addonUrl:  addon.url,
-            addonName: manifest.name || addon.name,
-            catalog:   c,
-            items:     [],
-            status:    "pending",
-            gen,
-          });
+    // Lay out one source's rows, in source order. Rows already there keep
+    // what they hold. Search-only catalogs (Stremio extras: { name: "search",
+    // isRequired: true }) can't be browsed without a query, so Home skips
+    // them entirely.
+    // Also skip catalogs whose ids are in CATALOG_ID_DENYLIST above:
+    // these are entries declared in the addon's manifest that the
+    // addon's catalog handler doesn't actually serve. Fetching them
+    // floods the addon's logs with `[Catalog] WARN Received request
+    // for unknown catalog prefix` warnings while always returning
+    // empty. AIOMetadata's `calendar-videos` is the canonical case;
+    // extend this list as more addon manifest bugs are observed.
+    const layOut = (rank: number, manifest: ManifestCache): boolean => {
+      const addon = sources[rank];
+      const added: CatalogRow[] = [];
+      for (const c of manifest.catalogs) {
+        if (c.is_search_only) continue;
+        // AIOMetadata's "enabled but hidden from home" toggle, plus
+        // every Stremio Discover-only catalog convention, surfaces
+        // as a required-without-default extra. The Rust manifest
+        // parser computes is_hidden_from_home; we just skip those
+        // rows here. The Discover tab still picks them up.
+        if (c.is_hidden_from_home) continue;
+        if (isDenylistedCatalog(c.id)) continue;
+        const key = `${addon.url}|${c.media_type}-${c.id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const remembered = rememberedRow(accountTag, key);
+        added.push({
+          key,
+          addonUrl:   addon.url,
+          rank,
+          addonName:  manifest.name || addon.name,
+          catalog:    c,
+          items:      remembered ?? [],
+          status:     remembered ? "ok" : "pending",
+          revalidate: remembered !== undefined,
+          gen,
+        });
+      }
+      if (added.length === 0) return false;
+      setRows((prev) => {
+        const at = prev.findIndex((r) => r.rank > rank);
+        return at < 0 ? [...prev, ...added] : [...prev.slice(0, at), ...added, ...prev.slice(at)];
+      });
+      return true;
+    };
+
+    (async () => {
+      const reads = sources.map(readManifest);
+      const failed: number[] = [];
+      let laidOut = false;
+      for (let i = 0; i < reads.length; i++) {
+        const manifest = await reads[i];
+        if (cancelled) return;
+        if (!manifest) {
+          failed.push(i);
+        } else if (layOut(i, manifest) && !laidOut) {
+          laidOut = true;
+          setRowsBuilt(true);
+          bootstrapFallback = window.setTimeout(markBootstrapped, 1500);
         }
       }
-      setRows(initial);
-      setRowsBuilt(true);
-      if (initial.length === 0) {
+      setManifestsIn(true);
+      if (!laidOut) {
         // No catalog rows at all: nothing will ever settle, so the
         // splash must not wait for one.
+        setRowsBuilt(true);
         setBootstrapped(true);
-        return;
       }
-      bootstrapFallback = window.setTimeout(markBootstrapped, 1500);
+      if (failed.length === 0) return;
+      // One more try, once per build (see MANIFEST_RETRY_MS).
+      await new Promise<void>((resolve) => { retryTimer = window.setTimeout(resolve, MANIFEST_RETRY_MS); });
+      if (cancelled) return;
+      const again = failed.map((i) => readManifest(sources[i]));
+      for (let k = 0; k < again.length; k++) {
+        const manifest = await again[k];
+        if (cancelled) return;
+        if (manifest) layOut(failed[k], manifest);
+      }
     })();
 
     return () => {
       cancelled = true;
-      if (bootstrapFallback !== undefined) window.clearTimeout(bootstrapFallback);
+      window.clearTimeout(bootstrapFallback);
+      window.clearTimeout(retryTimer);
     };
-  }, [addons, settingsTick]);
+  }, [addons, settingsTick]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // User-chosen hero catalog override. When set, the hero band fetches
   // its OWN copy of the catalog (independent of the home grid's row
@@ -520,7 +696,10 @@ function HomeViewBody({
   // matches the generation as well as the key, so it lands on the row it
   // was requested for or nowhere. Settling ends a Retry's `force`. Anything
   // but `ok` (a failure, or a walked row sent back to pending) leaves the
-  // started set, so the row can be requested again.
+  // started set, so the row can be requested again. A remembered row
+  // (CatalogRow.revalidate) whose request failed keeps what it shows, and its
+  // memo entry keeps its age; one whose answer matches keeps its items array,
+  // so nothing re-renders.
   const settleRow = (
     key: string,
     gen: number,
@@ -528,26 +707,31 @@ function HomeViewBody({
   ) => {
     if (gen !== fetchGenRef.current) return;
     fetchInflightRef.current -= 1;
-    if (patch.status !== "ok") fetchStartedRef.current.delete(key);
-    setRows((prev) => prev.map((r) => (
-      r.key === key && r.gen === gen ? { ...r, ...patch, retry: false } : r
-    )));
+    if (patch.status === "ok") rememberRow(rowsAccountRef.current, key, patch.items);
+    else fetchStartedRef.current.delete(key);
+    setRows((prev) => prev.map((r) => {
+      if (r.key !== key || r.gen !== gen) return r;
+      if (!r.revalidate) return { ...r, ...patch, retry: false };
+      const keep = patch.status !== "ok" || JSON.stringify(patch.items) === JSON.stringify(r.items);
+      return { ...r, items: keep ? r.items : patch.items, revalidate: false };
+    }));
     markBootstrapped();
   };
 
   // The fetch queue. Walks the wanted rows (the row window, plus
-  // HOME_FETCH_AHEAD past its end) in row order and starts pending ones
-  // until HOME_FETCH_CONCURRENCY are in flight. It re-runs whenever a row
-  // settles or the window moves, which is what keeps it draining. Only rows
-  // of the current generation start (see CatalogRow.gen).
+  // HOME_FETCH_AHEAD past its end) in row order and starts pending ones (and
+  // remembered ones, which show the last visit's items meanwhile) until
+  // HOME_FETCH_CONCURRENCY are in flight. It re-runs whenever a row settles or
+  // the window moves, which is what keeps it draining. Only rows of the
+  // current generation start (see CatalogRow.gen).
   //
   // The default hero is the one reason to look past the window. With no
   // hero catalog pinned, the hero is the first row with items, and that must
   // not depend on where the window sits: if the rows near it produce nothing
   // (the first addon's catalogs all failing, say), the hero would never
-  // appear. So while no row has items, a slot the rows near the window do
-  // not need goes to the next pending row past it, in row order, at the same
-  // concurrency, until one row has items or every row has been tried. After
+  // appear. So while no row has answered with items, a slot the rows near the
+  // window do not need goes to the next pending row past it, in row order, at
+  // the same concurrency, until one has items or every row has been tried. After
   // that, a row the window never reaches is never requested. A walked row
   // that fails is not failed for good: the user never asked for it, and its
   // addon may well be back by the time they scroll there. It returns to
@@ -565,7 +749,7 @@ function HomeViewBody({
     const gen = fetchGenRef.current;
     const near = shownRows.slice(want.start, want.end + HOME_FETCH_AHEAD);
     const heroWaiting = !heroDisabled && !heroCatalogPref
-      && !shownRows.some((r) => r.items.length > 0);
+      && !shownRows.some((r) => r.items.length > 0 && !r.revalidate);
     const candidates = near.map((row) => ({ row, walk: false }));
     if (heroWaiting) {
       for (const row of shownRows) {
@@ -576,7 +760,8 @@ function HomeViewBody({
     for (const c of candidates) {
       if (fetchInflightRef.current + starting.length >= HOME_FETCH_CONCURRENCY) break;
       const { row } = c;
-      if (row.gen !== gen || row.status !== "pending" || fetchStartedRef.current.has(row.key)) {
+      const wanted = row.status === "pending" || row.revalidate === true;
+      if (row.gen !== gen || !wanted || fetchStartedRef.current.has(row.key)) {
         continue;
       }
       // Recorded before any request goes out, so a second pass of this
@@ -632,7 +817,7 @@ function HomeViewBody({
   // the player overlay), eventually crashing with React's
   // "Maximum update depth exceeded". Recompute only when the addon list
   // actually changes or the user mutates search-provider settings
-  // (searchTick; settingsTick still covers storage and key-less events).
+  // (searchTick; settingsTick covers a manifest refresh).
   const submitSearchAddons = useMemo(
     () => electSearchAddons(addons),
     [addons, settingsTick, searchTick],
@@ -689,8 +874,10 @@ function HomeViewBody({
   // with items" on every render put row 2's first slide up, then row 0's,
   // each a fresh mount with its own art and bleed (the "hero cycles through
   // slides on load" report). The fetch queue walks past the row window until
-  // a row has items, so the hero does not wait on the window's rows.
-  const anyRowFilled = rows.some((r) => r.items.length > 0);
+  // a row has items, so the hero does not wait on the window's rows. A row on
+  // its remembered items has not answered yet: the last hero stays up
+  // (HERO_SOURCE_MEMO) until a live answer decides.
+  const anyRowFilled = rows.some((r) => r.items.length > 0 && !r.revalidate);
   useEffect(() => {
     if (!anyRowFilled || heroGraceOver) return;
     const t = setTimeout(() => setHeroGraceOver(true), HERO_SETTLE_MS);
@@ -705,12 +892,10 @@ function HomeViewBody({
   // re-renders. Coming back to Home starts from the last source shown
   // (HERO_SOURCE_MEMO), when it is still the same kind of source and the
   // same account: the next account's Home must not open on the previous
-  // account's (possibly personalised) catalog while its own rows load. The
-  // account tag is the library cache's short auth-key prefix, memory only.
-  const heroAccount = session?.auth_key?.slice(0, 12) ?? "";
+  // account's (possibly personalised) catalog while its own rows load.
   const [heroSource, setHeroSource] = useState<HeroSource<MetaPreview> | null>(() => {
     const m = HERO_SOURCE_MEMO;
-    if (!m || heroDisabled || m.account !== heroAccount) return null;
+    if (!m || heroDisabled || m.account !== accountTag) return null;
     if (m.source.pinned ? m.source.key !== heroPinKey : heroPinKey !== null) return null;
     return { ...m.source, gen: -1 };
   });
@@ -739,7 +924,8 @@ function HomeViewBody({
           key: row.key, gen: row.gen, pinned: false, items: row.items,
           label: withTypeSuffix(row.catalog.name, row.catalog.media_type),
         }
-      : row;
+      // Every row so far came back empty, but a later source may still fill.
+      : row === null && !manifestsIn ? undefined : row;
   }
 
   const shownHeroSource = nextHeroSource(heroSource, heroCandidate);
@@ -751,7 +937,7 @@ function HomeViewBody({
   // under, so a source still up after a switch is never re-tagged as the
   // new account's.
   useEffect(() => {
-    HERO_SOURCE_MEMO = heroSource ? { account: heroAccount, source: heroSource } : null;
+    HERO_SOURCE_MEMO = heroSource ? { account: accountTag, source: heroSource } : null;
   }, [heroSource]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // The hero's slides: the source's first ten art-bearing items. Empty when
@@ -888,6 +1074,20 @@ function HomeViewBody({
   // (CinemaRows.tsx ContinueWatchingRow), so the whole list costs only the
   // array, which the library already holds.
   [library, manualVersion]);
+
+  // What `firstViewDrawn` cannot see in the DOM: the rows are all laid out, a
+  // row has answered with items, the hero is decided, its first slide's title
+  // art is known (it replaces a text title), and the Continue Watching cards
+  // know their episode (its badge and progress bar appear with it) and their
+  // final art.
+  const heroFirst = heroItemsRaw[0];
+  const homeSettled = manifestsIn && anyRowFilled && heroCandidate !== undefined
+    && (!heroFirst || !!heroFirst.logo || `${heroFirst.media_type}:${heroFirst.id}` in heroLogoCache);
+  useEffect(() => {
+    firstViewSettledRef.current = () => homeSettled
+      && !continueWatching.slice(0, CONTINUE_VISIBLE)
+        .some((i) => isCwResolving(i, addons) || isCwArtPending(i, addons));
+  }, [homeSettled, continueWatching, addons]);
 
   // Caught up with the next episode more than four weeks off (a season break,
   // a long hiatus): the card would only show a countdown, so the series is
@@ -1138,7 +1338,7 @@ function HomeViewBody({
           )}
 
           {/* Manifests still loading */}
-          {rows.length === 0 && addons.length > 0 && !bootstrapped && (
+          {rows.length === 0 && addons.length > 0 && !(bootstrapped && manifestsIn) && (
             <div className="px-6 pt-6">
               <div className="h-px bg-gradient-to-r from-transparent via-ln-accent/60 to-transparent animate-pulse" />
             </div>
@@ -1146,10 +1346,10 @@ function HomeViewBody({
 
           {/* No catalog provider feeds Home — addons are installed but none
               produce catalog rows. (Rows are created per-catalog before items
-              load, so an empty rows list after bootstrap means no catalog
-              provider, not a slow fetch.) The warning points at the Addons
-              page, or at Catalog Providers when the Home override is why. */}
-          {rows.length === 0 && addons.length > 0 && bootstrapped && (
+              load, so an empty rows list once every manifest is in means no
+              catalog provider, not a slow fetch.) The warning points at the
+              Addons page, or at Catalog Providers when the Home override is why. */}
+          {rows.length === 0 && addons.length > 0 && bootstrapped && manifestsIn && (
             <div className="px-6 pt-10">
               <NoProvidersWarning job="home" addons={addons} />
             </div>

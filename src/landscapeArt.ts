@@ -86,6 +86,11 @@ function cacheSet(k: string, val: LandscapeArt | null): void {
   }
 }
 
+/** Whether the art lookup for this title is still to answer (or to start). */
+export function isLandscapeArtPending(item: { id: string; media_type: string }, width?: number): boolean {
+  return !cache.has(keyFor(item.media_type, item.id, width));
+}
+
 /** Fetch (and cache) resolved landscape art for one title. Best-effort:
  *  any failure resolves to null and the caller falls back to its own art. */
 export async function getLandscapeArt(

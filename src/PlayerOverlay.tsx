@@ -47,7 +47,7 @@ import { copyTextToClipboard } from "./clipboard";
 import { isSubtitlesOff } from "./languages";
 import { useRealGlass } from "./realGlass";
 import { subtitleLiftTarget, SUB_LIFT_FALLBACK } from "./subtitleLift";
-import { usePlaybackTime } from "./playbackClock";
+import { PlaybackTimeView, getPlaybackTime, usePlaybackClock, usePlaybackTime } from "./playbackClock";
 import { useWatchTogether } from "./watchTogether/useWatchTogether";
 import { publishLocalTracks } from "./watchTogether/store";
 import { trackRef, findTrackMatch, describeTrack, setTrackMatchOffer } from "./watchTogether/trackMatch";
@@ -430,6 +430,19 @@ function useAutoHide(
   }, [delayMs, forceVisible, quietRef]);
 
   return visible;
+}
+
+/** True once a surface that fades out with `visible` is fully gone (`ms`: its
+ *  fade plus a beat), and false again in the very render that shows it. A timer,
+ *  not `transitionend`: that never fires for a bar that starts hidden. */
+function useFadedOut(visible: boolean, ms: number): boolean {
+  const [faded, setFaded] = useState(false);
+  useEffect(() => {
+    if (visible) { setFaded(false); return; }
+    const t = setTimeout(() => setFaded(true), ms);
+    return () => clearTimeout(t);
+  }, [visible, ms]);
+  return faded && !visible;
 }
 
 // ---------------------------------------------------------------------------
@@ -1568,9 +1581,10 @@ export default function PlayerOverlay({
   skipKeybinding = "KeyX",
   episodePanel,
 }: Props) {
-  // The playhead, from its own store (playbackClock.tsx): this overlay
-  // re-renders per tick, App does not.
-  const time = usePlaybackTime();
+  // The playhead is NOT read here: a `usePlaybackTime()` in this body re-rendered
+  // the whole overlay about 30 times a second, controls hidden or not. Only the
+  // pieces that need it subscribe (playbackClock.tsx): the scrubber and the
+  // clock text through PlaybackTimeView, SkipController, useLiveDvr.
   // Manga chapters ("Ch. 590") or light-novel volume ("Vol. 1 ch. 1-4") for
   // the playing episode, read from what the
   // detail page or the episode drawer already fetched (mangaChapters.ts). The
@@ -1656,18 +1670,19 @@ export default function PlayerOverlay({
   // Scrub state — `scrubValue` is set while the user drags the slider; we
   // commit on pointer-up so we don't seek-storm.
   const [scrubValue, setScrubValue] = useState<number | null>(null);
-  const displayTime = scrubValue ?? time;
-  const progress = duration > 0 ? (displayTime / duration) * 100 : 0;
+  // Only once the bar's 500 ms fade-out is over does its scrubber drop to one
+  // update a second and its spectrum stop (glass-player.css).
+  const barFaded = useFadedOut(controlsVisible, 600);
 
   // Live DVR — for Live TV, instead of hiding the scrubber entirely we let
   // the user rewind through mpv's demuxer back-buffer (the 128 MiB the
   // engine already keeps — RAM-only, freed on stop, nothing on the VPS).
-  // The estimator rides `time` + wallclock; no new mpv property reads, so
+  // The estimator rides the playhead + wallclock; no new mpv property reads, so
   // none of the get_property-race landmines apply. See `useLiveDvr`. The
   // target id keys the estimator so switching channels (isLive stays true,
-  // time resets to ~0) re-anchors to the new edge instead of showing the
+  // the playhead resets to ~0) re-anchors to the new edge instead of showing the
   // fresh channel as "behind live".
-  const dvr = useLiveDvr(isLive, time, activeTarget?.id ?? null);
+  const dvr = useLiveDvr(isLive, activeTarget?.id ?? null);
   // Go Live: jump a few seconds behind the live edge, but debounced + a no-op
   // when already live, so spam-clicking can't seek-storm mpv (which stalled
   // forward buffering until the clicking stopped).
@@ -2680,7 +2695,7 @@ export default function PlayerOverlay({
   useEffect(() => () => setTrackMatchOffer(null), []);
 
   // The two track menus are memoized (see useLatestCallback), so their
-  // handlers keep one identity across the per-tick renders.
+  // handlers keep one identity across this component's renders.
   const onAudioPick = useLatestCallback(async (id: number | null) => {
     if (id == null) return;
     try {
@@ -2850,12 +2865,10 @@ export default function PlayerOverlay({
     clearTitleSubOff();
     window.dispatchEvent(new Event("aura:tracks-refresh"));
   });
-  // MoreMenu (AniSkip's "Now" buttons) reads the playhead only on a click, so
-  // it gets a getter instead of `time` and stays out of the per-tick render.
-  const timeRef = useRef(time);
-  timeRef.current = time;
-  const getTime = useCallback(() => timeRef.current, []);
   const closeSyncPanel = useCallback(() => setSyncOpen(false), []);
+  // The sync panel reads the playhead only when it opens (its anchor), so it
+  // gets the live position of the render that opens it, held until it closes.
+  const syncOpenTime = useMemo(() => (syncOpen ? getPlaybackTime() : 0), [syncOpen]);
   const subDelayRow = useMemo(() => ({
     label: "Subtitle sync",
     value: subDelay,
@@ -3004,7 +3017,6 @@ export default function PlayerOverlay({
               control bar) so its keybinds stay alive even when the
               control bar fades out. ── */}
       <SkipController
-        time={time}
         duration={duration}
         seekAbsolute={seekAbsolute}
         isFullscreen={isFullscreen}
@@ -3122,6 +3134,7 @@ export default function PlayerOverlay({
       <div
         className="absolute inset-x-0 bottom-6 flex justify-center px-6
                    pointer-events-none transition-opacity duration-500 ease-in-out"
+        data-bar-faded={barFaded ? "" : undefined}
         style={{ opacity: controlsVisible ? 1 : 0 }}
       >
         <div
@@ -3138,30 +3151,34 @@ export default function PlayerOverlay({
               onMouseEnter={() => setScrubberHovered(true)}
               onMouseLeave={() => setScrubberHovered(false)}
             >
-              <Scrubber
-                value={displayTime}
-                max={duration || 1}
-                onScrubStart={() => setScrubValue(time)}
-                onScrub={(v) => setScrubValue(v)}
-                onScrubEnd={(v) => {
-                  seekAbsolute(v);
-                  setScrubValue(null);
-                }}
-                progressPct={progress}
-                segments={skipWindowsForScrub}
-                skipModes={skipModes}
-                thumbnailAt={
-                  // Trailers play off a googlevideo CDN URL that ffmpeg can't
-                  // reliably seek/range-probe for hover frames — skip thumbs.
-                  streamUrl && !isTrailer
-                    ? (sec) =>
-                        invoke<{ data_url: string; at: number } | null>("extract_thumbnail", {
-                          url: streamUrl,
-                          atSeconds: sec,
-                        }).catch(() => null)
-                    : undefined
-                }
-              />
+              <PlaybackTimeView coarse={barFaded}>
+                {(time) => (
+                  <Scrubber
+                    value={scrubValue ?? time}
+                    max={duration || 1}
+                    onScrubStart={() => setScrubValue(getPlaybackTime())}
+                    onScrub={(v) => setScrubValue(v)}
+                    onScrubEnd={(v) => {
+                      seekAbsolute(v);
+                      setScrubValue(null);
+                    }}
+                    progressPct={duration > 0 ? ((scrubValue ?? time) / duration) * 100 : 0}
+                    segments={skipWindowsForScrub}
+                    skipModes={skipModes}
+                    thumbnailAt={
+                      // Trailers play off a googlevideo CDN URL that ffmpeg can't
+                      // reliably seek/range-probe for hover frames, so skip thumbs.
+                      streamUrl && !isTrailer
+                        ? (sec) =>
+                            invoke<{ data_url: string; at: number } | null>("extract_thumbnail", {
+                              url: streamUrl,
+                              atSeconds: sec,
+                            }).catch(() => null)
+                        : undefined
+                    }
+                  />
+                )}
+              </PlaybackTimeView>
             </div>
           )}
           {isLive && (
@@ -3253,7 +3270,8 @@ export default function PlayerOverlay({
               )
             ) : (
               <div className="ml-2 flex items-center gap-2 text-white/85 font-mono text-[12.5px] tabular-nums">
-                <span>{fmt(displayTime)}</span>
+                {/* coarse: the text only shows whole seconds. */}
+                <span><PlaybackTimeView coarse>{(time) => fmt(scrubValue ?? time)}</PlaybackTimeView></span>
                 {/* Arbitrary value: the player's dim-text floor would lift /50 to the duration's 0.6. */}
                 <span className="text-white/[0.5]">/</span>
                 <span className="aura-player-time-dim text-white/60">{fmt(duration)}</span>
@@ -3368,7 +3386,7 @@ export default function PlayerOverlay({
               streamUrl={streamUrl}
               activeTarget={activeTarget}
               isAnime={isAnime}
-              getTime={getTime}
+              getTime={getPlaybackTime}
               duration={duration}
               skipWindows={skipWindowsForScrub}
               isFullscreen={isFullscreen}
@@ -3408,9 +3426,7 @@ export default function PlayerOverlay({
       <SubtitleSyncPanel
         open={syncOpen}
         onClose={closeSyncPanel}
-        // The panel reads the playhead only when it opens (its anchor), so a
-        // closed panel gets a constant and its memo skips every tick.
-        currentTime={syncOpen ? time : 0}
+        currentTime={syncOpenTime}
         paused={paused}
         togglePause={togglePause}
         tracks={tracks}
@@ -3465,7 +3481,7 @@ interface LiveDvrState {
   position: number;
 }
 
-function useLiveDvr(isLive: boolean, time: number, streamKey: string | null): LiveDvrState {
+function useLiveDvr(isLive: boolean, streamKey: string | null): LiveDvrState {
   const anchor = useRef<{ t: number; wall: number; init: boolean; key: string | null }>({
     t: 0, wall: 0, init: false, key: null,
   });
@@ -3474,8 +3490,8 @@ function useLiveDvr(isLive: boolean, time: number, streamKey: string | null): Li
 
   // mpv fires time-pos events many times per second; the DVR scrubber only
   // moves sub-pixel between them, so committing a fresh state object each
-  // event re-rendered the whole PlayerOverlay an EXTRA time per tick (the
-  // live-lag cause). Dedupe to whole-second granularity — re-emit only when a
+  // event re-rendered the whole PlayerOverlay on every tick (the live-lag
+  // cause). Dedupe to whole-second granularity: re-emit only when a
   // visible value changes.
   const commit = (next: LiveDvrState) => {
     const prev = lastEmit.current;
@@ -3492,7 +3508,7 @@ function useLiveDvr(isLive: boolean, time: number, streamKey: string | null): Li
     setState(next);
   };
 
-  useEffect(() => {
+  usePlaybackClock((time) => {
     if (!isLive) {
       anchor.current.init = false;
       anchor.current.key = streamKey;
@@ -3535,7 +3551,7 @@ function useLiveDvr(isLive: boolean, time: number, streamKey: string | null): Li
       windowStart: Math.max(0, edge - DVR_WINDOW_S),
       position: Math.min(Math.max(time, 0), edge),
     });
-  }, [isLive, time, streamKey]);
+  }, [isLive, streamKey]);
 
   return state;
 }
@@ -5580,7 +5596,7 @@ const SKIP_SEEK_HOLD_MAX_MS = 20_000;
  *  stays alive even when the bottom control bar is hidden by the auto-fade
  *  timer. */
 function SkipController({
-  time, duration, seekAbsolute, isFullscreen, loadKey, skipKey, controlsVisible, ready, skipModes,
+  duration, seekAbsolute, isFullscreen, loadKey, skipKey, controlsVisible, ready, skipModes,
   partyLocked = false, offersSkip = true,
 }: {
   /** A Watch Party follower, or anyone while the stream is held for the party:
@@ -5590,7 +5606,6 @@ function SkipController({
   offersSkip?: boolean;
   /** The Skip Segment binding (useKeybindings spec). */
   skipKey: string;
-  time: number;
   /** Only used to keep a skip from seeking onto the last frame - see
    *  `skipSeekTarget`. 0 while the file is still loading. */
   duration: number;
@@ -5620,6 +5635,8 @@ function SkipController({
    *  on, but ..." line. */
   skipModes: SkipModes | null;
 }) {
+  // Every tick, controls hidden or not: a window must be entered on time.
+  const time = usePlaybackTime();
   const windows = useSkipWindows();
   const active   = ready ? (windows.find((w) => time >= w.start && time < w.end) ?? null) : null;
   const allMatchRows = useSkipMatchRows();

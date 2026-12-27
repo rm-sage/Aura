@@ -126,7 +126,7 @@ creep degrades the experience. When adding ANY feature:
   MPV state transitions (landmines).
 - **The playhead is not React state.** mpv's `time-pos` (~30 Hz) lives in `src/playbackClock.tsx`
   (`setPlaybackTime` is written only by `usePlayback`). A component that draws it calls
-  `usePlaybackTime()` (PlayerOverlay) or wraps just that piece in `<PlaybackTimeView>`; per-tick logic
+  `usePlaybackTime()` (a small one, like SkipController) or wraps just that piece in `<PlaybackTimeView>`; per-tick logic
   in App is a `usePlaybackClock(fn, deps)` subscription, and a callback reads `getPlaybackTime()`.
   Never pass the position down from App as a prop or keep it in App state: that re-renders App and
   everything under it on every tick.

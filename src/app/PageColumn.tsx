@@ -4,20 +4,16 @@
 // The page column App renders under the player (moved verbatim out of
 // App.tsx).
 
-import { memo } from "react";
+import { memo, type ReactNode } from "react";
 import type { NavView } from "../NavSidebar";
 import HomeView from "../views/HomeView";
-import DiscoverView from "../views/DiscoverView";
-import LiveView from "../views/LiveView";
-import LibraryView from "../views/LibraryView";
-import AddonsView from "../views/AddonsView";
-import CalendarView from "../views/CalendarView";
-import HistoryView from "../views/HistoryView";
-import QueueView from "../views/QueueView";
-import AiringView from "../views/AiringView";
-import SettingsView from "../views/SettingsView";
+import {
+  AddonsView, AiringView, CalendarView, DiscoverView, HistoryView, LibraryView, LiveView, QueueView,
+  SettingsView, useShownPage,
+} from "../lazyViews";
 import type { AddonEntry, LibraryItem, MetaPreview } from "../types";
 import type { UserSession } from "../LoginView";
+import { useLibraryPerRead } from "./libraryReads";
 
 
 type PageViewProps<C> = C extends (props: infer P) => unknown ? P : never;
@@ -53,6 +49,16 @@ interface PageColumnProps {
   onPlayChannel: PageViewProps<typeof LiveView>["onPlayChannel"];
 }
 
+/** The library pages below re-check on every library read what the clock can
+ *  change (Calendar and Airing refetch metas past their TTL, Library and Queue
+ *  filter by air date). Home follows its stores and countdowns by itself. */
+function PerLibraryRead({ library, children }: {
+  library: LibraryItem[];
+  children: (library: LibraryItem[]) => ReactNode;
+}) {
+  return children(useLibraryPerRead(library));
+}
+
 /** While a video plays, the page column stays mounted (hidden) under the
  *  player, and App re-renders on every playback position tick (~30x/sec,
  *  usePlayback's `time`). Every page but Home re-rendered with it, so playing
@@ -78,7 +84,10 @@ const PageColumn = memo(function PageColumn({
   isAddonListSynced, currentSession, onLoginSuccess, onLogout, onSessionExpired,
   onPlayChannel,
 }: PageColumnProps) {
-  // `key={activeView}` is what makes the fade replay: only one view is
+  // Lags activeView only while that page's chunk is still loading (a click in
+  // the first moments after launch): the old page stays up until then.
+  const shown = useShownPage(activeView);
+  // `key={shown}` is what makes the fade replay: only one view is
   // mounted at a time and switching already unmounts the old one, so the key
   // changes nothing structurally, it just gives the wrapper a fresh identity
   // per view so the enter animation re-triggers. .aura-view-enter is
@@ -86,7 +95,7 @@ const PageColumn = memo(function PageColumn({
   // transform here.
   return (
     <div
-      key={activeView}
+      key={shown}
       className="aura-view-enter flex-1 flex flex-col min-w-0 overflow-hidden"
       // Home reaches up through the body's 12 px top padding to the title
       // bar (HomeView adds the 12 px back inside): its page scrolls UNDER the
@@ -94,10 +103,10 @@ const PageColumn = memo(function PageColumn({
       // a band of bare background there whenever the hero or a row scrolled
       // up (2026-11-25, the user: "a thin bar under the window title bar
       // that's persistently there").
-      style={activeView === "home" ? { marginTop: -12 } : undefined}
+      style={shown === "home" ? { marginTop: -12 } : undefined}
       data-glass-covered={covered ? "" : undefined}
     >
-      {activeView === "home" && (
+      {shown === "home" && (
         <HomeView
           addons={addons}
           session={session}
@@ -110,18 +119,22 @@ const PageColumn = memo(function PageColumn({
           heroPaused={heroPaused}
         />
       )}
-      {activeView === "library" && (
-        <LibraryView
-          library={libraryKnown ? library : undefined}
-          loadFailed={libraryLoadFailed}
-          onRetryLoad={onRetryLoad}
-          session={session}
-          onSelectMeta={onSelectMeta}
-          onRemoveItem={onRemoveItem}
-          onAutoRemoveSweep={onAutoRemoveSweep}
-        />
+      {shown === "library" && (
+        <PerLibraryRead library={library}>
+          {(rows) => (
+            <LibraryView
+              library={libraryKnown ? rows : undefined}
+              loadFailed={libraryLoadFailed}
+              onRetryLoad={onRetryLoad}
+              session={session}
+              onSelectMeta={onSelectMeta}
+              onRemoveItem={onRemoveItem}
+              onAutoRemoveSweep={onAutoRemoveSweep}
+            />
+          )}
+        </PerLibraryRead>
       )}
-      {activeView === "addons" && (
+      {shown === "addons" && (
         <AddonsView
           addons={addons}
           session={session}
@@ -137,36 +150,44 @@ const PageColumn = memo(function PageColumn({
           onSessionExpired={onSessionExpired}
         />
       )}
-      {activeView === "discover" && (
+      {shown === "discover" && (
         <DiscoverView addons={addons} onSelectMeta={onSelectMeta} />
       )}
-      {activeView === "live" && (
+      {shown === "live" && (
         <LiveView
-          active={activeView === "live"}
+          active={shown === "live"}
           playerActive={playerActive}
           onPlayChannel={onPlayChannel}
         />
       )}
-      {activeView === "calendar" && (
-        <CalendarView library={library} addons={addons} onSelectMeta={onSelectMeta} />
+      {shown === "calendar" && (
+        <PerLibraryRead library={library}>
+          {(rows) => <CalendarView library={rows} addons={addons} onSelectMeta={onSelectMeta} />}
+        </PerLibraryRead>
       )}
-      {activeView === "history" && (
+      {shown === "history" && (
         <HistoryView onSelectMeta={onSelectMeta} />
       )}
-      {activeView === "queue" && (
-        <QueueView
-          library={library}
-          libraryLoaded={libraryKnown && !libraryLoadFailed}
-          loadFailed={libraryLoadFailed}
-          onRetryLoad={onRetryLoad}
-          addons={addons}
-          onSelectMeta={onSelectMeta}
-        />
+      {shown === "queue" && (
+        <PerLibraryRead library={library}>
+          {(rows) => (
+            <QueueView
+              library={rows}
+              libraryLoaded={libraryKnown && !libraryLoadFailed}
+              loadFailed={libraryLoadFailed}
+              onRetryLoad={onRetryLoad}
+              addons={addons}
+              onSelectMeta={onSelectMeta}
+            />
+          )}
+        </PerLibraryRead>
       )}
-      {activeView === "airing" && (
-        <AiringView library={library} addons={addons} onSelectMeta={onSelectMeta} />
+      {shown === "airing" && (
+        <PerLibraryRead library={library}>
+          {(rows) => <AiringView library={rows} addons={addons} onSelectMeta={onSelectMeta} />}
+        </PerLibraryRead>
       )}
-      {activeView === "settings" && (
+      {shown === "settings" && (
         <SettingsView addons={addons} session={session} />
       )}
     </div>

@@ -166,7 +166,7 @@ Source comments cite these by number: never renumber. The full stories are in `.
   `text-ln-accent-ink`. Text on glass is white 0.55 or brighter.
 - No `<style>` in a component and no `setAttribute("style", ...)`: the release CSP drops them.
 - A decorative loop that repaints goes in App.css's `data-aura-scrolling` pause list, at about 30 steps
-  a second, never per display frame.
+  a second, never per display frame. One that is always on screen moves from `src/ambientClock.ts`.
 - A floating panel is portalled to `document.body` and exempts `[data-aura-context-menu]`.
 - A layer above a page or the player takes Escape in a window CAPTURE listener with stopPropagation.
 - User-visible copy says "Watch Party", never "Watch Together".

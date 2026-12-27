@@ -90,6 +90,9 @@ function BootSplash({ visible }: Props) {
   return (
     <div
       aria-hidden
+      // Set while the splash hides everything under it: catalog art that loads
+      // now settles without its own fade (ImageLoader).
+      data-boot-cover={fading ? undefined : ""}
       style={{
         position: "fixed",
         // Skip the top 36px so the TitleBar (rendered as a flex child of
@@ -121,9 +124,9 @@ function BootSplash({ visible }: Props) {
         // the themes the same gentle moving gradient the active app
         // body has, so the visual transition into the post-boot UI is
         // continuous instead of "solid-color → suddenly-animated".
+        // No backdrop-filter: behind an opaque colour it is never seen, and
+        // it ran over the whole window on every frame of the boot.
         background: "var(--aura-splash-bg, rgb(8, 10, 14))",
-        backdropFilter: "blur(12px)",
-        WebkitBackdropFilter: "blur(12px)",
         // Z-band: above ResizeHandles (z 9000) and the app shell, below
         // the TitleBar's stacking-context line so the title bar shows
         // through the `top: 36` cutout above. Pure-opaque background

@@ -57,14 +57,15 @@ paths:
   are CONTENT rows: no card, border or hover glow (the rotating `.hover-glow` is deleted), one Liquid
   droplet per list (`useListDroplet`, `.aura-glass-hl.aura-detail-hl` with inline left / right = the
   list's side padding), Frosted a white 0.06 hover fill, a white 0.06 hairline in the gap between rows
-  hidden next to a hovered / focused / selected one (no `:has`: the episode list is not virtualized).
+  hidden next to a hovered / focused / selected one (no `:has`). Episode lists over 120 rows are
+  windowed (`src/EpisodeList.tsx`), shorter ones mount every row, and rows must keep one height.
   Lists are `relative flex flex-col gap-*` (not `space-y`: the droplet is the first child). Selected
   (the active episode, the party's stream pick) = the rail pill face (Liquid white 0.075 + rim layer,
   idle 0.30 / 0.04 / 0.16; Frosted accent wash 0.12 + inset 0.30; High Contrast inset white 0.35) with
   `data-glass-light="rim"` on that one row; the episode number takes the lit label colour. A
   notification deep link is `.is-target`: one accent-mark wash fading over 1.6 s (never a persistent
   ring). Episode thumbs: a static white 0.08 hairline overlay (`.aura-ep-thumb::after`), NOT a bezel
-  (One Piece is about 1100 rows; every `[data-glass-light]` is a light-registry candidate).
+  (a list can hold 120 rows unwindowed; every `[data-glass-light]` is a light-registry candidate).
   Early-release streams: `.is-early-ok` (3 px emerald bar + emerald 0.06 wash) / `.is-early-maybe`
   (3 px dashed amber edge + amber 0.04). The quality box is a borderless well (`.aura-stream-quality`,
   white 0.045, 10 px). NOTHING sits before a stream's title (the user, 2026-12-25: the title must always

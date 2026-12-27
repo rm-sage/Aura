@@ -74,6 +74,14 @@ export function isImplausiblyShortStream(duration: number | null | undefined): b
   return typeof duration === "number" && duration > 0 && duration < MIN_PLAUSIBLE_TITLE_S;
 }
 
+/** Whether two lists hold the same rows in the same order, every field
+ *  counted (a library row's opaque `state` too). A refetch that brought back
+ *  what is shown then keeps the old array, and nothing keyed on it re-runs. */
+export function sameRows<T>(a: readonly T[], b: readonly T[]): boolean {
+  return a === b || (a.length === b.length
+    && a.every((row, i) => row === b[i] || JSON.stringify(row) === JSON.stringify(b[i])));
+}
+
 /** `list` with every entry at `url` replaced by `entry` (a manifest
  *  refresh's rebuild), in place and keeping `url` itself: it is the key
  *  the Settings provider lists and the Addons page rows hold. `null` when

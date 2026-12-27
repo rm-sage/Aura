@@ -1,7 +1,7 @@
 // Aura — © 2026 rm-sage. AGPL-3.0-or-later. See LICENSE for full notice.
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   DndContext,
   pointerWithin,
@@ -72,6 +72,13 @@ import { ToggleSwitch } from "../settingsControls";
 // guest's queue, a title removed in another client) renders as a stub built
 // from the meta cache, so it stays readable and removable from the queue.
 // ---------------------------------------------------------------------------
+
+/** Module constants: an options object built per render gives every sensor, and
+ *  so every tile's drag listeners, a new identity, which defeats the memo on
+ *  QueueCardBody. 6 px activation distance: clicks under 6 px don't trigger a
+ *  drag, so tile clicks open the detail page reliably. */
+const POINTER_SENSOR_OPTIONS = { activationConstraint: { distance: 6 } };
+const KEYBOARD_SENSOR_OPTIONS = { coordinateGetter: sortableKeyboardCoordinates };
 
 /** Kinds for an id not in the projection (a stub while the library loads): All only. */
 const NO_KINDS: MediaKinds = { movie: false, series: false, anime: false };
@@ -323,10 +330,8 @@ function QueueViewBody({ library, libraryLoaded, loadFailed, onRetryLoad, addons
   }, [searchedOrderedIds, kindsById, typeFilter]);
 
   const sensors = useSensors(
-    // 6 px activation distance — clicks under 6 px don't trigger a
-    // drag, so tile clicks open the detail page reliably.
-    useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
-    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+    useSensor(PointerSensor, POINTER_SENSOR_OPTIONS),
+    useSensor(KeyboardSensor, KEYBOARD_SENSOR_OPTIONS),
   );
 
   // Hybrid collision: prefer the tile the pointer is actually inside —
@@ -498,6 +503,9 @@ function QueueViewBody({ library, libraryLoaded, loadFailed, onRetryLoad, addons
 // QueueCard — sortable tile. Wraps the standard library-card styling
 // with dnd-kit's transform binding. Click navigates to detail (drag
 // distance gate prevents misfires).
+//
+// useSortable re-renders every tile on each drag-over change, so this shell
+// holds only what a drag moves; the content is the memoized QueueCardBody.
 // ---------------------------------------------------------------------------
 
 function QueueCard({
@@ -519,7 +527,7 @@ function QueueCard({
     zIndex:  isDragging ? 50 : undefined,
   };
 
-  const meta: MetaPreview = item
+  const meta = useMemo<MetaPreview>(() => item
     ? {
         id:           item.id,
         name:         item.name,
@@ -536,7 +544,7 @@ function QueueCard({
           ? ((item.state ?? {}).genres as string[]).filter((g): g is string => typeof g === "string")
           : [],
       }
-    : stub ?? queueStubMeta(id);
+    : stub ?? queueStubMeta(id), [item, stub, id]);
 
   // Nothing known but the id: its type is a guess no detail page or menu can
   // use, so the tile can only be dragged or removed.
@@ -552,6 +560,30 @@ function QueueCard({
       className="aura-poster-card group relative flex flex-col gap-2 card-contain"
       data-meta-card={`${meta.media_type}:${meta.id}`}
     >
+      <QueueCardBody
+        meta={meta}
+        bare={bare}
+        reorderable={reorderable}
+        attributes={attributes}
+        listeners={listeners}
+        onSelect={onSelect}
+      />
+    </div>
+  );
+}
+
+const QueueCardBody = memo(function QueueCardBody({
+  meta, bare, reorderable, attributes, listeners, onSelect,
+}: {
+  meta: MetaPreview;
+  bare: boolean;
+  reorderable: boolean;
+  attributes: ReturnType<typeof useSortable>["attributes"];
+  listeners: ReturnType<typeof useSortable>["listeners"];
+  onSelect?: (meta: MetaPreview) => void;
+}) {
+  return (
+    <>
       <button
         type="button"
         {...attributes}
@@ -634,9 +666,9 @@ function QueueCard({
           <path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z" />
         </svg>
       </button>
-    </div>
+    </>
   );
-}
+});
 
 function PosterFallback() {
   return (

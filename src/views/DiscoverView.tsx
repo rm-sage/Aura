@@ -24,9 +24,10 @@ import { sheet } from "../glassSheet";
 // every Stremio Discover-only catalog: required-without-default extras).
 //
 // Two pill dropdowns (Addon → Catalog) drive a Library-style poster grid.
-// Selecting a catalog fans out a single fetch_catalog call for the maximum
-// list the addon will produce. Filter & sort sit in the same FilterBar
-// sidebar that CatalogPageView uses, so any tweak there flows through here.
+// Selecting a catalog walks its pages (walkCatalog) for the maximum list the
+// addon will produce, painting each page as it lands. Filter & sort sit in
+// the same FilterBar sidebar that CatalogPageView uses, so any tweak there
+// flows through here.
 // ---------------------------------------------------------------------------
 
 interface AddonManifest {
@@ -47,7 +48,7 @@ function catalogKey(c: { media_type: string; id: string }): string {
 // Catalog-item cache + last-selection memory (module-level → survives the
 // view unmount/remount you get from navigating away and back, and a refresh
 // that restores the Discover route; cleared on a full app restart). Without
-// it, leaving Discover and returning re-fired fetch_catalog_paginated every
+// it, leaving Discover and returning re-fired the whole page walk every
 // time — Home's rows stay warm, so this brings Discover to parity.
 //
 // Bounded + TTL per the project's cache discipline (never an unbounded Map).
@@ -74,6 +75,46 @@ function putDiscoverItems(key: string, items: MetaPreview[]): void {
     for (const [k] of ordered.slice(0, discoverItemsCache.size - DISCOVER_MAX_ENTRIES)) {
       discoverItemsCache.delete(k);
     }
+  }
+}
+
+/** Items one catalog loads at most, and pages it may take to reach them. */
+const CATALOG_TARGET = 100;
+const CATALOG_MAX_PAGES = 10;
+
+/** Load a catalog page by page, handing `onPage` the list so far after each
+ *  one. Same rules as Rust's `fetch_catalog_paginated` (stremio.rs: the step is
+ *  the first page's length; an empty page, a page of only repeats or a page
+ *  shorter than the one before ends the list), walked here so a catalog of
+ *  small pages shows its first one at once instead of after the last. */
+async function walkCatalog(
+  catalog: { addonUrl: string; catalogType: string; catalogId: string },
+  cancelled: () => boolean,
+  onPage: (items: MetaPreview[], done: boolean) => void,
+): Promise<void> {
+  const seen = new Set<string>();
+  let items: MetaPreview[] = [];
+  let step = CATALOG_TARGET;
+  let prevLen = 0;
+  for (let page = 0; page < CATALOG_MAX_PAGES; page++) {
+    const got = await invoke<MetaPreview[]>("fetch_catalog", {
+      ...catalog,
+      skip: page === 0 ? undefined : page * step,
+    });
+    if (cancelled()) return;
+    if (page === 0 && got.length > 0) step = Math.min(got.length, CATALOG_TARGET);
+    const fresh = got.filter((m) => {
+      const k = `${m.media_type}:${m.id}`;
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+    items = [...items, ...fresh].slice(0, CATALOG_TARGET);
+    const done = fresh.length === 0 || (page > 0 && got.length < prevLen)
+      || items.length >= CATALOG_TARGET || page === CATALOG_MAX_PAGES - 1;
+    prevLen = got.length;
+    onPage(items, done);
+    if (done) return;
   }
 }
 
@@ -137,6 +178,8 @@ function DiscoverBody({ addons, onSelectMeta }: Props) {
   const [selectedCatalogId, setSelectedCatalogId] = useState<string | null>(null);
   const [items, setItems] = useState<MetaPreview[] | null>(null);
   const [itemsErr, setItemsErr] = useState<string | null>(null);
+  // More pages of the shown catalog are still on their way.
+  const [loadingMore, setLoadingMore] = useState(false);
   const [filters, setFilters] = useState<FilterState>(DEFAULT_FILTERS);
 
   // Re-pick when the current selection is empty or stale (uninstalled, signed
@@ -206,6 +249,7 @@ function DiscoverBody({ addons, onSelectMeta }: Props) {
     // from a brief hover that armed the open just before the click)
     // can't survive into the new grid as a stuck panel in the corner.
     closeHoverNow();
+    setLoadingMore(false);
     if (!selectedAddon || !selectedCatalog) {
       setItems(null);
       setItemsErr(null);
@@ -228,27 +272,29 @@ function DiscoverBody({ addons, onSelectMeta }: Props) {
     setItems(null);
     setItemsErr(null);
     setFilters(DEFAULT_FILTERS);
-    // Use the paginated fetch with target=100 so the Discover view shows
-    // every item the addon will produce, up to a sane cap. The previous
-    // single-page fetch was returning whatever the addon's natural page
-    // size was — 10 for AI Search, 14-47 for Cinemeta, etc. — which felt
-    // half-empty even though the catalog had more behind it.
-    invoke<MetaPreview[]>("fetch_catalog_paginated", {
-      addonUrl:    selectedAddon.url,
-      catalogType: selectedCatalog.media_type,
-      catalogId:   selectedCatalog.id,
-      target:      100,
-    })
-      .then((r) => {
-        if (cancelled) return;
-        setItems(r);
-        putDiscoverItems(cacheKey, r);
-      })
-      .catch((e) => {
-        if (cancelled) return;
-        setItems([]);
-        setItemsErr(String(e));
-      });
+    // Every item the addon will produce, up to 100. A single page is whatever
+    // the addon's natural page size is (10 for AI Search, 14-47 for Cinemeta),
+    // which felt half-empty even though the catalog had more behind it.
+    walkCatalog(
+      {
+        addonUrl:    selectedAddon.url,
+        catalogType: selectedCatalog.media_type,
+        catalogId:   selectedCatalog.id,
+      },
+      () => cancelled,
+      (list, done) => {
+        setItems(list);
+        setLoadingMore(!done);
+        // Only a finished walk is cached, so a partial one is retried.
+        if (done) putDiscoverItems(cacheKey, list);
+      },
+    ).catch((e) => {
+      if (cancelled) return;
+      // A later page failing keeps the pages already shown.
+      setItems((prev) => prev ?? []);
+      setLoadingMore(false);
+      setItemsErr(String(e));
+    });
     return () => { cancelled = true; };
   }, [selectedAddon, selectedCatalog]);
 
@@ -267,10 +313,14 @@ function DiscoverBody({ addons, onSelectMeta }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const gridWrapperRef = useRef<HTMLDivElement>(null);
   const gridRef = useRef<HTMLDivElement>(null);
-  const win = useRowWindow(scrollRef, gridWrapperRef, gridRef, filtered.length, {
+  // While pages are still landing, skeleton tiles hold the end of the grid.
+  const gridCount = filtered.length
+    + (loadingMore && items ? Math.min(24, CATALOG_TARGET - items.length) : 0);
+  const win = useRowWindow(scrollRef, gridWrapperRef, gridRef, gridCount, {
     gap: 20, minCardW: 180, estRowStride: 320,
   });
   const visible = filtered.slice(win.start, win.end);
+  const skeletons = Math.max(0, Math.min(win.end, gridCount) - Math.max(win.start, filtered.length));
   // Reset scroll when the visible set changes (new catalog / filter), or a deep
   // scroll position would leave the window pointing past the shorter new list.
   useEffect(() => {
@@ -362,7 +412,7 @@ function DiscoverBody({ addons, onSelectMeta }: Props) {
             </div>
           ) : items === null ? (
             <SkeletonGrid />
-          ) : filtered.length === 0 ? (
+          ) : gridCount === 0 ? (
             <div {...sheet("rounded-[20px] px-6 py-10 text-center")}>
               <p className="text-white/55 text-sm">
                 {items.length === 0
@@ -390,6 +440,7 @@ function DiscoverBody({ addons, onSelectMeta }: Props) {
                     onSelect={onSelectMeta}
                   />
                 ))}
+                {Array.from({ length: skeletons }, (_, i) => <SkeletonCard key={`pending-${i}`} />)}
               </div>
             </div>
           )}
@@ -595,6 +646,19 @@ const DiscoverPosterCard = memo(function DiscoverPosterCard({
     </button>
   );
 });
+
+/** A tile of a page still loading. Same height as DiscoverPosterCard: the
+ *  windowing hook may measure either one for its row stride. */
+function SkeletonCard() {
+  return (
+    <div aria-hidden>
+      <div className="rounded-xl image-loader-skeleton" style={{ aspectRatio: "2 / 3" }} />
+      <div className="h-14 mt-2">
+        <div className="h-3 mx-3 rounded image-loader-skeleton" />
+      </div>
+    </div>
+  );
+}
 
 function SkeletonGrid() {
   return (

@@ -358,8 +358,8 @@ html[data-glass="liquid"] .aura-ep-row.is-selected .aura-ep-num {
 }
 html[data-reduced-motion="true"] .aura-ep-row.is-target::after { animation-duration: 1ms; animation-delay: 1200ms; }
 
-/* Episode thumbnails: a static hairline, NOT a cursor-lit bezel (the list is
-   not virtualized: about 1100 rows on One Piece, and every
+/* Episode thumbnails: a static hairline, NOT a cursor-lit bezel (a list
+   mounts up to 120 rows before it is windowed, and every
    [data-glass-light] is a light-registry candidate). */
 /* (An inset shadow on the box itself would paint under the image, so the
    hairline is an overlay.) */

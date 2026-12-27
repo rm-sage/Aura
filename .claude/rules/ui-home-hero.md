@@ -26,6 +26,8 @@ as a blob url and revoked when dropped.
   rest (harness: bar 64 to 106, hero top 122, as before), and the scroller's clip edge is the title
   bar's bottom (36) instead of 12 px below it, where the hero and the rows used to vanish and leave a
   band of bare background. A change to the body padding moves this margin with it.
+- A row seeded from `ROW_MEMO` (marked `revalidate`) counts as pending with no items for the hero, and
+  while any manifest is outstanding, all-empty rows do not mean "no hero".
 - SOURCE AND SLIDES (`src/heroSource.ts`, HomeView, 2026-11-22; the user: on loading or returning to
   Home "the hero banner rapidly cycles/flickers through multiple slides in quick succession before
   settling", art and bleed jumping). The carousel never stepped its index on load: it was REMOUNTED,

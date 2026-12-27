@@ -75,6 +75,9 @@ light round it (a wide blurred copy of the tile border, its own grown viewBox). 
 `contain: strict`) and the other masks sit back on the box (`inset: 32px`); the aura square is 232 px.
 Same rules: rotate only, no rest, phase lock unchanged, paused through the same `.aura-splash-band`
 lists. Checked only in a static render of index.html.
+The splash has no backdrop-filter (removed 2026-12-26: never visible behind its own colour), so every
+theme's `--aura-splash-bg` must stay fully opaque; catalog art under it settles with no fade
+(`data-boot-cover`).
 THE RESTART BUG (2026-12-18; the user: the splash "will lag quite a bit during loading", "always near
 the end of the load time, when the background shifts to the correct theme color", on F5 and on
 startup). Not dropped frames (frame pacing was fine): the orbit SNAPPED BACK. BootSplash passed an

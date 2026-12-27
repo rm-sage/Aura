@@ -16,6 +16,7 @@ import type {
   VideoEntry,
 } from "../types";
 import { isVideoAired } from "../types";
+import { useVideoAired } from "../app/libraryReads";
 import { computeReleaseCountdowns, describeReleaseBasis, formatCountdown, inTheatersHover, isInTheaters, nextAiringEpisode, releaseDayWhere, useAvailableEarlyVersion, useCountdownNow, useMovieEarly, type ReleaseBasis } from "../releaseCountdown";
 import ReleaseBasisTag, { EarlyReleaseTag } from "../ReleaseBasisTag";
 import {
@@ -33,7 +34,7 @@ import {
   type MovieEarlyRecord,
 } from "../movieEarly";
 import { countEpisodeEvidence, noteStreamsFound } from "../availableEarly";
-import { useMovieReleaseDates } from "../releaseDates";
+import { isDatableMovie, useMovieReleaseDates } from "../releaseDates";
 import EpisodeAirChip from "../EpisodeAirChip";
 import { loadAuraSettings, saveAuraSettings, streamQueryAddons } from "../auraSettings";
 import { useReleaseSignal } from "../releaseSignalStore";
@@ -41,8 +42,9 @@ import { fetchReleaseSignal } from "../releaseSearch";
 import { electMetaAddons, isStreamProvider } from "../addonElection";
 import { isAnimeMeta, markAnimeId, typeLabel } from "../aiometadata";
 import { dedupedInvoke } from "../invokeDedupe";
+import { fetchStreamList, isPartialStreamList, streamCacheDelete, streamCacheGet, streamCachePut, streamRowsSoFar } from "../streamCache";
 import { buildStreamMenu, type StreamMenuContext } from "../downloadsMenu";
-import { getMetaDetail, keptWithoutStreams, peekRichestCachedDetailById, TTL_EMBEDDED_STREAMS_MS } from "../metaCache";
+import { getMetaDetail, keptWithoutStreams, peekMetaDetail, peekRichestCachedDetailById, TTL_EMBEDDED_STREAMS_MS } from "../metaCache";
 import DetailHud from "../DetailHud";
 import DetailFacts from "../DetailFacts";
 import StreamSearchReport from "../StreamSearchReport";
@@ -63,54 +65,6 @@ const ratingsCache = new PersistentCache<{ source: string; value: string }[]>({
   ttlMs:      7 * 24 * 60 * 60 * 1000,
   maxEntries: 800,
 });
-
-// Short-lived in-memory cache for fetch_streams results, keyed by the
-// same composite that drives the dedupedInvoke key (addon URL set +
-// media_type + targetId). Survives DetailView remounts so the user
-// closing and reopening the same episode within a couple of minutes
-// doesn't pay another 5-30s multi-addon stream fan-out — that's the
-// #1 perceived-latency hit on the Detail flow per the audit.
-//
-// In-memory only (no localStorage persistence): debrid CDN URLs
-// expire on the order of hours/days, so a session restart should
-// re-validate. 3 minutes is short enough that the link the user
-// clicks on the second open is still valid; long enough to cover
-// natural navigate-back behavior.
-interface CachedStreams {
-  result: StreamFetchResult;
-  ts: number;
-}
-const STREAM_CACHE_TTL_MS = 3 * 60 * 1000;
-// Soft cap on cached stream-fetch results. 12 covers rapid back-and-forth
-// between a handful of titles; the 3-min TTL reclaims the rest. (Lowered from
-// 32 — each entry holds a full stream list, so the smaller cap trims the
-// steady-state working set with no correctness impact, only eviction timing.)
-const STREAM_CACHE_MAX = 12;
-const streamCache = new Map<string, CachedStreams>();
-function streamCachePut(key: string, result: StreamFetchResult): void {
-  // Soft cap: drop the oldest entry when full so we don't grow
-  // unboundedly across a long session of clicking around.
-  if (streamCache.size >= STREAM_CACHE_MAX) {
-    const oldestKey = streamCache.keys().next().value;
-    if (oldestKey != null) streamCache.delete(oldestKey);
-  }
-  streamCache.set(key, { result, ts: Date.now() });
-}
-function streamCacheGet(key: string): StreamFetchResult | null {
-  const hit = streamCache.get(key);
-  if (!hit) return null;
-  if (Date.now() - hit.ts > STREAM_CACHE_TTL_MS) {
-    streamCache.delete(key);
-    return null;
-  }
-  return hit.result;
-}
-// Drop a single entry — the "Refresh streams" button forces this for
-// the active query so the next read misses the cache and pays a fresh
-// multi-addon fan-out instead of replaying the stale snapshot.
-function streamCacheDelete(key: string): void {
-  streamCache.delete(key);
-}
 
 // Library / Queue toggles: hold the "Remove from ..." swap off after a press
 // (styles/swap-label.css). The press leaves the button hovered (and, from
@@ -329,6 +283,8 @@ import { getSortedEpisodes } from "../episodeSort";
 import { showFlyUpToast } from "../FlyUpToast";
 import { showAppToast } from "../AppToast";
 import ImageLoader from "../ImageLoader";
+import { createImageMemory, type ImageMemory } from "../imageMemory";
+import EpisodeList, { type EpisodeListControl } from "../EpisodeList";
 import { closeDownloadsPanel } from "../downloadsPanel";
 import HeroBackdropPicker from "../HeroBackdropPicker";
 import {
@@ -609,6 +565,52 @@ function resolveResumeEpisode(
       const absolute = mainRun[episode - 1];
       if (absolute) return absolute;
     }
+  }
+  return null;
+}
+
+/** Whether any of a meta's videos carries its own streams (Stremio parity). */
+function embedsStreams(d: MetaDetail): boolean {
+  return !!d.videos?.some((v) => (v.streams?.length ?? 0) > 0);
+}
+
+/** The answer the meta probe is about to get, when it is already in metaCache:
+ *  the same elected walk, so the episode list, synopsis and cast of a title a
+ *  card or an earlier open has fetched are there on the first frame. The probe
+ *  still runs and replaces it.
+ *
+ *  Null, and the page waits for the probe as it always did, whenever an older
+ *  list could pick something the fresh one would not. Several effects below
+ *  choose an episode or season ONCE, off the first list they see, and
+ *  resolveResumeEpisode settles for a near match when an id is missing. So a
+ *  series needs every id this open points at in the list, by exact id, and a
+ *  resume episode that is marked watched needs an unwatched one after it (the
+ *  next episode may be the one the cache does not have yet). A list that embeds
+ *  streams never seeds: those links expire within minutes. */
+function cachedMetaFor(
+  addons: AddonEntry[],
+  preview: MetaPreview,
+  resumeId: string | null,
+  pointers: (string | null | undefined)[],
+): { detail: MetaDetail; addon: AddonEntry; ts: number } | null {
+  const episodic = ["series", "anime"].includes((preview.media_type ?? "").toLowerCase());
+  for (const addon of electMetaAddons(addons, preview.media_type, preview.id)) {
+    const hit = peekMetaDetail(addon, preview.media_type, preview.id);
+    // Not known, so the probe has to ask it before any addon below it.
+    if (!hit) return null;
+    const { detail, ts } = hit;
+    if (episodic && !detail.videos?.length) continue;
+    if (embedsStreams(detail) || keptWithoutStreams(detail)) return null;
+    if (episodic) {
+      const ids = new Set(detail.videos.map((v) => v.id));
+      if ([resumeId, ...pointers].some((id) => id && !ids.has(id))) return null;
+      if (resumeId && getManualWatchedState(resumeId) === "watched") {
+        const sorted = getSortedEpisodes(detail);
+        const at = sorted.findIndex((v) => v.id === resumeId);
+        if (!sorted.slice(at + 1).some((v) => getManualWatchedState(v.id) !== "watched")) return null;
+      }
+    }
+    return { detail, addon, ts };
   }
   return null;
 }
@@ -1107,8 +1109,10 @@ function HudSectionLabel({ children }: { children: React.ReactNode }) {
  *  host's stream anyway (DetailViewBody `partyMetaReady`). */
 const PARTY_META_WAIT_MS = 8000;
 
+/** What the streams panel lists while a partial list is held back. */
+const NO_STREAMS: StreamEntry[] = [];
+
 function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPlayStream, linkRefresh, onSearchByName, inLibrary, onLibraryToggle, onQueueToggle, onPlayTrailer, trailerLaunchingId, trailerDepProgress, addonsSettled = true, libraryLoaded = true, openOnEpisodeId, onConsumeOpenHint, highlightEpisodeId, onConsumeHighlight, ignoreResumeHint, openInStreamsMode, onConsumeOpenInStreamsMode, partyAutoPlay, onConsumePartyAutoPlay, closing = false }: Props) {
-  const [detail, setDetail]                 = useState<MetaDetail | null>(null);
   // True once the meta probe has ENDED with no addon answering (or no addon
   // will ever run). Tells "still loading" apart from "gave up" for surfaces
   // that show a skeleton while `detail` is null (the AniList hero dock).
@@ -1128,6 +1132,26 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
   // stale null there picks non-arc art.
   const heroResumeRef = useRef(heroResumeVideoId);
   heroResumeRef.current = heroResumeVideoId;
+  // Which addon produced `detail`, and when. Its embedded per-video streams
+  // are re-read from that same addon once they are older than
+  // TTL_EMBEDDED_STREAMS_MS (see runStreamFetch). Written with every
+  // setDetail, so it always describes the detail on screen.
+  const detailOriginRef = useRef<{ addon: AddonEntry; at: number } | null>(null);
+  // The episodes this open names, as of mount: both props are consumed at once.
+  const [openPointers] = useState([openOnEpisodeId, highlightEpisodeId]);
+  // A Watch Party join plays by itself as soon as the meta is there, so it only
+  // ever takes a live answer.
+  const [seedable] = useState(!partyAutoPlay);
+  /** The cached answer to show until the probe has a live one (cachedMetaFor).
+   *  Not before the library is in: it names the resume episode. */
+  const seedDetail = (): MetaDetail | null => {
+    if (!seedable || !libraryLoaded) return null;
+    const seed = cachedMetaFor(addons, meta, ignoreResumeHint ? null : heroResumeVideoId, openPointers);
+    if (!seed) return null;
+    detailOriginRef.current = { addon: seed.addon, at: seed.ts };
+    return seed.detail;
+  };
+  const [detail, setDetail] = useState<MetaDetail | null>(seedDetail);
   // Library hold (see heroAwaitsLibrary). Memoised because the page re-renders
   // constantly and the inputs that matter only change with these three.
   const [libraryWaitOver, setLibraryWaitOver] = useState(false);
@@ -1615,11 +1639,6 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
   // which re-set the same array), and depending on it restarted the whole meta
   // probe for nothing. This flips at most once, only in the case it guards.
   const addonsPending = addons.length === 0 && !addonsSettled;
-  // Which addon produced `detail`, and when. Its embedded per-video streams
-  // are re-read from that same addon once they are older than
-  // TTL_EMBEDDED_STREAMS_MS (see runStreamFetch). Written with every
-  // setDetail below, so it always describes the detail on screen.
-  const detailOriginRef = useRef<{ addon: AddonEntry; at: number } | null>(null);
   useEffect(() => {
     if (!metaAddon || addons.length === 0) {
       // Addons not loaded YET is not the same as none installed. After a
@@ -1644,6 +1663,23 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
       return;
     }
     let cancelled = false;
+    // What the page shows while the probe runs. Addons or the library that
+    // loaded after mount get their chance at the cached answer here.
+    let shown = detail;
+    if (!shown) {
+      shown = seedDetail();
+      if (shown) setDetail(shown);
+    }
+    const show = (d: MetaDetail, a: AddonEntry) => {
+      // The entry's own time: a refetch that failed hands back the cached copy.
+      detailOriginRef.current = { addon: a, at: peekMetaDetail(a, meta.media_type, meta.id)?.ts ?? Date.now() };
+      // The same answer again (a seed the addon confirmed) changes nothing, so
+      // the effects keyed on `detail` do not run a second time. A list that
+      // embeds streams is always taken: its links are only as good as its age.
+      if (shown && !embedsStreams(d) && JSON.stringify(shown) === JSON.stringify(d)) return;
+      shown = d;
+      setDetail(d);
+    };
     // Resolves to the detail the page ACTUALLY ended up on (or null when no
     // addon answered). The hero art latch below settles off that resolution
     // rather than off the first setDetail — see the note at the tail.
@@ -1652,27 +1688,21 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
       // The lead first, then the fallbacks, exactly as elected above.
       for (const a of metaCandidates) {
         try {
-          // Single-flight via the addon URL + meta type/id triplet so
-          // StrictMode's double-mount doesn't fire twice for the same
-          // call. Dedupe key MUST match across mount cycles — using
-          // primitive values directly keeps it stable.
-          const d = await dedupedInvoke(
-            `meta:${a.url}:${meta.media_type}:${meta.id}`,
-            () => invoke<MetaDetail>("fetch_meta_detail", {
-              addonUrl:  a.url,
-              mediaType: meta.media_type,
-              id:        meta.id,
-              addonName: a.name,
-            }),
-          );
+          // Through metaCache with no age allowance: always the addon's own
+          // answer, but shared with a request already in flight (a hover
+          // card's, StrictMode's double mount) and cached for the surfaces
+          // that ask next (Continue Watching, Next-Up).
+          const d = await getMetaDetail(a, meta.media_type, meta.id, 0);
           if (cancelled) return;
-          if (!d || !d.name) continue;
+          // A stripped copy is a failed refetch, not an answer.
+          if (!d || !d.name || keptWithoutStreams(d)) continue;
+          const hasVideos = !!(d.videos && d.videos.length);
           // Surface what we got immediately so the page isn't blank
-          // while we keep looking for a better source.
+          // while we keep looking for a better source. Never over an episode
+          // list already showing, which only another list replaces.
           if (!bestSoFar) {
             bestSoFar = d;
-            detailOriginRef.current = { addon: a, at: Date.now() };
-            setDetail(d);
+            if (hasVideos || !shown?.videos?.length) show(d, a);
           }
           // Diagnostic — surfaces what the addon returned for cast /
           // crew so a "no cast showing" report can be triaged from the
@@ -1709,10 +1739,8 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
           const isEpisodicMeta = ["series", "anime"].includes(
             (meta.media_type ?? "").toLowerCase(),
           );
-          const hasVideos = !!(d.videos && d.videos.length);
           if (!isEpisodicMeta || hasVideos) {
-            detailOriginRef.current = { addon: a, at: Date.now() };
-            setDetail(d);
+            show(d, a);
             return d;
           }
         } catch { /* try next addon */ }
@@ -1929,8 +1957,8 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
   // `detailVideos` is a dep for the embedded-streams check alone: a movie's
   // target never becomes `activeVideo`, so without it a fan-out started
   // before the meta landed would stand. The re-run is cheap either way (an
-  // in-flight fan-out is shared through dedupedInvoke, a finished one is a
-  // cache hit).
+  // in-flight fan-out is joined, with the rows it already has, and a finished
+  // one is a cache hit).
   const detailVideos = detail?.videos;
   // The latest re-read of the addon that produced `detail`, with when it
   // answered. `detail` is only as fresh as the page, and an embedded url can
@@ -1974,7 +2002,7 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
     // was really asked (after a reload the addon list starts empty, and that
     // empty answer is not "nothing out yet").
     const asksProviders = queryAddons.some(isStreamProvider);
-    // Dedupe key: addon-url set + media_type + targetId. The set is
+    // Fetch and cache key: addon-url set + media_type + targetId. The set is
     // hashed via JSON to keep it stable; addon order doesn't change
     // within a render batch so JSON.stringify is sufficient.
     const queryKey = `streams:${meta.media_type}:${targetId}:${queryAddons.map((a) => a.url).join("|")}`;
@@ -2058,9 +2086,15 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
       }
     }
 
+    // The leading addons' rows show while the rest are still working
+    // (streamCache.ts), starting with what a fetch this run joins already has.
+    // Not over rows this run keeps up, which they would cut short, nor beside
+    // the re-read above, whose embedded rows would replace them.
+    const showPartial = !keepShown && !(force && pageEmbedded && pageEmbedded.length > 0);
+
     setStreamsLoading(true);
     if (!keepShown) {
-      setStreams([]);
+      setStreams(showPartial ? streamRowsSoFar(queryKey) : []);
       setStreamMeta({ errors: [], warnings: [], info: [], stats: [] });
       // The previous run's answer must not be recorded once this one started.
       if (!isEpisodic) setMovieCheck(null);
@@ -2094,18 +2128,25 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
     // event handler has nowhere to keep the cleanup), so without it a force
     // fan-out that lands after a later run would overwrite that run's list.
     const superseded = () => cancelled || streamRunRef.current !== run;
-    dedupedInvoke(queryKey, () => invoke<StreamFetchResult>("fetch_streams", {
-      addons:    queryAddons,
-      mediaType: meta.media_type,
-      id:        targetId,
-    }))
+    const { promise, unsubscribe } = fetchStreamList(
+      queryKey,
+      { addons: queryAddons, mediaType: meta.media_type, id: targetId },
+      showPartial ? (rows) => { if (!superseded()) setStreams(rows); } : undefined,
+    );
+    // Everything below reads the finished list only.
+    promise
       .then((r) => {
-        if (superseded()) return;
         // A background re-read that found nothing (offline, every addon
         // failing) keeps the rows it was meant to refresh; a click re-reads a
         // stale pick on its own anyway.
         if (keepShown && !(Array.isArray(r) ? r : r.streams ?? []).length) return;
-        streamCachePut(queryKey, r);
+        // Also when the page is gone: playing one of the first rows closes it
+        // mid-fetch, and coming back should find the list.
+        // Only a list with rows, though: an empty one (offline, every addon
+        // failing) must not answer the next open.
+        const found = Array.isArray(r) ? r : r.streams ?? [];
+        if (!superseded() || found.length > 0) streamCachePut(queryKey, r);
+        if (superseded()) return;
         // Streams for an episode listed as not yet aired: it has (availableEarly.ts).
         if (isEpisodic) {
           const list = Array.isArray(r) ? r : r.streams ?? [];
@@ -2128,7 +2169,7 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
       })
       .catch(() => {})
       .finally(() => { if (!superseded()) setStreamsLoading(false); });
-    return () => { cancelled = true; };
+    return () => { cancelled = true; unsubscribe(); };
   }, [addons, meta.id, meta.media_type, activeVideo, detailVideos, refreshedEmbedded, resumeVideoId, isEpisodic, openEpisodeSnapshot]);
 
   useEffect(() => runStreamFetch(), [runStreamFetch]);
@@ -2165,6 +2206,16 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
       run(true, true);
     }
   }, [windowHidden]);
+
+  // The page opens on a cached list, so the effects below can pick a cached
+  // entry: when the live list lands, take its entry if it says anything new. An
+  // equal one keeps the object, since runStreamFetch is keyed on it.
+  useEffect(() => {
+    setActiveVideo((prev) => {
+      const live = prev && detail?.videos?.find((v) => v.id === prev.id);
+      return live && JSON.stringify(live) !== JSON.stringify(prev) ? live : prev;
+    });
+  }, [detail?.videos]);
 
   // When `detail.videos` arrives AND the user has a resume target AND no
   // active episode yet, snap the active episode to the resume one. This
@@ -2213,15 +2264,24 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
     if (v) setActiveVideo(v);
   }, [ringEpisodeId, detail?.videos, panelMode, isEpisodic, activeVideo]);
 
+  // A partial list (streamCache.ts) is shown only when the finished one can do
+  // no more than add rows below it. Held back, with the loader up, while the
+  // episode or meta a click would play is not resolved yet, and for a title not
+  // out yet: its finished list is also its early-release check, which a click
+  // on an early row would cut off, and whose note goes above the rows.
+  const holdPartial = streamsLoading && isPartialStreamList(streams) && (isEpisodic
+    ? !activeVideo || !isVideoAired(activeVideo)
+    : !detail || (isDatableMovie(meta.id, detail.media_type ?? meta.media_type) && (!releaseDates || movieDigital != null)));
+  const shownStreams = holdPartial ? NO_STREAMS : streams;
   const groupedStreams = useMemo(() => {
     const map = new Map<string, StreamEntry[]>();
-    for (const s of streams) {
+    for (const s of shownStreams) {
       const list = map.get(s.addon_name) ?? [];
       list.push(s);
       map.set(s.addon_name, list);
     }
     return [...map.entries()];
-  }, [streams]);
+  }, [shownStreams]);
 
   // Hero art: read from the LATCH, never from `detail`. These two are null
   // while the art is still resolving (or held, see heroAwaitsLibrary) and then
@@ -3385,7 +3445,7 @@ function DetailViewBody({ meta, addons, fromRect, partyStreamKey, onClose, onPla
             detail={detail}
             videos={detail?.videos ?? []}
             activeVideo={activeVideo}
-            streams={streams}
+            streams={shownStreams}
             streamMeta={streamMeta}
             streamsLoading={streamsLoading}
             earlyNote={earlyNote}
@@ -4511,7 +4571,7 @@ function UnifiedPanel({
 // stable callback (EpisodesPanel's `pickEpisode`); the per-row store hooks
 // still re-render a row on their own changes.
 const EpisodeRow = memo(({
-  video, seriesId, seriesMediaType, isActive, onPick, seasonVideos, isNextAiring, isDeepLinked, seriesArt, seriesName, groupLabel = "season", absoluteNumber = null, absoluteTag = "", chapterHint = "",
+  video, seriesId, seriesMediaType, isActive, onPick, seasonVideos, isNextAiring, isDeepLinked, seriesArt, seriesName, imageMemory, groupLabel = "season", absoluteNumber = null, absoluteTag = "", chapterHint = "",
 }: {
   video: VideoEntry;
   seriesId: string;
@@ -4551,6 +4611,8 @@ const EpisodeRow = memo(({
   /** Series display name. Only used to label a skip's history row, which needs
    *  the show name rather than the episode's. */
   seriesName?: string | null;
+  /** The thumbs a windowed list has shown (ImageLoader's `memory`). */
+  imageMemory?: ImageMemory;
 }) => {
   const progress = useEpisodeProgress(seriesId, video.id);
   // One hover for the episode number: the absolute-episode note (season mode
@@ -4595,7 +4657,7 @@ const EpisodeRow = memo(({
   // next-airing row (flagged by the panel) shows the live countdown chip;
   // later unaired rows show a static "Airs <date>" + the same dim veil.
   useAvailableEarlyVersion(); // streams found ahead of the listed date: aired
-  const unaired = !isVideoAired(video);
+  const unaired = !useVideoAired(video);
   const airMs = unaired && video.released ? Date.parse(video.released) : null;
 
   return (
@@ -4956,6 +5018,7 @@ const EpisodeRow = memo(({
             alt=""
             className="absolute inset-0 w-full h-full"
             imgClassName="w-full h-full object-cover"
+            memory={imageMemory}
           />
         ) : video.thumbnail ? (
           <ImageLoader
@@ -4964,6 +5027,7 @@ const EpisodeRow = memo(({
             className="absolute inset-0 w-full h-full"
             imgClassName={`w-full h-full object-cover transition-[filter] duration-300
                            ${shouldBlur ? "blur-md scale-110" : ""}`}
+            memory={imageMemory}
           />
         ) : null}
         {/* Anti-spoiler veil — slight darken under the blur so the rest
@@ -5072,20 +5136,6 @@ const EpisodeRow = memo(({
     </button>
   );
 });
-
-
-/** A row's offset inside a scroll list, from the top of its scrolled content.
- *  Measured from the rects, so it holds whether or not the list is the row's
- *  offsetParent (the list is `relative` since round 11, for its droplet). */
-function rowOffsetIn(list: HTMLElement, row: HTMLElement): number {
-  // Rects include ancestor transforms, and the page opens under a scale (the
-  // card-to-page grow, or 0.96): the landing runs during it, so the rect delta
-  // is the layout offset times that scale. offsetHeight / rect height undoes
-  // it (translation cancels in the delta).
-  const lr = list.getBoundingClientRect();
-  const k = lr.height > 0 ? list.offsetHeight / lr.height : 1;
-  return (row.getBoundingClientRect().top - lr.top) * k + list.scrollTop;
-}
 
 // ---------------------------------------------------------------------------
 // EpisodesPanel — season dropdown + scrollable episode list.
@@ -5677,11 +5727,17 @@ function EpisodesPanel({
     [videos, availableVersion],
   );
 
-  // Scroll the requested video to the top of the list once it's
-  // present in the DOM. We retry on a short tick because `videos` may
+  // Scroll the requested video to the top of the list once the list
+  // has it. We retry on a short tick because `videos` may
   // be empty on first mount (meta hasn't resolved yet) and the row
   // appears a moment later.
-  const listRef = useRef<HTMLDivElement>(null);
+  const listControl = useRef<EpisodeListControl>(null);
+  // What a windowed list has already shown, so a row scrolled back to does not
+  // start over: its thumb, and the deep link's one wash. The thumbs are the
+  // list's own, dropped with it (another season, another arc).
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const thumbMemory = useMemo(() => createImageMemory(), [season, openArcId]);
+  const [washedId, setWashedId] = useState<string | null>(null);
   const epDroplet = useListDroplet<HTMLDivElement>(".aura-ep-row");
   // One stable pick handler for every (memoized) EpisodeRow: the parent's
   // `onPick` is a fresh closure each render, which would defeat the memo.
@@ -5698,21 +5754,16 @@ function EpisodesPanel({
     // (e.g. before `videos` arrived).
     const targetId = resolvedScrollId ?? scrollToVideoId;
     if (!targetId) return;
-    const list = listRef.current;
-    if (!list) return;
+    if (!listControl.current) return;
     let done = false;
     const tryScroll = () => {
       if (done) return true;
-      const row = list.querySelector<HTMLElement>(
-        `[data-episode-id="${CSS.escape(targetId)}"]`,
-      );
-      if (!row) return false;
-      // scrollTop math: anchor the row to the top of the scroll viewport.
+      // Anchor the row to the top of the scroll viewport.
       // If the row is past the natural bottom (last episode), the
       // scroll value clamps and the row stays highlighted — exactly the
       // "if can't scroll any further, keep highlighted" fallback the
       // user asked for.
-      list.scrollTop = rowOffsetIn(list, row);
+      if (!listControl.current?.land(targetId, true)) return false;
       done = true;
       // Tell the parent we honoured the hint so it can clear it. We
       // schedule the callback in a microtask to avoid setting parent
@@ -5744,17 +5795,12 @@ function EpisodesPanel({
   // A resume target still wins: the effect above scrolls in a rAF, after these.
   const libraryById = useLibraryMap();
   const landList = (episodes: VideoEntry[], pinnedId?: string | null) => {
-    const list = listRef.current;
-    if (!list) return;
     const target = pinnedId && episodes.some((v) => v.id === pinnedId)
       ? pinnedId
       // A skipped episode is stored as a watched mark, but it is not where the
     // user got to: "Skip the filler" at E110 marks every filler through E220.
       : seasonScrollAnchor(episodes, (id) => isEpisodeWatched(libraryById, id) && !isSkipped(id));
-    const row = target
-      ? list.querySelector<HTMLElement>(`[data-episode-id="${CSS.escape(target)}"]`)
-      : null;
-    list.scrollTop = row ? rowOffsetIn(list, row) : 0;
+    if (!target || !listControl.current?.land(target)) listControl.current?.land(null);
   };
 
   // A season lands only on a pick or on leaving Arcs: the ones Aura selects itself come
@@ -5958,17 +6004,18 @@ function EpisodesPanel({
                 not space-y: the droplet is the first child, and space-y
                 would push a margin onto the first row. `relative` so the
                 droplet scrolls with the rows. No title containment here:
-                measured 2026-12-04 (frontend-ui.md "Containment"). */}
-            <div
-              ref={listRef}
+                measured 2026-12-04 (frontend-ui.md "Containment"). A long
+                list is windowed (EpisodeList.tsx). */}
+            <EpisodeList
+              control={listControl}
               {...epDroplet.listProps}
-              className={`relative flex-1 min-h-0 overflow-y-auto px-3 pt-3 pb-4 flex flex-col gap-1.5`}
-              style={{ scrollbarWidth: "thin", scrollbarColor: "rgba(255,255,255,0.12) transparent" }}
-            >
-              <span ref={epDroplet.ref} aria-hidden className="aura-glass-hl aura-detail-hl" style={{ left: 12, right: 12 }} />
-              {visibleEpisodes.map((v) => (
+              items={visibleEpisodes}
+              renderRow={(v, windowed) => (
                 <div key={v.id} data-episode-id={v.id}
-                     className={`aura-ep-item${activeVideo?.id === v.id ? " is-sel" : ""}`}>
+                     className={`aura-ep-item${activeVideo?.id === v.id ? " is-sel" : ""}`}
+                     onAnimationEnd={windowed && v.id === highlightId
+                       ? (e) => { if (e.animationName === "aura-ep-target") setWashedId(v.id); }
+                       : undefined}>
                   <EpisodeRow
                     video={v}
                     seriesId={seriesId}
@@ -5981,13 +6028,18 @@ function EpisodesPanel({
                     absoluteTag={arcMode ? "" : absoluteEpisodeHint(seriesId, v.episode, absoluteById.get(v.id)) ?? ""}
                     chapterHint={chapterHintFor(v)}
                     isNextAiring={v.id === nextAiringId}
-                    isDeepLinked={v.id === highlightId}
+                    isDeepLinked={v.id === highlightId && v.id !== washedId}
                     seriesArt={seriesArt}
                     seriesName={detail?.name ?? null}
+                    imageMemory={windowed ? thumbMemory : undefined}
                   />
                 </div>
-              ))}
-            </div>
+              )}
+              className={`relative flex-1 min-h-0 overflow-y-auto px-3 pt-3 pb-4 flex flex-col gap-1.5`}
+              style={{ scrollbarWidth: "thin", scrollbarColor: "rgba(255,255,255,0.12) transparent" }}
+            >
+              <span ref={epDroplet.ref} aria-hidden className="aura-glass-hl aura-detail-hl" style={{ left: 12, right: 12 }} />
+            </EpisodeList>
           </>
         )}
       </div>
@@ -6184,6 +6236,8 @@ function StreamMessagesEmptyState({ metadata }: { metadata: StreamMetadata }) {
 /** localStorage flag — the non-TamTaro format hint shows once, then is
  *  dismissed for good (the cog stays available for toggling either way). */
 const STREAM_FORMAT_HINT_KEY = "aura:stream-format-hint-dismissed";
+/** How many leading rows decide whether that hint shows. */
+const HINT_SAMPLE_ROWS = 8;
 
 function StreamsPanel({
   isEpisodic, activeVideo, streams, streamMeta, closing, loading, earlyNote, groups, partyStreamKey, onBack, onPlay, refreshingKey, addons, addonsPending, onLeave, menuCtx, absoluteTag,
@@ -6220,11 +6274,14 @@ function StreamsPanel({
 }) {
   // No row carries the host's stream: mark the closest release instead
   // ("Likely in sync"). Highlight only, never reordered or played by itself.
+  // Not on a partial list: the closest release, or the stream itself, may be
+  // among the rows still to come.
+  const partial = loading && isPartialStreamList(streams);
   const party = useWatchTogether();
   const likelyPick = useMemo(() => {
-    if (!partyStreamKey || party.status !== "connected" || streams.some((s) => streamMatchesParty(s, partyStreamKey))) return null;
+    if (partial || !partyStreamKey || party.status !== "connected" || streams.some((s) => streamMatchesParty(s, partyStreamKey))) return null;
     return likelyPartyMatch(streams, party.roomStreamLabel);
-  }, [partyStreamKey, party.status, party.roomStreamLabel, streams]);
+  }, [partial, partyStreamKey, party.status, party.roomStreamLabel, streams]);
   const subtitle = isEpisodic && activeVideo
     ? (activeVideo.season != null && activeVideo.episode != null
         ? `S${String(activeVideo.season).padStart(2, "0")} · E${String(activeVideo.episode).padStart(2, "0")}${absoluteTag ? ` ${absoluteTag}` : ""} · ${activeVideo.title}`
@@ -6255,7 +6312,7 @@ function StreamsPanel({
   // Auto-detect a non-TamTaro list (sample the first few rows). Drives the
   // one-time hint banner; only meaningful while the parser is ON.
   const nonTamTaro = useMemo(
-    () => streams.length > 0 && !streams.slice(0, 8).some(looksLikeTamTaro),
+    () => streams.length > 0 && !streams.slice(0, HINT_SAMPLE_ROWS).some(looksLikeTamTaro),
     [streams],
   );
   const [hintDismissed, setHintDismissed] = useState(() => {
@@ -6266,6 +6323,9 @@ function StreamsPanel({
     try { localStorage.setItem(STREAM_FORMAT_HINT_KEY, "1"); } catch { /* ignore */ }
   }, []);
   const showHint = formatterOn && nonTamTaro && !hintDismissed;
+  // A partial list shorter than the sample could still turn the hint off, and
+  // it sits above the rows: the loader stays up until that is settled.
+  const hintUnsettled = partial && showHint && streams.length < HINT_SAMPLE_ROWS;
 
   // No active stream providers: not one addon the stream query goes to can
   // serve streams (the Rust gate's rule, isStreamProvider), either because
@@ -6338,7 +6398,7 @@ function StreamsPanel({
         {/* ONE hover droplet for every stream row (Liquid; Frosted rows keep
             their own fill). The rows paint over it (positioned, later). */}
         <span ref={streamDroplet.ref} aria-hidden className="aura-glass-hl aura-detail-hl" style={{ left: 8, right: 8 }} />
-        {loading && streams.length === 0 ? (
+        {loading && (streams.length === 0 || hintUnsettled) ? (
           // Particles racing a path and leaving neon trails, resolving into a
           // symbol picked fresh on every play. The cap (7 s movies, 12 s
           // series) paces the draw so the shape is legible well before a
@@ -6373,11 +6433,9 @@ function StreamsPanel({
                 onDismiss={dismissHint}
               />
             )}
-            {/* No inline loader here. `runStreamFetch` clears the list at the
-                start of every fetch, so `streams.length > 0 && loading` cannot
-                both hold: this branch was unreachable and the compact variant
-                it rendered existed only to serve it. The header already
-                carries two live signals while a fetch runs (the spinning
+            {/* No inline loader here, though rows can be up while a fetch is
+                still running (a partial list, a re-read that keeps them). The
+                header already carries two live signals then (the spinning
                 refresh glyph and the "Searching..." chip). */}
             {groups.map(([provider, list]) => (
               <div key={provider} className="space-y-1.5">

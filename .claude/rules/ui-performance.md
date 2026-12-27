@@ -38,6 +38,12 @@ Causes, largest first (each confirmed by turning it off alone):
    `.aura-ambient::before` `steps(1080)` over 36 s); a step moves a soft low-alpha gradient by a few
    pixels (under a third of a level), so nothing visible changed, and the 210 frames a second in between
    have no damage. RULE: a slow decorative drift runs at about 30 steps a second, never per display frame.
+   SUPERSEDED for the always-on sweeps (2026-12-26): `steps()` saves the redraw, not the tick. A running
+   CSS animation still restyles on every vsync (240 recalcs a second at rest), so `.aura-sweep`,
+   `.aura-title`, `.aura-ambient::before` and `.aura-hero-title` are PAUSED in App.css and moved 15
+   times a second by `src/ambientClock.ts`. Release shell, 3440 x 1392, 240 Hz, share of one core with
+   the window focused, History at rest: running 14 to 46%, 30 Hz clock 19 to 20%, 15 or 10 Hz 4 to 5%.
+   A new loop that is on screen for minutes goes on that clock (or `logoIdle.ts`), never on `infinite`.
 3. Image skeletons below the fold shimmering forever (the page scroller clips them, so ImageLoader's
    observer never fires until they scroll into view): about 3 ms of GPU time per frame with two rows
    parked. Fixed: `data-skeleton-parked` holds the shimmer still until the tile is in view.
@@ -150,6 +156,12 @@ running, even stepped, a cold Home scroll fell from 207 to 215 fps to 144 to 161
 transform-driven shimmer (a 400% `::after` translated, compositor only): fine on Queue, but on Home 86 to
 90 fps while scrolling, since moving layers under the frost badges and glass force their backdrop passes
 every frame.
+
+## The long episode list (2026-12-26)
+
+One Piece in Seasons view mounted 1180 rows and scrolled at 44 fps on a 240 Hz display (real app, release
+shell). Lists over 120 rows are now windowed (`src/EpisodeList.tsx`), and ImageLoader's `memory` prop
+keeps thumbnails scrolled back to from fading in again. This closes the open issue noted below.
 
 ## Containment (CSS `contain` / `content-visibility`, 2026-12-04)
 

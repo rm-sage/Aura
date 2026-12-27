@@ -137,11 +137,13 @@ import {
   aniskipCache, type BackendSettingsLite, type SkipDetectReply,
 } from "./app/skipChain";
 import {
-  activeTargetIsAnime, autoRemoveStillWanted, type CatalogTarget, isImplausiblyShortStream, MIN_PLAUSIBLE_TITLE_S, withOrderOf, withRefreshedAddon,
+  activeTargetIsAnime, autoRemoveStillWanted, type CatalogTarget, isImplausiblyShortStream, MIN_PLAUSIBLE_TITLE_S, sameRows, withOrderOf, withRefreshedAddon,
 } from "./app/appHelpers";
+import { LIBRARY_UNCHANGED_EVENT, useLibraryReadEffect } from "./app/libraryReads";
 import { APP_VERSION, UPDATE_CHECK_INTERVAL_MS, UPDATE_DISMISSED_KEY } from "./app/appVersion";
 import NotificationsBridge from "./app/NotificationsBridge";
 import PageColumn from "./app/PageColumn";
+import { preloadPages } from "./lazyViews";
 import { useNextEpisodePrescan } from "./app/useNextEpisodePrescan";
 import { useCardContextMenu } from "./app/useCardContextMenu";
 import { useStreamRecovery } from "./app/useStreamRecovery";
@@ -155,6 +157,9 @@ import "./App.css";
 // ---------------------------------------------------------------------------
 
 const SESSION_EXPIRED = "SESSION_EXPIRED";
+/** How long the boot splash stays over a page other than Home that a reload
+ *  restored: its chunk and first art load behind it. */
+const RESTORED_PAGE_SPLASH_MS = 800;
 
 // ---------------------------------------------------------------------------
 // App
@@ -3194,7 +3199,7 @@ export default function App() {
       // Watching all read the same `library` state — normalising at the
       // boundary means none of them have to repeat the dedup logic.
       const items = normalizeLibrary(raw);
-      setRawLibrary(raw);
+      setRawLibrary((prev) => (sameRows(prev, raw) ? prev : raw));
       // Synchronously swap in any fresh poster URLs we already have
       // cached for these ids — Stremio library records freeze the
       // poster URL at insert time, so library tiles can display
@@ -3210,7 +3215,14 @@ export default function App() {
             return fresh && fresh !== it.poster ? { ...it, poster: fresh } : it;
           })
         : items;
-      setLibrary(overlayRecentClears(itemsWithFreshPosters));
+      // An unchanged list keeps its identity: a new array re-renders every
+      // library card and re-runs every pass keyed on it, on each window focus.
+      // Compared with the list on screen, never the last answer, so a refetch
+      // still puts back an optimistic edit the account does not have.
+      const next = overlayRecentClears(itemsWithFreshPosters);
+      const shown = libraryRef.current;
+      const unchanged = sameRows(shown, next);
+      setLibrary((prev) => ((prev === shown ? unchanged : sameRows(prev, next)) ? prev : next));
       // Pull half of the watched-status sync — mirror cloud `aura_watched`
       // flags into the local manualWatched store. Idempotent; only
       // promotes null → "watched" so it never clobbers an explicit
@@ -3242,8 +3254,12 @@ export default function App() {
       const collapsed = raw.length - items.length;
       console.info(
         `[library] library_get raw=${raw.length} normalized=${items.length}` +
-          (collapsed > 0 ? ` (collapsed ${collapsed} duplicate/episode rows)` : ""),
+          (collapsed > 0 ? ` (collapsed ${collapsed} duplicate/episode rows)` : "") +
+          (unchanged ? " (unchanged)" : ""),
       );
+      // Last, as the effects a new list sets off are: they read the marks
+      // mirrored above.
+      if (unchanged) window.dispatchEvent(new CustomEvent(LIBRARY_UNCHANGED_EVENT));
       // Drop any OTHER library warm-cache blobs (rotated-auth_key prefixes from
       // prior logins, or a different account) so they don't leak quota forever.
       try {
@@ -3257,7 +3273,8 @@ export default function App() {
       // Persist the patched list (via safeSetItem so a full origin evicts a
       // disposable cache rather than silently dropping the warm-start). Purely a
       // local UI cache; the Stremio cloud record itself is left untouched.
-      safeSetItem(cacheKey, JSON.stringify(itemsWithFreshPosters));
+      const blob = JSON.stringify(itemsWithFreshPosters);
+      if (localStorage.getItem(cacheKey) !== blob) safeSetItem(cacheKey, blob);
     } catch (err) {
       // A stale 401 is an old key's: it must not sign out the next account.
       if (gen !== libraryLoadGenRef.current) return;
@@ -3304,7 +3321,7 @@ export default function App() {
   // is capped at 6 to keep AIOMetadata from getting hammered when the
   // user has a large library.
   const warmedPosterIdsRef = useRef<Set<string>>(new Set());
-  useEffect(() => {
+  useLibraryReadEffect(() => {
     if (library.length === 0 || addons.length === 0) return;
     // Cheap synchronous anime seed from details ALREADY in the metaCache (warmed
     // by Calendar / notifications / prior visits, which don't classify). The
@@ -3406,7 +3423,7 @@ export default function App() {
   }, [session, loadLibrary]);
 
   // ── Release-signal reconciliation (Phase 9) ──
-  // Fires whenever the library list changes or the session swaps.
+  // Fires on every library read and when the session swaps.
   // Batch-fetches release signals from Aura Cloud and writes them
   // into releaseSignalStore for downstream consumers (CW banners,
   // notifications scanner, detail page episode_kinds enrichment).
@@ -3414,7 +3431,7 @@ export default function App() {
   // here. Errors are logged but never thrown; the existing per-user
   // addon probe paths remain the fallback. See
   // docs/release-search-spec.md §6.2.
-  useEffect(() => {
+  useLibraryReadEffect(() => {
     if (library.length === 0) return;
     void reconcileLibraryReleaseSignals(library, !session?.auth_key);
   }, [library, session?.auth_key]);
@@ -3434,8 +3451,8 @@ export default function App() {
 
   // ── Queue ⇄ Library reconciliation ──
   // The Queue is the local "planned" subset of manualWatched. It can drift
-  // from reality two ways; both are reconciled here whenever the library
-  // changes (or the toggle flips):
+  // from reality two ways; both are reconciled here on every library read
+  // (or when the toggle flips):
   //
   //   (a) Orphaned tombstone — "Mark as Planned" auto-adds to the library,
   //       but a later removal (past build, cross-client sync, removal while
@@ -3461,7 +3478,7 @@ export default function App() {
   //       is deliberately strict (3+ colon-separated parts, last two numeric)
   //       so no real root id can match: series roots are `tt0903747` or
   //       `kitsu:49240`, episodes are `tt0903747:1:5` / `kitsu:49240:6`.
-  useEffect(() => {
+  useLibraryReadEffect(() => {
     if (!libraryLoaded) return;
     const planned = getPlannedQueue();
     if (planned.length === 0) return;
@@ -4361,7 +4378,9 @@ export default function App() {
     const open = () => { setSyncedAccount(sess.auth_key); };
     const adopt = (read: AddonEntry[]) => {
       const synced = withRefreshesSince(read, 0);
-      setAddons(synced);
+      // The usual launch: the account holds what the warm cache painted, and a
+      // new array would make Home drop its rows and request them all again.
+      setAddons((prev) => (sameRows(prev, synced) ? prev : synced));
       if (synced.length > 0) open();
       // An account that answers with NO addons is not one Aura will write
       // to (every real Stremio collection keeps its built-in addons, so an
@@ -4506,7 +4525,7 @@ export default function App() {
         if (sessionRef.current?.auth_key !== sess.auth_key) return false;
         if (addonsGenRef.current !== generation || reorderInFlightRef.current > 0) return false;
         const adopted = withRefreshesSince(synced, refreshSeq);
-        setAddons(adopted);
+        setAddons((prev) => (sameRows(prev, adopted) ? prev : adopted));
         setSyncedAccount(sess.auth_key);
         try {
           localStorage.setItem(cloudAddonCacheKey(sess.auth_key), JSON.stringify(adopted));
@@ -5449,7 +5468,15 @@ export default function App() {
         }));
         return;
       }
-      const stream = await pickFirstStreamForEpisode(addons, target.media_type, candidate.id, candidate);
+      // The Next-Up card has picked this episode's stream already: take it
+      // rather than ask every addon again (playStream re-reads one gone stale).
+      // Not from an episode that embeds its streams: those urls live minutes.
+      const ready = direction === 1 && nextUpInfo?.episode.id === candidate.id
+        && !candidate.streams?.length && !nextUpInfo.episode.streams?.length
+        ? nextUpInfo.stream
+        : null;
+      const stream = ready
+        ?? await pickFirstStreamForEpisode(addons, target.media_type, candidate.id, candidate);
       if (!stream) {
         window.dispatchEvent(new CustomEvent("aura:player-toast", {
           detail: { message: "No streams found" },
@@ -5487,7 +5514,7 @@ export default function App() {
       console.warn("[smtc] step episode failed:", err);
     }
   }, [addons, activeTarget, activeScoringMeta, handlePlayStream, advanceToQueueNext,
-      wtFrameStep]);
+      nextUpInfo, wtFrameStep]);
 
   // ── In-player source switcher ──────────────────────────────────────────
   // Swap the stream SOURCE for the currently-playing item without leaving the
@@ -6822,10 +6849,11 @@ export default function App() {
   //   1. Landing path: auth resolved AND user is on the landing screen (or has
   //      no addons and therefore no HomeView catalogs to wait on) → flip
   //      immediately once authChecked.
-  //   2. Normal path: HomeView dispatches `aura:home-ready` after its parallel
-  //      catalog fetch completes + 200 ms HeroCarousel settle grace period.
+  //   2. Normal path: HomeView dispatches `aura:home-ready` once its
+  //      first row lands and the first view is drawn, 800 ms at most.
   //   3. Hard timeout: 8 s safety valve in case home never signals (no addons,
-  //      slow network, error path).
+  //      slow network, error path). 800 ms when a reload restored another page,
+  //      which never signals.
   useEffect(() => {
     if (!authChecked) return; // wait for keyring check first
     // If the splash already faded (e.g. the landing bypass ran, then the user
@@ -6854,14 +6882,22 @@ export default function App() {
     const onHomeReady = () => markReady();
     window.addEventListener("aura:home-ready", onHomeReady, { once: true });
 
-    // Hard safety timeout — 8 s covers the worst-case slow-network scenario.
-    const hardTimeout = setTimeout(() => markReady(), 8000);
+    // Hard safety timeout: 8 s covers the worst-case slow-network scenario.
+    // A reload that lands back on another page has no Home to signal: that
+    // page gets the longest wait Home's first row gets, not the full timeout.
+    const hardTimeout = setTimeout(() => markReady(), activeView === "home" ? 8000 : RESTORED_PAGE_SPLASH_MS);
 
     return () => {
       window.removeEventListener("aura:home-ready", onHomeReady);
       clearTimeout(hardTimeout);
     };
   }, [authChecked, session, landingDismissed, onboardingActive]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // The other pages' chunks load once the splash is gone, never while a video
+  // plays (lazyViews.ts).
+  useEffect(() => {
+    if (bootReady && !isPlayerActive) return preloadPages();
+  }, [bootReady, isPlayerActive]);
 
   // A notification row click (NotificationsBridge's `aura:open-meta`). A stable
   // callback reading the library through libraryRef: as an inline closure in

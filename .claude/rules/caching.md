@@ -76,6 +76,16 @@ Bound every cache (see "Performance and memory" in the root CLAUDE.md).
   title's fresh RAW records (milliseconds untouched). No record left (removed elsewhere; library_get
   omits removed rows) drops the title locally and writes nothing; a failed or empty read writes
   nothing and rolls back. `libraryClearProgress` itself never writes without a raw record.
+- **Library reads**: a read that brings back the list on screen keeps the array's identity (`sameRows`),
+  so nothing keyed on `library` runs. Work every read must start, or a fact that depends on the clock,
+  uses `src/app/libraryReads.ts` (`useLibraryReadEffect`, `useLibraryPerRead`, `useAiredCount`).
+- **Home rows** (`ROW_MEMO`, HomeView.tsx): per account, 100 rows, 10 min, in memory; shown at once on a
+  return to Home and always fetched again. **Manifests** (`stremio.rs`): 24 h for every caller, kept to
+  72 h for Home's first paint alone (`allowStale`), which refetches and emits the Tauri event
+  `aura:addon-manifest-refreshed` when the rows changed. Capability hints never read an expired one.
+- **metaCache.ts** writes are debounced 500 ms, then wait for idle (at most 2 s), and flush on `pagehide`;
+  entries enter and leave only through `setEntry` / `refillCache`, which keep the id index. DetailView
+  paints its first frame from it (`cachedMetaFor`) and always revalidates.
 - **metaCache.ts** (`aura:meta-cache:v2`): TTL 4 h series/anime, 7 d movies, 90 s nulls; cap ~800
   entries (~1.5 MB); 500 ms write debounce; null entries not persisted. A meta whose videos embed
   their own streams lives 3 min (`TTL_EMBEDDED_STREAMS_MS`) and is never persisted.

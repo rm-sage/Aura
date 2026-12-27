@@ -5,7 +5,7 @@ import { episodeDayMs, titleDayMs } from "../calendarDay";
 import { memo, useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback, type MouseEvent as ReactMouseEvent } from "react";
 import { createPortal } from "react-dom";
 import type { LibraryItem, AddonEntry, MetaDetail, MetaPreview, VideoEntry } from "../types";
-import { getMetaDetailFallback } from "../metaCache";
+import { getMetaDetailFallback, peekMetaDetailFallback } from "../metaCache";
 import ImageLoader from "../ImageLoader";
 import { shrinkPoster } from "../posterSize";
 import { formatEpLabel } from "../episodeLabel";
@@ -421,6 +421,21 @@ export default function CalendarView({ library, addons, onSelectMeta }: Props) {
     // limit once the 4 h meta TTL has passed), and taking it dropped that
     // series' releases off the grid until a later run succeeded.
     const acc = new Map<string, MetaDetail | null>();
+    // Every answer the cache still holds fresh paints now, instead of queueing
+    // behind the network misses ahead of it. The workers take only the rest.
+    const pending: LibraryItem[] = [];
+    for (const item of order) {
+      const d = peekMetaDetailFallback(addons, item.media_type, item.id);
+      if (d) acc.set(item.id, d);
+      else pending.push(item);
+    }
+    if (acc.size > 0) {
+      setDetails((prev) => {
+        // A re-run over the same answers must not re-bucket the whole library.
+        if ([...acc].every(([k, v]) => prev.get(k) === v)) return prev;
+        return new Map([...prev, ...acc]);
+      });
+    }
     let flushTimer: number | null = null;
     const scheduleFlush = () => {
       if (flushTimer != null) return;
@@ -441,8 +456,8 @@ export default function CalendarView({ library, addons, onSelectMeta }: Props) {
       const worker = async () => {
         while (!cancelled) {
           const i = cursor++;
-          if (i >= order.length) return;
-          const item = order[i];
+          if (i >= pending.length) return;
+          const item = pending[i];
           // metaCache handles cache + dedupe + null-on-error.
           const d = await getMetaDetailFallback(addons, item.media_type, item.id, { keepThin: true })
             .catch(() => null);

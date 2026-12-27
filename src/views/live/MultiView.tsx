@@ -8,6 +8,10 @@ import Hls, {
   type LoaderConfiguration,
   type LoaderCallbacks,
 } from "hls.js";
+// hls.js's ES build carries no worker of its own: without this path
+// `enableWorker` does nothing and every segment is demuxed on the UI thread.
+// A same-origin file, so the CSP's script-src 'self' covers it.
+import hlsWorkerUrl from "hls.js/dist/hls.worker.js?url";
 import type { IptvChannel } from "../../iptv/types";
 import { useListDroplet } from "../../glassListDroplet";
 import { SegmentedControl } from "../../settingsControls";
@@ -328,6 +332,7 @@ const Tile = memo(function Tile({
       backBufferLength: 0,
       liveSyncDurationCount: 3,
       enableWorker: true,
+      workerPath: hlsWorkerUrl,
       // Route every request through the CORS-enabled bridge so cross-origin
       // IPTV segments load in the webview.
       loader: BridgeProxyLoader,

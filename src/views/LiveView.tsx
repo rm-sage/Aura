@@ -1,7 +1,7 @@
 // Aura — © 2026 rm-sage. AGPL-3.0-or-later. See LICENSE for full notice.
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { memo, useCallback, useDeferredValue, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useReducer, useRef, useState, type ComponentProps } from "react";
 import ErrorBoundary from "../ErrorBoundary";
 import ImageLoader from "../ImageLoader";
 import {
@@ -34,7 +34,7 @@ import {
 } from "../iptv/favoritesStore";
 import PlaylistForm from "./live/PlaylistForm";
 import GuideView from "./live/GuideView";
-import MultiView from "./live/MultiView";
+import type MultiViewComponent from "./live/MultiView";
 import { openChannelMenu } from "../iptv/channelMenu";
 import { useIdleGatedInterval } from "../useIdleGate";
 import { SegmentedControl } from "../settingsControls";
@@ -48,6 +48,32 @@ import { useListDroplet } from "../glassListDroplet";
 const GUIDE_MAX_ROWS = 150;
 const GUIDE_PAGE = 50;
 type ViewMode = "grid" | "guide" | "multiview";
+
+// MultiView is the only user of hls.js (about 500 KB), so both load on the
+// first reach for the Multiview button, not at launch. Not React.lazy: once a
+// Suspense fallback has shown, React holds the reveal back for up to 300 ms.
+let multiView: typeof MultiViewComponent | null = null;
+async function loadMultiView(): Promise<typeof MultiViewComponent> {
+  multiView ??= (await import("./live/MultiView")).default;
+  return multiView;
+}
+/** Hovering or focusing the view toggle; a failure is reported by the click. */
+const preloadMultiView = () => { loadMultiView().catch(() => {}); };
+
+function MultiView(props: ComponentProps<typeof MultiViewComponent>) {
+  const [Loaded, setLoaded] = useState(() => multiView);
+  useEffect(() => {
+    if (Loaded) return;
+    let cancelled = false;
+    loadMultiView().then(
+      (c) => { if (!cancelled) setLoaded(() => c); },
+      // Thrown in render, so the page's ErrorBoundary shows it.
+      (e) => { if (!cancelled) setLoaded(() => { throw e; }); },
+    );
+    return () => { cancelled = true; };
+  }, [Loaded]);
+  return Loaded ? <Loaded {...props} /> : null;
+}
 
 // Session-sticky reveal counts for the guide's infinite scroll, keyed by
 // `${sourceId}::${group}`. Lets a user's scroll depth survive tab switches and
@@ -738,17 +764,18 @@ const ChannelGlyph = () => (
 function ViewModeToggle({ mode, onChange }: { mode: ViewMode; onChange: (m: ViewMode) => void }) {
   // The shared glass segmented control (one sliding indicator).
   return (
-    <SegmentedControl<ViewMode>
-      value={mode}
-      onChange={onChange}
-      ariaLabel="Live TV view"
-      className="ml-auto"
-      options={[
-        { value: "grid", label: "Grid" },
-        { value: "guide", label: "Guide" },
-        { value: "multiview", label: "Multiview" },
-      ]}
-    />
+    <div className="ml-auto flex" onPointerEnter={preloadMultiView} onFocus={preloadMultiView}>
+      <SegmentedControl<ViewMode>
+        value={mode}
+        onChange={onChange}
+        ariaLabel="Live TV view"
+        options={[
+          { value: "grid", label: "Grid" },
+          { value: "guide", label: "Guide" },
+          { value: "multiview", label: "Multiview" },
+        ]}
+      />
+    </div>
   );
 }
 

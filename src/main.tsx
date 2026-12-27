@@ -22,7 +22,6 @@
 
 import React from "react";
 import ReactDOM from "react-dom/client";
-import * as Sentry from "@sentry/react";
 import { invoke } from "@tauri-apps/api/core";
 import App from "./App";
 // Per-group glass surface rules. Imported AFTER App (whose module imports
@@ -55,6 +54,7 @@ import { installGlassGlint } from "./glassGlint";
 import { installThemeAccent } from "./themeAccent";
 import { installCardGlow } from "./cardGlow";
 import { installNativeTitleTip } from "./nativeTitleTip";
+import { installAmbientClock } from "./ambientClock";
 
 // Synchronous reduced-motion gate, fired BEFORE React mounts so the
 // initial paint already carries `<html data-reduced-motion="true|false">`.
@@ -74,6 +74,8 @@ glassCleanups.push(installThemeAccent());
 glassCleanups.push(installCardGlow());
 // Every native `title` drawn as the glass tip (one delegated listener).
 glassCleanups.push(installNativeTitleTip());
+// The slow colour sweeps, moved 15 times a second from one clock.
+glassCleanups.push(installAmbientClock());
 if (import.meta.hot) {
   import.meta.hot.dispose(() => { for (const c of glassCleanups) c(); });
 }
@@ -117,92 +119,10 @@ async function bootstrapSentry() {
     const buildDsn = (import.meta.env.VITE_SENTRY_DSN ?? "").trim();
     const dsn = persistedDsn || buildDsn || HARDCODED_SENTRY_DSN;
     if (!dsn) return;
-    Sentry.init({
-      dsn,
-      // ── Privacy ────────────────────────────────────────────────────
-      // SDK-level: no automatic PII attachment.
-      // Server-level: pair this with the project-level "Prevent
-      // Storing of IP Addresses" toggle in Sentry → Settings →
-      // Security & Privacy.
-      sendDefaultPii: false,
-
-      // ── Breadcrumb cap (RAM) ──────────────────────────────────────
-      // Default is ~100 breadcrumbs retained in memory per session.
-      // Aura is a multi-hour app whose console capture (warn/error) +
-      // fetch/navigation auto-instrumentation churn breadcrumbs steadily
-      // — 30 keeps enough lead-up context for a crash without the
-      // long-session bloat.
-      maxBreadcrumbs: 30,
-
-      // ── Tracing (performance) ─────────────────────────────────────
-      // 10 % of events get a transaction trace attached. Tauri's IPC
-      // bridge makes most "spans" worth tracing local — set higher if
-      // you want to debug a specific UI hot path, or 0 to disable
-      // entirely. browserTracingIntegration auto-instruments fetch /
-      // history navigations.
-      tracesSampleRate: 0.1,
-      integrations: [
-        Sentry.browserTracingIntegration(),
-        Sentry.browserProfilingIntegration(),
-        // Replay: records DOM mutations + network metadata so an
-        // Issue can be played back as a video. Heavy masking by
-        // default (every text node redacted, every input blocked) so
-        // a session replay never exfiltrates a real password or
-        // stream URL. Tune the sample rates if you want broader
-        // coverage; the current 10 % session / 100 % on-error is a
-        // common starting point.
-        Sentry.replayIntegration({
-          maskAllText:  true,
-          blockAllMedia: true,
-        }),
-        // Console capture → Sentry Issues / Logs. Capped to `error`
-        // and `warn` deliberately: at `info`/`debug` every routine
-        // breadcrumb (e.g. `[release-search] batch n=120 …`,
-        // `[library-sync] focus → loadLibrary`) becomes its own
-        // Sentry event and floods Issues with non-actionable noise.
-        // Anything genuinely worth tracking should be logged at
-        // `error` or `warn` at the call site instead.
-        Sentry.captureConsoleIntegration({
-          levels: ["error", "warn"],
-        }),
-      ],
-
-      // ── Replay sampling ───────────────────────────────────────────
-      // 0.1 = record 10 % of sessions for replay; 1.0 = record EVERY
-      // session that produces an error. The on-error rate is the
-      // valuable one — it catches the lead-up to a crash even when
-      // the user wasn't part of the rolling sample.
-      replaysSessionSampleRate: 0.1,
-      replaysOnErrorSampleRate: 1.0,
-
-      // ── Profiling sampling ────────────────────────────────────────
-      // Conditional on a session being traced (so profilesSampleRate
-      // multiplies tracesSampleRate). 1.0 here = "profile every
-      // sampled trace"; the effective rate is therefore 10 %.
-      profilesSampleRate: 1.0,
-
-      release: import.meta.env.VITE_APP_VERSION as string | undefined,
-      beforeSend(event) {
-        // Privacy clamp: Sentry's ingest server can derive an IP from
-        // the inbound TCP connection independently of the SDK — set
-        // ip_address explicitly here so the server has nothing to
-        // fall back on. Strip request + geo for the same reason.
-        if (event.user) {
-          event.user.ip_address = "0.0.0.0";
-          delete event.user.email;
-          delete event.user.username;
-        } else {
-          event.user = { ip_address: "0.0.0.0" };
-        }
-        delete event.request;
-        if (event.contexts) {
-          delete (event.contexts as Record<string, unknown>).geo;
-        }
-        return event;
-      },
-    });
+    const { startSentry } = await import("./sentryClient");
+    startSentry(dsn);
   } catch {
-    // Settings load failure is non-fatal — we just don't init Sentry,
+    // A settings or SDK chunk load failure is non-fatal: we just don't init Sentry,
     // matching the default-off posture. The Rust side has its own
     // independent gate so this isn't the only safeguard.
   }

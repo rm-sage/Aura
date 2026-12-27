@@ -19,7 +19,7 @@
 // Used by:
 //   • SearchView — global_search_grouped (already had its own copy;
 //     this module exists to share the pattern instead of duplicating)
-//   • DetailView — fetch_meta_detail, fetch_streams, ratings fan-out
+//   • DetailView: fetch_meta_detail, ratings fan-out (streams: streamCache.ts)
 //   • anywhere else that double-fire shows up
 // ---------------------------------------------------------------------------
 

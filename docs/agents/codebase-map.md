@@ -56,6 +56,11 @@ labels, caches, provider rules) is in `docs/agents/codebase-map.md`.
   `mangaChapters.ts`, `addonElection.ts` (which addons answer what, in what order; the ONE place for
   that decision).
 
+**Load splitting**: `src/lazyViews.ts` loads every rail page except Home in its own chunk (`preloadPages`
+at idle after the splash, never during playback; `useShownPage` keeps the old page up until the new one
+is here). Register a new rail page there: a static import of one, of `src/sentryClient.ts` or of
+`MultiView.tsx` (hls.js) from the launch graph puts it back in the main chunk.
+
 # Full rules
 
 ### Rust (`src-tauri/src/`)

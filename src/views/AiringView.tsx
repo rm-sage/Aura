@@ -15,7 +15,7 @@
 import { useEffect, useMemo, useState } from "react";
 import type { AddonEntry, LibraryItem, MetaDetail, MetaPreview } from "../types";
 import { loadAuraSettings, saveAuraSettings } from "../auraSettings";
-import { getMetaDetailFallback } from "../metaCache";
+import { getMetaDetailFallback, peekMetaDetailFallback } from "../metaCache";
 import { PAGE_CONTENT_MAX_W } from "../pageLayout";
 import GlassSelect from "../GlassSelect";
 import { SegmentedControl } from "../settingsControls";
@@ -142,12 +142,23 @@ export default function AiringView({ library, addons, onSelectMeta }: Props) {
       (a, b) => (airingNextMs(a) ?? Infinity) - (airingNextMs(b) ?? Infinity),
     );
     const acc = new Map<string, MetaDetail | null>();
+    // Fresh cached answers paint now, as in CalendarView; the workers take the
+    // rest. Partial maps merge over what is shown, so a re-run (release signals
+    // landing) does not drop the shows it has not reached yet; the final write
+    // replaces.
+    const pending: LibraryItem[] = [];
+    for (const item of order) {
+      const d = peekMetaDetailFallback(addons, item.media_type, item.id);
+      if (d) acc.set(item.id, d);
+      else pending.push(item);
+    }
+    if (acc.size > 0) setDetails((prev) => new Map([...prev, ...acc]));
     let flushTimer: number | null = null;
     const scheduleFlush = () => {
       if (flushTimer != null) return;
       flushTimer = window.setTimeout(() => {
         flushTimer = null;
-        if (!cancelled) setDetails(new Map(acc));
+        if (!cancelled) setDetails((prev) => new Map([...prev, ...acc]));
       }, 200);
     };
     (async () => {
@@ -156,8 +167,8 @@ export default function AiringView({ library, addons, onSelectMeta }: Props) {
       const worker = async () => {
         while (!cancelled) {
           const i = cursor++;
-          if (i >= order.length) return;
-          const item = order[i];
+          if (i >= pending.length) return;
+          const item = pending[i];
           const d = await getMetaDetailFallback(addons, item.media_type, item.id, { keepThin: true })
             .catch(() => null);
           acc.set(item.id, d);

@@ -732,6 +732,16 @@ html[data-reduced-motion="true"] .aura-wr-ring-fill { transition: none; }
   html:not([data-reduced-motion="false"]) .aura-wr-ring-fill { transition: none; }
 }
 
+/* ---- Faded-out control bar -------------------------------------------- */
+/* Once the bar has finished fading out (PlayerOverlay stamps data-bar-faded,
+   and drops it in the commit that shows the bar again) the scrubber's sliding
+   spectrum holds still and resumes where it stopped: otherwise it ticked the
+   compositor on every display frame for the whole of playback, unseen. */
+[data-bar-faded] .aura-scrub-fill::before { animation-play-state: paused; }
+/* The volume slider's too. A rule of its own: a selector list holding a vendor
+   pseudo-element an engine does not know is dropped whole. */
+[data-bar-faded] .aura-slider::-webkit-slider-runnable-track { animation-play-state: paused; }
+
 /* ---- Legibility floor ----------------------------------------------- */
 /* Small grey text over the video is white 0.6 or more (0.55 is only just
    4.5:1 on this face over a white frame). `:where` keeps hover utilities

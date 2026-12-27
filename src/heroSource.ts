@@ -27,7 +27,9 @@
 //     every row BEFORE it has answered (or after HERO_SETTLE_MS since the
 //     first row with items, so one slow addon cannot hold the hero for a
 //     whole request timeout). A walked row (pending again after a failed
-//     hero-walk request) counts as answered.
+//     hero-walk request) counts as answered. A row showing the items of an
+//     earlier Home visit until its own request answers (`revalidate`) counts
+//     as pending, with no items.
 //   - One build, one hero: once a source is latched for a row build, a later
 //     answer in that build never replaces it.
 //   - While a build is not decided yet (a rebuild in flight) the latched
@@ -50,6 +52,7 @@ export interface HeroRowLike<T> {
   gen: number;
   status: HeroRowStatus;
   walked?: boolean;
+  revalidate?: boolean;
   items: readonly T[];
 }
 
@@ -60,11 +63,12 @@ export function settledHeroRow<R extends HeroRowLike<unknown>>(
   rows: readonly R[],
   graceOver: boolean,
 ): R | null | undefined {
+  const waiting = (r: R) => (r.status === "pending" && !r.walked) || r.revalidate === true;
   for (const r of rows) {
-    if (r.items.length > 0) return r;
-    if (r.status === "pending" && !r.walked && !graceOver) return undefined;
+    if (r.items.length > 0 && !r.revalidate) return r;
+    if (waiting(r) && !graceOver) return undefined;
   }
-  return rows.some((r) => r.status === "pending" && !r.walked) ? undefined : null;
+  return rows.some(waiting) ? undefined : null;
 }
 
 export interface HeroSource<T> {

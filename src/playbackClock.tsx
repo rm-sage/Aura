@@ -7,9 +7,11 @@
 // mpv reports the position about 30 times a second. Held in App's state, every
 // tick re-rendered App and everything it did not explicitly shield (the page
 // under the player, the rail, the hosts). Here only what actually shows the
-// position subscribes: PlayerOverlay (the scrubber and the clock), the Next-Up
-// card's notes, and App's per-tick logic, which runs as a subscription
-// (`usePlaybackClock`) and only sets state when its answer changes.
+// position subscribes: the player's scrubber and clock text (two
+// `PlaybackTimeView` leaves inside PlayerOverlay, whose own body does not), its
+// SkipController, the Next-Up card's notes, and per-tick logic (App's, the
+// live DVR estimate), which runs as a subscription (`usePlaybackClock`) and
+// only sets state when its answer changes.
 //
 // The one writer is usePlayback (src/app/usePlayback.ts): every owned `playback-update` tick,
 // and 0 on a fresh load. Nothing else writes it.
@@ -76,9 +78,19 @@ export function usePlaybackClock(
   }, deps);
 }
 
+function getPlaybackSecond(): number {
+  return Math.floor(current);
+}
+
 /** Render prop for a piece of a larger component that shows the position:
- *  only this subtree re-renders per tick. */
-export function PlaybackTimeView({ children }: { children: (time: number) => ReactNode }) {
-  const time = usePlaybackTime();
+ *  only this subtree re-renders per tick. `coarse` (for a piece nobody can see
+ *  right now, or one that prints whole seconds) hands it the floored position,
+ *  so it re-renders once a second instead; the render that turns it off already
+ *  reads the exact one. */
+export function PlaybackTimeView({ coarse = false, children }: {
+  coarse?: boolean;
+  children: (time: number) => ReactNode;
+}) {
+  const time = useSyncExternalStore(subscribePlaybackTime, coarse ? getPlaybackSecond : getPlaybackTime);
   return <>{children(time)}</>;
 }

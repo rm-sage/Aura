@@ -4,6 +4,7 @@ paths:
   - "src-tauri/src/streaming.rs"
   - "src/streamMeta.ts"
   - "src/streamFreshness.ts"
+  - "src/streamCache.ts"
   - "src/nextUp.ts"
   - "src/SourceSwitcher.tsx"
   - "src/views/DetailView.tsx"
@@ -44,7 +45,8 @@ Full rules and history: `.claude/rules/streams.md`.
 
 1. **Every `StreamEntry` that reaches the frontend is playable**: `sanitize_stream` filters the url
    (scheme, length) BEFORE the "url or infoHash" gate, never after.
-2. **`fetch_streams` returns ADDON order, deterministically** (tasks tagged by addon index and sorted;
+2. **`fetch_streams` returns ADDON order, deterministically** (`StreamMerge` merges in addon-index order. For Detail only it also sends the leading addons' rows as
+   they finish, always a prefix of the reply; `src/streamCache.ts` shares and caches the request;
    `JoinSet::join_next` yields completion order).
 3. So `pickFirstStreamForEpisode` (`src/nextUp.ts`) takes `streams[0]`, full stop: no filtering or
    re-ranking (for AIOStreams users that order IS their sort), scoped through `streamQueryAddons`.

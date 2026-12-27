@@ -623,15 +623,13 @@ select,
     );
     background-size: 200% 100%;
     background-repeat: repeat-x;
-    /* steps(600): 30 updates a second, not one per display frame. A
-       background-position loop repaints on the main thread, and this strip
-       sits where its damage made the compositor redraw about 20 backdrop
-       passes (the Home frost badges, the rail, the search bar) on EVERY
-       frame: measured on Home (2575 x 1038, 240 Hz), 23 passes and 5.4 ms
-       of GPU-process time per frame with it smooth, 7 and 1.7 ms stepped
-       (round 11). A step moves the sweep about 9 px of a 5000 px tile, under
-       a third of a level: it still reads as a smooth drift. */
-    animation: aura-sweep-anim 20s steps(600) infinite;
+    /* PAUSED on purpose: src/ambientClock.ts moves it, 15 times a second. A
+       running loop restyles and draws on every display frame, `steps()`
+       included. This strip also sits where its damage makes the compositor
+       redraw about 20 backdrop passes (the Home frost badges, the rail, the
+       search bar). A step is under half a level of the gradient: it still
+       reads as a smooth drift. Never set this running. */
+    animation: aura-sweep-anim 20s linear infinite paused;
     mix-blend-mode: screen;  }
 
   /* ---------------------------------------------------------------- */
@@ -680,18 +678,18 @@ select,
     );
     background-size: 100vw 100%;
     background-repeat: repeat-x;
-    /* Compositor-thread sweep. Released automatically while the parent
-       is display:none during playback (the pseudo isn't rendered).
-       steps(1080): 30 moves a second, not one per display frame. Even on
-       the compositor a moving full-window layer damages the whole window,
+    /* Moved by src/ambientClock.ts, 15 times a second (PAUSED here, like
+       .aura-sweep). Released automatically while the parent is display:none
+       during playback (the pseudo isn't rendered). Not once per display
+       frame: even on the compositor a moving full-window layer damages the whole window,
        so every backdrop pass in it (the Home frost badges, the rail, the
        search bar) was redrawn on every frame of an idle page: measured on
        Home (2575 x 1038, 240 Hz), 23 passes and 4.2 ms of GPU-process time
        per frame smooth, about 2.5 passes stepped (round 11). A step moves
-       it under 4 px of a window-wide gradient of 0.06 to 0.10 alpha: no
+       it under 7 px of a window-wide gradient of 0.06 to 0.10 alpha: no
        visible change. */
     will-change: transform;
-    animation: aura-sweep-x 36s steps(1080) infinite;
+    animation: aura-sweep-x 36s linear infinite paused;
   }
 
   /* ---------------------------------------------------------------- */
@@ -780,9 +778,9 @@ select,
     /* Same loop period as the sweep so the gradient under the letters
        progresses in lockstep with the bar; the visual is the bar's
        spectrum animated through a glyph window. */
-    /* Stepped like .aura-sweep (30 updates a second, same period, so the
-       two stay in lockstep): a step is a fraction of a pixel here. */
-    animation: aura-sweep-anim 20s steps(600) infinite;    user-select: none;
+    /* Moved with .aura-sweep by src/ambientClock.ts (one phase, same period,
+       so the two stay in lockstep): a step is a fraction of a pixel here. */
+    animation: aura-sweep-anim 20s linear infinite paused;    user-select: none;
   }
 
   /* ---------------------------------------------------------------- */
@@ -1279,12 +1277,12 @@ select,
     filter: drop-shadow(0 1px 0 rgba(0, 0, 0, 0.45))
             drop-shadow(0 0 14px rgb(var(--ln-accent-rgb) /0.20));
 
-    /* steps(540): 30 updates a second (the .aura-title rule, round 11), not
-       one per display frame. A `background-position` loop is a main-thread
+    /* Moved by src/ambientClock.ts (the .aura-title rule), not once per
+       display frame. A `background-position` loop is a main-thread
        repaint of the glyphs and a re-run of both drop-shadows on every frame.
-       A step moves the 200% pastel gradient about 1.2 px on this 42 px title
-       (under half an 8-bit level), so the drift reads exactly as before. */
-    animation: aura-sweep-anim 18s steps(540) infinite;    user-select: none;
+       A step moves the 200% pastel gradient about 2.4 px on this 42 px title
+       (under one 8-bit level), so the drift reads exactly as before. */
+    animation: aura-sweep-anim 18s linear infinite paused;    user-select: none;
   }
 
   /* ---------------------------------------------------------------- */

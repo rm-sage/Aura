@@ -3,6 +3,7 @@
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useImageEpoch, withImageBust } from "./imageCacheBust";
+import type { ImageMemory } from "./imageMemory";
 
 // ---------------------------------------------------------------------------
 // ImageLoader: global graceful fade-in for every poster / backdrop / logo.
@@ -55,6 +56,11 @@ export interface ImageLoaderProps {
    *  (CATALOG_FADE_MS) that also runs when the browser already has the image,
    *  with the skeleton crossfading out under it. See the fade effect below. */
   catalog?: boolean;
+  /** A windowed list's record of the art it has already shown (imageMemory.ts).
+   *  A tile whose URL is in it was only unmounted by scrolling past, so it is
+   *  simply there again: no skeleton, no fade, no wait for the observer. Not
+   *  for `catalog` art. */
+  memory?: ImageMemory;
 }
 
 /** The catalog fade (2026-11-25; the user: catalog images should "slowly fade
@@ -106,8 +112,15 @@ export default function ImageLoader({
   fallback,
   perfLabel,
   catalog = false,
+  memory,
 }: ImageLoaderProps) {
-  const [loaded, setLoaded] = useState(false);
+  // Cache-bust epoch: appended to the loaded URL so "Reload cached posters"
+  // (Settings > Storage) forces a fresh fetch of every image. No-op at epoch 0.
+  const imgEpoch = useImageEpoch();
+  // Shown before by this tile's list (see `memory`): starts out loaded.
+  const shownBefore = () => !!memory && !!src && memory.has(withImageBust(src, imgEpoch));
+  const [recalled, setRecalled] = useState(shownBefore);
+  const [loaded, setLoaded] = useState(recalled);
   // Catalog fade only: the skeleton stays (fading out) until the image's fade
   // has finished.
   const [settled, setSettled] = useState(false);
@@ -142,18 +155,17 @@ export default function ImageLoader({
   // below uses an explicit `rootMargin` of 600 px on every axis so
   // anything within ~600 px of the viewport — including off-screen
   // tiles in a horizontally-scrolled row — is pre-fetched.
-  const [inView, setInView] = useState(loading === "eager");
+  const [inView, setInView] = useState(loading === "eager" || recalled);
   const wrapperRef = useRef<HTMLSpanElement>(null);
   const ref = useRef<HTMLImageElement>(null);
-  // Cache-bust epoch — appended to the loaded URL so "Reload cached posters"
-  // (Settings > Storage) forces a fresh fetch of every image. No-op at epoch 0.
-  const imgEpoch = useImageEpoch();
 
   // Reset state whenever the src changes so the new image fades in cleanly.
   useEffect(() => {
     const img = ref.current;
     const ready = !!img && img.complete && img.naturalWidth > 0;
-    setLoaded(false);
+    const known = shownBefore();
+    setRecalled(known);
+    setLoaded(known);
     // An image already complete keeps `settled`: `loaded` comes back true in
     // this same batch, so the fade effect would not run to settle it again,
     // and a settled catalog card whose src swapped to a cached URL (a CW
@@ -193,7 +205,11 @@ export default function ImageLoader({
     if (!fades || !loaded) return;
     const img = ref.current;
     const reduced = document.documentElement.getAttribute("data-reduced-motion") === "true";
-    if (!img || reduced || typeof img.animate !== "function") { setSettled(true); return; }
+    // Under the opaque boot splash the fade is never seen, and the splash waits
+    // for the art (HomeView firstViewDrawn): it settles at once there, and the
+    // splash's own dissolve is the fade the user sees.
+    const covered = document.querySelector("[data-boot-cover]") !== null;
+    if (!img || reduced || covered || typeof img.animate !== "function") { setSettled(true); return; }
     const scrolling = document.documentElement.hasAttribute("data-aura-scrolling");
     const timing: KeyframeAnimationOptions = {
       duration: scrolling ? CATALOG_FADE_SCROLL_MS : CATALOG_FADE_MS,
@@ -317,7 +333,8 @@ export default function ImageLoader({
           })()}
           alt={alt}
           draggable={draggable}
-          decoding={decoding}
+          // A recalled image is decoded with the frame it first shows in.
+          decoding={recalled ? "sync" : decoding}
           // Drop the native `loading` attribute — our IntersectionObserver
           // above already gates when the <img> mounts. Setting `loading=lazy`
           // here on top of our gate would just reintroduce the original
@@ -344,6 +361,9 @@ export default function ImageLoader({
                 );
               }
               setLoaded(true);
+              // Only its own URL: a swapped or retried one is not what the
+              // tile asks for when it mounts again.
+              if (memory && src && !fallbackSrc && retryNonce === 0) memory.add(withImageBust(src, imgEpoch));
               if (ref.current) onLoad?.(ref.current);
             };
             if (typeof img.decode === "function") {
@@ -353,6 +373,12 @@ export default function ImageLoader({
             }
           }}
           onError={() => {
+            // Shown before, but its bytes are gone: load it like a new tile.
+            if (recalled && src) {
+              memory?.delete(withImageBust(src, imgEpoch));
+              setRecalled(false);
+              setLoaded(false);
+            }
             // First-failure recovery: if the broken URL is an RPDB
             // poster (per-user API key in the path; common revocation
             // / rate-limit failure mode), retry once from metahub
