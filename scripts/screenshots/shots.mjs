@@ -127,6 +127,24 @@ function accountFiller(lib) {
   }
 }
 
+/** Search report: the addons are the user's own, and a note or an error can
+ *  quote anything, so names and messages are invented. Counts stay. */
+function searchReportFiller(lib) {
+  const names = ["Stream Finder", "Movie Index", "Cinema Hub", "Open Reel", "Film Shelf", "Night Owl", "Reel Search", "Picture House"];
+  const panel = document.querySelector("[role='dialog'][aria-label='Search report']");
+  if (!panel) throw new Error("the search report is not open");
+  for (const sec of panel.querySelectorAll("section")) {
+    const title = sec.querySelector("h4 span")?.textContent?.trim();
+    if (title === "Notes") lib.setStyle(sec, "display", "none");
+    if (title !== "Addons") continue;
+    [...sec.querySelectorAll("li")].forEach((li, i) => {
+      lib.setElText(li.querySelector(".aura-report-label"), names[i] ?? `Addon ${i + 1}`);
+      const why = li.querySelector(".aura-report-text");
+      if (why) lib.setElText(why, "The addon did not answer in time.");
+    });
+  }
+}
+
 /** Hover a catalog card on Home: the row titled `row` (else the first catalog
  *  row) and the card whose name contains `title` (else the second fully
  *  visible card). Tags the card `data-shot-hover-card` for the crop. */
@@ -428,6 +446,59 @@ export const shots = [
     },
     async cleanup(page, h) {
       await page.evaluate(() => document.querySelectorAll("[data-shot-hero]").forEach((e) => e.removeAttribute("data-shot-hero"))).catch(() => {});
+      await h.closeDetail();
+    },
+  },
+  {
+    name: "search-report",
+    out: "search-report.png",
+    desc: "The search report open from the streams count: what was filtered out and how each addon did",
+    kind: "feature",
+    crop: ["[data-shot-streams-head]", "[role='dialog'][aria-label='Search report']"],
+    pad: 14,
+    async steps(page, h, s) {
+      await h.open(h.opts.detail ?? "movie:tt15239678"); // Dune: Part Two
+      const count = await h.first("button.aura-detail-count.is-button", { timeout: 60000 });
+      if (!count) h.skip("no search report (no addon sent any messages)");
+      await page.evaluate(() => document.querySelector("button.aura-detail-count.is-button")
+        ?.closest(".aura-detail-head")?.setAttribute("data-shot-streams-head", ""));
+      await h.sleep(1200);
+      await count.click(); // opens the report only
+      s.open = true;
+      if (!(await h.first("[role='dialog'][aria-label='Search report']", { timeout: 5000 }))) h.skip("the report did not open");
+      await h.sleep(900);
+      await h.mouseAway();
+    },
+    async mask(page, h) { await h.mask(searchReportFiller); },
+    async cleanup(page, h, s) {
+      if (s.open && (await h.visible("[role='dialog'][aria-label='Search report']"))) await h.escape();
+      await page.evaluate(() => document.querySelectorAll("[data-shot-streams-head]").forEach((e) => e.removeAttribute("data-shot-streams-head"))).catch(() => {});
+      await h.closeDetail();
+    },
+  },
+  {
+    name: "stream-marks",
+    out: "stream-marks.png",
+    desc: "Streams with their marks in a strip across the top of the quality box",
+    kind: "feature",
+    crop: ["[data-shot-marked='0']", "[data-shot-marked='1']"],
+    pad: 0,
+    async steps(page, h) {
+      await h.open(h.opts.detail ?? "movie:tt15239678"); // Dune: Part Two
+      if (!(await h.first(".aura-stream-row .aura-stream-marks", { timeout: 60000 }))) h.skip("no stream on this title has a mark");
+      await h.sleep(2500); // late addons can still push rows
+      // The first marked row and the one after it, whole and in view.
+      await page.evaluate(() => {
+        const rows = [...document.querySelectorAll(".aura-stream-row")];
+        const i = rows.findIndex((r) => r.querySelector(".aura-stream-marks"));
+        rows[i]?.scrollIntoView({ block: "center" });
+        rows.slice(i, i + 2).forEach((r, n) => r.setAttribute("data-shot-marked", String(n)));
+      });
+      await h.sleep(600);
+      await h.mouseAway();
+    },
+    async cleanup(page, h) {
+      await page.evaluate(() => document.querySelectorAll("[data-shot-marked]").forEach((e) => e.removeAttribute("data-shot-marked"))).catch(() => {});
       await h.closeDetail();
     },
   },
