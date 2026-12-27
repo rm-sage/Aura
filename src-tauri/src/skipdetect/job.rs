@@ -47,7 +47,7 @@ use super::audio::{self, RegionPass};
 use super::cache::{self, ThemeFp};
 use super::continuity::{self, Region, RmsMeter, Silence};
 use super::fingerprint::{Fingerprint, Fingerprinter, SR};
-use super::matcher::{self, EarlyEvent, EarlyRef, EarlyTracker, MatchSchedule, ThemeMatch};
+use super::matcher::{self, EarlyCurve, EarlyEvent, EarlyRef, EarlyTracker, MatchSchedule, ThemeMatch};
 use super::probe;
 use super::themes::{self, Kind, Step, ThemeMeta};
 
@@ -992,6 +992,10 @@ fn worker_loop(mut rx: mpsc::Receiver<WCmd>, tx: mpsc::UnboundedSender<WEvt>, t0
     let mut rms = RmsMeter::new();
     let mut sched = MatchSchedule::default();
     let mut themes: Vec<StreamTheme> = Vec::new();
+    // Each theme's BER curve, by theme index, folded as the region decodes, so
+    // a match compares only the audio since the last one. A theme that loads
+    // late catches up from the region's start.
+    let mut curves: HashMap<usize, EarlyCurve> = HashMap::new();
     let mut tracker = early.then(EarlyTracker::new);
     let mut origin = false;
     while let Some(cmd) = rx.blocking_recv() {
@@ -1017,7 +1021,14 @@ fn worker_loop(mut rx: mpsc::Receiver<WCmd>, tx: mpsc::UnboundedSender<WEvt>, t0
             let decoded_s = fpr.samples() as f64 / SR as f64;
             if sched.due(decoded_s, false) {
                 let q = fpr.fingerprint();
-                let results = themes.iter().map(|s| (s.idx, matcher::evaluate_theme(&s.t.fp, s.t.audible, q))).collect();
+                let results = themes
+                    .iter()
+                    .map(|s| {
+                        let c = curves.entry(s.idx).or_insert_with(|| EarlyCurve::new(&s.t.fp));
+                        c.extend(q);
+                        (s.idx, matcher::evaluate_theme_with_curve(&s.t.fp, s.t.audible, q, &c.curve()))
+                    })
+                    .collect();
                 if tx.send(WEvt::Matched { decoded_s, results }).is_err() {
                     return;
                 }

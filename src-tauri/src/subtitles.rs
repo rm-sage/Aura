@@ -106,6 +106,8 @@ pub async fn compute_opensubtitles_hash(url: String) -> Result<OpenSubtitlesHash
     let head_resp = client()
         .get(&url)
         .header("Range", format!("bytes=0-{}", HASH_CHUNK_BYTES - 1))
+        // The hash is over the file's raw bytes: never a compressed reply.
+        .header("Accept-Encoding", "identity")
         .send()
         .await
         .map_err(|e| format!("hash: first-chunk request failed: {e}"))?;
@@ -160,6 +162,7 @@ pub async fn compute_opensubtitles_hash(url: String) -> Result<OpenSubtitlesHash
     let last_resp = client()
         .get(&url)
         .header("Range", format!("bytes={tail_start}-{}", total - 1))
+        .header("Accept-Encoding", "identity")
         .send()
         .await
         .map_err(|e| format!("hash: last-chunk request failed: {e}"))?;

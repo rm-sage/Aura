@@ -29,7 +29,12 @@ serde = { version = "1", features = ["derive"] }
 # once from the rows themselves (`RawValue`), instead of a `Value` copy of
 # every merged row that Tauri would then serialize into a second copy.
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+# gzip + brotli: JSON (manifests, catalogs, series meta) arrives 5-6x smaller.
+# On by default for EVERY client, so one that moves bytes (media, downloads,
+# binaries) must build with `.no_gzip().no_brotli()`: decoding drops
+# Content-Length and hands over other bytes than the origin counted. Range
+# requests are NOT exempt. Each such client has a `wire_bytes_test.rs` case.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "gzip", "brotli"] }
 # gzip decompression for IPTV EPGs — many XMLTV guides are served as
 # `.xml.gz` FILES (body is gzip, not Content-Encoding), so reqwest's
 # transfer-decompression doesn't help; we detect the gzip magic + inflate.

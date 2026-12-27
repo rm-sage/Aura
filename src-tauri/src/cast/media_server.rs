@@ -61,6 +61,9 @@ fn upstream_client() -> &'static reqwest::Client {
             .connect_timeout(Duration::from_secs(15))
             .user_agent(concat!("Aura/", env!("CARGO_PKG_VERSION")))
             .redirect(reqwest::redirect::Policy::limited(5))
+            // The device gets the origin's own bytes, length and range.
+            .no_gzip()
+            .no_brotli()
             .build()
             .expect("cast upstream client init failed")
     })
@@ -276,4 +279,14 @@ pub(super) fn lan_ip_fallback() -> String {
             Some(s.local_addr().ok()?.ip().to_string())
         })
         .unwrap_or_else(|| "127.0.0.1".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_cast_is_never_asked_for_compressed() {
+        crate::wire_bytes_test::assert_raw_bytes(upstream_client()).await;
+    }
 }

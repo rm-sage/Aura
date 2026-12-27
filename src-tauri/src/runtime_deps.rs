@@ -179,6 +179,10 @@ fn sha256_file(path: &Path) -> std::io::Result<String> {
 /// The download client: rustls, HTTPS only (also across redirects, which
 /// GitHub release downloads always take), stall-bounded per read.
 fn download_client() -> Result<reqwest::Client, String> {
+    download_client_builder().build().map_err(|e| format!("client: {e}"))
+}
+
+fn download_client_builder() -> reqwest::ClientBuilder {
     // A bare `Client::new()` had no timeouts, so a connection that stalled
     // mid-body (sleep / resume, Wi-Fi handover) left `chunk()` pending forever:
     // the engine gate froze at its percentage with no Retry, and every later
@@ -188,9 +192,10 @@ fn download_client() -> Result<reqwest::Client, String> {
         .https_only(true)
         .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
         .read_timeout(DOWNLOAD_READ_TIMEOUT)
+        // Content-Length is the size cap's early check and the progress total.
+        .no_gzip()
+        .no_brotli()
         .user_agent(concat!("Aura/", env!("CARGO_PKG_VERSION"), " runtime-deps"))
-        .build()
-        .map_err(|e| format!("client: {e}"))
 }
 
 /// Stream `url` into `dest` (created / truncated), calling `on_progress` with
@@ -1148,6 +1153,12 @@ mod openpgp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn binaries_are_never_asked_for_compressed() {
+        let client = download_client_builder().https_only(false).build().unwrap();
+        crate::wire_bytes_test::assert_raw_bytes(&client).await;
+    }
 
     const SUMS_2026_12_06: &[u8] = include_bytes!("runtime_deps_testdata/yt-dlp-2026.12.06.SHA2-256SUMS");
     const SIG_2026_12_06: &[u8] = include_bytes!("runtime_deps_testdata/yt-dlp-2026.12.06.SHA2-256SUMS.sig");

@@ -72,6 +72,10 @@ fn proxy_client() -> &'static reqwest::Client {
             .read_timeout(Duration::from_secs(30))
             .user_agent(concat!("aura-bridge/", env!("CARGO_PKG_VERSION")))
             .redirect(reqwest::redirect::Policy::limited(5))
+            // The body and its Content-Length / Content-Range are forwarded
+            // as the origin sent them, so never ask for a compressed one.
+            .no_gzip()
+            .no_brotli()
             // SSRF guard on the CONNECT hop: a hostname that resolves only to a
             // private / loopback / link-local / cloud-metadata address is
             // refused, and every connection re-resolves so a DNS-rebind is caught
@@ -410,4 +414,14 @@ fn percent_encode(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_bridge_never_asks_for_compression() {
+        crate::wire_bytes_test::assert_raw_bytes(proxy_client()).await;
+    }
 }

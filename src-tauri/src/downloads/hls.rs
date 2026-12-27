@@ -268,11 +268,20 @@ fn short_net_err(e: &reqwest::Error) -> &'static str {
     }
 }
 
-async fn fetch_text(url: &str, job: &DownloadJob) -> Result<String, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
+/// Playlist and segment client. No compression: a segment is written as it
+/// arrives, and a byte-range one is checked against the length asked for.
+fn client(timeout: Duration) -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .no_gzip()
+        .no_brotli()
         .build()
-        .map_err(|e| e.to_string())?;
+}
+
+async fn fetch_text(url: &str, job: &DownloadJob) -> Result<String, String> {
+    let client = client(Duration::from_secs(30)).map_err(|e| e.to_string())?;
     let mut req = client.get(url);
     let mut saw_ua = false;
     for (k, v) in &job.headers {
@@ -485,12 +494,7 @@ async fn ledger_run(
     mut stop: watch::Receiver<Option<StopReason>>,
 ) -> Outcome {
     let media = work.join(MEDIA_FILE);
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(90))
-        .connect_timeout(Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::limited(10))
-        .build()
-    {
+    let client = match client(Duration::from_secs(90)) {
         Ok(c) => c,
         Err(e) => return Outcome::Fatal(format!("Could not start the download: {e}")),
     };
@@ -941,6 +945,11 @@ fn publish(job: &DownloadJob, out: &std::path::Path) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn segments_are_never_asked_for_compressed() {
+        crate::wire_bytes_test::assert_raw_bytes(&client(Duration::from_secs(5)).unwrap()).await;
+    }
 
     const VOD: &str = "#EXTM3U\n\
 #EXT-X-TARGETDURATION:6\n\

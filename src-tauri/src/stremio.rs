@@ -1,7 +1,7 @@
 // Aura — © 2026 rm-sage. AGPL-3.0-or-later. See LICENSE for full notice.
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::addons::{self, AddonEntry};
 use crate::auth::SESSION_EXPIRED;
+use crate::single_flight::SingleFlight;
 
 // ---------------------------------------------------------------------------
 // HTTP clients
@@ -27,8 +28,10 @@ static ACCOUNT_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 // dynamically (internal health checks per request) so repeated fetches
 // show up as high-frequency status hits in their logs.
 //
-// `MANIFEST_TTL` (24 h) is the single cache window — entries inside it
-// serve verbatim. Addon manifests describe long-lived capabilities
+// `MANIFEST_TTL` (24 h) is the cache window: entries inside it serve
+// verbatim, to every caller. Home alone may also be shown an entry past it,
+// up to `MANIFEST_HOME_MAX_AGE`, while a fresh one is fetched (see
+// `get_addon_manifest`). Addon manifests describe long-lived capabilities
 // (catalogs / resources / id prefixes); they change at the cadence of
 // an addon redeploy, not per-request. Tolerating up to a day of
 // staleness dramatically improves cold-launch responsiveness for users
@@ -41,9 +44,15 @@ static ACCOUNT_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 // (synchronous JSON write through a temp-file + rename, ~10–50 ms).
 // At app boot, [`init_manifest_cache_path`] is called from lib.rs
 // setup with the data-dir path; that function also reads the file once
-// and populates memory with any entry still inside `MANIFEST_TTL`.
+// and populates memory with any entry still inside `MANIFEST_HOME_MAX_AGE`.
 static MANIFEST_CACHE: OnceLock<Mutex<HashMap<String, ManifestCacheEntry>>> = OnceLock::new();
 const MANIFEST_TTL: Duration = Duration::from_secs(86_400); // 24h
+const MANIFEST_HOME_MAX_AGE: Duration = Duration::from_secs(3 * 86_400);
+
+/// One network fetch per addon at a time (`fetch_manifest`): Home, the
+/// capability hints and the fan-outs all ask for the same cold manifest at
+/// once.
+static MANIFEST_FLIGHTS: SingleFlight<Result<(WireManifest, bool), String>> = SingleFlight::new();
 
 /// On-disk cache file path. Set once at boot by [`init_manifest_cache_path`].
 /// When absent (test runs / pre-setup callers), disk persistence is a
@@ -147,7 +156,7 @@ pub fn init_manifest_cache_path(path: PathBuf) {
             Err(_) => continue, // negative timestamp = corrupt
         };
         match now.duration_since(cached_at) {
-            Ok(age) if age <= MANIFEST_TTL => {
+            Ok(age) if age <= MANIFEST_HOME_MAX_AGE => {
                 cache.insert(url, ManifestCacheEntry {
                     wire: disk.wire,
                     has_search: disk.has_search,
@@ -1414,22 +1423,33 @@ async fn fetch_manifest(base: &str) -> Result<(WireManifest, bool), String> {
     // point. Manifests rarely change for installed addons (capabilities
     // are tied to the addon's deploy, not per-request), and the
     // user-facing `Refresh` button (`refresh_addon_manifest`) drops the
-    // entry to force a fresh fetch when needed. MANIFEST_TTL is the
-    // same window the disk-cache warm-start uses, so a cold launch can
-    // serve an addon's manifest from local storage instead of a
-    // network round-trip.
-    {
-        let cache = manifest_cache().lock().unwrap();
-        if let Some(entry) = cache.get(base) {
-            let age = SystemTime::now()
-                .duration_since(entry.cached_at)
-                .unwrap_or(Duration::MAX);
-            if age < MANIFEST_TTL {
-                return Ok((entry.wire.clone(), entry.has_search));
-            }
-        }
+    // entry to force a fresh fetch when needed. The cache is warmed from
+    // disk, so a cold launch can serve an addon's manifest from local
+    // storage instead of a network round-trip.
+    if let Some(hit) = cached_manifest(base, MANIFEST_TTL) {
+        return Ok(hit);
     }
+    let key = base.to_string();
+    MANIFEST_FLIGHTS
+        .run(base, download_manifest(key.clone()), move |answer| {
+            if let Ok((wire, has_search)) = answer {
+                remember_manifest(&key, wire, *has_search);
+            }
+        })
+        .await
+        .unwrap_or_else(|| Err("Manifest fetch failed: internal error".into()))
+}
 
+/// The cached manifest for `base`, when it is younger than `max_age`.
+fn cached_manifest(base: &str, max_age: Duration) -> Option<(WireManifest, bool)> {
+    let cache = manifest_cache().lock().unwrap();
+    let entry = cache.get(base)?;
+    let age = SystemTime::now().duration_since(entry.cached_at).unwrap_or(Duration::MAX);
+    (age < max_age).then(|| (entry.wire.clone(), entry.has_search))
+}
+
+/// The network half of `fetch_manifest`.
+async fn download_manifest(base: String) -> Result<(WireManifest, bool), String> {
     let wire: WireManifest = client()
         .get(format!("{base}/manifest.json"))
         .send()
@@ -1445,8 +1465,6 @@ async fn fetch_manifest(base: &str) -> Result<(WireManifest, bool), String> {
         wire.catalogs.iter().map(|c| c.extra.as_slice()),
         &wire.resources,
     );
-    remember_manifest(base, &wire, has_search);
-
     Ok((wire, has_search))
 }
 
@@ -3193,8 +3211,11 @@ pub async fn refresh_addon_manifest<R: tauri::Runtime>(
     // Drop the cached entry BEFORE the refetch so the very next call
     // sees the cache miss and hits the network. We also drop any
     // catalog-level success caches keyed against this base so the
-    // refresh actually surfaces the new state on next home load.
+    // refresh actually surfaces the new state on next home load. A fetch
+    // already in flight started before the click: nobody new joins it, and
+    // its answer must not land over this one.
     manifest_cache().lock().unwrap().remove(&base);
+    MANIFEST_FLIGHTS.forget(&base);
     // Mirror the eviction to disk so the next launch doesn't warm an
     // entry the user just asked to discard.
     save_manifest_cache_to_disk();
@@ -3293,11 +3314,35 @@ pub async fn refresh_addon_manifest<R: tauri::Runtime>(
     Ok(RefreshedAddonManifest { manifest: addon_manifest_from_wire(wire, has_search), entry, collection })
 }
 
+/// The addon's manifest, from the 24 h cache or the network.
+///
+/// `allow_stale` is for Home's row list ONLY: an expired entry (up to
+/// `MANIFEST_HOME_MAX_AGE`) is returned at once, so a launch a day later does
+/// not wait on every addon before it can lay out a row, and a fresh copy is
+/// fetched behind it. When the rows it declares differ, the Tauri event
+/// `aura:addon-manifest-refreshed` (`{ url }`) says so. Everyone else, the
+/// capability hints first of all, must read the live manifest and leaves it
+/// off.
 #[tauri::command]
-pub async fn get_addon_manifest(addon_url: String) -> Result<AddonManifest, String> {
+pub async fn get_addon_manifest<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    addon_url: String,
+    allow_stale: Option<bool>,
+) -> Result<AddonManifest, String> {
     validate_url(&addon_url)?;
     let base = normalise_addon_base(&addon_url);
-    let (wire, has_search) = fetch_manifest(&base).await?;
+    let expired = if allow_stale == Some(true) && cached_manifest(&base, MANIFEST_TTL).is_none() {
+        cached_manifest(&base, MANIFEST_HOME_MAX_AGE)
+    } else {
+        None
+    };
+    let (wire, has_search) = match expired {
+        Some(shown) => {
+            revalidate_home_manifest(app, addon_url, base.clone(), &shown.0);
+            shown
+        }
+        None => fetch_manifest(&base).await?,
+    };
     let label = log_label(&wire.name, &base);
     crate::devlog!(
         info, "manifest",
@@ -3305,6 +3350,43 @@ pub async fn get_addon_manifest(addon_url: String) -> Result<AddonManifest, Stri
         label, wire.catalogs.len(), has_search,
     );
     Ok(addon_manifest_from_wire(wire, has_search))
+}
+
+/// Fetch the manifest behind an expired one Home was just handed, once per
+/// addon at a time however often Home rebuilds meanwhile, and report a change
+/// in its rows. A failure changes nothing: Home keeps what it shows.
+fn revalidate_home_manifest<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    addon_url: String,
+    base: String,
+    shown: &WireManifest,
+) {
+    use tauri::Emitter;
+    static RUNNING: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    if !RUNNING.lock().unwrap().insert(base.clone()) {
+        return;
+    }
+    let shown = home_rows(shown);
+    tokio::spawn(async move {
+        let fresh = fetch_manifest(&base).await;
+        RUNNING.lock().unwrap().remove(&base);
+        if fresh.is_ok_and(|(wire, _)| home_rows(&wire) != shown) {
+            let _ = app.emit("aura:addon-manifest-refreshed", serde_json::json!({ "url": addon_url }));
+        }
+    });
+}
+
+/// What Home builds its rows from: the addon's name, and each catalog it does
+/// not skip as (type, id, title), in order.
+fn home_rows(wire: &WireManifest) -> (String, Vec<(String, String, String)>) {
+    let manifest = addon_manifest_from_wire(wire.clone(), false);
+    let rows = manifest
+        .catalogs
+        .into_iter()
+        .filter(|c| !c.is_search_only && !c.is_hidden_from_home)
+        .map(|c| (c.media_type, c.id, c.name))
+        .collect();
+    (manifest.name, rows)
 }
 
 /// The frontend view of a manifest: display-ready catalogs plus the search
@@ -5987,12 +6069,127 @@ impl AddonFetchOutput {
     }
 }
 
+/// Merges the fan-out's answers into the list `fetch_streams` returns, in
+/// ADDON order however they land. The reply and the partial lists sent ahead
+/// of it come out of this one merge, so a partial list is always the start of
+/// the reply: rows are only ever added after the ones already sent.
+struct StreamMerge {
+    /// Each addon's name as its rows carry it, by addon index.
+    names: Vec<String>,
+    /// Answers that landed while an addon before them is still working.
+    waiting: Vec<Option<AddonFetchOutput>>,
+    /// How many addons, counted from the first, are merged.
+    next: usize,
+    /// Rows in the last partial list handed out.
+    sent: usize,
+    streams: Vec<StreamEntry>,
+    /// Dedup key -> index in `streams`, so a dropped duplicate can hand over
+    /// what only it knows (see the early_release carry below).
+    seen: HashMap<String, usize>,
+    metadata: StreamMetadata,
+}
+
+impl StreamMerge {
+    fn new(names: Vec<String>) -> Self {
+        Self {
+            waiting: names.iter().map(|_| None).collect(),
+            names,
+            next: 0,
+            sent: 0,
+            streams: Vec::new(),
+            seen: HashMap::new(),
+            metadata: StreamMetadata::default(),
+        }
+    }
+
+    /// Takes the answer of the addon at `idx`. Returns the rows so far when it
+    /// added some, more addons are still to answer, and none of those can put
+    /// a row above the ones returned.
+    fn land(&mut self, idx: usize, out: AddonFetchOutput) -> Option<&[StreamEntry]> {
+        self.waiting[idx] = Some(out);
+        while let Some(out) = self.waiting.get_mut(self.next).and_then(Option::take) {
+            self.merge(out);
+            self.next += 1;
+        }
+        if self.next == self.names.len() || self.streams.len() == self.sent || self.rows_could_move() {
+            return None;
+        }
+        self.sent = self.streams.len();
+        Some(&self.streams)
+    }
+
+    /// The list is shown grouped by addon name, so a second addon of the same
+    /// name (two AIOStreams) adds its rows to the first one's group, above any
+    /// group between them. True while such an answer is still to come.
+    fn rows_could_move(&self) -> bool {
+        let mut groups: Vec<&str> = Vec::new();
+        for s in &self.streams {
+            if !groups.contains(&s.addon_name.as_str()) {
+                groups.push(&s.addon_name);
+            }
+        }
+        // Nothing sits below the last group: it may still grow.
+        groups.pop();
+        self.names.iter().zip(&self.waiting).skip(self.next).any(|(name, out)| {
+            groups.contains(&name.as_str()) && out.as_ref().map_or(true, |o| !o.streams.is_empty())
+        })
+    }
+
+    /// Everything that landed. An addon whose task panicked never did, so the
+    /// ones after it are still waiting here.
+    fn finish(mut self) -> StreamFetchResult {
+        for out in std::mem::take(&mut self.waiting).into_iter().flatten() {
+            self.merge(out);
+        }
+        StreamFetchResult { streams: self.streams, metadata: self.metadata }
+    }
+
+    fn merge(&mut self, out: AddonFetchOutput) {
+        if out.failed {
+            self.metadata.failed_addons += 1;
+        }
+        for s in out.streams {
+            match self.seen.get(&stream_dedup_key(&s)) {
+                None => {
+                    self.seen.insert(stream_dedup_key(&s), self.streams.len());
+                    self.streams.push(s);
+                }
+                // The first addon's copy is kept (addon order), but AIOStreams'
+                // early-release flag rides only on ITS copy: an earlier addon
+                // returning the same url or hash would otherwise drop the
+                // flag, the row's chip and a proof file from the count.
+                Some(&i) => {
+                    if let Some(flag) = s.early_release {
+                        let kept = &mut self.streams[i].early_release;
+                        if kept.as_ref().map_or(true, |k| flag.evidence && !k.evidence) {
+                            *kept = Some(flag);
+                        }
+                    }
+                }
+            }
+        }
+        self.metadata.errors.extend(out.errors);
+        self.metadata.warnings.extend(out.warnings);
+        self.metadata.info.extend(out.info);
+        self.metadata.stats.extend(out.stats);
+    }
+}
+
+/// `on_partial` (the Detail page) gets the rows of the leading addons as they
+/// answer, so a slow addon only holds back its own rows and those after it.
+/// Every other caller leaves it out. The reply is the same either way, and is
+/// the only complete one: a partial list has no messages, and an early-release
+/// flag that only a later duplicate carries is not on it yet.
 #[tauri::command]
 pub async fn fetch_streams(
+    webview: tauri::Webview,
     addons: Vec<AddonEntry>,
     media_type: String,
     id: String,
+    on_partial: Option<tauri::ipc::JavaScriptChannelId>,
 ) -> Result<StreamFetchResult, String> {
+    // Before any return: dropping the channel is what frees the page's callback.
+    let on_partial = on_partial.map(|c| c.channel_on::<_, Vec<StreamEntry>>(webview));
     if addons.is_empty() {
         crate::devlog!(warn, "streams", "fetch_streams: no addons installed");
         return Ok(StreamFetchResult {
@@ -6023,6 +6220,8 @@ pub async fn fetch_streams(
     // stream is "first" and auto-advance would play something other than the
     // top of the list the user was looking at.
     let mut set: tokio::task::JoinSet<(usize, AddonFetchOutput)> = tokio::task::JoinSet::new();
+    // Capped as `sanitize_stream` caps the name on each row.
+    let mut merge = StreamMerge::new(addons.iter().map(|a| cap(a.name.clone(), 64)).collect());
 
     for (addon_idx, addon) in addons.into_iter().enumerate() {
         let media_type = safe_type.clone();
@@ -6223,52 +6422,29 @@ pub async fn fetch_streams(
         });
     }
 
-    let mut all: Vec<StreamEntry> = Vec::new();
-    // Dedup key -> index in `all`, so a dropped duplicate can hand over what
-    // only it knows (see the early_release carry below).
-    let mut seen: HashMap<String, usize> = HashMap::new();
-    let mut metadata = StreamMetadata::default();
-    // Drain, then restore addon order before merging. Sorting here rather than
-    // awaiting the tasks in sequence keeps the fan-out fully parallel.
-    let mut outputs: Vec<(usize, AddonFetchOutput)> = Vec::new();
+    // The merge restores addon order. Doing it there rather than awaiting the
+    // tasks in sequence keeps the fan-out fully parallel.
     while let Some(task_result) = set.join_next().await {
         match task_result {
-            Ok(tagged) => outputs.push(tagged),
-            // A panicked addon task was asked and gave no answer.
-            Err(_) => metadata.failed_addons += 1,
-        }
-    }
-    outputs.sort_by_key(|(idx, _)| *idx);
-
-    for (_, out) in outputs {
-        if out.failed {
-            metadata.failed_addons += 1;
-        }
-        for s in out.streams {
-            match seen.get(&stream_dedup_key(&s)) {
-                None => {
-                    seen.insert(stream_dedup_key(&s), all.len());
-                    all.push(s);
-                }
-                // The first addon's copy is kept (addon order), but AIOStreams'
-                // early-release flag rides only on ITS copy: an earlier addon
-                // returning the same url or hash would otherwise drop the
-                // flag, the row's chip and a proof file from the count.
-                Some(&i) => {
-                    if let Some(flag) = s.early_release {
-                        let kept = &mut all[i].early_release;
-                        if kept.as_ref().map_or(true, |k| flag.evidence && !k.evidence) {
-                            *kept = Some(flag);
-                        }
-                    }
+            Ok((idx, out)) => {
+                let Some(rows) = merge.land(idx, out) else { continue };
+                if let Some(channel) = &on_partial {
+                    crate::devlog!(
+                        info,
+                        "streams",
+                        "partial list: {} streams, {} addon(s) still to answer",
+                        rows.len(),
+                        set.len()
+                    );
+                    // A send fails only when the page that asked is gone.
+                    let _ = channel.send(rows.to_vec());
                 }
             }
+            // A panicked addon task was asked and gave no answer.
+            Err(_) => merge.metadata.failed_addons += 1,
         }
-        metadata.errors.extend(out.errors);
-        metadata.warnings.extend(out.warnings);
-        metadata.info.extend(out.info);
-        metadata.stats.extend(out.stats);
     }
+    let StreamFetchResult { streams: all, metadata } = merge.finish();
 
     crate::devlog!(
         info,
@@ -7957,6 +8133,66 @@ mod tests {
         assert!(!line.contains(CONFIG_UUID), "{line}");
     }
 
+    // ---- Manifest cache ----------------------------------------------------
+
+    fn wire_manifest(catalogs: serde_json::Value) -> WireManifest {
+        serde_json::from_value(serde_json::json!({ "id": "t", "name": "Test", "catalogs": catalogs })).unwrap()
+    }
+
+    /// Past the TTL an entry is Home's alone, and past Home's limit nobody's.
+    #[test]
+    fn an_expired_manifest_is_only_served_to_the_longer_window() {
+        let base = "https://expired.example.dev";
+        let hour = Duration::from_secs(3600);
+        for (age, live, home) in [(hour, true, true), (30 * hour, false, true), (80 * hour, false, false)] {
+            manifest_cache().lock().unwrap().insert(base.into(), ManifestCacheEntry {
+                wire: wire_manifest(serde_json::json!([])),
+                has_search: false,
+                cached_at: SystemTime::now() - age,
+            });
+            assert_eq!(cached_manifest(base, MANIFEST_TTL).is_some(), live, "{age:?}");
+            assert_eq!(cached_manifest(base, MANIFEST_HOME_MAX_AGE).is_some(), home, "{age:?}");
+        }
+        manifest_cache().lock().unwrap().remove(base);
+    }
+
+    /// Only what Home lays out counts as a change.
+    #[test]
+    fn home_rows_ignore_what_home_skips() {
+        let top = serde_json::json!({ "type": "movie", "id": "top", "name": "Top" });
+        let hidden = serde_json::json!({ "type": "movie", "id": "genre", "name": "Genre", "showInHome": false });
+        let search = serde_json::json!({
+            "type": "movie", "id": "find", "extra": [{ "name": "search", "isRequired": true }],
+        });
+        let shown = home_rows(&wire_manifest(serde_json::json!([top])));
+        assert_eq!(shown, home_rows(&wire_manifest(serde_json::json!([hidden, top, search]))));
+        let renamed = serde_json::json!({ "type": "movie", "id": "top", "name": "Popular" });
+        assert_ne!(shown, home_rows(&wire_manifest(serde_json::json!([renamed]))));
+        assert_ne!(shown, home_rows(&wire_manifest(serde_json::json!([]))));
+    }
+
+    /// Concurrent callers of a cold manifest make one request, the answer is
+    /// cached, and a Refresh during the fetch keeps the old answer out.
+    #[tokio::test]
+    async fn a_cold_manifest_is_fetched_once_and_never_over_a_refresh() {
+        const REPLY: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 35\r\nConnection: close\r\n\r\n\
+            {\"id\":\"t\",\"name\":\"T\",\"catalogs\":[]}";
+        let (port, server) = one_shot_server(Some(REPLY));
+        let base = format!("http://127.0.0.1:{port}");
+        let (a, b) = tokio::join!(fetch_manifest(&base), fetch_manifest(&base));
+        server.join().expect("server thread");
+        assert!(a.is_ok() && b.is_ok(), "{:?} {:?}", a.err(), b.err());
+        assert!(cached_manifest(&base, MANIFEST_TTL).is_some());
+
+        let (port, server) = one_shot_server(Some(REPLY));
+        let base = format!("http://127.0.0.1:{port}");
+        let refresh = async { MANIFEST_FLIGHTS.forget(&base) };
+        let (old, ()) = tokio::join!(fetch_manifest(&base), refresh);
+        server.join().expect("server thread");
+        assert!(old.is_ok(), "{:?}", old.err());
+        assert!(cached_manifest(&base, MANIFEST_HOME_MAX_AGE).is_none());
+    }
+
     // ---- Stremio collection writes -----------------------------------------
 
     /// A manifest `check_collection_manifest` accepts, for `id` at `version`.
@@ -9027,6 +9263,141 @@ mod tests {
         assert_eq!(err(serde_json::json!({ "error": null, "result": { "addons": [] } })), None);
         assert_eq!(err(serde_json::json!({ "result": { "success": true } })), None);
     }
+    // ---- fetch_streams' merge: addon order, and partial lists ahead of the reply
+
+    /// An addon's answer: one row per `(key, early-release evidence)`.
+    fn addon_answer(name: &str, rows: &[(&str, Option<bool>)]) -> AddonFetchOutput {
+        let streams = rows
+            .iter()
+            .map(|(key, early)| {
+                let mut raw = serde_json::json!({ "url": format!("https://example.com/{key}"), "name": key });
+                if let Some(evidence) = early {
+                    raw["streamData"] = serde_json::json!({ "earlyRelease": { "source": "x", "evidence": evidence } });
+                }
+                let mut s = sanitize_stream(&raw, name).expect("playable");
+                s.resolved_at_ms = 0;
+                s
+            })
+            .collect();
+        let note = StreamMessage {
+            kind: "info".into(),
+            title: None,
+            description: name.into(),
+            addon_name: name.into(),
+            forced: false,
+            code: None,
+            early_release: None,
+        };
+        AddonFetchOutput { streams, info: vec![note], ..AddonFetchOutput::empty() }
+    }
+
+    fn row_urls(rows: &[StreamEntry]) -> Vec<String> {
+        rows.iter().map(|s| s.url.clone().expect("url")).collect()
+    }
+
+    /// The rows top to bottom as the Detail page lists them: grouped by addon
+    /// name, groups in order of first appearance.
+    fn as_shown(rows: &[StreamEntry]) -> Vec<String> {
+        let mut groups: Vec<(&str, Vec<&StreamEntry>)> = Vec::new();
+        for s in rows {
+            match groups.iter_mut().find(|(n, _)| *n == s.addon_name) {
+                Some((_, list)) => list.push(s),
+                None => groups.push((&s.addon_name, vec![s])),
+            }
+        }
+        groups.into_iter().flat_map(|(_, list)| list).map(|s| s.url.clone().expect("url")).collect()
+    }
+
+    /// Every order `n` addons can answer in.
+    fn landing_orders(n: usize) -> Vec<Vec<usize>> {
+        if n == 0 {
+            return vec![vec![]];
+        }
+        landing_orders(n - 1)
+            .into_iter()
+            .flat_map(|o| {
+                (0..n).map(move |at| {
+                    let mut o = o.clone();
+                    o.insert(at, n - 1);
+                    o
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn partial_stream_lists_are_prefixes_of_the_final_list() {
+        // "Aio" twice with an addon between them, duplicates across addons (one
+        // carrying the only proof flag), an addon with no rows and a failed one.
+        let names = ["Comet", "Aio", "Empty", "Torz", "Aio", "Dead"];
+        let answer = |i: usize| match i {
+            0 => addon_answer("Comet", &[("a", None), ("b", Some(false))]),
+            1 => addon_answer("Aio", &[("b", Some(true)), ("c", None), ("a", None)]),
+            2 => addon_answer("Empty", &[]),
+            3 => addon_answer("Torz", &[("d", None), ("c", None)]),
+            4 => addon_answer("Aio", &[("d", Some(false)), ("e", None)]),
+            _ => AddonFetchOutput::failed(),
+        };
+        let expected = ["a", "b", "c", "d", "e"].map(|k| format!("https://example.com/{k}"));
+        let mut partial_lists = 0;
+        for order in landing_orders(names.len()) {
+            let mut merge = StreamMerge::new(names.iter().map(|n| n.to_string()).collect());
+            let mut sent: Vec<Vec<StreamEntry>> = Vec::new();
+            for (at, &idx) in order.iter().enumerate() {
+                if let Some(rows) = merge.land(idx, answer(idx)) {
+                    assert!(at + 1 < order.len(), "{order:?}: the last answer is the reply's");
+                    sent.push(rows.to_vec());
+                }
+            }
+            let done = merge.finish();
+
+            // The reply does not depend on who answered first.
+            assert_eq!(row_urls(&done.streams), expected, "{order:?}");
+            let proof: Vec<Option<bool>> =
+                done.streams.iter().map(|s| s.early_release.as_ref().map(|f| f.evidence)).collect();
+            assert_eq!(proof, [None, Some(true), None, Some(false), None], "{order:?}");
+            let notes: Vec<&str> = done.metadata.info.iter().map(|m| m.addon_name.as_str()).collect();
+            assert_eq!(notes, ["Comet", "Aio", "Empty", "Torz", "Aio"], "{order:?}");
+            assert_eq!(done.metadata.failed_addons, 1);
+
+            let mut before = 0;
+            for rows in &sent {
+                assert!(rows.len() > before, "{order:?}: a partial list adds rows");
+                before = rows.len();
+                assert_eq!(row_urls(rows), row_urls(&done.streams)[..rows.len()], "{order:?}");
+                assert_eq!(as_shown(rows), as_shown(&done.streams)[..rows.len()], "{order:?}: a shown row moved");
+            }
+            partial_lists += sent.len();
+        }
+        assert!(partial_lists > 0);
+    }
+
+    #[test]
+    fn a_partial_stream_list_waits_for_the_addons_before_it() {
+        let names = || vec!["A".to_string(), "B".to_string(), "C".to_string()];
+        let mut merge = StreamMerge::new(names());
+        assert!(merge.land(1, addon_answer("B", &[("b", None)])).is_none());
+        // Both are in: one list, in addon order.
+        let rows = merge.land(0, addon_answer("A", &[("a", None)])).expect("partial");
+        assert_eq!(row_urls(rows), ["https://example.com/a", "https://example.com/b"]);
+
+        // A panicked task never lands. The rows after it still reach the reply.
+        let mut merge = StreamMerge::new(names());
+        assert!(merge.land(0, addon_answer("A", &[("a", None)])).is_some());
+        assert!(merge.land(2, addon_answer("C", &[("c", None)])).is_none());
+        assert_eq!(row_urls(&merge.finish().streams), ["https://example.com/a", "https://example.com/c"]);
+    }
+
+    #[test]
+    fn a_repeated_addon_name_holds_the_groups_after_it() {
+        let names = ["Aio", "Comet", "Aio", "Torz"].map(String::from).to_vec();
+        let mut merge = StreamMerge::new(names);
+        assert_eq!(merge.land(0, addon_answer("Aio", &[("a", None)])).map(|r| r.len()), Some(1));
+        // The second Aio would list above Comet's row.
+        assert!(merge.land(1, addon_answer("Comet", &[("b", None)])).is_none());
+        assert_eq!(merge.land(2, addon_answer("Aio", &[("c", None)])).map(|r| r.len()), Some(3));
+    }
+
     // ---- AIOStreams early release (streamData.code / streamData.earlyRelease)
 
     #[test]

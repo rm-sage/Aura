@@ -61,32 +61,35 @@ const MAX_REDIRECTS: usize = 5;
 static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
 fn client() -> &'static reqwest::Client {
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .https_only(true)
-            // The host allowlist must hold across redirects too: a redirect
-            // that leaves AnimeThemes is NOT followed. The 3xx itself comes
-            // back, which `download` (non-2xx) and `theme_list` (Unavailable,
-            // never cached) both treat as a failure.
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if attempt.previous().len() >= MAX_REDIRECTS {
-                    attempt.error("too many redirects")
-                } else if link_allowed(attempt.url().as_str()) {
-                    attempt.follow()
-                } else {
-                    attempt.stop()
-                }
-            }))
-            .timeout(TIMEOUT)
-            // A blackholed host fails here instead of after the whole 45 s
-            // (a slow theme DOWNLOAD keeps the full TIMEOUT).
-            .connect_timeout(CONNECT_TIMEOUT)
-            .pool_max_idle_per_host(1)
-            .pool_idle_timeout(Duration::from_secs(30))
-            .user_agent(concat!("Aura/", env!("CARGO_PKG_VERSION"), " skipdetect"))
-            .build()
-            .expect("animethemes HTTP client init failed")
-    })
+    CLIENT.get_or_init(|| client_builder().build().expect("animethemes HTTP client init failed"))
+}
+
+fn client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .https_only(true)
+        // The host allowlist must hold across redirects too: a redirect
+        // that leaves AnimeThemes is NOT followed. The 3xx itself comes
+        // back, which `download` (non-2xx) and `theme_list` (Unavailable,
+        // never cached) both treat as a failure.
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= MAX_REDIRECTS {
+                attempt.error("too many redirects")
+            } else if link_allowed(attempt.url().as_str()) {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
+        .timeout(TIMEOUT)
+        // A blackholed host fails here instead of after the whole 45 s
+        // (a slow theme DOWNLOAD keeps the full TIMEOUT).
+        .connect_timeout(CONNECT_TIMEOUT)
+        // It downloads the theme audio, refused early by Content-Length.
+        .no_gzip()
+        .no_brotli()
+        .pool_max_idle_per_host(1)
+        .pool_idle_timeout(Duration::from_secs(30))
+        .user_agent(concat!("Aura/", env!("CARGO_PKG_VERSION"), " skipdetect"))
 }
 
 /// Serialises request starts at least `PACE` apart.
@@ -500,6 +503,12 @@ pub async fn load_theme_fp(ffmpeg: &OsStr, data_dir: Option<&Path>, rec: &ThemeR
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn theme_audio_is_never_asked_for_compressed() {
+        let client = client_builder().https_only(false).build().unwrap();
+        crate::wire_bytes_test::assert_raw_bytes(&client).await;
+    }
 
     // The GraphQL shape (`THEME_QUERY`), with the API's own enum spellings.
     const SAMPLE: &str = r#"{"data":{"filterAnimeByExternalSite":[{"themes":[

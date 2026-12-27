@@ -836,6 +836,14 @@ async fn fetch_story_arcs_inner<R: Runtime>(
         })
         .collect();
     let detail = group_detail(&chosen.id, &key).await?;
+    // Arc art needs only the arcs' names, so its wiki requests run beside the
+    // rest. A task, so the alignment below cannot stall them; one an early
+    // return leaves behind still lands in the cache.
+    let art_task = tauri::async_runtime::spawn({
+        let app = app.clone();
+        let arc_names: Vec<String> = detail.groups.iter().map(|b| b.name.clone()).collect();
+        async move { arc_art::resolve_arc_art(&app, tv_id, &arc_names).await }
+    });
     // The open grouping never waits long for a number on another chip.
     let deadline = tokio::time::Instant::now() + COUNT_GRACE;
     let mut other_details: Vec<Option<GroupDetail>> = Vec::with_capacity(others.len());
@@ -985,8 +993,7 @@ async fn fetch_story_arcs_inner<R: Runtime>(
 
     // 5. Arc art. Best-effort and never fatal: a failed wiki fetch just means
     //    the cards fall back to episode stills.
-    let arc_names: Vec<String> = detail.groups.iter().map(|b| b.name.clone()).collect();
-    let art = crate::arc_art::resolve_arc_art(app, tv_id, &arc_names).await;
+    let art = art_task.await.unwrap_or_default();
 
     // 6. Build the arcs.
     let mut buckets: Vec<&GroupBucket> = detail.groups.iter().collect();

@@ -74,6 +74,10 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 /// network so the user sees a clear error instead of a 413.
 const MAX_BLOB_BYTES: usize = 1024 * 1024;
 
+/// Requests a pull sweep keeps in flight at once. The proxy allows a burst of
+/// 60 per scope and address, so one sweep stays far below its limit.
+const PULL_CONCURRENCY: usize = 5;
+
 /// Allowed namespace names. Adding a new namespace is intentionally a
 /// two-place change (here AND on the proxy) so a typo'd name on either
 /// side can't accidentally create stray blobs.
@@ -422,11 +426,16 @@ fn canonical_etag(raw: &str) -> String {
 /// sweep — the caller gets back whatever did succeed. This matches the
 /// "best effort restore" intent: a single dropped blob shouldn't
 /// prevent the rest of settings from landing.
+///
+/// The GETs overlap, but the result stays in NAMESPACES order: the frontend
+/// merges it front to back. So `buffered`, never `buffer_unordered`.
 #[tauri::command]
 pub async fn sync_pull_all<R: Runtime>(
     app: AppHandle<R>,
     if_none_match: Option<std::collections::HashMap<String, String>>,
 ) -> Result<Vec<PullOutcome>, String> {
+    use futures_util::stream::{self, StreamExt};
+
     if derive_scope_hash(&app).is_none() {
         return Ok(vec![]);
     }
@@ -434,9 +443,19 @@ pub async fn sync_pull_all<R: Runtime>(
     let mut out = Vec::with_capacity(NAMESPACES.len());
     let mut fresh_count = 0usize;
     let mut not_modified_count = 0usize;
-    for &name in NAMESPACES {
-        let prior = etag_map.get(name).cloned();
-        match sync_pull(app.clone(), name.to_string(), prior).await {
+    // Futures are lazy: each request (and its timeout) starts when `buffered`
+    // first polls it, not here.
+    let pulls: Vec<_> = NAMESPACES
+        .iter()
+        .map(|&name| {
+            let prior = etag_map.get(name).cloned();
+            let pull = sync_pull(app.clone(), name.to_string(), prior);
+            async move { (name, pull.await) }
+        })
+        .collect();
+    let results: Vec<_> = stream::iter(pulls).buffered(PULL_CONCURRENCY).collect().await;
+    for (name, result) in results {
+        match result {
             Ok(outcome) => {
                 match &outcome {
                     PullOutcome::Fresh { .. } => fresh_count += 1,

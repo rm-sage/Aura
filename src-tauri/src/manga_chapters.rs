@@ -71,6 +71,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Runtime};
+use tokio::sync::Semaphore;
 
 use crate::arc_align::{dice_bigram, normalize_title};
 use crate::arc_art::{self, EpisodeFields, EpisodePages, NovelFields, Wiki};
@@ -103,8 +104,11 @@ const CACHE_CAP: usize = 5000;
 const MAX_EPISODE_PAGES: u32 = 1500;
 /// MediaWiki's per-request title limit for a non-bot client.
 const TITLES_PER_REQUEST: usize = 50;
-/// Arc infobox fetches in flight at once, to be gentle with Fandom.
-const ARC_FETCH_CONCURRENCY: usize = 4;
+/// Wiki fetches in flight at once (arc infoboxes, episode page batches), to be
+/// gentle with Fandom. `WIKI_GATE` holds it across commands too: a show's
+/// episode pages and its arc ranges can be asked for at the same time.
+const WIKI_FETCH_CONCURRENCY: usize = 4;
+static WIKI_GATE: Semaphore = Semaphore::const_new(WIKI_FETCH_CONCURRENCY);
 const MAX_ARC_PAGES: usize = 120;
 
 // ---------------------------------------------------------------------------
@@ -131,6 +135,12 @@ async fn get_text(url: &str) -> Result<String, String> {
         return Err(format!("HTTP {}", resp.status()));
     }
     resp.text().await.map_err(|e| crate::stremio::reqwest_err_for_log(&e))
+}
+
+/// `get_text` for a wiki page, waiting for one of its few slots.
+async fn get_wiki_text(url: &str) -> Result<String, String> {
+    let _slot = WIKI_GATE.acquire().await;
+    get_text(url).await
 }
 
 // ---------------------------------------------------------------------------
@@ -1901,7 +1911,7 @@ async fn arc_page_range(host: &str, page: &str) -> Result<Option<ChapterRange>, 
         "https://{host}/api.php?action=parse&page={}&prop=text&section=0&redirects=1&format=json&formatversion=2",
         urlencode(page)
     );
-    let text = get_text(&url).await?;
+    let text = get_wiki_text(&url).await?;
     let parsed: ParseResponse = serde_json::from_str(&text).map_err(|e| format!("parse response: {e}"))?;
     let range = match (parsed.parse, parsed.error) {
         (Some(p), _) => parse_infobox_chapters(&p.text),
@@ -1959,7 +1969,7 @@ pub(crate) async fn arc_ranges_for(
             let r = arc_page_range(host, &page).await;
             (name, r)
         })
-        .buffer_unordered(ARC_FETCH_CONCURRENCY)
+        .buffer_unordered(WIKI_FETCH_CONCURRENCY)
         .collect()
         .await;
     let mut out = HashMap::new();
@@ -2458,40 +2468,54 @@ struct SlotMain {
 /// Fetch the lead section (`rvsection=0`: the infobox lives there, and the
 /// rest of a page is a long plot summary) of every page in `titles`, 50 per
 /// request, following redirects. Returns `requested title -> (landed page
-/// title, wikitext)`, `None` for a page that does not exist.
-async fn fetch_lead_sections(
-    host: &str,
-    titles: &[String],
-) -> Result<HashMap<String, Option<(String, String)>>, String> {
-    let mut out: HashMap<String, Option<(String, String)>> = HashMap::new();
-    for chunk in titles.chunks(TITLES_PER_REQUEST) {
-        let url = format!(
-            "https://{host}/api.php?action=query&titles={}&prop=revisions&rvprop=content&rvslots=main&rvsection=0&redirects=1&format=json&formatversion=2",
-            urlencode(&chunk.join("|"))
-        );
-        let text = get_text(&url).await?;
-        let resp: RevQueryResponse = serde_json::from_str(&text).map_err(|e| format!("episode pages parse: {e}"))?;
-        let Some(q) = resp.query else { return Err("episode pages: no query".into()) };
-        let normalized: HashMap<&str, &str> = q.normalized.iter().map(|m| (m.from.as_str(), m.to.as_str())).collect();
-        let redirects: HashMap<&str, &str> = q.redirects.iter().map(|m| (m.from.as_str(), m.to.as_str())).collect();
-        let pages: HashMap<&str, &RevPage> = q.pages.iter().map(|p| (p.title.as_str(), p)).collect();
-        for requested in chunk {
-            let mut t = requested.as_str();
-            if let Some(to) = normalized.get(t) {
-                t = to;
-            }
-            for _ in 0..4 {
-                match redirects.get(t) {
-                    Some(to) => t = to,
-                    None => break,
-                }
-            }
-            let page = pages.get(t).filter(|p| p.missing.is_none()).and_then(|p| {
-                let content = p.revisions.first()?.slots.as_ref()?.main.as_ref()?.content.clone();
-                Some((p.title.clone(), content))
-            });
-            out.insert(requested.clone(), page);
+/// title, wikitext)`, `None` for a page that does not exist. One failed
+/// request fails the lot: an unanswered title must never read as `None`,
+/// which the callers cache as a real miss.
+async fn fetch_lead_sections(host: &str, titles: &[String]) -> Result<LeadSections, String> {
+    use futures_util::stream::{self, StreamExt, TryStreamExt};
+
+    let chunks: Vec<Vec<String>> = titles.chunks(TITLES_PER_REQUEST).map(<[String]>::to_vec).collect();
+    let maps: Vec<LeadSections> = stream::iter(chunks)
+        .map(|chunk: Vec<String>| async move {
+            let url = format!(
+                "https://{host}/api.php?action=query&titles={}&prop=revisions&rvprop=content&rvslots=main&rvsection=0&redirects=1&format=json&formatversion=2",
+                urlencode(&chunk.join("|"))
+            );
+            lead_sections_from(&chunk, &get_wiki_text(&url).await?)
+        })
+        .buffer_unordered(WIKI_FETCH_CONCURRENCY)
+        .try_collect()
+        .await?;
+    Ok(maps.into_iter().flatten().collect())
+}
+
+type LeadSections = HashMap<String, Option<(String, String)>>;
+
+/// One request's answer, keyed by the titles it asked for. Its `normalized`
+/// and `redirects` describe only those.
+fn lead_sections_from(requested: &[String], body: &str) -> Result<LeadSections, String> {
+    let resp: RevQueryResponse = serde_json::from_str(body).map_err(|e| format!("episode pages parse: {e}"))?;
+    let Some(q) = resp.query else { return Err("episode pages: no query".into()) };
+    let normalized: HashMap<&str, &str> = q.normalized.iter().map(|m| (m.from.as_str(), m.to.as_str())).collect();
+    let redirects: HashMap<&str, &str> = q.redirects.iter().map(|m| (m.from.as_str(), m.to.as_str())).collect();
+    let pages: HashMap<&str, &RevPage> = q.pages.iter().map(|p| (p.title.as_str(), p)).collect();
+    let mut out = LeadSections::new();
+    for title in requested {
+        let mut t = title.as_str();
+        if let Some(to) = normalized.get(t) {
+            t = to;
         }
+        for _ in 0..4 {
+            match redirects.get(t) {
+                Some(to) => t = to,
+                None => break,
+            }
+        }
+        let page = pages.get(t).filter(|p| p.missing.is_none()).and_then(|p| {
+            let content = p.revisions.first()?.slots.as_ref()?.main.as_ref()?.content.clone();
+            Some((p.title.clone(), content))
+        });
+        out.insert(title.clone(), page);
     }
     Ok(out)
 }
@@ -4229,6 +4253,26 @@ mod tests {
         let t = novel_page_titles(EpisodePages::Numbered, &videos);
         assert_eq!(t.len(), 8);
         assert_eq!(t[0], "Episode 1");
+    }
+
+    #[test]
+    fn lead_sections_answer_every_requested_title() {
+        let ask = ["episode 1", "Episode 2", "Episode 3"].map(String::from);
+        let body = r#"{"query":{
+            "normalized":[{"from":"episode 1","to":"Episode 1"}],
+            "redirects":[{"from":"Episode 1","to":"The First Day"}],
+            "pages":[
+                {"title":"Episode 3","missing":true},
+                {"title":"Episode 2","revisions":[{"slots":{"main":{"content":"two"}}}]},
+                {"title":"The First Day","revisions":[{"slots":{"main":{"content":"one"}}}]}
+            ]}}"#;
+        let got = lead_sections_from(&ask, body).unwrap();
+        assert_eq!(got.len(), 3);
+        assert_eq!(got["episode 1"], Some(("The First Day".into(), "one".into())));
+        assert_eq!(got["Episode 2"], Some(("Episode 2".into(), "two".into())));
+        assert_eq!(got["Episode 3"], None, "the wiki says there is no such page");
+        // An answer with no query is a failure, never a set of misses.
+        assert!(lead_sections_from(&ask, r#"{"error":{"code":"maxlag"}}"#).is_err());
     }
 
     // ------------------------------------------------------- live (ignored)

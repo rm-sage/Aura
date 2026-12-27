@@ -75,6 +75,7 @@ mod perf_monitor;
 mod service_status;
 mod settings;
 mod silencedetect;
+mod single_flight;
 mod skipdetect;
 mod stats;
 mod storage;
@@ -98,6 +99,9 @@ mod window_logic;
 // Test-only: generate_handler! / player.toml / default.json stay in step.
 #[cfg(test)]
 mod registration_check;
+// Test-only: the clients that move bytes never negotiate compression.
+#[cfg(test)]
+mod wire_bytes_test;
 
 use std::sync::{Arc, Mutex};
 
@@ -1667,16 +1671,19 @@ pub fn run() {
     // Everything BELOW this block runs only in the main process;
     // skipping it in the reporter is what keeps the crash handler
     // lightweight (no Tauri webview spawning, no MPV dll preflight, no
-    // bridge subprocess). We MUST keep the returned guard alive for
-    // the whole main-process lifetime — dropping it tears down the
-    // IPC channel and the reporter exits.
+    // bridge subprocess).
+    //
+    // The main process starts its reporter further down, off this thread
+    // (`crash_reporting::reporter_plugin`, after the single-instance
+    // plugin), so the window does not wait for it.
     //
     // Skipped when Sentry isn't initialised (no consent / no DSN) so a
     // declined-consent install still has zero crash-reporting overhead
     // and zero re-spawn quirks.
-    let _minidump_guard = _sentry_guard
-        .as_ref()
-        .and_then(|guard| sentry_rust_minidump::init(guard).ok());
+    if crash_reporting::is_reporter_process() {
+        crash_reporting::run_reporter(_sentry_guard.as_deref());
+    }
+    let reporter_client = _sentry_guard.as_deref().cloned();
 
     // ── WebView2 launch args ──────────────────────────────────────────────
     // Read the persisted `gpu_acceleration` setting BEFORE Tauri builds the
@@ -1867,6 +1874,8 @@ pub fn run() {
                 tray::set_tray_visible(app, false);
             }
         }))
+        // Not before single-instance: see `reporter_plugin`.
+        .plugin(crash_reporting::reporter_plugin(reporter_client))
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_shell::init())
@@ -2140,7 +2149,8 @@ pub fn run() {
 
             // Persist the addon-manifest cache across launches. Reads
             // the existing JSON file (if any), warms the in-memory map
-            // with anything <24 h old, and stores the path so subsequent
+            // with anything <3 days old (past 24 h only Home's first
+            // paint uses it), and stores the path so subsequent
             // cache writes mirror to disk. Best-effort: a missing /
             // unreadable / wrong-version file just leaves us with an
             // empty cache, identical to pre-persistence behaviour.

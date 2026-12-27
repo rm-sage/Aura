@@ -38,10 +38,13 @@
 // just renders whatever lands in the array.
 // ---------------------------------------------------------------------------
 
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+
+use crate::single_flight::SingleFlight;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -119,25 +122,87 @@ struct MdbResponse {
     released_digital: Option<String>,
 }
 
-async fn mdblist_to_aggregate(imdb_id: &str) -> Vec<AggregateRating> {
-    if MDBLIST_KEY.is_empty() {
-        return Vec::new();
+impl MdbResponse {
+    /// MDBList answers an error (its daily limit, an unknown id) as a 200
+    /// with none of these fields.
+    fn is_empty(&self) -> bool {
+        self.ratings.is_empty() && self.released.is_none() && self.released_digital.is_none()
     }
+}
+
+/// One MDBList reply serves both the ratings and the release dates, and a
+/// detail page asks for it up to three times while it opens (before and after
+/// the addon's meta lands, and for a movie's dates). Kept just long enough to
+/// cover that: every request counts against the shared daily limit.
+static MDB_CACHE: OnceLock<Mutex<HashMap<String, (Instant, Arc<MdbResponse>)>>> = OnceLock::new();
+static MDB_FLIGHTS: SingleFlight<Option<Arc<MdbResponse>>> = SingleFlight::new();
+const MDB_TTL: Duration = Duration::from_secs(10 * 60);
+const MDB_CACHE_CAP: usize = 64;
+
+fn mdb_cache() -> &'static Mutex<HashMap<String, (Instant, Arc<MdbResponse>)>> {
+    MDB_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn mdb_cached(imdb_id: &str) -> Option<Arc<MdbResponse>> {
+    let cache = mdb_cache().lock().unwrap();
+    let (at, data) = cache.get(imdb_id)?;
+    (at.elapsed() < MDB_TTL).then(|| data.clone())
+}
+
+/// Drops what has expired, then the oldest entry when still full.
+fn mdb_remember(imdb_id: &str, data: Arc<MdbResponse>) {
+    let mut cache = mdb_cache().lock().unwrap();
+    cache.retain(|_, (at, _)| at.elapsed() < MDB_TTL);
+    if cache.len() >= MDB_CACHE_CAP {
+        if let Some(oldest) = cache.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| k.clone()) {
+            cache.remove(&oldest);
+        }
+    }
+    cache.insert(imdb_id.to_string(), (Instant::now(), data));
+}
+
+/// The MDBList record for an IMDb id: cached, shared with a request already in
+/// flight, or fetched. `None` on any failure, which is never cached.
+async fn mdblist(imdb_id: &str) -> Option<Arc<MdbResponse>> {
+    if MDBLIST_KEY.is_empty() {
+        return None;
+    }
+    if let Some(hit) = mdb_cached(imdb_id) {
+        return Some(hit);
+    }
+    let id = imdb_id.to_string();
+    let key = id.clone();
+    MDB_FLIGHTS
+        .run(
+            imdb_id,
+            async move { mdblist_fetch(&id).await.map(Arc::new) },
+            move |answer| {
+                if let Some(data) = answer.as_ref().filter(|d| !d.is_empty()) {
+                    mdb_remember(&key, data.clone());
+                }
+            },
+        )
+        .await
+        .flatten()
+}
+
+async fn mdblist_fetch(imdb_id: &str) -> Option<MdbResponse> {
     // Build the query via reqwest so the key + id are percent-encoded
     // and never string-interpolated into a URL we might log. `imdb_id`
     // is already `tt`-shape-filtered upstream; this is defence-in-depth.
-    let resp = match client()
+    let resp = client()
         .get("https://mdblist.com/api/")
         .query(&[("apikey", MDBLIST_KEY), ("i", imdb_id)])
         .send()
         .await
-    {
-        Ok(r) if r.status().is_success() => r,
-        _ => return Vec::new(),
-    };
-    let data: MdbResponse = match resp.json().await {
-        Ok(d) => d,
-        Err(_) => return Vec::new(),
+        .ok()
+        .filter(|r| r.status().is_success())?;
+    resp.json().await.ok()
+}
+
+async fn mdblist_to_aggregate(imdb_id: &str) -> Vec<AggregateRating> {
+    let Some(data) = mdblist(imdb_id).await else {
+        return Vec::new();
     };
 
     let pct = |s: Option<f64>| s.map(|v| format!("{}%", v.round() as i64));
@@ -176,15 +241,16 @@ async fn mdblist_to_aggregate(imdb_id: &str) -> Vec<AggregateRating> {
 // vs actual 2023-11-09). This reads the authoritative value instead, by
 // IMDb id, using the key Aura already bakes — no new credential.
 //
-// Kept as its own one-call fetch (rather than folding into the ratings
-// command's response) so the dates flow on a clean, independently-cached
-// path that doesn't perturb the ratings contract or its hover-card cache.
+// Its own path (rather than folding into the ratings command's response) so
+// the dates flow on a clean, independently-cached path that doesn't perturb
+// the ratings contract or its hover-card cache. The two share the reply
+// itself (`mdblist`).
 // ---------------------------------------------------------------------------
 
 /// Normalise an MDBList date string: trim, and treat empty as absent so
 /// callers don't have to distinguish `Some("")` from a real date.
-fn norm_date(d: Option<String>) -> Option<String> {
-    d.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+fn norm_date(d: Option<&str>) -> Option<String> {
+    d.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
 }
 
 /// Fetch (theatrical, digital) release dates for a movie by IMDb id from
@@ -194,23 +260,10 @@ fn norm_date(d: Option<String>) -> Option<String> {
 /// rows, because MDBList's dates proved wrong (The Odyssey's digital date
 /// was 10 days early) and carry no region.
 pub(crate) async fn mdblist_release_dates(imdb_id: &str) -> (Option<String>, Option<String>) {
-    if MDBLIST_KEY.is_empty() {
+    let Some(data) = mdblist(imdb_id).await else {
         return (None, None);
-    }
-    let resp = match client()
-        .get("https://mdblist.com/api/")
-        .query(&[("apikey", MDBLIST_KEY), ("i", imdb_id)])
-        .send()
-        .await
-    {
-        Ok(r) if r.status().is_success() => r,
-        _ => return (None, None),
     };
-    let data: MdbResponse = match resp.json().await {
-        Ok(d) => d,
-        Err(_) => return (None, None),
-    };
-    (norm_date(data.released), norm_date(data.released_digital))
+    (norm_date(data.released.as_deref()), norm_date(data.released_digital.as_deref()))
 }
 
 // ---------------------------------------------------------------------------
@@ -347,13 +400,14 @@ pub struct AggregateInput {
 pub async fn fetch_aggregate_ratings(
     input: AggregateInput,
 ) -> Result<Vec<AggregateRating>, String> {
-    let mut out: Vec<AggregateRating> = Vec::new();
-
     // ── MDBList branch (IMDb / RT+Metacritic AUDIENCE / TMDB /
     //    Letterboxd) — by IMDb id ─────────────────────────────────────────
-    if let Some(imdb) = input.imdb_id.as_deref().filter(|s| s.starts_with("tt")) {
-        out.extend(mdblist_to_aggregate(imdb).await);
-    }
+    let mdblist = async {
+        match input.imdb_id.as_deref().filter(|s| s.starts_with("tt")) {
+            Some(imdb) => mdblist_to_aggregate(imdb).await,
+            None => Vec::new(),
+        }
+    };
 
     // ── Anime branch (MAL + AniList, anime only) ────────────────────────
     // Resolve a MAL id ONCE (it keys both Tenrai and AniList), then fetch
@@ -361,7 +415,10 @@ pub async fn fetch_aggregate_ratings(
     // its sequel/dub/movie-of-series heuristics occasionally mispick on
     // very generic names; worst case is a slightly-off score the user
     // can ignore.
-    if input.is_anime {
+    let anime = async {
+        if !input.is_anime {
+            return Vec::new();
+        }
         let mal: Option<u32> = if let Some(m) = input.mal_id {
             Some(m)
         } else if let Some(id) = input.kitsu_id {
@@ -378,15 +435,47 @@ pub async fn fetch_aggregate_ratings(
         } else {
             None
         };
-        if let Some(mal) = mal {
-            let (j, a) = tokio::join!(mal_for_mal_id(mal), anilist_for_mal(mal));
-            out.extend(j);
-            out.extend(a);
-        }
-    }
+        let Some(mal) = mal else {
+            return Vec::new();
+        };
+        let (mut out, anilist) = tokio::join!(mal_for_mal_id(mal), anilist_for_mal(mal));
+        out.extend(anilist);
+        out
+    };
+
+    // Neither branch needs the other. MDBList's rows stay first: the sort
+    // below is stable, so that is what breaks a tie in weight.
+    let (mut out, anime) = tokio::join!(mdblist, anime);
+    out.extend(anime);
 
     // Stable sort by weight DESCENDING — highest-weighted source first
     // so DetailView's slice(0, N) renders the most valuable ratings.
     out.sort_by_key(|r| std::cmp::Reverse(r.weight));
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reply(json: &str) -> Arc<MdbResponse> {
+        Arc::new(serde_json::from_str(json).unwrap())
+    }
+
+    #[test]
+    fn an_error_sent_as_a_200_is_no_answer() {
+        assert!(reply(r#"{"response":false,"error":"API Limit Reached!"}"#).is_empty());
+        assert!(!reply(r#"{"ratings":[{"source":"imdb","value":8.1,"score":81}]}"#).is_empty());
+        assert!(!reply(r#"{"ratings":[],"released":"2026-07-17"}"#).is_empty());
+    }
+
+    #[test]
+    fn the_reply_cache_is_bounded() {
+        for i in 0..MDB_CACHE_CAP * 2 {
+            mdb_remember(&format!("test{i}"), reply(r#"{"released":"2026-07-17"}"#));
+        }
+        assert_eq!(mdb_cache().lock().unwrap().len(), MDB_CACHE_CAP);
+        assert!(mdb_cached("test0").is_none());
+        assert!(mdb_cached(&format!("test{}", MDB_CACHE_CAP * 2 - 1)).is_some());
+    }
 }

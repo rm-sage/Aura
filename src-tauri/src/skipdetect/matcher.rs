@@ -271,9 +271,10 @@ pub struct MatchResult {
     pub ref_len_s: f64,
 }
 
-/// `common.py match_reference` with its default parameters.
-pub fn match_reference(r: &Fingerprint, q: &Fingerprint) -> MatchResult {
-    let curve = ber_by_offset(r, q, MIN_OVERLAP_S);
+/// `common.py match_reference` with its default parameters, on `curve`, the
+/// full-overlap BER curve of exactly this `r` and `q` (`ber_by_offset`, or an
+/// `EarlyCurve` folded up to the end of `q`).
+pub fn match_reference(r: &Fingerprint, q: &Fingerprint, curve: &BerCurve) -> MatchResult {
     if curve.ber.is_empty() {
         return MatchResult { best_ber: 0.5, second_ber: 0.5, ..Default::default() };
     }
@@ -294,13 +295,14 @@ pub fn match_reference(r: &Fingerprint, q: &Fingerprint) -> MatchResult {
     if !second.is_finite() {
         second = 0.5;
     }
-    // Candidate diagonals: best first, de-duplicated within CAND_SEP_S.
-    let mut order: Vec<usize> = (0..curve.ber.len()).collect();
+    // Candidate diagonals: best first, de-duplicated within CAND_SEP_S. Most
+    // offsets sit at chance, so only those that may be one are sorted.
+    let mut order: Vec<usize> = (0..curve.ber.len()).filter(|&i| curve.ber[i] <= CAND_MAX_BER).collect();
     order.sort_by(|&a, &b| curve.ber[a].total_cmp(&curve.ber[b]).then(a.cmp(&b)));
     let sep = CAND_SEP_S * FPS;
     let mut cands: Vec<i64> = Vec::new();
     for i in order {
-        if curve.ber[i] > CAND_MAX_BER || cands.len() >= TOP_DIAGONALS {
+        if cands.len() >= TOP_DIAGONALS {
             break;
         }
         let off = curve.off(i);
@@ -437,7 +439,7 @@ impl Reject {
 
 /// Everything Layer 1 knows about one theme x region, for the decision and
 /// the `[skipdetect]` log line (run length, BER, margin, soft42, verdict).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ThemeMatch {
     pub accepted: bool,
     pub reject: Option<Reject>,
@@ -469,7 +471,19 @@ pub struct ThemeMatch {
 /// seconds from `theme_audible`) against one region fingerprint (`query`,
 /// whatever has been decoded so far).
 pub fn evaluate_theme(reference: &Fingerprint, audible: (f64, f64), query: &Fingerprint) -> ThemeMatch {
-    let m = match_reference(reference, query);
+    evaluate_theme_with_curve(reference, audible, query, &ber_by_offset(reference, query, MIN_OVERLAP_S))
+}
+
+/// `evaluate_theme` for a region that is matched again and again while it
+/// decodes: `curve` is the theme's `EarlyCurve`, extended to the end of
+/// `query`, so only the new audio is compared. Same answer, value for value.
+pub fn evaluate_theme_with_curve(
+    reference: &Fingerprint,
+    audible: (f64, f64),
+    query: &Fingerprint,
+    curve: &BerCurve,
+) -> ThemeMatch {
+    let m = match_reference(reference, query, curve);
     let margin = round_to(m.second_ber - m.best_ber, 4);
     let runs: Vec<Run> = m.runs.iter().copied().filter(|r| r.ber <= ACCEPT_BER).collect();
     let mut out = ThemeMatch {
@@ -777,26 +791,31 @@ pub const EARLY_MOVE_S: f64 = 2.0;
 /// `ber_by_offset` folded incrementally over a GROWING query: push the query
 /// prefix as it decodes and read the curve at any time. Identical, value for
 /// value, to `ber_by_offset(r, q_prefix, MIN_OVERLAP_S)` (integer sums, same
-/// formula).
+/// formula). The early rule and the region worker's full matches read it.
 #[derive(Clone, Debug, Default)]
 pub struct EarlyCurve {
-    k: usize,
+    /// The reference BACKWARDS, codes and masks (all ones when valid): query
+    /// code `j` then adds to the contiguous offsets `j .. j + k`, a loop the
+    /// compiler can vectorise.
+    rev: Vec<(u32, u32)>,
     /// Query codes folded so far.
     n: usize,
-    /// Hamming sum and valid-pair count per offset, index `off + k - 1`.
-    ham: Vec<u64>,
+    /// Hamming sum and valid-pair count per offset, index `off + k - 1`. At
+    /// most 32 per reference code, so `u32` holds any theme's sum.
+    ham: Vec<u32>,
     cnt: Vec<u32>,
 }
 
 impl EarlyCurve {
     pub fn new(r: &Fingerprint) -> Self {
-        Self { k: r.len(), n: 0, ham: Vec::new(), cnt: Vec::new() }
+        let rev = r.codes.iter().copied().zip(masks(r)).rev().collect();
+        Self { rev, n: 0, ham: Vec::new(), cnt: Vec::new() }
     }
 
     /// Fold the query codes not seen yet (`q` must be the same growing
     /// fingerprint every call; codes never change once emitted).
-    pub fn extend(&mut self, r: &Fingerprint, q: &Fingerprint) {
-        let k = self.k;
+    pub fn extend(&mut self, q: &Fingerprint) {
+        let k = self.rev.len();
         if k == 0 || q.len() <= self.n {
             return;
         }
@@ -808,13 +827,11 @@ impl EarlyCurve {
                 continue;
             }
             let qc = q.codes[j];
-            // off = j - i, index = off + k - 1 = j + (k - 1 - i).
-            for i in 0..k {
-                if r.valid[i] {
-                    let idx = j + k - 1 - i;
-                    self.ham[idx] += (r.codes[i] ^ qc).count_ones() as u64;
-                    self.cnt[idx] += 1;
-                }
+            // Reference code i = k - 1 - m, off = j - i, index = off + k - 1 = j + m.
+            let sums = self.ham[j..j + k].iter_mut().zip(&mut self.cnt[j..j + k]);
+            for ((h, c), &(rc, rm)) in sums.zip(&self.rev) {
+                *h += ((rc ^ qc) & rm).count_ones();
+                *c += rm & 1;
             }
         }
         self.n = q.len();
@@ -822,7 +839,7 @@ impl EarlyCurve {
 
     /// The full-overlap BER curve of the folded prefix.
     pub fn curve(&self) -> BerCurve {
-        if self.k == 0 || self.n == 0 {
+        if self.rev.is_empty() || self.n == 0 {
             return BerCurve::default();
         }
         let min_cnt = MIN_OVERLAP_S * FPS;
@@ -839,7 +856,7 @@ impl EarlyCurve {
                 }
             })
             .collect();
-        BerCurve { first_off: -(self.k as i64 - 1), ber }
+        BerCurve { first_off: -(self.rev.len() as i64 - 1), ber }
     }
 }
 
@@ -1093,7 +1110,7 @@ impl EarlyTracker {
             }
         };
         let c = &mut self.curves[pos].1;
-        c.extend(t.fp, q);
+        c.extend(q);
         c.curve()
     }
 
@@ -1348,12 +1365,58 @@ mod tests {
         // Uneven growth, including a prefix shorter than the overlap floor.
         for n in [0usize, 7, 150, 151, 400, 655, 900] {
             let q = Fingerprint { codes: full.codes[..n].to_vec(), valid: full.valid[..n].to_vec(), t0: 0.0 };
-            c.extend(&r, &q);
+            c.extend(&q);
             let inc = c.curve();
             let direct = ber_by_offset(&r, &q, MIN_OVERLAP_S);
             assert_eq!(inc.first_off, direct.first_off, "prefix {n}");
             assert_eq!(inc.ber, direct.ber, "prefix {n}: incremental curve must be value-identical");
         }
+    }
+
+    /// The region worker's incremental full match (`job.rs`, `worker_loop`)
+    /// against the one-shot match it replaces, at the worker's own cadence: the
+    /// whole answer is equal, field for field, before, during and after the
+    /// theme, when the origin arrives late, and for a theme that joins mid-way.
+    #[test]
+    fn incremental_match_equals_the_full_match_on_every_prefix() {
+        let th = song(60.0, 35);
+        let (own, own_aud) = theme_fp(&th);
+        let (other, other_aud) = theme_fp(&song(50.0, 36));
+        // A TV cut: two diagonals compete, so the margin and the chain matter.
+        let mut cut = th[..25 * SR as usize].to_vec();
+        cut.extend_from_slice(&th[35 * SR as usize..]);
+        let (edit, edit_aud) = theme_fp(&cut);
+        let mut pcm = episode(150.0, &th, 45.0, 46);
+        // A silent stretch: masked codes on the query side.
+        pcm[20 * SR as usize..24 * SR as usize].fill(0);
+        let themes = [(&own, own_aud, 0.0), (&other, other_aud, 0.0), (&edit, edit_aud, 70.0)];
+        let mut curves: Vec<Option<EarlyCurve>> = vec![None; themes.len()];
+        let mut fpr = super::super::fingerprint::Fingerprinter::new(0.0);
+        let mut sched = MatchSchedule::default();
+        let (mut matches, mut accepted) = (0, 0);
+        for chunk in pcm.chunks(SR as usize / 4) {
+            fpr.push(chunk);
+            let decoded_s = fpr.samples() as f64 / SR as f64;
+            if decoded_s > 60.0 {
+                fpr.set_t0(900.25);
+            }
+            if !sched.due(decoded_s, false) {
+                continue;
+            }
+            let q = fpr.fingerprint();
+            for (i, &(r, aud, from_s)) in themes.iter().enumerate() {
+                if decoded_s < from_s {
+                    continue;
+                }
+                let c = curves[i].get_or_insert_with(|| EarlyCurve::new(r));
+                c.extend(q);
+                let (inc, full) = (evaluate_theme_with_curve(r, aud, q, &c.curve()), evaluate_theme(r, aud, q));
+                assert_eq!(inc, full, "theme {i} at {decoded_s:.2} s");
+                matches += 1;
+                accepted += usize::from(i == 0 && inc.accepted);
+            }
+        }
+        assert!(matches >= 40 && accepted > 0, "{matches} matches, {accepted} accepted");
     }
 
     #[test]

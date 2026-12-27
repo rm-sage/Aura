@@ -59,6 +59,10 @@ fn client() -> reqwest::Client {
         // Redirects are the norm for debrid: the addon URL resolves to a
         // signed CDN link.
         .redirect(reqwest::redirect::Policy::limited(10))
+        // The file IS the wire bytes: completion is checked against the
+        // promised length, and a resume appends at a byte offset.
+        .no_gzip()
+        .no_brotli()
         .build()
         .expect("download HTTP client init failed")
 }
@@ -391,5 +395,15 @@ pub fn human(bytes: u64) -> String {
         format!("{} {}", bytes, UNITS[0])
     } else {
         format!("{v:.1} {}", UNITS[i])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_file_is_never_asked_for_compressed() {
+        crate::wire_bytes_test::assert_raw_bytes(&client()).await;
     }
 }

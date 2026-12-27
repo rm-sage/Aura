@@ -19,7 +19,8 @@
 //! that the legacy fields are ignored.
 
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{mpsc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Runtime};
@@ -180,6 +181,86 @@ pub fn load_pre_init() -> CrashReportingConfig {
         }
     }
     CrashReportingConfig::default()
+}
+
+// ---------------------------------------------------------------------------
+// Native crash capture (minidumps)
+//
+// `sentry_rust_minidump::init` spawns this binary again with a private flag.
+// That second process, the reporter, waits on an IPC socket and writes and
+// uploads a minidump when the main process crashes. In the main process the
+// call blocks until the reporter answers: a process start, its Sentry init and
+// 50 ms polls, up to 3 s.
+// ---------------------------------------------------------------------------
+
+/// The flag minidumper-child starts the reporter with (its `server_arg`).
+const REPORTER_ARG: &str = "--crash-reporter-server";
+
+/// Longer than `init` waits for the reporter to answer (3 s).
+const REPORTER_START_DEADLINE: Duration = Duration::from_millis(3500);
+
+/// Whether this process is the reporter, not the app.
+pub fn is_reporter_process() -> bool {
+    std::env::args().any(|a| a.starts_with(REPORTER_ARG))
+}
+
+/// Serve as the reporter until the app is gone. Never returns: this process
+/// must not reach Tauri and open a second app.
+pub fn run_reporter(client: Option<&sentry::Client>) -> ! {
+    if let Some(client) = client {
+        // Exits the process itself when it is done, so only a failure to
+        // start gets past it.
+        let _ = sentry_rust_minidump::init(client);
+    }
+    std::process::exit(1)
+}
+
+/// Starts the reporter from a thread of its own, so the window does not wait
+/// for it. `None` (no consent, no DSN) starts nothing.
+///
+/// Register it right AFTER the single-instance plugin, which ends a second
+/// launch during its own setup. The reporter only exits when an app that
+/// connected to it goes away: an app that quit before connecting would leave it
+/// running for good, holding aura.exe against the next update. For the same
+/// reason an exit in the first moments of a launch waits for that connection.
+///
+/// A native crash before the reporter is up leaves no minidump. Panics are
+/// reported throughout (the panic hook in `run`).
+pub fn reporter_plugin<R: Runtime>(client: Option<sentry::Client>) -> tauri::plugin::TauriPlugin<R> {
+    let (started, wait_started) = mpsc::channel::<()>();
+    tauri::plugin::Builder::new("crash-reporter")
+        .setup(move |_app, _api| {
+            if let Some(client) = client {
+                let _ = std::thread::Builder::new()
+                    .name("crash-reporter".into())
+                    .spawn(move || keep_reporter(&client, started));
+            }
+            Ok(())
+        })
+        .on_event(move |_app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                // At once when it is up, when it never started, or when its
+                // thread is gone (the sender is dropped).
+                let _ = wait_started.recv_timeout(REPORTER_START_DEADLINE);
+            }
+        })
+        .build()
+}
+
+/// Connect to a new reporter and hold the connection for the process's life:
+/// dropping the handle ends the reporter.
+fn keep_reporter(client: &sentry::Client, started: mpsc::Sender<()>) {
+    let begun = Instant::now();
+    let handle = sentry_rust_minidump::init(client);
+    let ms = begun.elapsed().as_millis();
+    let _ = started.send(());
+    match &handle {
+        Ok(_) => crate::devlog!(info, "lib", "crash reporter ready after {ms} ms"),
+        Err(e) => crate::devlog!(warn, "lib", "crash reporter unavailable after {ms} ms: {e}"),
+    }
+    while handle.is_ok() {
+        std::thread::park();
+    }
 }
 
 // ---------------------------------------------------------------------------
