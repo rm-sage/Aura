@@ -1,9 +1,9 @@
 // Aura — © 2026 rm-sage. AGPL-3.0-or-later. See LICENSE for full notice.
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use std::sync::atomic::{AtomicBool, AtomicI8, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI8, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use discord_rich_presence::{
     activity::{Activity, ActivityType, Assets, Timestamps},
@@ -143,10 +143,38 @@ fn drop_connection() {
 //                                             show_titles & blocklist don't apply)
 // ---------------------------------------------------------------------------
 
+/// Presence updates, one at a time and newest only.
+///
+/// Every call here is a BLOCKING pipe read or write, and Discord can sit on the
+/// handshake reply for tens of seconds (it does so after a few quick
+/// relaunches). So the work runs on the blocking pool, never on an async worker,
+/// and the updates that queue up meanwhile wait without a thread each. When the
+/// line moves again, only the latest one is still worth sending.
+static PRESENCE_LINE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static PRESENCE_LATEST: AtomicU64 = AtomicU64::new(0);
+
+async fn presence_update<F>(work: F) -> Result<(), String>
+where
+    F: FnOnce() -> Result<(), String> + Send + 'static,
+{
+    let ticket = PRESENCE_LATEST.fetch_add(1, Ordering::SeqCst) + 1;
+    let _turn = PRESENCE_LINE.lock().await;
+    if PRESENCE_LATEST.load(Ordering::SeqCst) != ticket {
+        return Ok(());
+    }
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 pub async fn discord_set_presence(
     presence: Option<DiscordPresence>,
 ) -> Result<(), String> {
+    presence_update(move || apply_presence(presence)).await
+}
+
+fn apply_presence(presence: Option<DiscordPresence>) -> Result<(), String> {
     let cfg = settings::snapshot();
 
     // RPC fully disabled → clear and bail.
@@ -269,8 +297,27 @@ fn clear_presence_inner() {
 
 #[tauri::command]
 pub async fn discord_clear_presence() -> Result<(), String> {
-    clear_presence_inner();
-    Ok(())
+    presence_update(|| {
+        clear_presence_inner();
+        Ok(())
+    })
+    .await
+}
+
+/// How long an exit waits for the presence to clear. Only a courtesy: Discord
+/// drops it by itself when the process (and with it the pipe) goes away.
+const PRESENCE_EXIT_WAIT: Duration = Duration::from_millis(250);
+
+/// Clear the presence on the way out without ever waiting on Discord. On the
+/// main thread this call froze the closing window for up to 26 s, because the
+/// lock was held by a connect still waiting for Discord's handshake reply.
+fn clear_presence_on_exit() {
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        clear_presence_inner();
+        let _ = done.send(());
+    });
+    let _ = wait.recv_timeout(PRESENCE_EXIT_WAIT);
 }
 
 #[allow(dead_code)] // exposed for tests / future use
@@ -999,7 +1046,7 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) {
                     // completes before exit.
                     #[cfg(target_os = "windows")]
                     crate::mpv::engine::shutdown_if_running();
-                    clear_presence_inner();
+                    clear_presence_on_exit();
 
                     // Join the best-effort threads, but never past a hard
                     // deadline — a stuck network teardown must not hold the

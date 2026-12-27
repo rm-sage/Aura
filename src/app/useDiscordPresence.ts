@@ -94,6 +94,11 @@ export function useDiscordPresence(ctx: DiscordPresenceCtx) {
     if (!authChecked || onLanding || windowHidden) {
       lastSceneRef.current = "";
       presenceStartedAt.current = null;
+      // A set still waiting must not follow the clear, and the same presence
+      // has to go out again on restore, not be skipped as already sent.
+      if (rpcInvokeTimer.current) clearTimeout(rpcInvokeTimer.current);
+      rpcInvokeTimer.current = null;
+      lastInvokedPresenceRef.current = "";
       invoke("discord_clear_presence").catch(() => {});
       return;
     }

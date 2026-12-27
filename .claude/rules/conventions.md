@@ -254,6 +254,10 @@ Settings sync internals, library loads, auto-remove, episode-list landing) is in
 - Discord RPC uses application ID `1499651271357890610` (`window_logic.rs`). Browse states are gated
   on the `discord_rpc_browse_states` setting; playback states honor `discord_rpc_show_titles` + the
   per-title blocklist.
+  Every Discord call is a blocking pipe call, and Discord can hold the handshake reply for tens of
+  seconds after quick relaunches: updates run through `presence_update` (blocking pool, newest only) and
+  an exit through `clear_presence_on_exit` (250 ms at most). Never call `clear_presence_inner` on the
+  main thread: it froze the closing window for up to 26 s (2026-12-26).
 - Themes are driven by `data-theme` on `<html>` (round-tripped through the Rust `set_theme` command).
   The valid set lives in `ThemeEngine.tsx`; do not hardcode it elsewhere. The user can override any
   theme's accent (`AuraSettings.themeAccents`, Settings > Theme > Accent colour, portable and synced);
