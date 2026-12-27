@@ -41,9 +41,7 @@ export function startSentry(dsn: string): void {
       // Issue can be played back as a video. Heavy masking by
       // default (every text node redacted, every input blocked) so
       // a session replay never exfiltrates a real password or
-      // stream URL. Tune the sample rates if you want broader
-      // coverage; the current 10 % session / 100 % on-error is a
-      // common starting point.
+      // stream URL. Sent only with an error (sample rates below).
       replayIntegration({
         maskAllText:  true,
         blockAllMedia: true,
@@ -61,11 +59,11 @@ export function startSentry(dsn: string): void {
     ],
 
     // ── Replay sampling ───────────────────────────────────────────
-    // 0.1 = record 10 % of sessions for replay; 1.0 = record EVERY
-    // session that produces an error. The on-error rate is the
-    // valuable one: it catches the lead-up to a crash even when
-    // the user wasn't part of the rolling sample.
-    replaysSessionSampleRate: 0.1,
+    // Errors only (the user's call, 2026-12-26): no session is recorded
+    // and uploaded just for being sampled. With the on-error rate above 0
+    // the SDK still keeps about the last minute in memory in EVERY
+    // session, so an error can be sent with its lead-up.
+    replaysSessionSampleRate: 0,
     replaysOnErrorSampleRate: 1.0,
 
     release: import.meta.env.VITE_APP_VERSION as string | undefined,
