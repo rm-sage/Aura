@@ -7081,16 +7081,13 @@ const StreamRow = memo(function StreamRow({
               than its line truncates. Every chip's hover gives its full value. */}
           {hasAnyChip(parsed) && (
             <div className="flex flex-col gap-1 text-[11.5px] font-mono mt-1.5">
-              {videoChips.length > 0 && <ChipRow rail="▣" chips={videoChips} />}
-              {audioChips.length > 0 && (
-                <ChipRow rail={parsed.audioTags.length > 0 || parsed.audio ? "♬" : "♯"} chips={audioChips} />
-              )}
-              {sizeChips.length > 0 && <ChipRow rail="◈" chips={sizeChips} />}
-              {swarmChips.length > 0 && <ChipRow rail="⇄" chips={swarmChips} />}
-              {langChips.length > 0 && <ChipRow rail="⛿" chips={langChips} />}
-              {nzbChips.length > 0 && <ChipRow rail="" chips={nzbChips} />}
-              {/* » is the separator AIOStreams itself puts in front of these. */}
-              {flagChips.length > 0 && <ChipRow rail="»" chips={flagChips} />}
+              {videoChips.length > 0 && <ChipRow rail="video" chips={videoChips} />}
+              {audioChips.length > 0 && <ChipRow rail="audio" chips={audioChips} />}
+              {sizeChips.length > 0 && <ChipRow rail="size" chips={sizeChips} />}
+              {swarmChips.length > 0 && <ChipRow rail={parsed.seeders != null ? "seeders" : "age"} chips={swarmChips} />}
+              {langChips.length > 0 && <ChipRow rail="language" chips={langChips} />}
+              {nzbChips.length > 0 && <ChipRow rail="health" chips={nzbChips} />}
+              {flagChips.length > 0 && <ChipRow rail="tags" chips={flagChips} />}
             </div>
           )}
 
@@ -7253,6 +7250,55 @@ function streamRowChips(p: ReturnType<typeof parseStream>) {
   };
 }
 
+/** What each chip line is about: the hover of its icon, and the icon itself
+ *  (stroked, 24 x 24). */
+const RAIL = {
+  video: {
+    name: "Video",
+    icon: <><rect x="3" y="4" width="18" height="16" rx="2.5" /><path d="M8 4v16M16 4v16M3 12h5M16 12h5" /></>,
+  },
+  audio: {
+    name: "Audio",
+    icon: <><path d="M11 5L6.5 9H3v6h3.5L11 19z" /><path d="M15 9.2a4 4 0 0 1 0 5.6M18 6a8.5 8.5 0 0 1 0 12" /></>,
+  },
+  size: {
+    name: "Size and bit rate",
+    icon: <><path d="M3 13l3.2-7.4A1 1 0 0 1 7.1 5h9.8a1 1 0 0 1 .9.6L21 13" /><rect x="3" y="13" width="18" height="6.5" rx="1.5" /><path d="M7 16.2h.01M11 16.2h.01" /></>,
+  },
+  seeders: {
+    name: "Seeders and age",
+    icon: <><circle cx="9" cy="8" r="3.5" /><path d="M2.5 20v-1a5 5 0 0 1 5-5h3a5 5 0 0 1 5 5v1M16 4.8a3.5 3.5 0 0 1 0 6.4M18.5 14.4a5 5 0 0 1 3 4.6v1" /></>,
+  },
+  age: {
+    name: "Age of the upload",
+    icon: <><rect x="3.5" y="5" width="17" height="15.5" rx="2.5" /><path d="M3.5 10h17M8 3v4M16 3v4" /></>,
+  },
+  language: {
+    name: "Languages and subtitles",
+    icon: <><circle cx="12" cy="12" r="9" /><path d="M3 12h18M12 3c5 5.2 5 12.8 0 18M12 3c-5 5.2-5 12.8 0 18" /></>,
+  },
+  health: {
+    name: "NZB health",
+    icon: <path d="M2.5 12.5H7L10 5l4 14 3-6.5h4.5" />,
+  },
+  tags: {
+    name: "Release tags",
+    icon: <><path d="M3.5 4.5v7.3a2 2 0 0 0 .6 1.4l7 7a2 2 0 0 0 2.8 0l6.3-6.3a2 2 0 0 0 0-2.8l-7-7a2 2 0 0 0-1.4-.6H4.5a1 1 0 0 0-1 1z" /><path d="M8 8.5h.01" /></>,
+  },
+};
+type RailKind = keyof typeof RAIL;
+
+function RailIcon({ kind }: { kind: RailKind }) {
+  return (
+    <span className="flex-shrink-0 w-4 inline-flex text-white/60" title={RAIL[kind].name} aria-hidden>
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"
+           strokeLinecap="round" strokeLinejoin="round">
+        {RAIL[kind].icon}
+      </svg>
+    </span>
+  );
+}
+
 /** Width kept free for the "+N" chip, and the row's gap (gap-1.5). */
 const MORE_CHIP_W = 40;
 const CHIP_GAP = 6;
@@ -7344,7 +7390,7 @@ function observeChipRow(el: Element, h: ChipRowHandle): () => void {
  * chip (count and position), set when it changes. Re-fit when the row is
  * resized or its chips change.
  */
-function ChipRow({ rail, chips }: { rail: string; chips: RowChip[] }) {
+function ChipRow({ rail, chips }: { rail: RailKind; chips: RowChip[] }) {
   const boxRef = useRef<HTMLDivElement>(null);
   const [more, setMore] = useState<{ from: number; left: number } | null>(null);
   const sig = chips.map((c) => `${c.key}=${c.label}${c.sub ?? ""}`).join("|");
@@ -7366,7 +7412,7 @@ function ChipRow({ rail, chips }: { rail: string; chips: RowChip[] }) {
   const hidden = more ? chips.slice(more.from) : [];
   return (
     <div className="flex items-center gap-1.5 min-w-0">
-      <span className="text-white/35 text-[11px] font-mono w-4 shrink-0" aria-hidden>{rail}</span>
+      <RailIcon kind={rail} />
       <div ref={boxRef} className="relative flex-1 min-w-0 flex flex-nowrap items-center gap-1.5 overflow-hidden">
         {chips.map((c) => (
           <span key={c.key} data-chip="" className="flex-shrink-0 inline-flex min-w-0 max-w-full">

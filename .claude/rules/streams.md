@@ -151,7 +151,9 @@ The stream row never wraps a chip line and never clips (user's call; a scrolling
 header (badge, stars) and the footer (group, indexer, score, VPS) are IN the flow (an absolute footer grew left over the
 quality box), the footer is one line whose group and indexer chips truncate, and each chip line is a `ChipRow`
 (DetailView.tsx): one line, a chip that reaches the edge truncates when a useful width is left, anything after it hides
-behind a "+N" chip whose hover lists it, and every chip's hover carries its full value. One shared ResizeObserver
+behind a "+N" chip whose hover lists it, and every chip's hover carries its full value. Each line starts with a drawn icon (`RAIL` /
+`RailIcon`: video, audio, size, seeders or age, languages, NZB health, tags) whose hover names the line: never the
+formatter's own text glyphs, which say nothing to the user. One shared ResizeObserver
 re-fits the rows; hidden chips keep their place (visibility only) so a fit never moves anything. The size chip carries
 the pack or folder size as a dim tail ("6.45 GB of 159 GB"), the subtitles are ONE chip ("SUB EN · EN forced"), and the
 running time sits beside the episode tag. An early release tints the whole row (emerald verified, dashed amber
