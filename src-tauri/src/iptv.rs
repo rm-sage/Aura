@@ -125,6 +125,10 @@ fn client() -> &'static reqwest::Client {
             .connect_timeout(Duration::from_secs(15))
             .user_agent(IPTV_USER_AGENT)
             .redirect(reqwest::redirect::Policy::limited(5))
+            // MAX_BYTES must count the bytes on the wire: a gzipped guide is
+            // inflated below, where one that is too large is cut, not refused.
+            .no_gzip()
+            .no_brotli()
             .build()
             .expect("IPTV HTTP client init failed")
     })
@@ -251,4 +255,14 @@ fn classify_send_error(e: reqwest::Error) -> String {
     // so the credential never lands in the (verbatim-surfaced) error string /
     // DevConsole. `without_url` drops the attached URL from Display.
     format!("Fetch failed: {}", e.without_url())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_guide_is_capped_on_its_wire_bytes() {
+        crate::wire_bytes_test::assert_raw_bytes(client()).await;
+    }
 }

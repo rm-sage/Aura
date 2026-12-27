@@ -18,8 +18,8 @@ import { HERO_SETTLE_MS, nextHeroSource, settledHeroRow, type HeroCandidate, typ
 import { isManuallyWatched, onManualWatchedChange } from "../manualWatched";
 import { autoBumpClearedAt, autoBumpedScopeGen, isAutoBumped, markAutoBumped, onAutoBumpedChange } from "../autoBumped";
 import {
-  CONTINUE_VISIBLE, ContinueWatchingRow, DiscoveryRow, HOME_VISIBLE, cwResolvesInFlight, cwWaitsLong, isCwArtPending, isCwResolving, peekCwDetail,
-  resolveCwDetail, subscribeCwResolved,
+  ContinueWatchingRow, DiscoveryRow, HOME_VISIBLE, cwResolvesInFlight, cwWaitsLong, isCwArtPending, isCwResolving, peekCwDetail,
+  resolveCwDetail, subscribeCwResolved, useCwColumns,
 } from "../CinemaRows";
 import NoProvidersWarning from "../NoProvidersWarning";
 import { isReadableArt } from "../heroAmbient";
@@ -1079,15 +1079,16 @@ function HomeViewBody({
   // row has answered with items, the hero is decided, its first slide's title
   // art is known (it replaces a text title), and the Continue Watching cards
   // know their episode (its badge and progress bar appear with it) and their
-  // final art.
+  // final art. Only the cards the row mounts: the rest never ask for theirs.
+  const cwCols = useCwColumns();
   const heroFirst = heroItemsRaw[0];
   const homeSettled = manifestsIn && anyRowFilled && heroCandidate !== undefined
     && (!heroFirst || !!heroFirst.logo || `${heroFirst.media_type}:${heroFirst.id}` in heroLogoCache);
   useEffect(() => {
     firstViewSettledRef.current = () => homeSettled
-      && !continueWatching.slice(0, CONTINUE_VISIBLE)
+      && !continueWatching.slice(0, cwCols)
         .some((i) => isCwResolving(i, addons) || isCwArtPending(i, addons));
-  }, [homeSettled, continueWatching, addons]);
+  }, [homeSettled, continueWatching, cwCols, addons]);
 
   // Caught up with the next episode more than four weeks off (a season break,
   // a long hiatus): the card would only show a countdown, so the series is

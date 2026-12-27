@@ -63,7 +63,7 @@ export const HOME_VISIBLE = 10;
  *  8 by default (ultrawide) and 6 at or under `CW_NARROW_QUERY`. The two must
  *  stay in step with the CSS. Capped at 8 because 16:9 thumbnails get
  *  illegibly small past that on 1080p. */
-export const CONTINUE_VISIBLE = 8;
+const CONTINUE_VISIBLE = 8;
 const CONTINUE_VISIBLE_NARROW = 6;
 /** The App.css breakpoint that drops `--cw-cols` to 6 (the same query). */
 const CW_NARROW_QUERY = "(max-width: 2400px)";
@@ -83,7 +83,8 @@ function subscribeCwNarrow(cb: () => void): () => void {
   mql.addEventListener("change", cb);
   return () => mql.removeEventListener("change", cb);
 }
-function useCwColumns(): number {
+/** How many cards the Continue Watching row mounts at this window width. */
+export function useCwColumns(): number {
   const narrow = useSyncExternalStore(subscribeCwNarrow, () => cwNarrowList()?.matches ?? false);
   return narrow ? CONTINUE_VISIBLE_NARROW : CONTINUE_VISIBLE;
 }
