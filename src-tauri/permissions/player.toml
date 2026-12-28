@@ -17,6 +17,7 @@ commands.allow = [
   "set_audio_loudnorm",
   "set_motion_interpolation",
   "extract_thumbnail",
+  "release_thumbnails",
   "seek_absolute",
   "set_volume",
   "set_speed",

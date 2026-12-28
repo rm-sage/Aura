@@ -11,6 +11,9 @@ paths:
   - "src/subtitleLift.ts"
   - "src/app/usePlayback.ts"
   - "src/app/skipChain.ts"
+  - "src/thumbGate.ts"
+  - "src/hoverThumbs.ts"
+  - "src/app/useThumbPrewarm.ts"
 ---
 
 # The mpv engine and its landmines
@@ -101,6 +104,16 @@ One engine, one DLL (`libmpv-2.dll`), one event channel. Driven by direct FFI in
   `mpv.dll` / `libmpv-wrapper.dll` left by older installs on startup. A separate, on-demand FFI
   instance in `mpv/thumb.rs` extracts hover thumbnails and is torn down when idle (do not keep a
   second resident libmpv).
+- **The hover-thumbnail extractor never competes with a starving player.** It reads the playing file over a
+  SECOND connection (it pulled 58 MB while a 0.7 MB/s stream stalled, 2026-12-28). Rules in `src/thumbGate.ts`,
+  driven by `src/app/useThumbPrewarm.ts`, calls only through `src/hoverThumbs.ts`:
+  - The warm-up runs once per load, after 5 s with 15 s buffered and no stall, never on a timer from the load,
+    and never reaches the ffmpeg fallback.
+  - A hover shows only the time while the player loads, seeks or stalls, and until 8 s are buffered (`buffering`
+    alone is not enough: it is false during a seek, and mpv resumes from a stall with 4 s).
+  - A finished frame does not end the download: mpv reads 32 MiB ahead. `release_thumbnails` sends `stop` and
+    ends any request in progress; it runs on every new load and after 3 s of waiting. An open that times out
+    sends `stop` too.
 
 ## MPV stability landmines (DO NOT re-introduce)
 

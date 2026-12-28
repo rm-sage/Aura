@@ -145,6 +145,7 @@ import NotificationsBridge from "./app/NotificationsBridge";
 import PageColumn from "./app/PageColumn";
 import { preloadPages } from "./lazyViews";
 import { useNextEpisodePrescan } from "./app/useNextEpisodePrescan";
+import { useThumbPrewarm } from "./app/useThumbPrewarm";
 import { useCardContextMenu } from "./app/useCardContextMenu";
 import { useStreamRecovery } from "./app/useStreamRecovery";
 import { useDiscordPresence } from "./app/useDiscordPresence";
@@ -2289,6 +2290,13 @@ export default function App() {
     activeTarget, addons, buffering, cacheSampleAtRef, cacheSeconds, demuxEof, duration,
     loadEpochRef, nextUpInfo, nextUpLeadSeconds, pausedRef, playbackSeeking, skipChainSeqRef,
     skipDetectSettledSeqRef, skipDetectSettledTick, skipModesRef, streamBroken, streamTruncated,
+  });
+
+  // ── Seek bar previews: warm-up and hold (src/app/useThumbPrewarm.ts) ──
+  const previewsHeld = useThumbPrewarm({
+    streamUrl: isLivePlayback || isTrailerPlayback ? null : activeStreamUrl,
+    buffering, cacheSampleAtRef, cacheSeconds, castingRef: prescanCastingRef, demuxEof,
+    firstFrameSeen, loadEpochRef, playbackSeeking, streamBroken, streamTruncated,
   });
 
   // The latch lives exactly as long as the card is up: every path that takes
@@ -7364,6 +7372,7 @@ export default function App() {
           isFullscreen={isFullscreen}
           onToggleFullscreen={toggleFullscreen}
           streamUrl={activeStreamUrl}
+          previewsHeld={previewsHeld}
           streamHash={streamHash}
           externalSubs={activeExternalSubs}
           externalSubsSettled={externalSubsSettled}

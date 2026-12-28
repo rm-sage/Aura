@@ -48,6 +48,7 @@ import { isSubtitlesOff } from "./languages";
 import { useRealGlass } from "./realGlass";
 import { subtitleLiftTarget, SUB_LIFT_FALLBACK } from "./subtitleLift";
 import { PlaybackTimeView, getPlaybackTime, usePlaybackClock, usePlaybackTime } from "./playbackClock";
+import { hoverThumb } from "./hoverThumbs";
 import { useWatchTogether } from "./watchTogether/useWatchTogether";
 import { publishLocalTracks } from "./watchTogether/store";
 import { trackRef, findTrackMatch, describeTrack, setTrackMatchOffer } from "./watchTogether/trackMatch";
@@ -1347,6 +1348,8 @@ interface Props {
 
   /** Direct (un-proxied) stream URL — used for Copy / Download / External. */
   streamUrl: string | null;
+  /** The player is short of data: the seek bar's hovers show the time only. */
+  previewsHeld: boolean;
   /** App's OpenSubtitles hash of the playing file, keyed by url. Read by
    *  SubtitlePicker for its hash-matched search; computed once in App so the
    *  addon subtitle fetch and the picker share one pair of ranged GETs. */
@@ -1574,7 +1577,7 @@ export default function PlayerOverlay({
   onExitPlayback,
   subsOpen, setSubsOpen, downloadsOpen = false,
   isFullscreen, onToggleFullscreen,
-  streamUrl, streamHash = null, externalSubs, externalSubsSettled = true, preferredSubLang, preferredAudioLang,
+  streamUrl, previewsHeld, streamHash = null, externalSubs, externalSubsSettled = true, preferredSubLang, preferredAudioLang,
   selectableSubLangs,
   scoringMeta, audioPriority, avoidDubs, userRegion,
   silentWakeCodes,
@@ -3169,13 +3172,11 @@ export default function PlayerOverlay({
                       // Trailers play off a googlevideo CDN URL that ffmpeg can't
                       // reliably seek/range-probe for hover frames, so skip thumbs.
                       streamUrl && !isTrailer
-                        ? (sec) =>
-                            invoke<{ data_url: string; at: number } | null>("extract_thumbnail", {
-                              url: streamUrl,
-                              atSeconds: sec,
-                            }).catch(() => null)
+                        ? (sec) => hoverThumb(streamUrl, sec)
                         : undefined
                     }
+                    thumbStream={streamUrl}
+                    thumbsHeld={previewsHeld}
                   />
                 )}
               </PlaybackTimeView>
@@ -3658,7 +3659,7 @@ function fmtBehind(seconds: number): string {
  *  loading animation until the underlying image actually loads. */
 function Scrubber({
   value, max, progressPct, onScrubStart, onScrub, onScrubEnd, segments,
-  skipModes, thumbnailAt,
+  skipModes, thumbnailAt, thumbStream, thumbsHeld,
 }: {
   value: number;
   max: number;
@@ -3682,6 +3683,11 @@ function Scrubber({
    *  second so an immediate re-hover at the same second hits the cache
    *  instead of re-paying the seek+screenshot cost. */
   thumbnailAt?: (seconds: number) => Promise<{ data_url: string; at: number } | null>;
+  /** The stream the frames come from: another one makes a shown frame stale. */
+  thumbStream: string | null;
+  /** Ask for no frame now (src/thumbGate.ts). One already shown stays; a hover
+   *  without one gets it when the hold ends. */
+  thumbsHeld: boolean;
 }) {
   const trackRef = useRef<HTMLDivElement>(null);
   const [dragging, setDragging] = useState(false);
@@ -3740,6 +3746,8 @@ function Scrubber({
   const [thumbUrlSec, setThumbUrlSec] = useState<number | null>(null);
   const [thumbBusy, setThumbBusy] = useState(false);
   const thumbReqRef = useRef(0);
+  // What `thumbUrl` shows, so the end of a hold does not fetch it again.
+  const shownThumbRef = useRef<{ stream: string | null; sec: number } | null>(null);
   // Escalating loader copy. A cold extraction can take several seconds — the
   // warm FFI engine burns its seek/restart timeouts BEFORE the ffmpeg-per-hover
   // fallback even starts — so a bare spinner reads as frozen. Staged off the
@@ -3755,13 +3763,17 @@ function Scrubber({
     const reqId = ++thumbReqRef.current;
     if (!thumbnailAtRef.current || hoverIntSec == null) return;
     const sec = hoverIntSec;
+    const shown = shownThumbRef.current;
+    if (shown && shown.sec === sec && shown.stream === thumbStream) return;
+    shownThumbRef.current = null;
     // Always extract a FRESH frame for this second — no cache, no recycled or
     // approximate frames (those showed a far-off "wrong" frame). Drop the prior
     // frame immediately (+ thumbUrlSec=null) so the loader shows during fetch
     // latency, never the previous second's image.
     setThumbUrl(null);
     setThumbUrlSec(null);
-    setThumbBusy(true);
+    setThumbBusy(!thumbsHeld);
+    if (thumbsHeld) return;
     const timer = setTimeout(() => {
       const fn = thumbnailAtRef.current;
       if (!fn) { setThumbBusy(false); return; }
@@ -3771,6 +3783,7 @@ function Scrubber({
           if (res) {
             setThumbUrl(res.data_url);
             setThumbUrlSec(sec);
+            shownThumbRef.current = { stream: thumbStream, sec };
           } else {
             setThumbUrl(null);
             setThumbUrlSec(null);
@@ -3785,23 +3798,24 @@ function Scrubber({
         });
     }, 220);
     return () => clearTimeout(timer);
-  }, [hoverIntSec]);
+  }, [hoverIntSec, thumbsHeld, thumbStream]);
 
   // Drive the escalating loader copy off the same per-second lifecycle as the
   // fetch: reset on each new hovered second, then step the label up as the wait
   // grows (2.5 s → "Generating preview", 9 s → "Slow stream, still working").
   useEffect(() => {
     setThumbLoaderStage(0);
-    if (hoverIntSec == null) return;
+    if (hoverIntSec == null || thumbsHeld) return;
     const t1 = window.setTimeout(() => setThumbLoaderStage(1), 2500);
     const t2 = window.setTimeout(() => setThumbLoaderStage(2), 9000);
     return () => { window.clearTimeout(t1); window.clearTimeout(t2); };
-  }, [hoverIntSec]);
+  }, [hoverIntSec, thumbsHeld]);
 
   // Leaving the track: invalidate any in-flight request and clear.
   useEffect(() => {
     if (hoverSec == null) {
       thumbReqRef.current += 1;
+      shownThumbRef.current = null;
       setThumbUrl(null);
       setThumbUrlSec(null);
       setThumbBusy(false);

@@ -337,7 +337,8 @@ is here). Register a new rail page there: a static import of one, of `src/sentry
   stays in `playbackClock.tsx`), `playStream.ts` (handlePlayStream's body: resolve, resume prompt,
   load_video and the whole OP/ED skip chain; App keeps the useCallback and its deps), `skipChain.ts`
   (skip_detect wire types, the AniSkip cache, the chapter poll, PublicMetaDB fetch, theme-song
-  join), `useNextEpisodePrescan.ts`, `useStreamRecovery.ts` (Live / VOD auto-retry, truncation
+  join), `useNextEpisodePrescan.ts`, `useThumbPrewarm.ts` (keeps the seek bar's preview loader off a
+  starving stream; rules in `src/thumbGate.ts`, calls in `src/hoverThumbs.ts`), `useStreamRecovery.ts` (Live / VOD auto-retry, truncation
   edge), `useCardContextMenu.tsx` (the card right-click menu, incl. Reset Progress),
   `useDiscordPresence.ts`, `useDeepLinkRouting.ts` (incl. the OAuth landing), `NotificationsBridge.tsx`,
   `PageColumn.tsx` (the page router column, memoized through playback), `appHelpers.ts`,

@@ -76,7 +76,8 @@ pub enum ThumbOutcome {
     /// Extraction ran and produced nothing (loadfile / seek / playback-restart
     /// timed out, or the screenshot came back empty). Fall back to ffmpeg.
     NoFrame,
-    /// A newer request coalesced this one away before it was processed.
+    /// A newer request coalesced this one away before it was processed, or it
+    /// was released ([`release`]) while it waited or ran.
     Superseded,
 }
 
@@ -84,6 +85,8 @@ pub enum ThumbOutcome {
 struct ThumbRequest {
     url: String,
     at_seconds: f64,
+    /// [`crate::thumbs::release_mark`] when the request was made.
+    mark: u64,
     /// `Ok(Frame)` with the frame; `Ok(NoFrame)` / `Ok(Superseded)` for the
     /// graceful no-image cases; `Err` on a hard failure the JS side swallows.
     reply: Sender<Result<ThumbOutcome, String>>,
@@ -92,6 +95,8 @@ struct ThumbRequest {
 /// Control message to the worker thread.
 enum ThumbControl {
     Extract(ThumbRequest),
+    /// Close the open stream, keep the instance.
+    Release,
     Shutdown,
 }
 
@@ -116,7 +121,7 @@ fn worker_slot() -> &'static Mutex<Option<ThumbWorker>> {
 /// `playback-time` the captured frame landed at (see [`ThumbResult::at`]),
 /// which can differ from the requested seek target after the post-seek
 /// frame-step.
-pub fn extract(url: String, at_seconds: f64) -> Result<ThumbOutcome, String> {
+pub fn extract(url: String, at_seconds: f64, mark: u64) -> Result<ThumbOutcome, String> {
     // Try once with the current (or freshly spawned) worker. If the send
     // fails the worker thread is gone — its `Receiver` was dropped (channel
     // closed) — so discard the dead handle, respawn, and try once more. This
@@ -130,6 +135,7 @@ pub fn extract(url: String, at_seconds: f64) -> Result<ThumbOutcome, String> {
         match tx.send(ThumbControl::Extract(ThumbRequest {
             url: url.clone(),
             at_seconds,
+            mark,
             reply: reply_tx,
         })) {
             Ok(()) => {
@@ -147,6 +153,20 @@ pub fn extract(url: String, at_seconds: f64) -> Result<ThumbOutcome, String> {
         }
     }
     Err("thumb worker unavailable after respawn".to_string())
+}
+
+/// Close the stream the engine has open, if any. The caller has already bumped
+/// the release count, which ends a request in progress; this closes a file left
+/// open by a finished one, which mpv would otherwise keep reading ahead (32 MiB)
+/// next to the player.
+pub fn release() {
+    let tx = match worker_slot().lock() {
+        Ok(guard) => guard.as_ref().map(|w| w.tx.clone()),
+        Err(_) => None,
+    };
+    if let Some(tx) = tx {
+        let _ = tx.send(ThumbControl::Release);
+    }
 }
 
 /// Lazily start the worker if none is live and return a clone of its
@@ -271,6 +291,11 @@ fn run_worker(rx: Receiver<ThumbControl>) {
         };
         match ctl {
             ThumbControl::Shutdown => break,
+            ThumbControl::Release => {
+                if let Some(inst) = instance.as_mut() {
+                    unsafe { close_stream(inst) };
+                }
+            }
             ThumbControl::Extract(req) => {
                 // Coalesce rapid hovers: drain any newer requests already
                 // queued and skip straight to the LATEST, replying Ok(None) to
@@ -279,12 +304,16 @@ fn run_worker(rx: Receiver<ThumbControl>) {
                 // of churning a backed-up queue — the rapid-scrub win.
                 let mut req = req;
                 let mut shutdown_after = false;
+                let mut release_first = false;
                 loop {
                     match rx.try_recv() {
                         Ok(ThumbControl::Extract(newer)) => {
                             let _ = req.reply.send(Ok(ThumbOutcome::Superseded));
                             req = newer;
                         }
+                        // Anything queued before it is stale by its mark;
+                        // anything after it opens its stream afresh.
+                        Ok(ThumbControl::Release) => release_first = true,
                         Ok(ThumbControl::Shutdown) => {
                             shutdown_after = true;
                             break;
@@ -295,6 +324,7 @@ fn run_worker(rx: Receiver<ThumbControl>) {
                 let ThumbRequest {
                     url,
                     at_seconds,
+                    mark,
                     reply,
                 } = req;
                 // Run the FFI work inside `catch_unwind` so a panic in one
@@ -307,13 +337,24 @@ fn run_worker(rx: Receiver<ThumbControl>) {
                 // inconsistent, so on `Err` we drop the instance and rebuild
                 // it fresh next request.
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                    if let Some(inst) = instance.as_mut().filter(|_| release_first) {
+                        close_stream(inst);
+                    }
+                    if crate::thumbs::released_since(mark) {
+                        return Ok(ThumbOutcome::Superseded);
+                    }
                     if instance.is_none() {
                         instance = Some(init_instance()?);
                     }
                     let inst = instance
                         .as_mut()
                         .expect("thumb instance present after lazy init");
-                    process(inst, &url, at_seconds)
+                    let result = process(inst, &url, at_seconds, mark);
+                    if crate::thumbs::released_since(mark) {
+                        close_stream(inst);
+                        return Ok(ThumbOutcome::Superseded);
+                    }
+                    result
                 }));
                 let result = match outcome {
                     Ok(r) => r,
@@ -402,6 +443,13 @@ unsafe fn init_instance() -> Result<ThumbInstance, String> {
     })
 }
 
+/// Close the open file and its connection. mpv stays up (`idle=yes`).
+unsafe fn close_stream(inst: &mut ThumbInstance) {
+    if inst.loaded_url.take().is_some() {
+        let _ = run_command(&inst.lib, inst.handle, &["stop"]);
+    }
+}
+
 /// Run one extraction against the live instance. (re)loadfile on URL change
 /// (gated on `FILE_LOADED`), then a bounded retry of seek → wait for
 /// `PLAYBACK_RESTART` → `screenshot-to-file` → read bytes.
@@ -418,6 +466,7 @@ unsafe fn process(
     inst: &mut ThumbInstance,
     url: &str,
     at_seconds: f64,
+    mark: u64,
 ) -> Result<ThumbOutcome, String> {
     let lib = &inst.lib;
     let handle = inst.handle;
@@ -444,8 +493,14 @@ unsafe fn process(
         // to open the demuxer once so warm hovers skip this loadfile). 20 s lets
         // the demuxer actually open on a cold debrid stream while still bounding
         // a genuinely dead URL. A miss still hands off to the ffmpeg fallback.
-        if !wait_for_event(lib, handle, mpv_event_id::FILE_LOADED, 20000) {
-            inst.loaded_url = None;
+        if !wait_for_event(lib, handle, mpv_event_id::FILE_LOADED, 20000, mark) {
+            // Drop the connection too. Left alone mpv finishes the open and
+            // fills its cache from a stream the player is already short of,
+            // until the idle teardown; the next request loads it afresh anyway.
+            close_stream(inst);
+            if crate::thumbs::released_since(mark) {
+                return Ok(ThumbOutcome::Superseded);
+            }
             crate::devlog!(
                 warn, "mpv",
                 "thumb: demuxer open (FILE_LOADED) timed out for {}",
@@ -469,6 +524,9 @@ unsafe fn process(
     // is the common flaky-stream case that now hands off to the ffmpeg path).
     let mut last_stage = "seek not attempted";
     for attempt in 0..3u32 {
+        if crate::thumbs::released_since(mark) {
+            return Ok(ThumbOutcome::Superseded);
+        }
         // Clear any pending events so the waits below only see THIS seek's.
         drain_events(lib, handle);
         run_command(lib, handle, &["seek", &target, "absolute+exact"])
@@ -482,13 +540,13 @@ unsafe fn process(
         // screenshot labelled as the target second (the exact stale-frame bug).
         // mpv emits SEEK at seek initiation and PLAYBACK_RESTART at completion,
         // so a restart observed AFTER our SEEK is guaranteed to be ours.
-        if !wait_for_event(lib, handle, mpv_event_id::SEEK, timeout_ms) {
+        if !wait_for_event(lib, handle, mpv_event_id::SEEK, timeout_ms, mark) {
             last_stage = "seek-start event timed out";
             continue;
         }
         // The anti-stale gate proper: seek done + first frame at the new
         // position decoded. Warm seeks fire it in tens of ms.
-        if !wait_for_event(lib, handle, mpv_event_id::PLAYBACK_RESTART, timeout_ms) {
+        if !wait_for_event(lib, handle, mpv_event_id::PLAYBACK_RESTART, timeout_ms, mark) {
             last_stage = "playback-restart timed out";
             continue; // seek didn't confirm in time — retry
         }
@@ -547,11 +605,12 @@ unsafe fn wait_for_event(
     handle: *mut mpv_handle,
     target: mpv_event_id,
     timeout_ms: u64,
+    mark: u64,
 ) -> bool {
     let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms);
     loop {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
+        if remaining.is_zero() || crate::thumbs::released_since(mark) {
             return false;
         }
         // Cap each blocking wait so the deadline is re-checked; libmpv takes
@@ -669,4 +728,168 @@ fn b64_encode(data: &[u8]) -> String {
         });
     }
     out
+}
+
+/// The loader against a real libmpv-2.dll (LIBMPV_LIB_DIR = src-tauri/lib) and a
+/// throttled loopback server, about 40 s:
+///
+/// `cargo test --lib thumb::tests -- --ignored --nocapture`
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    /// The worker is one per process, so these run one at a time.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+    struct Served {
+        url: String,
+        /// Body bytes sent so far.
+        sent: Arc<AtomicU64>,
+        /// Connections still being read.
+        open: Arc<AtomicUsize>,
+    }
+
+    impl Served {
+        fn all_closed_within(&self, limit: Duration) -> bool {
+            let end = Instant::now() + limit;
+            while Instant::now() < end {
+                if self.open.load(Ordering::SeqCst) == 0 {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            false
+        }
+    }
+
+    /// Serves `body` with ranges, `chunk` bytes every 20 ms per connection.
+    fn serve(body: Vec<u8>, chunk: usize) -> Served {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/clip.mkv", server.local_addr().unwrap());
+        let sent = Arc::new(AtomicU64::new(0));
+        let open = Arc::new(AtomicUsize::new(0));
+        let body = Arc::new(body);
+        let out = Served { url, sent: sent.clone(), open: open.clone() };
+        thread::spawn(move || {
+            for conn in server.incoming() {
+                let Ok(conn) = conn else { return };
+                let (sent, open, body) = (sent.clone(), open.clone(), body.clone());
+                open.fetch_add(1, Ordering::SeqCst);
+                thread::spawn(move || {
+                    send_body(conn, &body, chunk, &sent);
+                    open.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        out
+    }
+
+    fn send_body(mut conn: TcpStream, body: &[u8], chunk: usize, sent: &AtomicU64) {
+        let mut head = [0u8; 4096];
+        let n = conn.read(&mut head).unwrap_or(0);
+        let head = String::from_utf8_lossy(&head[..n]).to_ascii_lowercase();
+        let from = head
+            .split("range: bytes=")
+            .nth(1)
+            .and_then(|r| r.split('-').next())
+            .and_then(|r| r.parse::<usize>().ok())
+            .unwrap_or(0)
+            .min(body.len() - 1);
+        let reply = format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Type: video/x-matroska\r\nAccept-Ranges: bytes\r\n\
+             Content-Range: bytes {from}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len() - 1, body.len(), body.len() - from,
+        );
+        if conn.write_all(reply.as_bytes()).is_err() {
+            return;
+        }
+        for part in body[from..].chunks(chunk) {
+            if conn.write_all(part).is_err() {
+                return;
+            }
+            sent.fetch_add(part.len() as u64, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Bytes no demuxer recognises, at about 400 a second: never opens.
+    fn serve_slow() -> Served {
+        serve(vec![0u8; 90_000_000], 8)
+    }
+
+    fn release_now() {
+        tauri::async_runtime::block_on(crate::thumbs::release_thumbnails());
+    }
+
+    #[test]
+    #[ignore]
+    fn slow_open_drops_its_connection() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let served = serve_slow();
+        let outcome = extract(served.url.clone(), 1.0, crate::thumbs::release_mark()).unwrap();
+        assert!(matches!(outcome, ThumbOutcome::NoFrame));
+        assert!(served.all_closed_within(Duration::from_secs(3)), "still reading after giving up");
+        shutdown();
+    }
+
+    #[test]
+    #[ignore]
+    fn release_ends_an_open_in_progress() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let served = serve_slow();
+        let url = served.url.clone();
+        let mark = crate::thumbs::release_mark();
+        let request = thread::spawn(move || extract(url, 1.0, mark));
+        thread::sleep(Duration::from_secs(2));
+        assert_eq!(served.open.load(Ordering::SeqCst), 1);
+        let at = Instant::now();
+        release_now();
+        // Superseded, not NoFrame: that would start the ffmpeg fallback.
+        assert!(matches!(request.join().unwrap(), Ok(ThumbOutcome::Superseded)));
+        assert!(at.elapsed() < Duration::from_secs(2), "took {:?}", at.elapsed());
+        assert!(served.all_closed_within(Duration::from_secs(3)), "still reading after the release");
+        shutdown();
+    }
+
+    #[test]
+    #[ignore]
+    fn release_ends_the_read_ahead_and_the_next_hover_still_works() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let clip = std::env::temp_dir().join(format!("aura-thumb-test-{}.mkv", std::process::id()));
+        let made = std::process::Command::new(concat!(env!("CARGO_MANIFEST_DIR"), "/lib/ffmpeg.exe"))
+            .args(["-hide_banner", "-loglevel", "fatal", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=1280x720:rate=24:duration=20,noise=alls=60:allf=t")
+            .args(["-c:v", "mpeg4", "-b:v", "24M", "-minrate", "24M", "-maxrate", "24M", "-bufsize", "12M", "-g", "24"])
+            .arg(&clip)
+            .status()
+            .expect("ffmpeg runs");
+        assert!(made.success());
+        let body = std::fs::read(&clip).unwrap();
+        let _ = std::fs::remove_file(&clip);
+        assert!(body.len() > 40_000_000, "the clip must outsize the read-ahead: {}", body.len());
+
+        let served = serve(body, 80_000); // up to 4 MB/s
+        let sent = || served.sent.load(Ordering::SeqCst);
+        let frame = |at: f64| extract(served.url.clone(), at, crate::thumbs::release_mark());
+        assert!(matches!(frame(1.0), Ok(ThumbOutcome::Frame(_))));
+        let after_frame = sent();
+        thread::sleep(Duration::from_secs(1));
+        let read_ahead = sent() - after_frame;
+        assert!(read_ahead > 500_000, "no read-ahead to stop: {read_ahead}");
+
+        release_now();
+        assert!(served.all_closed_within(Duration::from_secs(3)), "still reading after the release");
+        let closed_at = sent();
+        thread::sleep(Duration::from_secs(1));
+        assert_eq!(sent(), closed_at);
+
+        assert!(matches!(frame(5.0), Ok(ThumbOutcome::Frame(_))));
+        println!("read-ahead in the second before the release: {read_ahead} bytes, after it: 0");
+        shutdown();
+    }
 }

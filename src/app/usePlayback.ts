@@ -678,7 +678,12 @@ export function usePlayback(playerActive: boolean, isTrailer: boolean) {
           lastCacheSecondsRef.current = cs;
         }
       }
-      if (typeof payload.cache_seconds === "number" || typeof payload.demux_eof === "boolean") {
+      // Like the position above: one more reading of the OUTGOING file can land
+      // after notifyNewLoad, and must not vouch for the new one's buffer.
+      if (
+        positionOwnedRef.current &&
+        (typeof payload.cache_seconds === "number" || typeof payload.demux_eof === "boolean")
+      ) {
         cacheSampleAtRef.current = Date.now();
       }
       if (typeof payload.cache_pct === "number" || typeof payload.cache_seconds === "number") {
@@ -695,7 +700,7 @@ export function usePlayback(playerActive: boolean, isTrailer: boolean) {
       // never rides along (it is an observed property on its own partial
       // payload), hence lastPosRef.
       if (typeof payload.demux_eof === "boolean") {
-        setDemuxEof(payload.demux_eof);
+        if (positionOwnedRef.current) setDemuxEof(payload.demux_eof);
         const dur = lastPosRef.current.duration;
         const end = typeof payload.cache_end === "number"
           ? payload.cache_end

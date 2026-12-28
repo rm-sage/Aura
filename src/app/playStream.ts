@@ -490,23 +490,6 @@ export async function playStream(
         enabled: !!motionInterpolation && animeFlag,
         tscale: interpolationTscale ?? "mitchell",
       }).catch(() => {});
-      // Hover-thumbnail pre-warm. `extract_thumbnail` lazily spins
-      // up a SEPARATE "thumb" libmpv instance (audio=false, vo=null,
-      // no observed properties) and loadfiles the URL on the FIRST
-      // scrubber hover, so the first ~4 user hovers were spent just
-      // warming it. Prime it once here, off the user's path, with
-      // the SAME URL the Scrubber later passes as `streamUrl`
-      // (== activeStreamUrl == stream.url). Fire-and-forget; runs
-      // inside this same +1500 ms post-load gate so it is well
-      // clear of the loadfile critical section (landmine #3) and
-      // touches a different instance entirely (never the "main"
-      // mpv). No-op for magnet streams (no stream.url).
-      if (stream.url && !isLiveTarget) {
-        void invoke("extract_thumbnail", {
-          url: stream.url,
-          atSeconds: 1,
-        }).catch(() => {});
-      }
     }, 1500);
 
     // ── Anime OP/ED skip windows ──

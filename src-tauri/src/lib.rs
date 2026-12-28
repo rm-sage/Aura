@@ -2542,6 +2542,7 @@ pub fn run() {
             set_audio_loudnorm,
             set_motion_interpolation,
             thumbs::extract_thumbnail,
+            thumbs::release_thumbnails,
             set_volume,
             save_screenshot,
             mpv::glass::player_glass,
